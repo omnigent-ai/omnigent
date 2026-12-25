@@ -9185,9 +9185,25 @@ def test_fork_conversation_files_into_project(
             for index in range(101)
         ],
     )
-    filed_fork = conversation_store.fork_conversation(
-        source.id, project_id=project_id, fence_project=True
-    )
+    project_reads: list[tuple[str, str]] = []
+
+    def record_project_read(execution):
+        if execution.is_select:
+            sql = str(execution.statement.compile(dialect=mysql.dialect()))
+            if "FROM projects" in sql:
+                project_reads.append((current_query_name() or "", sql))
+
+    event.listen(Session, "do_orm_execute", record_project_read)
+    try:
+        filed_fork = conversation_store.fork_conversation(
+            source.id, project_id=project_id, fence_project=True
+        )
+    finally:
+        event.remove(Session, "do_orm_execute", record_project_read)
+    assert [
+        (operation.rsplit(".", 1)[-1], sql.endswith("FOR UPDATE"))
+        for operation, sql in project_reads
+    ] == [("fork_conversation", False), ("insert_fork_metadata", True)]
     assert filed_fork.project_id == project_id
     assert conversation_store.get_conversation(filed_fork.id).project_id == project_id
     unrelated = conversation_store.fork_conversation(source.id)
@@ -9236,13 +9252,9 @@ def test_fork_conversation_files_into_project(
         projects.create(project_id, "Board", None)
         raced = False
 
-        def start_deletion(_connection, _cursor, sql, *_args):
+        def start_deletion(_connection, _cursor, _sql, *_args):
             nonlocal raced
-            if (
-                not raced
-                and sql == "BEGIN IMMEDIATE"
-                and (current_query_name() or "").endswith("insert_fork_metadata")
-            ):
+            if not raced and (current_query_name() or "").endswith("insert_fork_metadata"):
                 raced = True
                 lifecycle.mark_project_deleting(project_id)
 

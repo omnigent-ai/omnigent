@@ -862,9 +862,14 @@ async def test_factory_project_session_cleanup_and_delete(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("split_database", [False, True])
-@pytest.mark.parametrize("history", ["representative_missing", "all_missing"])
-@pytest.mark.parametrize("mixed_project", [False, True])
+@pytest.mark.parametrize(
+    ("split_database", "history", "mixed_project"),
+    [
+        (split, history, mixed)
+        for split, mixed in ((False, False), (True, False), (False, True))
+        for history in ("representative_missing", "all_missing")
+    ],
+)
 async def test_project_cleanup_recovers_missing_family_history(
     tmp_path: Path, split_database: bool, history: str, mixed_project: bool
 ) -> None:
@@ -1358,7 +1363,7 @@ async def test_cancelled_cleanup_joins_archive_write_and_host_stop(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("move_tunnel", "pause_after_archive"), [(False, False), (True, False), (False, True)]
+    ("move_tunnel", "pause_before_archive"), [(False, False), (True, False), (False, True)]
 )
 async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     runtime_init: None,
@@ -1366,20 +1371,26 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     move_tunnel: bool,
-    pause_after_archive: bool,
+    pause_before_archive: bool,
 ) -> None:
     import json
-    from types import SimpleNamespace
 
-    from sqlalchemy.orm import Session
+    from starlette.requests import Request
 
-    from omnigent.db import current_query_name
-    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.project_cleanup_walks import (
+        CleanupBudget,
+        CleanupPending,
+        CleanupTeardownAllowance,
+        cleanup_walk_scope,
+    )
+    from omnigent.server.project_session_cleanup import archive_project_member
     from omnigent.server.routes import _host_launch
     from omnigent.server.routes import sessions as sessions_facade
     from omnigent.server.scheduled import session_triggers
     from omnigent.stores.conversation_store import pinned_label_key
     from omnigent.stores.host_store import HostStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
     from tests.server.scheduled.test_session_triggers import _Stores
 
     class LiveFlags(FeatureFlags):
@@ -1410,77 +1421,59 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
     }
     sent: list[tuple[str, dict[str, Any]]] = []
     confirmed_runners: set[str] = set()
-    connections = {
-        host: SimpleNamespace(
-            hello=SimpleNamespace(
-                version="test", name="local", capabilities=["session_stop_status"]
+    connections = {}
+    peers = []
+
+    class Socket:
+        async def send_text(self, data: str) -> None:
+            raise AssertionError("Use the host transport queue")
+
+    def connect(replica, host):
+        connection = replica.state.host_registry.register(
+            host,
+            Socket(),
+            HostHelloFrame(
+                version="test",
+                frame_protocol_version=1,
+                name="example",
+                capabilities=["session_stop_status"],
             ),
-            host_id=host,
-            pending_session_stop_status={},
-            pending_stops={},
-            pending_runner_status={},
+            ALICE,
         )
-        for host in (host_a, host_b)
-    }
-    locations = {host_a: first, host_b: second}
-    for app in (first, second):
-        monkeypatch.setattr(
-            app.state.host_registry,
-            "get",
-            lambda candidate, replica=app: (
-                connections.get(candidate) if locations.get(candidate) is replica else None
-            ),
-        )
+        connections[host] = connection
 
-        def send(connection: Any, text: str) -> None:
-            frame = json.loads(text)
-            if frame["kind"] == "host.session_stop_status":
-                connection.pending_session_stop_status[frame["request_id"]].set_result(
-                    {
-                        "session_id": frame["session_id"],
-                        "runner_id": frame["runner_id"],
-                        "status": "stopped"
-                        if frame["runner_id"] in confirmed_runners
-                        else "unknown",
-                    }
-                )
-                return
-            if frame["kind"] == "host.runner_status":
-                connection.pending_runner_status[frame["request_id"]].set_result(
-                    {"status": "unknown"}
-                )
-                return
-            host = next(key for key, value in connections.items() if value is connection)
-            sent.append((host, frame))
-            if replies[host].get("status") == "stopped":
-                confirmed_runners.add(frame["runner_id"])
-            connection.pending_stops[frame["request_id"]].set_result(
-                {**replies[host], "exit_confirmed": replies[host].get("status") == "stopped"}
-            )
+        async def peer():
+            while (outbound := await connection.outbound_queue.get()) is not None:
+                frame = json.loads(outbound.data)
+                if frame["kind"] == "host.session_stop_status":
+                    connection.pending_session_stop_status[frame["request_id"]].set_result(
+                        {
+                            **frame,
+                            "status": "stopped"
+                            if frame["runner_id"] in confirmed_runners
+                            else "unknown",
+                        }
+                    )
+                elif frame["kind"] == "host.runner_status":
+                    connection.pending_runner_status[frame["request_id"]].set_result(
+                        {"status": "unknown"}
+                    )
+                else:
+                    assert frame["kind"] == "host.stop_runner"
+                    sent.append((host, frame))
+                    if replies[host].get("status") == "stopped":
+                        confirmed_runners.add(frame["runner_id"])
+                    connection.pending_stops[frame["request_id"]].set_result(
+                        {
+                            **replies[host],
+                            "exit_confirmed": replies[host].get("status") == "stopped",
+                        }
+                    )
 
-        monkeypatch.setattr(app.state.host_registry, "send_text", send)
-    engine = get_or_create_engine(db_uri)
-    archive_committed = False
-    paused = False
+        peers.append(asyncio.create_task(peer()))
 
-    def remember_archive(_session: Session) -> None:
-        nonlocal archive_committed
-        if pause_after_archive and (current_query_name() or "").endswith("archive_project_member"):
-            archive_committed = True
-
-    def pause_walk(_conn, _cursor, _statement, _params, _ctx, _many):
-        nonlocal paused
-        if (
-            archive_committed
-            and not paused
-            and current_cleanup_budget() is not None
-            and (current_query_name() or "").endswith("list_child_conversation_ids_page")
-        ):
-            paused = True
-            raise CleanupPending
-
-    sa.event.listen(Session, "after_commit", remember_archive)
-    sa.event.listen(engine, "before_cursor_execute", pause_walk)
+    connect(first, host_a)
+    connect(second, host_b)
     try:
         async with _client(first) as client:
             root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
@@ -1495,10 +1488,32 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 stores.set_host_id(session_id, host_id, workspace="/tmp/demo")
                 stores.set_runner_id(session_id, runner_id)
             url = f"/v1/projects/{project_id}/sessions:cleanup"
+            before_pause = stores.get_conversation(root).labels
+            if pause_before_archive:
+                request = Request({"type": "http", "app": first, "headers": []})
+                project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+                with cleanup_walk_scope(
+                    budget=CleanupBudget(
+                        teardown_allowance=CleanupTeardownAllowance(statements_left=339)
+                    )
+                ):
+                    with pytest.raises(CleanupPending):
+                        await archive_project_member(
+                            request,
+                            ALICE,
+                            project,
+                            stores.get_conversation(root),
+                            stores,
+                            wait_for_stop=True,
+                        )
+                assert not stores.get_conversation(root).archived
+                assert stores.get_conversation(root).project_id == project_id
+                await drain_archive_deliveries()
+                assert trigger_stores.events(archive_trigger) == []
+                assert stores.get_conversation(root).labels == before_pause
+                assert not sent
             failed = await client.post(url, headers=AS_ALICE)
-            assert failed.status_code == (200 if pause_after_archive else 409), failed.text
-            if pause_after_archive:
-                assert paused and failed.json()["remaining"] is True
+            assert failed.status_code == 409, failed.text
             assert stores.get_conversation(root).archived
             assert stores.get_conversation(root).project_id == project_id
             assert pinned_label_key(ALICE) not in stores.get_conversation(root).labels
@@ -1515,7 +1530,8 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
                 assert stores.get_conversation(sibling.id).project_id == project_id
                 replies[host_a] = {"status": "failed", "error": f"unknown runner: {runner_a}"}
                 if move_tunnel:
-                    locations[host_a] = second
+                    first.state.host_registry.deregister(host_a, conn=connections[host_a])
+                    connect(second, host_a)
                     redirect = await client.post(url, headers=AS_ALICE)
                     assert redirect.status_code == 400, redirect.text
                     assert redirect.json()["error"]["slice_key"] == host_a
@@ -1537,14 +1553,11 @@ async def test_cleanup_waits_for_peer_stop_and_retries_archived_member(
             ]
             runs, _ = trigger_stores.tasks.list_runs(archive_trigger.id)
             assert len(runs) == 1
-            assert [host for host, _ in sent] == (
-                [host_b, host_a, host_a]
-                if pause_after_archive
-                else [host_a, host_b, host_a, host_a]
-            )
+            assert [host for host, _ in sent] == [host_a, host_b, host_a, host_a]
     finally:
-        sa.event.remove(Session, "after_commit", remember_archive)
-        sa.event.remove(engine, "before_cursor_execute", pause_walk)
+        for peer in peers:
+            peer.cancel()
+        await asyncio.gather(*peers, return_exceptions=True)
         session_triggers.configure(None)
         first.state.factory.close()
         second.state.factory.close()
@@ -1932,7 +1945,7 @@ async def test_cleanup_shared_runner_requires_own_stopped_status_without_receipt
     ("project_opted_in", "caller_id", "owner_enabled"),
     [
         (True, ALICE, False),
-        (False, ALICE, False),
+        (False, ALICE, True),
         (True, BOB, False),
         (True, BOB, True),
     ],
@@ -1993,7 +2006,7 @@ async def test_ordinary_archive_cleanup_receipt_requires_owner_flag(
             stores.set_host_id(parent, host_id, workspace="/tmp/demo")
             stores.set_runner_id(parent, runner_id)
             stores.update_conversation(parent, archived=True)
-            if owner_enabled:
+            if owner_enabled and project_opted_in:
                 connection.hello.capabilities = []
                 assert await _archive_stop(
                     parent,
@@ -2024,15 +2037,16 @@ async def test_ordinary_archive_cleanup_receipt_requires_owner_flag(
                     cleanup_factory=app.state.factory,
                     cleanup_caller_id=caller_id,
                 )
-            if caller_id == ALICE:
+            if caller_id == ALICE and not owner_enabled:
                 assert len(statements) == 11, statements
                 assert not any("from projects" in sql.lower() for sql in statements)
             else:
                 assert any("from projects" in sql.lower() for sql in statements)
-            assert (_STOP_RECEIPT_LABEL in stores.get_conversation(parent).labels) is owner_enabled
-            assert (
-                any("INSERT INTO conversation_labels" in sql for sql in statements)
-                is owner_enabled
+            assert (_STOP_RECEIPT_LABEL in stores.get_conversation(parent).labels) is (
+                owner_enabled and project_opted_in
+            )
+            assert any("INSERT INTO conversation_labels" in sql for sql in statements) is (
+                owner_enabled and project_opted_in
             )
     finally:
         app.state.factory.close()

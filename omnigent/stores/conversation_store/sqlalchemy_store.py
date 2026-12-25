@@ -239,8 +239,11 @@ from omnigent.stores.host_store import (
     host_is_live,
     lock_host_for_binding,
 )
-from omnigent.stores.project_store import ProjectAdmissionError
-from omnigent.stores.project_store.sqlalchemy_store import require_project_for_filing
+from omnigent.stores.project_store import ProjectAdmissionError, require_project_admission
+from omnigent.stores.project_store.sqlalchemy_store import (
+    decode_config,
+    require_project_for_filing,
+)
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
     PROFILE_LABEL_PREFIX,
@@ -10936,8 +10939,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta_ref: SqlConversationMetadata | None = meta_sess.get(
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
-            if fence_project:
-                require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
+            if fence_project and project_id is not None:
+                project = meta_sess.get(SqlProject, (current_workspace_id(), project_id))
+                if project is None:
+                    raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+                if not callable(fence_project) or fence_project(project.user_id):
+                    require_project_admission(decode_config(project.config))
 
         if copy_inference_snapshot:
             _validate_inference_snapshot(
@@ -11505,9 +11512,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # only path that sets it, and only from an explicit request field.
             if extra_labels:
                 fork_labels.update(extra_labels)
-            if fence_project:
-                # A continuation can retain placement, but it needs its own teardown proof.
-                fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
+            # A continuation can retain placement, but it needs its own teardown proof.
+            fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
 
         def insert_ap(session: Session) -> SqlConversation:
             if (

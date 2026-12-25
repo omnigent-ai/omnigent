@@ -3526,12 +3526,8 @@ export function useDeleteProject() {
       await apiDeleteProject(id);
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result, error, variables) => {
+    onSettled: (result, _error, variables) => {
       const strictCleanup = cleanupAttempts.current.delete(variables);
-      const cleanupUnavailable =
-        strictCleanup &&
-        error instanceof ApiError &&
-        error.errorFields.cleanup_code === "factory_off";
       const refetch = strictCleanup ? { refetchType: "none" as const } : {};
       if (strictCleanup && result?.status === "deleted") {
         // Let mutation callbacks finish before removing the folder that owns them.
@@ -3557,7 +3553,7 @@ export function useDeleteProject() {
       // was actually archived.
       void queryClient.invalidateQueries({ ...refetch, queryKey: ["conversations"] });
       void queryClient.invalidateQueries({
-        ...(cleanupUnavailable ? {} : refetch),
+        ...refetch,
         queryKey: ["projects"],
       });
       void queryClient.invalidateQueries({ ...refetch, queryKey: ["project-sessions"] });

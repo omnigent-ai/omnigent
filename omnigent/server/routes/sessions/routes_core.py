@@ -5452,6 +5452,7 @@ def register_core_routes(
                 "cleanup_caller_id": cleanup_caller_id,
             }
             if wait_for_stop:
+                assert cleanup_descendant_ids is not None
                 from omnigent.db.db_models import current_workspace_id
 
                 tasks = getattr(request.app.state, "project_cleanup_stop_tasks", None)
@@ -5509,9 +5510,28 @@ def register_core_routes(
                             raise
                         stopped = False
                         break
+                    if stopped:
+                        # A child can appear while this request's own stop task runs.
+                        discard_cleanup_walks(lifecycle_id)
+                        try:
+                            cleanup_descendant_ids = await asyncio.wait_for(
+                                _prepare_cleanup_descendant_stop(lifecycle_id, conversation_store),
+                                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                            )
+                        except TimeoutError:
+                            stopped = False
+                            break
+                        walk = budget.descendant_snapshots[lifecycle_id]
+                        snapshot = tuple(
+                            (target_id, _completion_certificate_value({target_id: target}))
+                            for target_id, target in sorted(
+                                {**walk.ancestry, **walk.targets}.items()
+                            )
+                        )
                     if retained_snapshot == snapshot:
                         break
                     # Completion proves only the retained task's original bindings.
+                    budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
                     if tasks.get(key) is entry:
                         tasks.pop(key, None)
                 if cleanup_overflow:

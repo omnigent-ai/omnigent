@@ -25,7 +25,6 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from omnigent.errors import OmnigentError
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -90,17 +89,10 @@ def _seed_shared_project_session(db_uri: str) -> str:
     return conv.id
 
 
-@pytest.mark.parametrize("factory_configured", [False, True])
-def test_shared_project_not_listed_as_recipients_own_project(
-    db_uri: str, factory_configured: bool
-) -> None:
+def test_shared_project_not_listed_as_recipients_own_project(db_uri: str) -> None:
     """A project whose only member is a session shared TO Alice (owned by Bob)
     must not appear in Alice's project list — folders are her own sessions."""
     _seed_shared_project_session(db_uri)
-    if factory_configured:
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            "b" * 32, actor_user_id=BOB, changes={"enabled": True}
-        )
     app = _multi_user_app(db_uri)
 
     # Bob owns the project row, so it appears in his folders.
@@ -112,7 +104,7 @@ def test_shared_project_not_listed_as_recipients_own_project(
             "name": "Bob Project",
             "icon": None,
             "muted": False,
-            "factory_enabled": factory_configured,
+            "factory_enabled": False,
         }
     ]
 

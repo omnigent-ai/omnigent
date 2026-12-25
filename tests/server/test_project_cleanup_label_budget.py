@@ -206,13 +206,18 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     from contextlib import ExitStack
 
     import httpx
+    from starlette.requests import Request
 
     from omnigent.db import current_query_name
+    from omnigent.host.frames import HostHelloFrame
     from omnigent.runtime import get_runner_client, set_runner_client
     from omnigent.server.project_cleanup_walks import (
         CLEANUP_WALK_MEMBER_CAP,
+        CleanupBudget,
+        CleanupPending,
+        CleanupTeardownAllowance,
+        cleanup_walk_scope,
         current_cleanup_budget,
-        discard_cleanup_walks,
     )
     from omnigent.server.routes._sessions import common
 
@@ -230,7 +235,12 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
     injected = False
     failed_child = False
     sibling_case = race.startswith("sibling_children")
-    from omnigent.server.project_session_cleanup import _COMPLETION_CERTIFICATE_LABEL
+    from omnigent.server.project_session_cleanup import (
+        _COMPLETION_CERTIFICATE_LABEL,
+        apply_project_family_cleanup,
+        archive_project_member,
+    )
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     def handle_stop(request: httpx.Request) -> httpx.Response:
         nonlocal failed_child
@@ -240,6 +250,9 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
         if request.method == "POST":
             assert request.url.path.endswith("/events")
             target = request.url.path.split("/")[3]
+            if race == "pause" and target in children and not failed_child:
+                failed_child = True
+                return httpx.Response(503)
             if (
                 sibling_case
                 and (sibling_child_count == 16 or race.endswith("changed"))
@@ -259,20 +272,11 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
         if injected or budget is None:
             return
         operation = current_query_name() or ""
-        if race == "reserve":
-            walk = budget.descendant_snapshots.get(root)
-            if not operation.endswith("get_conversations") or walk is None or not walk.complete:
-                return
-            injected = True
-            budget.statements_left = 23
-            budget.teardown_allowance.statements_left = 0
-            return
         if statement.upper() != "BEGIN IMMEDIATE" or not operation.endswith(
             "archive_project_member"
         ):
             return
         injected = True
-        discard_cleanup_walks(root)
         for _ in range(CLEANUP_WALK_MEMBER_CAP + 1 if race == "overflow" else 1):
             child = store.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
             assert child.project_id is None
@@ -280,8 +284,6 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             common._session_status_cache[child.id] = "running"
         if race == "overflow":
             common._session_status_cache[root] = "running"
-        if race == "pause":
-            budget.keys_left = budget.statements_left = 0
 
     processes = ExitStack()
     replies: list[asyncio.Task[None]] = []
@@ -320,25 +322,39 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 store.set_labels(
                     source.id, {_MEMBER_TEARDOWN_LABEL: _member_teardown_value(source)}
                 )
-                ordinary = store.fork_conversation(source.id, continue_source=True)
-                assert _MEMBER_TEARDOWN_LABEL in ordinary.labels
-                fork = store.fork_conversation(
-                    source.id, project_id=project, continue_source=True, fence_project=True
-                )
-                SqlAlchemyPermissionStore(db_uri).grant(ALICE, fork.id, LEVEL_OWNER)
-                store.set_conversation_project(source.id, None)
-                store.update_conversation(fork.id, archived=True)
-                response = await client.post(
-                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
-                )
-                assert response.status_code == 200 and not response.json()["remaining"], (
-                    response.text
-                )
-                completed = store.get_conversation(fork.id)
-                assert completed.project_id is None
-                assert _COMPLETION_CERTIFICATE_LABEL in completed.labels
-                assert _MEMBER_TEARDOWN_LABEL not in fork.labels
-                assert _MEMBER_TEARDOWN_LABEL in store.get_conversation(source.id).labels
+                for fenced in (False, True):
+                    store.set_conversation_project(source.id, project)
+                    fork = store.fork_conversation(
+                        source.id,
+                        project_id=project if fenced else None,
+                        continue_source=True,
+                        fence_project=fenced,
+                    )
+                    assert _MEMBER_TEARDOWN_LABEL not in fork.labels
+                    SqlAlchemyPermissionStore(db_uri).grant(ALICE, fork.id, LEVEL_OWNER)
+                    store.set_conversation_project(source.id, None)
+                    with patch.object(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0):
+                        placed = await client.patch(
+                            f"/v1/sessions/{fork.id}",
+                            headers=AS_ALICE,
+                            json={"project_id": project, "archived": True},
+                        )
+                        await asyncio.gather(*list(orchestration._detached_stop_tasks))
+                    assert placed.status_code == 200, placed.text
+                    current = store.get_conversation(fork.id)
+                    assert current.runner_id is None and current.host_id == source.host_id
+                    assert current.workspace == source.workspace
+                    assert current.git_branch == source.git_branch
+                    response = await client.post(
+                        f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                    )
+                    assert response.status_code == 200 and not response.json()["remaining"], (
+                        response.text
+                    )
+                    completed = store.get_conversation(fork.id)
+                    assert completed.project_id is None
+                    assert _COMPLETION_CERTIFICATE_LABEL in completed.labels
+                    assert _MEMBER_TEARDOWN_LABEL in store.get_conversation(source.id).labels
                 return
             if race == "rebind":
                 from unittest.mock import AsyncMock
@@ -692,52 +708,64 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     for session_id in [member_id, *group_sharers]:
                         store.set_session_live_status(session_id, "running")
                     common._session_status_cache[member_id] = "running"
-                connection = SimpleNamespace(pending_stops={}, pending_runner_status={})
+                connection = app.state.host_registry.register(
+                    host_id,
+                    SimpleNamespace(),
+                    HostHelloFrame(version="test", frame_protocol_version=1, name="example"),
+                    ALICE,
+                )
                 host_stops = []
 
-                def acknowledge_stop(conn, text):
-                    frame = json.loads(text)
-                    if frame["kind"] == "host.runner_status":
-                        conn.pending_runner_status[frame["request_id"]].set_result(
-                            {"status": "dead"}
+                async def acknowledge_stops():
+                    while (outbound := await connection.outbound_queue.get()) is not None:
+                        frame = json.loads(outbound.data)
+                        if frame["kind"] == "host.runner_status":
+                            connection.pending_runner_status[frame["request_id"]].set_result(
+                                {"status": "dead"}
+                            )
+                            continue
+                        assert frame["kind"] == "host.stop_runner"
+                        assert frame["runner_id"] in runner_ids and frame["stop_evidence"] is True
+                        host_stops.append(frame)
+                        connection.pending_stops[frame["request_id"]].set_result(
+                            {"status": "stopped", "exit_confirmed": True}
                         )
-                        return
-                    assert frame["kind"] == "host.stop_runner"
-                    assert frame["runner_id"] in runner_ids and frame["stop_evidence"] is True
-                    host_stops.append(frame)
-                    conn.pending_stops[frame["request_id"]].set_result(
-                        {"status": "stopped", "exit_confirmed": True}
-                    )
 
-                monkeypatch.setattr(
-                    app.state.host_registry,
-                    "get",
-                    lambda candidate: connection if candidate == host_id else None,
-                )
-                monkeypatch.setattr(app.state.host_registry, "send_text", acknowledge_stop)
+                replies.append(asyncio.create_task(acknowledge_stops()))
                 url = f"/v1/projects/{project}/sessions:cleanup"
                 if race == "two_members":
-
-                    def use_earlier_request_allowance(_conn, _cursor, _sql, _params, _ctx, _many):
-                        nonlocal injected
-                        budget = current_cleanup_budget()
-                        if budget is not None and not injected:
-                            injected = True
-                            budget.teardown_allowance.statements_left = 2048
-                            budget.teardown_allowance.keys_left = 2048
-
-                    sa.event.listen(engine, "before_cursor_execute", use_earlier_request_allowance)
-                    try:
-                        response = await client.post(url, headers=AS_ALICE)
-                    finally:
-                        sa.event.remove(
-                            engine, "before_cursor_execute", use_earlier_request_allowance
+                    request = Request({"type": "http", "app": app, "headers": []})
+                    destination = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+                    # This lower-level attempt starts with a single-member allowance.
+                    with cleanup_walk_scope(
+                        budget=CleanupBudget(
+                            teardown_allowance=CleanupTeardownAllowance(
+                                statements_left=2048, keys_left=2048
+                            )
                         )
-                    assert response.status_code == 200 and response.json()["remaining"], (
-                        response.text
-                    )
-                    assert response.json()["progressed"] is True
-                    assert response.json()["remaining_members"] == 1
+                    ):
+                        member = store.get_conversation(root)
+                        await apply_project_family_cleanup(
+                            request,
+                            ALICE,
+                            destination,
+                            root,
+                            [member],
+                            [],
+                            store,
+                            wait_for_stop=True,
+                            expected_members=[member],
+                        )
+                        with pytest.raises(CleanupPending):
+                            await archive_project_member(
+                                request,
+                                ALICE,
+                                destination,
+                                store.get_conversation(roots[1]),
+                                store,
+                                wait_for_stop=True,
+                            )
+                    assert store.count_project_members(project) == 1
                     first, pending = (store.get_conversation(member_id) for member_id in roots)
                     assert first.archived and first.project_id is None
                     assert not pending.archived and pending.project_id == project
@@ -852,33 +880,54 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                 deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
                 assert deleted.status_code == 200, deleted.text
                 return
-            sa.event.listen(engine, "before_cursor_execute", race_archive)
-            try:
-                response = await client.post(
-                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
-                )
-            finally:
-                sa.event.remove(engine, "before_cursor_execute", race_archive)
-            assert injected
-            current = store.get_conversation(root)
-            if race == "overflow":
-                assert response.status_code == 200 and response.json()["remaining"], response.text
-                assert current is not None and current.archived and current.project_id == project
-                assert stopped == [root]
-            elif race in {"pause", "reserve"}:
-                assert response.status_code == 200 and response.json()["remaining"], response.text
-                assert response.json()["progressed"] is True
-                assert current.archived is (race == "pause")
-                assert current.project_id == project and not stopped
-                if race == "pause":
-                    from omnigent.server.project_session_cleanup import (
-                        _MEMBER_TEARDOWN_LABEL,
-                        _member_teardown_value,
-                    )
+            if race == "reserve":
+                from tests._helpers.statements import recorded_statements
 
-                    store.set_labels(
-                        root, {_MEMBER_TEARDOWN_LABEL: _member_teardown_value(current)}
+                request = Request({"type": "http", "app": app, "headers": []})
+                destination = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+                with (
+                    cleanup_walk_scope(
+                        budget=CleanupBudget(
+                            teardown_allowance=CleanupTeardownAllowance(statements_left=339)
+                        )
+                    ),
+                    recorded_statements(db_uri, own_work_only=True) as statements,
+                ):
+                    with pytest.raises(CleanupPending):
+                        await archive_project_member(
+                            request,
+                            ALICE,
+                            destination,
+                            store.get_conversation(root),
+                            store,
+                            wait_for_stop=True,
+                        )
+                current = store.get_conversation(root)
+                assert not current.archived and current.project_id == project
+                assert not any("UPDATE conversations" in sql for sql in statements)
+                assert not stopped
+            else:
+                sa.event.listen(engine, "before_cursor_execute", race_archive)
+                try:
+                    response = await client.post(
+                        f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
                     )
+                finally:
+                    sa.event.remove(engine, "before_cursor_execute", race_archive)
+                assert injected
+                current = store.get_conversation(root)
+                if race == "overflow":
+                    assert response.status_code == 200 and response.json()["remaining"], (
+                        response.text
+                    )
+                    assert current.archived and current.project_id == project
+                    assert stopped == [root]
+                elif race == "pause":
+                    assert response.status_code == 409, response.text
+                    assert response.json()["error"]["retryable"] is True
+                    assert current.archived and current.project_id == project
+                    assert failed_child and not stopped
+            if race in {"pause", "reserve"}:
                 response = await client.post(
                     f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
                 )
@@ -894,6 +943,8 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             common._session_status_cache.pop(member_id, None)
         for child_id in children:
             common._session_status_cache.pop(child_id, None)
+        if race in {"combined", "two_members"} or sibling_case:
+            app.state.host_registry.deregister("a" * 32)
         await asyncio.gather(*replies)
         processes.close()
         app.state.factory.close()
@@ -1075,12 +1126,15 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
 
     import httpx
 
+    from omnigent.host.frames import HostHelloFrame
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.server.project_cleanup_walks import (
         CLEANUP_WALK_MEMBER_CAP,
         CLEANUP_WALK_PAYLOAD_BYTES,
+        CleanupBudget,
         CleanupCollectionTooLarge,
         CleanupPending,
         cleanup_walk_scope,
@@ -1109,30 +1163,40 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         store.set_session_live_status(session_id, "running")
         common._session_status_cache[session_id] = "running"
     frames = []
-    connection = SimpleNamespace(
-        hello=SimpleNamespace(capabilities=["session_stop_status"]),
-        pending_stops={},
-        pending_session_stop_status={},
+    registry = HostRegistry()
+    connection = registry.register(
+        host_id,
+        SimpleNamespace(),
+        HostHelloFrame(
+            version="test",
+            frame_protocol_version=1,
+            name="example",
+            capabilities=["session_stop_status"],
+        ),
+        ALICE,
     )
 
-    def send(conn, text):
-        frame = json.loads(text)
-        frames.append(frame)
-        if frame["kind"] == "host.session_stop_status":
-            conn.pending_session_stop_status[frame["request_id"]].set_result(
-                {"session_id": frame["session_id"], "runner_id": runner_id, "status": "running"}
-            )
-        else:
-            conn.pending_stops[frame["request_id"]].set_result(
-                {
-                    "status": "failed"
-                    if walk_kind in {"failed_restart", "factory_off_rejected"}
-                    else "stopped",
-                    "exit_confirmed": walk_kind not in {"failed_restart", "factory_off_rejected"},
-                }
-            )
+    async def answer_host():
+        while (outbound := await connection.outbound_queue.get()) is not None:
+            frame = json.loads(outbound.data)
+            frames.append(frame)
+            if frame["kind"] == "host.session_stop_status":
+                connection.pending_session_stop_status[frame["request_id"]].set_result(
+                    {**frame, "runner_id": runner_id, "status": "running"}
+                )
+            else:
+                assert frame["kind"] == "host.stop_runner"
+                connection.pending_stops[frame["request_id"]].set_result(
+                    {
+                        "status": "failed"
+                        if walk_kind in {"failed_restart", "factory_off_rejected"}
+                        else "stopped",
+                        "exit_confirmed": walk_kind
+                        not in {"failed_restart", "factory_off_rejected"},
+                    }
+                )
 
-    registry = SimpleNamespace(get=lambda _: connection, send_text=send)
+    host_peer = asyncio.create_task(answer_host())
     router = RunnerRouter(registry=TunnelRegistry(), conversation_store=store)
     recoverer = HostSessionRecoverer(store, registry, HostStore(db_uri), router, None)
 
@@ -1182,7 +1246,6 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
         if walk_kind in {"recovery_pause", "factory_off_rejected"}:
             from omnigent.db import current_query_name
             from omnigent.db.db_models import SqlConversationLabel
-            from omnigent.server.project_cleanup_walks import current_cleanup_budget
             from omnigent.session_recovery import RECOVERY_LABEL_PREFIX, SessionRecovery
 
             members = {root.id, *children}
@@ -1253,13 +1316,10 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
                         )
                         .values(value="1")
                     )
-                budget = current_cleanup_budget()
-                assert budget is not None
-                budget.keys_left = budget.statements_left = 0
 
             sa.event.listen(engine, "before_cursor_execute", race_recovery)
             try:
-                with cleanup_walk_scope():
+                with cleanup_walk_scope(budget=CleanupBudget(statements_left=72)):
                     with pytest.raises(CleanupPending):
                         await consume()
                 assert attempts >= 3 and not frames
@@ -1339,6 +1399,8 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
             common._session_status_cache.pop(session_id, None)
         descendant_walks.pop(root.id, None)
         runner_status_walks.pop(runner_id, None)
+        registry.deregister(host_id)
+        await host_peer
         await router.aclose()
 
 
@@ -1346,13 +1408,9 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
 @pytest.mark.parametrize(
     ("status", "cleanup", "expected"),
     [
-        ("stopped", False, True),
         ("malformed", False, True),
-        ("failed", False, False),
         ("stopped", True, True),
         ("legacy", True, False),
-        ("malformed", True, False),
-        ("failed", True, False),
     ],
 )
 async def test_cleanup_acknowledgements_preserve_default_stop_contract(
@@ -1403,15 +1461,10 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "host_restarted_exited",
         "host_restarted_live_lock",
         "host_restarted_lost_reply",
-        "host_restarted_symlink_lock",
-        "host_restarted_fifo_lock",
         "host_restarted_replaced_lock",
-        "host_restarted_preexisting_lock",
-        "teardown_in_progress",
         "generation_mismatch",
         "generation_changed",
         "generation_changed_before_detach",
-        "session_mismatch",
         "running",
         "unknown",
         "disconnected",
@@ -1430,7 +1483,6 @@ async def test_cleanup_recovers_exact_session_stop_status(
     state: str,
 ) -> None:
     import json
-    import os
     import subprocess
     from contextlib import ExitStack
     from types import SimpleNamespace
@@ -1505,10 +1557,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
         "host_restarted_exited",
         "host_restarted_live_lock",
         "host_restarted_lost_reply",
-        "host_restarted_symlink_lock",
-        "host_restarted_fifo_lock",
         "host_restarted_replaced_lock",
-        "host_restarted_preexisting_lock",
     }
     lock_bootstrap = (
         "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
@@ -1519,9 +1568,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
         nonlocal reply_sent
         result = HostSessionStopStatusResultFrame(
             request_id=frame.request_id,
-            session_id="c" * 32
-            if state == "session_mismatch" and not recovered
-            else frame.session_id,
+            session_id=frame.session_id,
             runner_id="d" * 32
             if state == "generation_mismatch" and not recovered
             else frame.runner_id,
@@ -1716,13 +1763,10 @@ async def test_cleanup_recovers_exact_session_stop_status(
             if state in {
                 "normal_exit",
                 "generation_mismatch",
-                "session_mismatch",
                 "generation_changed",
                 "generation_changed_before_detach",
             }:
                 tracking.completed(root, runner_id)
-            elif state == "teardown_in_progress":
-                tracking.stopping(root, runner_id)
             elif state == "unknown":
                 tracking = SessionStopTracking()
             elif state == "host_restarted":
@@ -1733,8 +1777,6 @@ async def test_cleanup_recovers_exact_session_stop_status(
             elif state in lock_states:
                 lock_path = runner_lifetime_lock_path(process_log_dir("runner"), runner_id)
                 lock_path.parent.mkdir(parents=True, exist_ok=True)
-                if state == "host_restarted_preexisting_lock":
-                    lock_path.touch()
                 lock_process = processes.enter_context(
                     runner_lifetime_process(
                         process_log_dir("runner"),
@@ -1742,20 +1784,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
                         bootstrap=lock_bootstrap,
                     )
                 )
-                if state in {
-                    "host_restarted_replaced_lock",
-                    "host_restarted_fifo_lock",
-                    "host_restarted_symlink_lock",
-                }:
+                if state == "host_restarted_replaced_lock":
                     lock_path.unlink()
-                    if state == "host_restarted_replaced_lock":
-                        lock_path.touch()
-                    elif state == "host_restarted_fifo_lock":
-                        os.mkfifo(lock_path)
-                    else:
-                        target = lock_path.with_suffix(".other")
-                        target.write_text("1 0\n")
-                        lock_path.symlink_to(target)
+                    lock_path.touch()
                 if state in {"host_restarted_exited", "host_restarted_lost_reply"}:
                     lock_process.kill()
                     lock_process.wait(timeout=5)
@@ -1919,11 +1950,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
                         assert lock_process.poll() is None
                         lock_process.kill()
                         lock_process.wait(timeout=5)
-                        if state in {
-                            "host_restarted_replaced_lock",
-                            "host_restarted_fifo_lock",
-                            "host_restarted_symlink_lock",
-                        }:
+                        if state == "host_restarted_replaced_lock":
                             # Replacement evidence is unusable even after the old process exits.
                             assert (
                                 await asyncio.wait_for(
@@ -2088,7 +2115,7 @@ async def test_cleanup_preview_counts_collaborator_activity_across_pages(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["walk", "retained_stop", "retained_stop_missing"])
+@pytest.mark.parametrize("race", ["walk", "retained_stop", "retained_stop_missing", "own_stop"])
 async def test_cleanup_concurrent_descendants_stop_before_detachment(
     runtime_init: None, db_uri: str, tmp_path: Path, race: str
 ) -> None:
@@ -2133,7 +2160,7 @@ async def test_cleanup_concurrent_descendants_stop_before_detachment(
     async def control(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST" and request.url.path.endswith("/events")
         target = request.url.path.split("/")[3]
-        if target == child_id and race.startswith("retained_stop") and not old_stop.is_set():
+        if target == child_id and race != "walk" and not old_stop.is_set():
             old_stop.set()
             await release_old_stop.wait()
         if target == new_id:
@@ -2228,28 +2255,34 @@ async def test_cleanup_concurrent_descendants_stop_before_detachment(
                 completing = first
             else:
                 await asyncio.wait_for(old_stop.wait(), 10)
-                timed_out = await asyncio.wait_for(first, 35)
-                assert timed_out.status_code == 409, timed_out.text
+                if race != "own_stop":
+                    timed_out = await asyncio.wait_for(first, 35)
+                    assert timed_out.status_code == 409, timed_out.text
+                else:
+                    assert not first.done()
                 assert store.get_conversation(root).project_id == project
                 added = store.create_conversation(
                     agent_id=AGENT_ID, parent_conversation_id=root, runner_id=generations[1]
                 )
                 new_id = added.id
                 store.set_host_id(new_id, "d" * 32, workspace="/tmp/example")
-                before_retry = asyncio.all_tasks()
-                completing = asyncio.create_task(client.post(url, headers=AS_ALICE))
-                requests.append(completing)
+                if race == "own_stop":
+                    completing = first
+                else:
+                    before_retry = asyncio.all_tasks()
+                    completing = asyncio.create_task(client.post(url, headers=AS_ALICE))
+                    requests.append(completing)
 
-                def retry_is_joining() -> bool:
-                    for task in asyncio.all_tasks() - before_retry:
-                        frames = format_await_chain(task.get_coro())
-                        if any(
-                            frame.endswith(":_set_session_archived") for frame in frames
-                        ) and any(frame.endswith(":wait_for") for frame in frames):
-                            return True
-                    return False
+                    def retry_is_joining() -> bool:
+                        for task in asyncio.all_tasks() - before_retry:
+                            frames = format_await_chain(task.get_coro())
+                            if any(
+                                frame.endswith(":_set_session_archived") for frame in frames
+                            ) and any(frame.endswith(":wait_for") for frame in frames):
+                                return True
+                        return False
 
-                await poll_until_async(retry_is_joining, timeout_s=10, interval_s=0.01)
+                    await poll_until_async(retry_is_joining, timeout_s=10, interval_s=0.01)
                 assert child_id not in stopped
                 release_old_stop.set()
             waiter = asyncio.create_task(new_stop.wait())

@@ -233,7 +233,9 @@ export class ProjectDeletionAttempt {
   remainingTruncated = false;
   batchSize = 256;
   ticketsRemaining = false;
-  limit = 2;
+  // Until begin() loads a summary, only one unconfirmed probe may be sent.
+  limit = 1;
+  private hasSummary = false;
   private lowestRemaining = 0;
   private stalled = 0;
   private ticketRequests = 0;
@@ -259,6 +261,7 @@ export class ProjectDeletionAttempt {
       typeof fields.tickets_remaining !== "boolean"
     )
       throw new Error("Upgrade the server to use bounded project cleanup.");
+    this.hasSummary = true;
     this.remainingMembers = members;
     this.remainingTruncated = fields.remaining_members_truncated === true;
     this.lowestRemaining = members;
@@ -290,7 +293,7 @@ export class ProjectDeletionAttempt {
       retryRouting: false,
       retryRateLimited: false,
     });
-    if (res.ok) return res;
+    if (res.ok || !this.hasSummary) return res;
     const refusal = await routingRefusal(res, true);
     if (refusal !== null) {
       await this.noProgress();

@@ -207,9 +207,29 @@ describe("deleteProject", () => {
     expect(init.method).toBe("DELETE");
   });
 
-  it("throws on non-2xx", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
-    await expect(deleteProject("missing")).rejects.toThrow();
+  it.each([
+    [404, "missing"],
+    [409, "factory_off"],
+    [409, "family_spans_projects"],
+  ] as const)("preserves structured refusal fields %s/%s", async (status, cleanupCode) => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        {
+          error: {
+            code: "conflict",
+            cleanup_code: cleanupCode,
+            message: "Cleanup refused",
+          },
+        },
+        { ok: false, status },
+      ),
+    );
+    await expect(deleteProject("p_1")).rejects.toMatchObject({
+      status,
+      message: "Cleanup refused",
+      errorFields: { cleanup_code: cleanupCode },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -462,25 +482,14 @@ describe("session cleanup", () => {
     }
   });
 
-  it.each([
-    [404, "missing"],
-    [409, "factory_off"],
-    [409, "family_spans_projects"],
-  ] as const)("surfaces cleanup refusal %s/%s", async (status, cleanupCode) => {
-    fetchMock.mockImplementation(
-      () =>
-        new Response(
-          JSON.stringify({
-            error: { code: "conflict", cleanup_code: cleanupCode, message: "Cleanup refused" },
-          }),
-          { status },
-        ),
-    );
-    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toMatchObject({
-      status,
-      errorFields: { cleanup_code: cleanupCode },
-    });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+  it("requires a complete summary before beginning cleanup", () => {
+    expect(() =>
+      new ProjectDeletionAttempt().begin({
+        cleanup_batch_size: 100,
+        tickets_remaining: false,
+      }),
+    ).toThrow("Upgrade the server");
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("surfaces partial failures without an endless retry", async () => {

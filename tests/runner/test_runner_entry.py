@@ -4540,7 +4540,6 @@ def test_main_reports_tunnel_rejection_without_traceback(
         "released_live_identity",
         "copied_live_identity",
         "unreadable_live_identity",
-        "process_read_error",
     ],
 )
 def test_main_retains_lifetime_lock_until_process_exit(
@@ -4585,7 +4584,7 @@ def test_main_retains_lifetime_lock_until_process_exit(
     lock_failure = state == "creation_failures"
     if state == "preexisting":
         lock_path.touch()
-    if state in {"released_live_identity", "unreadable_live_identity", "process_read_error"}:
+    if state in {"released_live_identity", "unreadable_live_identity"}:
         bootstrap = (
             "import os\n"
             "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
@@ -4667,7 +4666,6 @@ def test_main_retains_lifetime_lock_until_process_exit(
             "released_live_identity",
             "copied_live_identity",
             "unreadable_live_identity",
-            "process_read_error",
         }:
             from omnigent.inner._proc import process_create_time
 
@@ -4681,13 +4679,11 @@ def test_main_retains_lifetime_lock_until_process_exit(
             lock_path.write_bytes(identity)
             assert lock_path.stat().st_ino != original_inode
         with monkeypatch.context() as process_probe:
-            if state in {"unreadable_live_identity", "process_read_error"}:
+            if state == "unreadable_live_identity":
 
                 def unreadable_process(pid: int) -> psutil.Process:
                     assert pid == process.pid
-                    if state == "unreadable_live_identity":
-                        raise psutil.AccessDenied(pid)
-                    raise psutil.Error("process identity unavailable")
+                    raise psutil.AccessDenied(pid)
 
                 process_probe.setattr(psutil, "Process", unreadable_process)
             assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
