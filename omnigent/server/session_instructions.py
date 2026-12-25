@@ -3,7 +3,8 @@
 Native harnesses read their instructions only at launch. A feature that has text
 for a session registers a :class:`SessionInstructionsProvider`. The server joins
 the providers' text and adds it to the session-init message it sends the runner,
-and the runner adds it to the session's own instructions when it launches.
+and the runner adds it to the session's own instructions when it launches, or to
+each turn's composed instructions for an in-process harness.
 
 With no provider registered, nothing here reads anything, and the init message is
 exactly what it was before. A provider may also offer a cheap ``applies`` check,

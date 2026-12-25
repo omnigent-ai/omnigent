@@ -15318,6 +15318,69 @@ async def test_cross_path_resolution_contract(
         )
 
 
+@pytest.mark.parametrize(
+    ("harness", "session_text"),
+    [
+        pytest.param("claude-sdk", ("Factory Lead guidance.",), id="claude-sdk"),
+        # Gated: composed without the generic fallback line.
+        pytest.param("hermes", ("Factory Lead guidance.",), id="hermes"),
+        # Native harnesses add the text at launch, so their turns don't repeat it.
+        pytest.param("claude-native", (), id="claude-native"),
+    ],
+)
+@pytest.mark.parametrize("path", ["known_harness", "background"])
+@pytest.mark.asyncio
+async def test_in_process_turns_end_with_the_session_instructions(
+    harness: str, session_text: tuple[str, ...], path: str, latest_instructions: dict[str, str]
+) -> None:
+    """A Factory role's text reaches in-process harnesses as it reaches native launches.
+
+    The session-init text, such as a Lead's role guidance, follows the agent's own
+    instructions and framework guidance.
+    """
+    conv = f"conv_session_instructions_{harness}_{path}"
+    latest_instructions[conv] = "Factory Lead guidance."
+    spec = AgentSpec(
+        spec_version=1,
+        name="lead",
+        instructions="Agent instructions.",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with _runner_test_client(app) as http:
+        if path == "known_harness":
+            response = await _post_stream_message(http, conv, agent_id="ag_lead", harness=harness)
+            assert response.status_code == 200, response.text
+        else:
+            response = await http.post(
+                f"/v1/sessions/{conv}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "ag_lead",
+                    "model": "x",
+                    "content": [{"role": "user", "content": "hi"}],
+                },
+            )
+            assert response.status_code == 202, response.text
+            await _await_bg_turn_task(conv)
+
+    assert recording.posted_bodies, "the turn never reached the harness"
+    assert recording.posted_bodies[-1]["instructions"] == "\n\n".join(
+        (_contract_composed_instructions("Agent instructions."), *session_text)
+    )
+
+
 # ---------------------------------------------------------------------------
 # Unit tests for _response_failed_event source propagation
 # ---------------------------------------------------------------------------
