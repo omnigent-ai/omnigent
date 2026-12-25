@@ -26,6 +26,12 @@ describe("Factory ticket references", () => {
     ["example.com#T-5 and T-6", ["T-6"]],
     ["example.com:8080?x=T-5 and T-6", ["T-6"]],
     ["see example.com. T-5", ["T-5"]],
+    ["ver 1.2?T-5", ["T-5"]],
+    ["v2.0#T-5", ["T-5"]],
+    ["1.2.3/T-5", ["T-5"]],
+    ["10.0.0.1:8080/T-5", []],
+    ["localhost:3000/T-5", []],
+    ["localhost/T-5?x", []],
     ["<code>T-5</code> T-6", ["T-6"]],
     ['<a href="https://example.com">T-5</a> T-6', ["T-6"]],
     ["<kbd>T-5</kbd> <samp>T-6</samp> <pre>T-7</pre> T-8", ["T-8"]],
@@ -44,10 +50,23 @@ describe("Factory ticket references", () => {
     expect(references).toEqual(expected);
   });
 
+  it("keeps opaque HTML scanning within budget for repeated unfinished openers", () => {
+    const children: Node[] = [
+      { type: "html", value: '<a "<a title="x'.repeat(20_000) },
+      { type: "text", value: "T-5" },
+    ];
+    const tree: Node = { type: "root", children: structuredClone(children) };
+    const start = performance.now();
+    remarkFactoryTicketReferences()(tree);
+    expect(performance.now() - start).toBeLessThan(1000);
+    expect(tree.children).toEqual(children);
+  });
+
   it.each<[string, string, number]>([
     ["dotted with ticket", `${"a.".repeat(40_000)}T-5.${"a.".repeat(40_000)}`, 1],
     ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`, 1],
     ["many references and URLs", "T-5 example.com/x ".repeat(20_000), 20_000],
+    ["rejected hosts before a URL", `${"1.2/".repeat(20_000)}https://x.com/T-5`, 0],
   ])("keeps the URL scan within budget for %s text", (name, value, count) => {
     const tree: Node & { children: Node[] } = { type: "root", children: [{ type: "text", value }] };
     const start = performance.now();
