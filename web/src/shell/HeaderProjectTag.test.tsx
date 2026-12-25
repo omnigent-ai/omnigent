@@ -1,6 +1,9 @@
 import type { ReactElement } from "react";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { ApiError } from "@/lib/apiError";
+import * as identity from "@/lib/identity";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { HeaderProjectTag } from "./HeaderProjectTag";
@@ -8,19 +11,26 @@ import { HeaderProjectTag } from "./HeaderProjectTag";
 const mocks = vi.hoisted(() => ({
   projects: [{ id: "project-1", name: "Sprint 42" }],
   moveToProject: vi.fn(),
+  createProject: vi.fn(),
 }));
 
 vi.mock("@/hooks/useConversations", async (importOriginal) => {
   const actual = await importOriginal<typeof ConversationsModule>();
   return {
     ...actual,
+    useCreateProject: () => ({ mutateAsync: mocks.createProject, isPending: false }),
     useProjects: () => ({ data: mocks.projects }),
     useMoveToProject: () => ({ mutate: mocks.moveToProject }),
   };
 });
 
 function renderTag(ui: ReactElement) {
-  return render(<TooltipProvider>{ui}</TooltipProvider>);
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(<TooltipProvider>{ui}</TooltipProvider>, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
 }
 
 function openTag() {
@@ -83,15 +93,47 @@ describe("HeaderProjectTag", () => {
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Sprint 42" });
   });
 
-  it("creates and files into a new project from the typed name", () => {
+  it("creates and files into a new project from the typed name", async () => {
     renderTag(<HeaderProjectTag conversationId="conv-1" projectName={null} />);
     openTag();
 
     fireEvent.change(screen.getByRole("textbox", { name: "Search or create project" }), {
       target: { value: "Roadmap" },
     });
+    let finish!: (project: { id: string; name: string }) => void;
+    mocks.createProject.mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
     fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
+    expect(mocks.createProject).toHaveBeenCalledWith({ name: "Roadmap" });
+    expect(mocks.moveToProject).not.toHaveBeenCalled();
+    await act(async () => finish({ id: "p_roadmap", name: "Roadmap" }));
+
     expect(mocks.moveToProject).toHaveBeenCalledWith({ id: "conv-1", project: "Roadmap" });
+  });
+
+  it("recovers an existing project after an inline create conflict", async () => {
+    mocks.createProject.mockRejectedValueOnce(new ApiError("Project exists", 409, null));
+    const fetchSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json({ data: [{ id: "p_roadmap", name: "Roadmap" }] }));
+    onTestFinished(() => fetchSpy.mockRestore());
+    renderTag(<HeaderProjectTag conversationId="conv-1" projectName={null} />);
+    openTag();
+    fireEvent.change(screen.getByRole("textbox", { name: "Search or create project" }), {
+      target: { value: "Roadmap" },
+    });
+    fireEvent.click(screen.getByRole("menuitem", { name: /Create Roadmap/ }));
+    await waitFor(() =>
+      expect(mocks.moveToProject).toHaveBeenCalledWith({
+        id: "conv-1",
+        project: "Roadmap",
+      }),
+    );
+    expect(mocks.createProject).toHaveBeenCalledTimes(1);
+    expect(fetchSpy).toHaveBeenCalledWith("/v1/projects");
   });
 
   it("offers no create row when the typed name already exists", () => {

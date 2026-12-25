@@ -25,11 +25,13 @@ import pytest
 
 from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     LabelDef,
     Phase,
     PolicyAction,
 )
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEYS
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -320,15 +322,17 @@ def test_stores_label_defs_and_timeout(
 
 
 @pytest.mark.parametrize("existing", [None, "2"])
+@pytest.mark.parametrize(
+    "key",
+    [TURN_LEVEL_CAP_LABEL, *sorted(PROJECT_IDENTITY_LABEL_KEYS), "Omnigent.Project_Identity_Id"],
+)
 def test_policy_writes_cannot_set_or_change_the_session_cap(
     engine: PolicyEngine,
     conversation_store: SqlAlchemyConversationStore,
     existing: str | None,
+    key: str,
 ) -> None:
     from omnigent.errors import OmnigentError
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
-
-    key = TURN_LEVEL_CAP_LABEL
 
     if existing is not None:
         conversation_store.set_labels(engine._conversation_id, {key: existing})
