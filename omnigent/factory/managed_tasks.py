@@ -20,14 +20,42 @@ _HEADER_PREFIX = "<!-- omnigent-trigger v1 "
 _HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
 # A manager's header is under 500 characters; a longer one is never decoded.
 _MAX_HEADER_CHARS = 4096
-#: Each known provider, with how messages name its connection and the action that removes it.
+WatcherKind = Literal["slack_binding", "connection_rule"]
+
+
+@dataclass(frozen=True)
+class ConnectionProvider:
+    """What differs between the providers a Factory connection can watch."""
+
+    #: The header's "source", which is also a rule's stored "provider".
+    source: str
+    #: The display name, as trigger templates write it.
+    name: str
+    #: The kind of document that owns this provider's watchers.
+    kind: WatcherKind
+    #: "link" or "connection", as messages name it.
+    noun: str
+    #: The Connections action that removes it: "unlink" or "disconnect".
+    remove: str
+
+
+#: Every provider, keyed by source. Rule providers stay in the order responses list them.
 PROVIDERS = {
-    "slack": ("Slack link", "unlink"),
-    "jira": ("Jira connection", "disconnect"),
-    "linear": ("Linear connection", "disconnect"),
-    "github": ("GitHub connection", "disconnect"),
-    "pagerduty": ("PagerDuty connection", "disconnect"),
+    provider.source: provider
+    for provider in (
+        ConnectionProvider("slack", "Slack", "slack_binding", "link", "unlink"),
+        ConnectionProvider("jira", "Jira", "connection_rule", "connection", "disconnect"),
+        ConnectionProvider("linear", "Linear", "connection_rule", "connection", "disconnect"),
+        ConnectionProvider("github", "GitHub", "connection_rule", "connection", "disconnect"),
+        ConnectionProvider(
+            "pagerduty", "PagerDuty", "connection_rule", "connection", "disconnect"
+        ),
+    )
 }
+#: A tuple, so membership tests accept stored values that may be unhashable.
+RULE_PROVIDERS = tuple(
+    source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
+)
 _logger = logging.getLogger(__name__)
 
 
@@ -35,7 +63,7 @@ _logger = logging.getLogger(__name__)
 class WatcherTarget:
     project_id: str
     connection_id: str
-    kind: Literal["slack_binding", "connection_rule"]
+    kind: WatcherKind
     # The header's provider when it fits the kind; not part of the document's key.
     provider: str | None = field(default=None, compare=False)
 
@@ -75,9 +103,9 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
-    provider = source if isinstance(source, str) and source in PROVIDERS else None
-    if kind == "connection_rule" and provider == "slack":
-        provider = None  # Slack watchers are links, never rules.
+    # A header's provider counts only for that provider's kind of watcher.
+    known = PROVIDERS.get(source) if isinstance(source, str) else None
+    provider = source if known is not None and known.kind == kind else None
     return WatcherTarget(project, connection, kind, provider)
 
 
@@ -134,10 +162,10 @@ def managed_task_message(provider: str | None) -> str:
     """Name the connection that runs a watcher, and the Connections actions for it."""
     if provider not in PROVIDERS:
         return "This automation is managed by a connection. Use Connections to manage it."
-    connection, remove = PROVIDERS[provider]
+    known = PROVIDERS[provider]
     return (
-        f"This automation is run by the project's {connection}. "
-        f"Use Connections to pause, resume, repair or {remove} it."
+        f"This automation is run by the project's {known.name} {known.noun}. "
+        f"Use Connections to pause, resume, repair or {known.remove} it."
     )
 
 

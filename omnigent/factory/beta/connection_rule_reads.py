@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypeGuard
+from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -23,6 +23,7 @@ from omnigent.factory.beta.slack_manager import (
     sole_owner_grant,
 )
 from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -232,7 +233,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def list_connection_rules(
         request: Request,
         caller: BetaCaller = reader,
-        provider: Literal["jira", "linear", "github", "pagerduty"] | None = None,
+        provider: RuleProvider | None = None,
         after: str | None = Query(None, max_length=64),
         limit: int = Query(PAGE_SIZE, ge=1, le=PAGE_SIZE),
     ) -> dict[str, Any]:
