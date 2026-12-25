@@ -344,9 +344,8 @@ import {
   nativeCodingAgentForAvailableAgent,
   nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
-  sdkCodingAgentIdFor,
 } from "@/lib/nativeCodingAgents";
-import { useCodingAgentMode } from "@/lib/codingAgentModeApi";
+import { useSdkCodingAgentId } from "@/lib/codingAgentModeApi";
 import {
   workspaceTrustDisclosureCopy,
   workspaceTrustFolderKey,
@@ -2853,9 +2852,7 @@ function NewChatLandingContent({
     () => partitionPickerEntries(agentList),
     [agentList],
   );
-  const { data: codingAgentMode } = useCodingAgentMode(
-    info !== "loading" && info.coding_agent_mode === true,
-  );
+  const resolveSdkCodingAgentId = useSdkCodingAgentId();
 
   // "Create custom agent" dialog state and pending bundle. When the user
   // creates a custom agent via the dialog, the bundle input is stored
@@ -7274,9 +7271,9 @@ function NewChatLandingContent({
       const agent = agentList.find((a) => a.id === effectiveAgentId);
       const nativeAgent = nativeCodingAgentForAvailableAgent(agent);
       const sdkCodingAgent =
-        codingAgentMode === "sdk" && !smartRoutingHarnessSelected && !siblingSource
-          ? sdkCodingAgentIdFor(agent)
-          : undefined;
+        smartRoutingHarnessSelected || siblingSource
+          ? undefined
+          : await resolveSdkCodingAgentId(agent);
       const createAgentId = sdkCodingAgent ?? effectiveAgentId;
       const nativeLabels = sdkCodingAgent ? null : nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
