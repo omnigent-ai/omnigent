@@ -12,7 +12,7 @@ owner-only access and turning it back on restores the grants.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import and_, delete, select
@@ -34,7 +34,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
@@ -407,8 +407,15 @@ class SqlProjectShareProvider:
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """Levels on sessions filed in projects that have turned Factory on."""
+        del sessions
         ids = _batch(session_ids)
         if not ids:
             return {}

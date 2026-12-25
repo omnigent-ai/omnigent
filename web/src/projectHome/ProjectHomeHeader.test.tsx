@@ -818,7 +818,7 @@ describe("ProjectHomeTitle", () => {
           );
           expect(screen.getByRole("button", { name: /^(Payments|Billing)$/ })).toBeDisabled();
         }
-        expect(screen.getByText("Existing Factory ticket")).toBeInTheDocument();
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
         state.projectsError = false;
         await act(async () => {
           await client.invalidateQueries({ queryKey: ["projects"] });
@@ -1841,14 +1841,14 @@ describe("the project's ⌘K commands", () => {
     renderTitle(true);
     expect(commands().map((command) => command.label)).toEqual([
       "New session in this project",
-      "Project settings…",
-      "Rename project…",
-      "Delete project…",
+      "Project settings",
+      "Rename project",
+      "Delete project",
     ]);
     expect(commands().every((command) => command.movesFocus)).toBe(true);
-    run("Project settings…");
-    run("Rename project…");
-    run("Delete project…");
+    run("Project settings");
+    run("Rename project");
+    run("Delete project");
     expect(mocks.actions.openSettings).toHaveBeenCalledTimes(1);
     expect(mocks.actions.openRename).toHaveBeenCalledTimes(1);
     expect(mocks.actions.openDelete).toHaveBeenCalledTimes(1);

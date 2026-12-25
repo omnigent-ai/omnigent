@@ -14,7 +14,13 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    level_satisfies,
+)
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
@@ -46,7 +52,8 @@ def _shared_with_editors(
             grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
         else:
             grants, cursor = permissions.list_for_session(session_id, limit=page_limit)
-        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
+        # A commenter adds input too: the agent reads their comments.
+        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_COMMENT) for g in grants):
             return True
         if cursor is None:
             return False
@@ -87,6 +94,8 @@ def require_owned_session(
     grant_page_limit: int | None = None,
     grant_cache: dict[str, SessionPermission | None] | None = None,
     checked_project_id: str | None = None,
+    editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -102,6 +111,9 @@ def require_owned_session(
     *checked_project_id* names a project verified in this request not to share input with
     others. It applies only to the requested session; parents and side-chat sources are checked
     separately.
+    *editor_cache* reuses direct-editor decisions within one request for the same user
+    and grant-page bound; overflow remains a refused decision.
+    *project_input_check* may retain the loaded project within this authorization attempt.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -150,25 +162,33 @@ def require_owned_session(
             grant = permissions.get(user_id, current.id)
             if grant_cache is not None:
                 grant_cache[current.id] = grant
-        if grant is None or grant.level < min_level:
+        if grant is None or not level_satisfies(grant.level, min_level):
             break
         if private:
-            # Owner-private data stays closed to editors of a shared session.
+            # Owner-private data stays closed to editors and commenters of a shared session.
             # Only the requested session can reuse the caller's project check.
             project_input_checked = (
                 checked_project_id is not None
                 and current.id == session_id
                 and current.project_id == checked_project_id
             )
-            if owner_private and (
-                _shared_with_editors(current.id, user_id, permissions, page_limit=grant_page_limit)
-                or (not project_input_checked and project_shares_input(user_id, current))
-            ):
-                raise OmnigentError(
-                    "Sessions shared with edit access cannot send messages, launch "
-                    "independent sessions or organize other sessions and projects",
-                    code=ErrorCode.FORBIDDEN,
-                )
+            if owner_private:
+                if editor_cache is not None and current.id in editor_cache:
+                    has_editors = editor_cache[current.id]
+                else:
+                    has_editors = _shared_with_editors(
+                        current.id, user_id, permissions, page_limit=grant_page_limit
+                    )
+                    if editor_cache is not None:
+                        editor_cache[current.id] = has_editors
+                if has_editors or (
+                    not project_input_checked and project_input_check(user_id, current)
+                ):
+                    raise OmnigentError(
+                        "Sessions shared with edit access or comment access cannot send messages, "
+                        "launch independent sessions or organize other sessions and projects",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             # Same-project messages record their author here. Grants still gate access.
             if project_message_check is not None and project_shares_input(user_id, current):
                 project_message_check(current, chain)
@@ -194,6 +214,9 @@ def require_private_bound_source(
     conversation_cache: dict[str, Conversation | None] | None = None,
     owner_private: bool = False,
     grant_cache: dict[str, SessionPermission | None] | None = None,
+    grant_page_limit: int | None = None,
+    editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -206,6 +229,9 @@ def require_private_bound_source(
         conversation_cache=conversation_cache,
         owner_private=owner_private,
         grant_cache=grant_cache,
+        grant_page_limit=grant_page_limit,
+        editor_cache=editor_cache,
+        project_input_check=project_input_check,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:
@@ -268,8 +294,8 @@ def require_named_source_private(
     """
     Verify the named calling session as a private owned session for an agent-tool write.
 
-    With ``owner_private``, a session shared with editors is refused, because the
-    write reaches the owner's private data.
+    With ``owner_private``, a session shared with editors or commenters is refused,
+    because the write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.

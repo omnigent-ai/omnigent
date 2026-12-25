@@ -7,8 +7,13 @@ import type { HeldPoll } from "@/lib/heldPolls";
 /** How often the Pull Requests list re-reads open PRs while it's visible. */
 export const PULL_REQUEST_LIST_POLL_MS = 30_000;
 
-/** The open PR's poll in a session that tracks its PRs, with `github_read_budget` on. */
+/** The old page's review-thread poll with `github_read_budget` on, and the new page's focus read. */
 export const SELECTED_PULL_REQUEST_BUDGET_POLL_MS = 30_000;
+/**
+ * The open PR's Standard poll in a tracking session with `github_read_budget` on: turn ends
+ * bring its new links, and a change it shows reads the PR's threads again.
+ */
+export const STANDARD_PULL_REQUEST_REFRESH_MS = 2 * 60_000;
 /** That poll with the read budget off, and the user's Faster choice with it on. */
 export const UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS = 10_000;
 
@@ -147,7 +152,7 @@ export function pacedPollInterval(
     /** This poll is the one that reads first once the cooldown ends, as the page's list is. */
     recovers?: boolean;
     kind?: PollKind;
-    /** A poll an idle window slows: a list poll, or the open PR's 30 s tracking read. */
+    /** A poll an idle window slows: a list poll, or the open PR's tracking read. */
     idlePaced?: boolean;
   } = {},
 ): number | false {

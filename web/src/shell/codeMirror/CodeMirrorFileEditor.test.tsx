@@ -263,6 +263,14 @@ describe("CodeMirrorFileEditor saving", () => {
       available: false,
       reason: TRUNCATED_READ_ONLY_REASON,
     });
+    truncated.unmount();
+
+    const locked = renderEditor({ lockedReason: "A comment is being written." });
+    expect(locked.view().contentDOM).toHaveAttribute("aria-readonly", "true");
+    expect(deleteLines()?.availability).toEqual({
+      available: false,
+      reason: "A comment is being written.",
+    });
     await advance(3000);
     expect(mutateAsync).not.toHaveBeenCalled();
   });
@@ -317,6 +325,42 @@ describe("CodeMirrorFileEditor editing keys and comments", () => {
     act(() => view().dispatch({ selection: { anchor: 0 } }));
     fireEvent.keyDown(view().contentDOM, { key: "Tab" });
     expect(view().state.doc.line(1).text).toMatch(/^\s+const alpha/);
+  });
+
+  it("offers new comments to a commenter without edit access, on a read-only buffer", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    const { view } = renderEditor({
+      commentOptions: {
+        comments: [],
+        activeSelection: null,
+        onSetActiveSelection: () => {},
+        canComment: true,
+      },
+    });
+    expect(view().contentDOM).toHaveAttribute("aria-readonly", "true");
+    act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups).filter(
+        (group) => group.heading === "Selection",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("does not offer new comments when its caller says the viewer can't comment", () => {
+    const { view } = renderEditor({
+      commentOptions: {
+        comments: [],
+        activeSelection: null,
+        onSetActiveSelection: () => {},
+        canComment: false,
+      },
+    });
+    act(() => view().dispatch({ selection: { anchor: 0, head: 5 } }));
+    expect(
+      Object.values(usePaletteCommandsStore.getState().groups).filter(
+        (group) => group.heading === "Selection",
+      ),
+    ).toHaveLength(0);
   });
 
   it("pauses new comments while there are unsaved edits", () => {
