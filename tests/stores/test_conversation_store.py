@@ -1191,10 +1191,10 @@ def test_latest_message_items_query_omits_search_text(
     still carries the visible text, proving the preview reads ``data``.
     """
     from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _latest_message_items_query,
+        _latest_message_items_statement,
     )
 
-    query = _latest_message_items_query(["8af356d908005a65f872c246158c6293"], 1)
+    query = _latest_message_items_statement(1)
     columns = {c.key for c in query.selected_columns}
     assert "search_text" not in columns
     # The columns _to_item + the preview actually consume must all be present.
@@ -1225,9 +1225,13 @@ def test_latest_message_items_query_omits_search_text(
             )
         ],
     )
-    result = conversation_store.list_latest_message_items_for_conversations(
-        [conv.id], per_conversation_limit=1
-    )
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conv.id], per_conversation_limit=1
+        )
+    item_reads = [statement for statement in statements if "conversation_items" in statement]
+    assert len(item_reads) == 1
+    assert "search_text" not in item_reads[0]
     item = result[conv.id][0]
     assert isinstance(item.data, MessageData)
     assert item.data.content[0]["text"] == "visible reply"
@@ -1292,46 +1296,271 @@ def test_list_latest_message_items_matches_per_conversation_list_items(
     assert result[unknown_id] == []
 
 
-def test_latest_message_ranking_reads_only_the_covering_index(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """Ranking messages per conversation must scan only the covering
-    ``(workspace_id, conversation_id, type, position)`` index, and payloads must
-    be read by exact key for the top-N rows alone, never by scanning every item
-    of the conversations or the workspace."""
-    engine = conversation_store._conv_engine
-    if engine.dialect.name != "sqlite":
-        pytest.skip("asserts the SQLite query plan")
-    conversation = conversation_store.create_conversation(title="chatty")
-    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+def _window_ranked_latest_messages(
+    store: SqlAlchemyConversationStore, conversation_ids: list[str], per_conversation_limit: int
+) -> dict[str, list[str]]:
+    """Reference answer: rank every message per conversation with ``row_number()``.
+
+    This is the obviously-correct (but read-everything) formulation the store
+    must agree with, so the oracle stays independent of the store's queries.
+    """
+    from sqlalchemy import desc, func, select
+
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
+    from omnigent.db.enum_codecs import encode_item_type
+
+    ranked = (
+        select(
+            SqlConversationItem.conversation_id,
+            SqlConversationItem.id,
+            SqlConversationItem.position,
+            func.row_number()
+            .over(
+                partition_by=SqlConversationItem.conversation_id,
+                order_by=desc(SqlConversationItem.position),
+            )
+            .label("row_num"),
+        )
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id.in_(conversation_ids),
+            SqlConversationItem.type == encode_item_type("message"),
+        )
+        .subquery()
+    )
+    expected: dict[str, list[str]] = {cid: [] for cid in conversation_ids}
+    with store._conv_session("reference") as session:
+        rows = session.execute(
+            select(ranked.c.conversation_id, ranked.c.id)
+            .where(ranked.c.row_num <= per_conversation_limit)
+            .order_by(ranked.c.conversation_id, desc(ranked.c.position))
+        ).all()
+    for row in rows:
+        expected[row.conversation_id].append(row.id)
+    return expected
+
+
+@contextmanager
+def _recorded_item_reads(engine: Any) -> Iterator[list[tuple[str, Any]]]:
+    """Record every executed statement that reads ``conversation_items``, with its parameters."""
     executed: list[tuple[str, Any]] = []
 
     def _record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        if "row_number()" in statement:
+        if "FROM conversation_items" in statement:
             executed.append((statement, parameters))
 
     event.listen(engine, "before_cursor_execute", _record)
     try:
-        conversation_store.list_latest_message_items_for_conversations([conversation.id], 2)
+        yield executed
     finally:
         event.remove(engine, "before_cursor_execute", _record)
+
+
+def _rows_returned(engine: Any, executed: list[tuple[str, Any]]) -> list[int]:
+    """Rows each recorded statement returns, by running it again on the database."""
+    with engine.connect() as connection:
+        return [
+            len(connection.exec_driver_sql(statement, parameters).all())
+            for statement, parameters in executed
+        ]
+
+
+@pytest.mark.parametrize(
+    ("conversation_count", "limit"),
+    [(0, 3), (6, 3), (120, 3), (105, 1)],
+    ids=["no_ids", "one_statement", "two_chunks", "limit_1"],
+)
+def test_list_latest_message_items_matches_window_ranking(
+    conversation_store: SqlAlchemyConversationStore, conversation_count: int, limit: int
+) -> None:
+    """Chunked reads return exactly what a ``row_number()`` ranking of all
+    messages returns: message counts around the limit, interleaved non-message
+    items, duplicate ids, and ids spread over several statements. No ids run
+    no statement."""
+    message_counts = [0, 1, limit - 1, limit, limit + 1, 3 * limit]
+    conversation_ids: list[str] = []
+    for index in range(conversation_count):
+        conversation = conversation_store.create_conversation(title=f"c{index}")
+        items: list[NewConversationItem] = []
+        for message_index in range(message_counts[index % len(message_counts)]):
+            items.append(_message(f"{index}:{message_index}"))
+            if message_index % 2 == 0:
+                items.append(_reasoning())
+        if items:
+            conversation_store.append(conversation.id, items)
+        conversation_ids.append(conversation.id)
+    requested = [*conversation_ids, *conversation_ids[:1], *conversation_ids[-1:]]
+
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        result = conversation_store.list_latest_message_items_for_conversations(requested, limit)
+
+    if not requested:
+        assert statements == []
+    expected = _window_ranked_latest_messages(conversation_store, conversation_ids, limit)
+    assert list(result) == conversation_ids
+    assert {cid: [item.id for item in items] for cid, items in result.items()} == expected
+    for items in result.values():
+        assert all(item.type == "message" for item in items)
+
+
+def test_list_latest_message_items_keeps_each_statement_within_the_row_budget(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the largest accepted limit each conversation gets its own statement,
+    so no statement reads more than the row budget, and every conversation
+    still gets its newest messages. Limits outside 1 to the budget are refused,
+    not silently truncated. The budget is scaled down so the test seeds few rows."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    engine = conversation_store._conv_engine
+    for limit in (-1, 0, 10_001):
+        with pytest.raises(ValueError, match="per_conversation_limit"):
+            conversation_store.list_latest_message_items_for_conversations([], limit)
+    monkeypatch.setattr(sqlalchemy_store, "_LATEST_MESSAGE_ROWS_PER_STATEMENT", 10)
+    big = conversation_store.create_conversation(title="big")
+    conversation_store.append(big.id, [_message(f"big {index}") for index in range(11)])
+    small = conversation_store.create_conversation(title="small")
+    conversation_store.append(small.id, [_message("small 0")])
+
+    with _recorded_item_reads(engine) as executed:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [big.id, small.id], per_conversation_limit=10
+        )
+
+    assert _rows_returned(engine, executed) == [10, 1]
+    texts = {
+        conversation_id: [
+            item.data.content[0]["text"] for item in items if isinstance(item.data, MessageData)
+        ]
+        for conversation_id, items in result.items()
+    }
+    assert texts == {
+        big.id: [f"big {index}" for index in range(10, 0, -1)],
+        small.id: ["small 0"],
+    }
+
+
+@pytest.mark.parametrize("extra_conversations", [0, 120], ids=["one_statement", "chunked"])
+def test_list_latest_message_items_reads_only_the_current_workspace(
+    conversation_store: SqlAlchemyConversationStore, extra_conversations: int
+) -> None:
+    """The same conversation id in two workspaces returns only the messages of
+    the workspace the caller is scoped to, in one statement or chunked. The
+    other workspace holds more and newer-positioned messages than the limit, so
+    a read across workspaces would return its messages instead."""
+    from omnigent.db.db_models import workspace_scope
+
+    conversation = conversation_store.create_conversation(title="home")
+    conversation_store.append(conversation.id, [_message(f"home {index}") for index in range(3)])
+    with workspace_scope(17):
+        conversation_store.create_conversation(title="other", conversation_id=conversation.id)
+        conversation_store.append(
+            conversation.id, [_message(f"other {index}") for index in range(5)] + [_reasoning()]
+        )
+    requested = [conversation.id, *(uuid.uuid4().hex for _ in range(extra_conversations))]
+
+    def _texts() -> list[str]:
+        items = conversation_store.list_latest_message_items_for_conversations(
+            requested, per_conversation_limit=2
+        )[conversation.id]
+        texts: list[str] = []
+        for item in items:
+            assert isinstance(item.data, MessageData)
+            texts.append(item.data.content[0]["text"])
+        return texts
+
+    assert _texts() == ["home 2", "home 1"]
+    with workspace_scope(17):
+        assert _texts() == ["other 4", "other 3"]
+    with workspace_scope(18):
+        assert _texts() == []
+
+
+def test_list_latest_message_items_reads_at_most_the_limit_on_duplicate_positions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """No constraint keeps positions unique per conversation, so seed several
+    rows tied at the second-newest position directly: SQL still returns at most
+    the limit, not every tied row."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversationItem
+
+    engine = conversation_store._conv_engine
+    conversation = conversation_store.create_conversation(title="tied")
+    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    with conversation_store._conv_session("seed_duplicate_position") as session:
+        tied = session.execute(
+            select(SqlConversationItem)
+            .where(SqlConversationItem.conversation_id == conversation.id)
+            .order_by(SqlConversationItem.position.desc())
+            .offset(1)
+            .limit(1)
+        ).scalar_one()
+        for _ in range(5):
+            session.add(
+                SqlConversationItem(
+                    workspace_id=tied.workspace_id,
+                    conversation_id=tied.conversation_id,
+                    id=uuid.uuid4().hex,
+                    response_id=tied.response_id,
+                    created_at=tied.created_at,
+                    status=tied.status,
+                    position=tied.position,
+                    type=tied.type,
+                    data=tied.data,
+                    search_text=tied.search_text,
+                    created_by=tied.created_by,
+                )
+            )
+    with _recorded_item_reads(engine) as executed:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id], 2
+        )
+
+    assert sum(_rows_returned(engine, executed)) == 2
+    assert len(result[conversation.id]) == 2
+
+
+def test_latest_message_items_read_only_the_newest_index_entries(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every branch seeks ``ix_conversation_items_conv_type_position`` on
+    ``(workspace_id, conversation_id, type)`` with no sort step, so its
+    ``LIMIT`` stops the read after the newest rows, and each payload is then
+    read by primary key."""
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conversation_ids = []
+    for _ in range(3):
+        conversation = conversation_store.create_conversation(title="chatty")
+        conversation_store.append(
+            conversation.id, [_message(f"m {index}") for index in range(3)] + [_reasoning()]
+        )
+        conversation_ids.append(conversation.id)
+
+    with _recorded_item_reads(engine) as executed:
+        conversation_store.list_latest_message_items_for_conversations(conversation_ids, 2)
+
     [(statement, parameters)] = executed
     with engine.connect() as connection:
         plan = [
             row[-1]
             for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
         ]
-
-    assert any(
-        "COVERING INDEX ix_conversation_items_conv_type_position" in step for step in plan
+    item_reads = [step for step in plan if "conversation_items" in step]
+    assert (
+        item_reads
+        == [
+            "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
+            "(workspace_id=? AND conversation_id=? AND type=?)",
+            "SEARCH conversation_items USING INDEX sqlite_autoindex_conversation_items_1 "
+            "(workspace_id=? AND conversation_id=? AND id=? AND created_at=?)",
+        ]
+        * 3
     ), plan
-    payload_reads = [
-        step for step in plan if "conversation_items" in step and "COVERING INDEX" not in step
-    ]
-    assert payload_reads == [
-        "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
-        "(workspace_id=? AND conversation_id=? AND type=? AND position=?)"
-    ], plan
+    assert not any("TEMP B-TREE" in step for step in plan), plan
 
 
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:

@@ -1628,6 +1628,7 @@ class ConversationStore(ABC):
             return per conversation, e.g. ``10``.
         :returns: Mapping ``{conversation_id: [ConversationItem, ...]}``.
             Input ids with no matching messages map to an empty list.
+        :raises ValueError: If ``per_conversation_limit`` is below 1 or above 10,000.
         """
         ...
 

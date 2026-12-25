@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -16,6 +17,7 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 from sqlalchemy import (
     Cast,
     ColumnElement,
+    Integer,
     LargeBinary,
     Select,
     and_,
@@ -1544,49 +1546,44 @@ def _remap_item_file_references(
     return changed
 
 
-def _latest_message_items_query(
-    conversation_ids: list[str], per_conversation_limit: int
-) -> Select[Any]:
-    """
-    Build the newest-``per_conversation_limit`` message query for several conversations.
+# Most UNION ALL branches (one per conversation) in a latest-message statement.
+# Fewer, longer statements measured no faster; 100 branches bind 501 values,
+# under SQLite's conservative 999.
+_LATEST_MESSAGE_BRANCHES_PER_STATEMENT = 100
+# Most keys one latest-message statement may read: UNION ALL branch bounds sum
+# to at most 10,001 (docs/DATABASE_BEST_PRACTICES.md, "Bounded queries and
+# pagination"). Also the largest per-conversation limit accepted.
+_LATEST_MESSAGE_ROWS_PER_STATEMENT = 10_000
 
-    Ranks only ``(conversation_id, position)``, which
-    ``ix_conversation_items_conv_type_position`` covers, so the window scan never
-    touches item payloads. It then loads the projected columns for just the
-    top-N ``(conversation_id, position)`` keys, each by an exact index lookup.
-    A join, or an ``ORDER BY``, lets SQLite drive from a wider index instead and
-    read every item of the conversations, or of the workspace. Rows come
-    unordered. The heavy ``search_text`` column is omitted because the
-    message-preview caller never reads it.
 
-    :param conversation_ids: Conversation ids to fetch messages for,
-        e.g. ``["conv_child1", "conv_child2"]``.
-    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
-    :returns: Select of the columns :func:`_to_item` needs, in no set order.
+@functools.lru_cache(maxsize=_LATEST_MESSAGE_BRANCHES_PER_STATEMENT)
+def _latest_message_items_statement(branch_count: int) -> Select[Any]:
     """
-    workspace_id = current_workspace_id()
-    message_type = encode_item_type("message")
-    ranked_positions = (
+    Per-conversation ``LIMIT`` branches select only primary keys, so a materialized derived
+    table copies keys, not payloads; branches are subqueries as SQLite rejects ``LIMIT`` there.
+    """
+    workspace_id = bindparam("workspace_id")
+    branches = [
         select(
             SqlConversationItem.conversation_id,
-            SqlConversationItem.position,
-            func.row_number()
-            .over(
-                partition_by=SqlConversationItem.conversation_id,
-                order_by=desc(SqlConversationItem.position),
-            )
-            .label("row_num"),
+            SqlConversationItem.id,
+            SqlConversationItem.created_at,
         )
         .where(
             SqlConversationItem.workspace_id == workspace_id,
-            SqlConversationItem.conversation_id.in_(conversation_ids),
-            SqlConversationItem.type == message_type,
+            SqlConversationItem.conversation_id == bindparam(f"conversation_id_{index}"),
+            SqlConversationItem.type == bindparam("message_type"),
         )
-        .subquery("ranked_positions")
-    )
-    newest_positions = select(
-        ranked_positions.c.conversation_id, ranked_positions.c.position
-    ).where(ranked_positions.c.row_num <= per_conversation_limit)
+        .order_by(desc(SqlConversationItem.position))
+        .limit(bindparam("per_conversation_limit", type_=Integer))
+        for index in range(branch_count)
+    ]
+    if branch_count == 1:
+        newest_keys = branches[0].subquery("newest_keys")
+    else:
+        newest_keys = union_all(*(select(branch.subquery()) for branch in branches)).subquery(
+            "newest_keys"
+        )
     return select(
         SqlConversationItem.conversation_id,
         SqlConversationItem.id,
@@ -1597,13 +1594,36 @@ def _latest_message_items_query(
         SqlConversationItem.type,
         SqlConversationItem.data,
         SqlConversationItem.created_by,
-    ).where(
-        SqlConversationItem.workspace_id == workspace_id,
-        SqlConversationItem.type == message_type,
-        tuple_(SqlConversationItem.conversation_id, SqlConversationItem.position).in_(
-            newest_positions
+    ).join(
+        newest_keys,
+        and_(
+            SqlConversationItem.workspace_id == workspace_id,
+            SqlConversationItem.conversation_id == newest_keys.c.conversation_id,
+            SqlConversationItem.id == newest_keys.c.id,
+            SqlConversationItem.created_at == newest_keys.c.created_at,
         ),
     )
+
+
+def _latest_message_items_parameters(
+    conversation_ids: list[str], per_conversation_limit: int
+) -> dict[str, Any]:
+    """
+    Bind values for :func:`_latest_message_items_statement` over these conversations.
+
+    :param conversation_ids: Unique conversation ids, one per branch, e.g.
+        ``["conv_child1", "conv_child2"]``.
+    :param per_conversation_limit: Maximum message rows per conversation, e.g. ``10``.
+    :returns: Parameters for ``_latest_message_items_statement(len(conversation_ids))``.
+    """
+    parameters: dict[str, Any] = {
+        f"conversation_id_{index}": conversation_id
+        for index, conversation_id in enumerate(conversation_ids)
+    }
+    parameters["workspace_id"] = current_workspace_id()
+    parameters["message_type"] = encode_item_type("message")
+    parameters["per_conversation_limit"] = per_conversation_limit
+    return parameters
 
 
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
@@ -5568,29 +5588,46 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return newest message items for multiple conversations.
 
-        Ranks message positions per conversation on the covering index and
-        loads item payloads only for the newest ``per_conversation_limit``
-        rows of each conversation. This keeps
-        child-session summary rendering to one query instead of an N+1
+        Reads only the newest ``per_conversation_limit`` message rows of each
+        conversation rather than every message of each, in chunks of at most
+        ``_LATEST_MESSAGE_BRANCHES_PER_STATEMENT`` conversations and
+        ``_LATEST_MESSAGE_ROWS_PER_STATEMENT`` rows, in one session. This keeps
+        child-session summary rendering to a few queries instead of an N+1
         ``list_items`` fan-out.
 
         :param conversation_ids: Conversation ids to fetch messages for,
             e.g. ``["conv_child1", "conv_child2"]``.
         :param per_conversation_limit: Maximum number of message items per
-            conversation, e.g. ``10``.
+            conversation, between 1 and ``_LATEST_MESSAGE_ROWS_PER_STATEMENT``,
+            e.g. ``10``.
         :returns: Mapping from every unique input id to its newest message
             items in descending position order.
+        :raises ValueError: If ``per_conversation_limit`` is out of range.
         """
+        if not 1 <= per_conversation_limit <= _LATEST_MESSAGE_ROWS_PER_STATEMENT:
+            raise ValueError(
+                "per_conversation_limit must be between 1 and "
+                f"{_LATEST_MESSAGE_ROWS_PER_STATEMENT}, got {per_conversation_limit}"
+            )
         unique_ids = list(dict.fromkeys(conversation_ids))
         result: dict[str, list[ConversationItem]] = {cid: [] for cid in unique_ids}
-        if not unique_ids or per_conversation_limit <= 0:
+        if not unique_ids:
             return result
-
+        chunk_size = min(
+            _LATEST_MESSAGE_BRANCHES_PER_STATEMENT,
+            _LATEST_MESSAGE_ROWS_PER_STATEMENT // per_conversation_limit,
+        )
+        rows: list[Row[Any]] = []
         with self._conv_session("list_latest_message_items_for_conversations") as session:
-            rows = session.execute(
-                _latest_message_items_query(unique_ids, per_conversation_limit)
-            ).all()
-        rows = sorted(rows, key=lambda row: row.position, reverse=True)
+            for start in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[start : start + chunk_size]
+                rows.extend(
+                    session.execute(
+                        _latest_message_items_statement(len(chunk)),
+                        _latest_message_items_parameters(chunk, per_conversation_limit),
+                    ).all()
+                )
+        rows.sort(key=lambda row: row.position, reverse=True)
         decoded = self._decode_item_data_batch([row.data for row in rows])
         for row, data_json in zip(rows, decoded, strict=True):
             result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
