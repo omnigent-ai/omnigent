@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import {
   PULL_REQUEST_REF,
@@ -302,6 +304,24 @@ describe("remarkPullRequestRefs", () => {
     };
     remarkPullRequestRefs()(tree);
     expect(tree.children[0].children).toEqual(anchored);
+  });
+
+  it.each([
+    ['<code data-note="</code>">#2468</code>', 0],
+    ["see <!-- <code> --> #2468", 1],
+    ["<!-- note --> #2468", 0],
+    ['<div>\n<a href="x"\n\nsee #2468', 0],
+    ["<!--> <a href=x>\n\nsee #2468", 0],
+  ] as const)("respects HTML tokens in %s", (text, count) => {
+    const processor = unified().use(remarkParse).use(remarkPullRequestRefs);
+    const tree = processor.runSync(processor.parse(text));
+    const links: string[] = [];
+    const visit = (node: { type: string; url?: string; children?: unknown[] }) => {
+      if (node.type === "link" && node.url) links.push(node.url);
+      node.children?.forEach((child) => visit(child as Parameters<typeof visit>[0]));
+    };
+    visit(tree);
+    expect(links).toEqual(Array(count).fill(`${PULL_REQUEST_REF_HREF_PREFIX}2468`));
   });
 
   it("keeps linking after a raw HTML block that closes its own tags", () => {

@@ -86,7 +86,7 @@ import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useT
 import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
-import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { canCommentLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
   effectiveDefaultBrowser,
   queueChromeBrowserLink,
@@ -1814,7 +1814,7 @@ function WorkspaceTabsPanelImpl({
                 onReveal?.();
               }}
               onCommentOnFile={
-                isEditorLevel(permissionLevel)
+                canCommentLevel(permissionLevel)
                   ? (request) => {
                       void openWorkspaceLink(
                         conversationId,
