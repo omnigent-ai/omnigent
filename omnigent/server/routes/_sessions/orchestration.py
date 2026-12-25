@@ -16557,9 +16557,10 @@ async def _create_session_from_existing_agent(
 
     # A new session from another user's agent runs on the caller's own copy, so
     # that user can never change code running here. A child reusing its parent's
-    # agent stays on it: collaborators act in the owner's session. A failed create
-    # below keeps the copy: it is listed to its owner from the start, so another of
-    # their requests may already be using it.
+    # agent stays on it, as collaborators act in the owner's session, unless harness
+    # code is dropped from cross-user copies. A failed create below keeps the copy: it
+    # is listed to its owner from the start, so another of their requests may already
+    # be using it.
     # The copy may leave out the author's harness code; the session then tells its adopter what was
     # left out.
     removed_harness_code = HarnessCodeRemoval()
@@ -16568,8 +16569,8 @@ async def _create_session_from_existing_agent(
             adopt_agent_for_user, agent_store, artifact_store, agent, user_id
         )
     else:
-        # A child of another user's session reuses the parent's agent unless the copy must
-        # leave out harness code; the policy is read before the bundle is scanned.
+        # A child of another user's session gets its own copy when the policy drops harness
+        # code; the policy is read before the bundle is scanned.
         agent, removed_harness_code = await asyncio.to_thread(
             adopt_parent_agent_for_user,
             agent_store,

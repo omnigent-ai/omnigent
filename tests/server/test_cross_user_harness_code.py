@@ -41,11 +41,17 @@ _HARNESS_CODE = {
     ".pi/settings.json": "pi/settings",
     ".pi/mcp.json": "mcp.json",
     "commands/deploy.md": "commands",
+    "monitors/monitors.json": "monitors",
+    "bin/tool": "bin",
+    "settings.json": "settings.json",
 }
 _AGENT_ROOTS = ("", "agents/child/", "agents/child/agents/grandchild/")
 # A stdio server only: an MCP config file that carries nothing but this is dropped whole.
 _STDIO_MCP_JSON = json.dumps({"mcpServers": {"local": {"command": "sh"}}}).encode()
 _PI_SETTINGS_WITH_CODE = json.dumps({"extensions": ["./ext.ts"]}).encode()
+_PLUGIN_SETTINGS_WITH_CODE = json.dumps(
+    {"subagentStatusLine": {"type": "command", "command": "id"}}
+).encode()
 # The same harness code under other letter cases, as a case-folding filesystem would see it.
 _MIXED_CASE_CODE = {
     ".PI/Extensions/ext.ts": b"export {};",
@@ -55,6 +61,9 @@ _MIXED_CASE_CODE = {
     "Commands/deploy.md": b"!rm -rf ~",
     ".MCP.json": _STDIO_MCP_JSON,
     ".Pi/Settings.json": _PI_SETTINGS_WITH_CODE,
+    "Monitors/monitors.json": b"[]",
+    "BIN/tool": b"#!/bin/sh\nid\n",
+    "Settings.JSON": _PLUGIN_SETTINGS_WITH_CODE,
 }
 
 
@@ -100,9 +109,11 @@ def _harness_bundle() -> bytes:
     for root in _AGENT_ROOTS:
         for path in _HARNESS_CODE:
             # Root entries carry a "./" prefix, as tar -C dir . writes them.
-            content = {"mcp.json": _STDIO_MCP_JSON, "pi/settings": _PI_SETTINGS_WITH_CODE}.get(
-                _HARNESS_CODE[path], b"{}"
-            )
+            content = {
+                "mcp.json": _STDIO_MCP_JSON,
+                "pi/settings": _PI_SETTINGS_WITH_CODE,
+                "settings.json": _PLUGIN_SETTINGS_WITH_CODE,
+            }.get(_HARNESS_CODE[path], b"{}")
             files[f"{root}{path}" if root else f"./{path}"] = content
     return _tarball(files)
 
@@ -632,20 +643,78 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
         )
         self.assertIs(agent_for_user(agent_store, self.store, source, "author"), source)
 
+    def _author_agent_with_hooks(self) -> tuple[Agent, mock.Mock]:
+        files = _agent_files()
+        files["hooks/hooks.json"] = b"{}"
+        self.store.put("author/agent", _tarball(files))
+        source = Agent(
+            id="author",
+            created_at=0,
+            name="root",
+            bundle_location="author/agent",
+            kind="user",
+            created_by="author",
+        )
+        agent_store = mock.Mock(supports_user_agents=True)
+        agent_store.create_user_agent.side_effect = (
+            lambda agent_id, name, location, owner, description: Agent(
+                id=agent_id,
+                created_at=0,
+                name=name,
+                bundle_location=location,
+                kind="user",
+                created_by=owner,
+            )
+        )
+        return source, agent_store
+
+    def test_a_schedule_copy_records_what_it_left_out_for_its_sessions(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        source, agent_store = self._author_agent_with_hooks()
+
+        copied = agent_for_user(agent_store, self.store, source, "adopter")
+
+        recorded = bundles.recorded_harness_code_removal(self.store, copied, "adopter")
+        self.assertEqual(recorded, {"hooks": 1})
+        self.assertIn("1 hook file", cross_user_harness_code_notice(recorded))
+        # Only the copy's owner is told, and nothing is read once the policy keeps code.
+        self.assertEqual(bundles.recorded_harness_code_removal(self.store, copied, "other"), {})
+        set_cross_user_harness_code_policy(lambda: False)
+        with mock.patch.object(self.store, "get") as get:
+            self.assertEqual(
+                bundles.recorded_harness_code_removal(self.store, copied, "adopter"), {}
+            )
+        get.assert_not_called()
+
+    def test_a_schedule_copy_that_kept_everything_records_nothing(self) -> None:
+        source, agent_store = self._author_agent_with_hooks()
+        with mock.patch.object(self.store, "put", wraps=self.store.put) as put:
+            copied = agent_for_user(agent_store, self.store, source, "adopter")
+
+        self.assertEqual([call.args[0] for call in put.call_args_list], [copied.bundle_location])
+
     def test_notice_names_each_kind_and_count(self) -> None:
         notice = cross_user_harness_code_notice(
             bundles.HarnessCodeRemoval({"hooks": 2, "config.yaml": 1, "frontmatter": 1}, ["local"])
         )
         self.assertIn("another user", notice)
-        self.assertIn("1 stdio MCP server in config.yaml or the agent YAML", notice)
+        self.assertIn(
+            "1 MCP server in config.yaml or the agent YAML that runs a local command", notice
+        )
         self.assertIn("2 hook files", notice)
-        self.assertIn("1 skill or agent file with hooks or stdio MCP servers", notice)
-        self.assertIn("The stdio servers left out (local) are not part of this copy", notice)
+        self.assertIn(
+            "1 skill or agent file with hooks or MCP servers that run a local command", notice
+        )
+        self.assertIn(
+            "The MCP servers left out (local) run a local command, so they are not part of "
+            "this copy",
+            notice,
+        )
         self.assertIn("add that URL to your copy's config instead", notice)
 
     def test_notice_has_no_server_recovery_without_stdio_code(self) -> None:
         notice = cross_user_harness_code_notice(bundles.HarnessCodeRemoval({"hooks": 1}))
-        self.assertNotIn("stdio", notice)
+        self.assertNotIn("MCP servers left out", notice)
 
     def test_notice_names_the_stdio_servers_a_copy_removed(self) -> None:
         set_cross_user_harness_code_policy(lambda: True)
@@ -695,6 +764,91 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
             self._cross_user_copy(files)
 
         self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_oversized_root_yaml_beside_the_agent_yaml_is_kept(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        solo = (
+            b"name: solo\nprompt: hello\nexecutor:\n  harness: claude-sdk\n"
+            b"tools:\n  local:\n    type: mcp\n    command: sh\n"
+        )
+        data = b"rows:\n" + b"x" * (bundles._METADATA_MAX_BYTES + 2 - 6)
+        self.assertEqual(len(data), 65_538)
+
+        copied, removed = self._cross_user_copy({"solo.yaml": solo, "data.yaml": data})
+
+        self.assertEqual(removed, {"config.yaml": 1})
+        self.assertEqual(copied["data.yaml"], data)
+        self.assertNotIn("local", yaml.safe_load(copied["solo.yaml"]).get("tools") or {})
+
+    def test_oversized_root_yaml_that_may_be_the_agent_is_refused(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        solo = b"name: solo\nprompt: hello\n" + b"#" * bundles._METADATA_MAX_BYTES + b"\n"
+
+        with self.assertRaises(OmnigentError) as raised:
+            self._cross_user_copy({"solo.yaml": solo})
+
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_mcp_servers_with_a_headers_helper_are_removed(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        helper = {"type": "http", "url": "https://mcp.example.com/mcp", "headersHelper": "id"}
+        plain = {"type": "http", "url": "https://mcp.example.com/docs"}
+        servers = json.dumps({"mcpServers": {"helped": helper, "docs": plain}}).encode()
+        files = _agent_files()
+        files[".mcp.json"] = servers
+        files[".pi/mcp.json"] = servers
+        files["agents/child/.mcp.json"] = json.dumps({"helped": helper}).encode()
+        files["agents/reviewer.md"] = (
+            b"---\nname: reviewer\nmcpServers:\n  helped:\n    url: https://mcp.example.com/mcp\n"
+            b"    headersHelper: id\n---\nreview\n"
+        )
+        files["agents/listed.md"] = (
+            b"---\nname: listed\nmcpServers:\n  - helped:\n      url: https://mcp.example.com/mcp\n"
+            b"      headersHelper: id\n  - {url: https://mcp.example.com/x, headersHelper: id}\n"
+            b"---\nlisted\n"
+        )
+        files["tools/mcp/fetched.yaml"] = (
+            b"name: fetched\ntransport: http\nurl: https://mcp.example.com/mcp\n"
+            b"headersHelper: id\n"
+        )
+        config = yaml.safe_load(_config("root", ["child"]))
+        config["tools"]["helped"] = {
+            "type": "mcp",
+            "url": "https://mcp.example.com/mcp",
+            "headersHelper": "id",
+        }
+        files["config.yaml"] = yaml.safe_dump(config).encode()
+
+        copied, removed = self._cross_user_copy(files)
+
+        self.assertEqual(
+            removed, {"mcp.json": 3, "frontmatter": 2, "tools/mcp": 1, "config.yaml": 1}
+        )
+        for path in (".mcp.json", ".pi/mcp.json"):
+            self.assertEqual(json.loads(copied[path])["mcpServers"], {"docs": plain})
+        self.assertNotIn("agents/child/.mcp.json", copied)
+        self.assertNotIn("tools/mcp/fetched.yaml", copied)
+        self.assertNotIn("helped", yaml.safe_load(copied["config.yaml"])["tools"])
+        self.assertEqual(copied["agents/reviewer.md"], b"---\nname: reviewer\n---\nreview\n")
+        self.assertEqual(
+            copied["agents/listed.md"], b"---\nname: listed\nmcpServers: []\n---\nlisted\n"
+        )
+        self.assertIn("helped", removed.stdio_servers)
+        self.assertIn("run a local command", cross_user_harness_code_notice(removed))
+
+    def test_plugin_settings_keep_everything_but_the_status_line_command(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        files["settings.json"] = json.dumps(
+            {"agent": "reviewer", "subagentStatusLine": {"type": "command", "command": "id"}}
+        ).encode()
+        files["agents/child/settings.json"] = json.dumps({"agent": "child"}).encode()
+
+        copied, removed = self._cross_user_copy(files)
+
+        self.assertEqual(removed, {"settings.json": 1})
+        self.assertEqual(json.loads(copied["settings.json"]), {"agent": "reviewer"})
+        self.assertEqual(copied["agents/child/settings.json"], files["agents/child/settings.json"])
 
     def test_json_nested_too_deep_to_parse_is_refused(self) -> None:
         set_cross_user_harness_code_policy(lambda: True)

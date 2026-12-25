@@ -131,8 +131,9 @@ from omnigent.server.background_session_titles import (
     BackgroundTitleRequest,
 )
 from omnigent.server.bundles import (
+    HarnessCodeRemoval,
+    _copy_agent_bundle,
     agent_needs_own_copy,
-    copy_agent_bundle,
     validate_agent_bundle,
     validate_cross_user_agent,
 )
@@ -297,6 +298,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _labels_for_viewer,
     _mark_session_moving,
     _NativeTerminalCheck,
+    _note_cross_user_harness_code_removed,
     _persist_external_conversation_item,
     _persist_model_change_note,
     _publish_runner_recovered_status,
@@ -7275,11 +7277,12 @@ def register_core_routes(
         # inserted inside fork_conversation's transaction.
         fork_agent_id = base_agent.id
         clone_location: str | None = None
+        removed_harness_code = HarnessCodeRemoval()
         if needs_own_copy:
             assert artifact_store is not None
             fork_agent_id = generate_agent_id()
-            clone_location = await asyncio.to_thread(
-                copy_agent_bundle,
+            clone_location, removed_harness_code = await asyncio.to_thread(
+                _copy_agent_bundle,
                 artifact_store,
                 base_agent.bundle_location,
                 fork_agent_id,
@@ -7378,6 +7381,10 @@ def register_core_routes(
             if clone_location is not None:
                 await _delete_unreturned_agent_copy(new_conv.id, fork_agent_id, clone_location)
             raise
+        if removed_harness_code:
+            await _note_cross_user_harness_code_removed(
+                new_conv.id, removed_harness_code, conversation_store
+            )
 
         # Create the fork-owned rows the rewritten items now reference —
         # before the fork is announced or returned, so no reader sees the ids

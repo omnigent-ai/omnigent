@@ -550,14 +550,15 @@ def _validate_credential_proxy_for_adoption(bundle_bytes: bytes) -> None:
 # Harnesses load these from each agent
 # root (the bundle root and every ``agents/<dir>``) and run them in the adopting user's
 # process with that user's credentials: Pi ``--extension`` modules and project settings,
-# and the Claude plugin manifest, hooks, commands (``!`` lines run shell), and MCP and LSP
-# servers behind ``--plugin-dir``.
-_HARNESS_CODE_DIRS = (".pi/extensions", ".claude-plugin", "hooks", "commands")
+# and the Claude plugin manifest, hooks, commands (``!`` lines run shell), monitors, ``bin/``
+# (put on ``PATH``), and MCP and LSP servers behind ``--plugin-dir``.
+_HARNESS_CODE_DIRS = (".pi/extensions", ".claude-plugin", "hooks", "commands", "monitors", "bin")
 _HARNESS_CODE_FILES = (".lsp.json",)
 # Content kinds. A stdio MCP server spawns a local process as the adopter, wherever it is
 # declared: ``tools/mcp/<name>.yaml``, ``config.yaml``, or the
-# ``mcpServers`` of ``.mcp.json`` / ``.pi/mcp.json``. Remote (URL) servers run no local code
-# and are kept. ``hooks`` and ``mcpServers`` in skill and plugin-agent frontmatter run as the
+# ``mcpServers`` of ``.mcp.json`` / ``.pi/mcp.json``. Remote (URL) servers are kept unless a
+# ``headersHelper`` runs a command for their headers. ``hooks`` and ``mcpServers`` in skill and
+# plugin-agent frontmatter, and a plugin ``settings.json`` status-line command, run as the
 # adopter too.
 _STDIO_MCP_FILE = "tools/mcp"
 _STDIO_MCP_INLINE = "config.yaml"
@@ -565,6 +566,10 @@ _MCP_JSON_FILE = "mcp.json"
 _MCP_JSON_FILES = (".mcp.json", ".pi/mcp.json")
 _PI_SETTINGS_FILE = "pi/settings"
 _PI_SETTINGS_CODE_KEYS = ("extensions", "packages")
+_PLUGIN_SETTINGS_FILE = "settings.json"
+_PLUGIN_SETTINGS_CODE_KEYS = ("subagentStatusLine",)
+# A remote MCP server key that names a command the harness runs.
+_MCP_COMMAND_KEYS = ("headersHelper",)
 _FRONTMATTER = "frontmatter"
 _FRONTMATTER_CODE_KEYS = ("hooks", "mcpServers")
 
@@ -576,21 +581,30 @@ _HARNESS_CODE_DESCRIPTIONS: dict[str, tuple[str, str]] = {
         "Pi project settings files with extensions or packages",
     ),
     ".claude-plugin": ("Claude plugin manifest file", "Claude plugin manifest files"),
+    _PLUGIN_SETTINGS_FILE: (
+        "Claude plugin settings file with a status-line command",
+        "Claude plugin settings files with a status-line command",
+    ),
     "hooks": ("hook file", "hook files"),
     "commands": ("Claude command file", "Claude command files"),
+    "monitors": ("Claude monitor file", "Claude monitor files"),
+    "bin": ("plugin bin file", "plugin bin files"),
     ".lsp.json": ("LSP server file", "LSP server files"),
     _MCP_JSON_FILE: (
-        "stdio MCP server in .mcp.json or .pi/mcp.json",
-        "stdio MCP servers in .mcp.json or .pi/mcp.json",
+        "MCP server in .mcp.json or .pi/mcp.json that runs a local command",
+        "MCP servers in .mcp.json or .pi/mcp.json that run a local command",
     ),
-    _STDIO_MCP_FILE: ("stdio MCP server file", "stdio MCP server files"),
+    _STDIO_MCP_FILE: (
+        "MCP server file that runs a local command",
+        "MCP server files that run a local command",
+    ),
     _STDIO_MCP_INLINE: (
-        "stdio MCP server in config.yaml or the agent YAML",
-        "stdio MCP servers in config.yaml or the agent YAML",
+        "MCP server in config.yaml or the agent YAML that runs a local command",
+        "MCP servers in config.yaml or the agent YAML that run a local command",
     ),
     _FRONTMATTER: (
-        "skill or agent file with hooks or stdio MCP servers",
-        "skill or agent files with hooks or stdio MCP servers",
+        "skill or agent file with hooks or MCP servers that run a local command",
+        "skill or agent files with hooks or MCP servers that run a local command",
     ),
 }
 CROSS_USER_HARNESS_CODE_NOTICE_CODE = "cross_user_harness_code_removed"
@@ -599,7 +613,7 @@ STRIP_CROSS_USER_HARNESS_CODE_ENV = "OMNIGENT_STRIP_CROSS_USER_HARNESS_CODE"
 # thread that holds the GIL for the whole parse, so the ceiling keeps each parse short.
 _METADATA_MAX_BYTES = 64 * 1024
 _INVALID_BUNDLE_MESSAGE = "Could not validate the selected agent bundle."
-# The notice lists at most this many stdio server names, each cut to a fixed length.
+# The notice lists at most this many MCP server names, each cut to a fixed length.
 _NOTICE_MAX_SERVER_NAMES = 10
 _NOTICE_MAX_NAME_CHARS = 64
 
@@ -678,6 +692,8 @@ def _content_candidate(path: str, standalone_yamls: frozenset[str]) -> str | Non
         return _MCP_JSON_FILE
     if relative == ".pi/settings.json":
         return _PI_SETTINGS_FILE
+    if relative == _PLUGIN_SETTINGS_FILE:
+        return _PLUGIN_SETTINGS_FILE
     if relative.startswith("tools/mcp/") and relative.endswith((".yaml", ".yml")):
         return _STDIO_MCP_FILE
     if posixpath.basename(path).casefold() == "skill.md" or _is_plugin_agent_markdown(path):
@@ -699,7 +715,8 @@ def _is_plugin_agent_markdown(path: str) -> bool:
 def _is_remote_mcp_server(server: object) -> bool:
     """Whether an MCP server entry is a remote (URL) one, which runs no local process.
 
-    Mirrors how Pi translates an entry: a URL wins, and a command makes it stdio.
+    Mirrors how Pi translates an entry: a URL wins, and a command makes it stdio. A
+    ``headersHelper`` is a command Claude runs for the headers, so it counts as local.
     """
     return (
         isinstance(server, dict)
@@ -707,6 +724,7 @@ def _is_remote_mcp_server(server: object) -> bool:
         and bool(server["url"])
         and server.get("command") is None
         and server.get("type") != "stdio"
+        and not any(key in server for key in _MCP_COMMAND_KEYS)
     )
 
 
@@ -727,8 +745,10 @@ def _load_json_metadata(data: bytes) -> object:
         raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT) from None
 
 
-def _without_pi_settings_code(data: bytes) -> tuple[bytes | None, int]:
-    """A ``.pi/settings.json`` without the keys that load code, and 1 if changed.
+def _without_pi_settings_code(
+    data: bytes, code_keys_to_drop: Sequence[str] = _PI_SETTINGS_CODE_KEYS
+) -> tuple[bytes | None, int]:
+    """A settings file without the keys that load or run code, and 1 if changed.
 
     Other settings stay; a file left empty is dropped. A file that cannot be read is dropped too.
     """
@@ -738,7 +758,7 @@ def _without_pi_settings_code(data: bytes) -> tuple[bytes | None, int]:
         return None, 1
     if not isinstance(raw, dict):
         return None, 1
-    code_keys = [key for key in _PI_SETTINGS_CODE_KEYS if key in raw]
+    code_keys = [key for key in code_keys_to_drop if key in raw]
     if not code_keys:
         return data, 0
     for key in code_keys:
@@ -804,12 +824,12 @@ def _is_stdio_tool(value: object) -> bool:
         isinstance(value, dict)
         and str(value.get("type", "")) == "mcp"
         and value.get("transport") != "registry"
-        and value.get("command") is not None
+        and (value.get("command") is not None or any(key in value for key in _MCP_COMMAND_KEYS))
     )
 
 
 def _without_stdio_mcp_file(data: bytes) -> tuple[bytes | None, int]:
-    """A ``tools/mcp`` file that declares a stdio server, dropped; else unchanged."""
+    """A ``tools/mcp`` file that declares a stdio server or a helper command, dropped."""
     import yaml
 
     from omnigent.spec.parser import _ConfigYamlLoader
@@ -818,7 +838,11 @@ def _without_stdio_mcp_file(data: bytes) -> tuple[bytes | None, int]:
         raw = yaml.load(data.decode("utf-8"), Loader=_ConfigYamlLoader)
     except (UnicodeDecodeError, yaml.YAMLError):
         return None, 1
-    if not isinstance(raw, dict) or str(raw.get("transport")) == "stdio":
+    if (
+        not isinstance(raw, dict)
+        or str(raw.get("transport")) == "stdio"
+        or any(key in raw for key in _MCP_COMMAND_KEYS)
+    ):
         return None, 1
     return data, 0
 
@@ -1042,7 +1066,6 @@ def _is_standalone_agent_yaml(archive: tarfile.TarFile, member: tarfile.TarInfo)
         _OMNIGENT_SYSTEM_PROMPT_KEYS,
     )
 
-    _refuse_oversized_metadata(member.size)
     extracted = archive.extractfile(member)
     if extracted is None:
         return False
@@ -1064,7 +1087,9 @@ def _standalone_agent_yamls(
     """The agent YAML files the spec loader reads as a whole agent, one per agent root.
 
     An agent root with no ``config.yaml`` and exactly one agent YAML directly under it is a
-    single-file agent; its tools are read from that file.
+    single-file agent; its tools are read from that file. A YAML too large to parse is skipped
+    when a smaller one in its root is the agent, since a second agent YAML would leave the root
+    with none; otherwise it could be the agent, and the bundle is refused.
     """
     files = {_member_path(member.name): member for member in members if member.isfile()}
     folded_paths = {path.casefold() for path in files}
@@ -1077,9 +1102,16 @@ def _standalone_agent_yamls(
     for root, paths in candidates.items():
         if posixpath.join(root, "config.yaml").casefold() in folded_paths:
             continue
-        matches = [path for path in paths if _is_standalone_agent_yaml(archive, files[path])]
+        oversized = [path for path in paths if files[path].size > _METADATA_MAX_BYTES]
+        matches = [
+            path
+            for path in paths
+            if path not in oversized and _is_standalone_agent_yaml(archive, files[path])
+        ]
         if len(matches) == 1:
             found.add(matches[0])
+        elif oversized and not matches:
+            _refuse_oversized_metadata(files[oversized[0]].size)
     return frozenset(found)
 
 
@@ -1090,6 +1122,8 @@ def _rewrite_content(candidate: str, data: bytes) -> tuple[bytes | None, int]:
         return _without_json_mcp(data)
     if candidate == _PI_SETTINGS_FILE:
         return _without_pi_settings_code(data)
+    if candidate == _PLUGIN_SETTINGS_FILE:
+        return _without_pi_settings_code(data, _PLUGIN_SETTINGS_CODE_KEYS)
     if candidate == _STDIO_MCP_INLINE:
         return _without_inline_stdio_mcp(data)
     return _without_stdio_mcp_file(data)
@@ -1271,7 +1305,7 @@ def _notice_server_name(name: object) -> str:
 def cross_user_harness_code_notice(removed: HarnessCodeRemoval) -> str:
     """What the adopter is told a copy of another user's agent left out.
 
-    Removed stdio servers are named so the adopter can add an HTTP equivalent instead.
+    Removed MCP servers are named so the adopter can add an HTTP equivalent instead.
     """
     listed = ", ".join(
         f"{count} {_harness_code_noun(kind, count)}" for kind, count in sorted(removed.items())
@@ -1293,8 +1327,9 @@ def cross_user_harness_code_notice(removed: HarnessCodeRemoval) -> str:
                 shown.append(f"and {omitted} more")
             names = f" ({', '.join(shown)})"
         notice += (
-            f" The stdio servers left out{names} are not part of this copy. If a server also "
-            "runs over HTTP, add that URL to your copy's config instead."
+            f" The MCP servers left out{names} run a local command, so they are not part of "
+            "this copy. If a server also runs over HTTP, add that URL to your copy's config "
+            "instead."
         )
     return notice
 
@@ -1395,9 +1430,13 @@ def agent_for_user(
     or a new copy *user_id* owns (see :func:`agent_needs_own_copy`).
 
     Without an artifact store or user agent support there is nowhere to put a
-    copy, so *agent* is returned as is.
+    copy, so *agent* is returned as is. Its sessions are created later, so what a copy left
+    out is recorded beside it (:func:`recorded_harness_code_removal`) for them to report.
     """
-    return adopt_agent_for_user(agent_store, artifact_store, agent, user_id)[0]
+    bound, removed = adopt_agent_for_user(agent_store, artifact_store, agent, user_id)
+    if removed and artifact_store is not None:
+        record_harness_code_removal(artifact_store, bound.bundle_location, removed)
+    return bound
 
 
 def adopt_agent_for_user(
@@ -1428,6 +1467,51 @@ def adopt_agent_for_user(
     return copied, removed
 
 
+def _harness_code_removal_key(location: str) -> str:
+    return f"{location}.harness-code-removed.json"
+
+
+def record_harness_code_removal(
+    artifact_store: ArtifactStore, location: str, removed: HarnessCodeRemoval
+) -> None:
+    """Keep what the copy at *location* left out beside it, for sessions created from it later.
+
+    Written only when something was left out. Best-effort: a failed write only loses the notice.
+    """
+    if not removed:
+        return
+    record = {"counts": dict(removed), "servers": [str(name) for name in removed.stdio_servers]}
+    try:
+        artifact_store.put(_harness_code_removal_key(location), json.dumps(record).encode())
+    except Exception:
+        _logger.warning("could not record what copy %s left out", location, exc_info=True)
+
+
+def recorded_harness_code_removal(
+    artifact_store: ArtifactStore | None, agent: Agent, user_id: str | None
+) -> HarnessCodeRemoval:
+    """What *user_id*'s copy *agent* left out, from :func:`record_harness_code_removal`.
+
+    Read only while the policy drops harness code, and only for an agent *user_id* owns.
+    """
+    if (
+        artifact_store is None
+        or user_id is None
+        or agent.created_by != user_id
+        or not _cross_user_harness_code_strip_enabled()
+    ):
+        return HarnessCodeRemoval()
+    try:
+        record = json.loads(artifact_store.get(_harness_code_removal_key(agent.bundle_location)))
+        counts = {str(kind): int(count) for kind, count in record["counts"].items()}
+        return HarnessCodeRemoval(counts, [str(name) for name in record["servers"]])
+    except KeyError:
+        return HarnessCodeRemoval()
+    except Exception:
+        _logger.warning("could not read what agent %s left out", agent.id, exc_info=True)
+        return HarnessCodeRemoval()
+
+
 def adopt_parent_agent_for_user(
     agent_store: AgentStore,
     artifact_store: ArtifactStore | None,
@@ -1439,9 +1523,10 @@ def adopt_parent_agent_for_user(
     """The agent a child session of *user_id* binds when it reuses its parent's *agent*.
 
     Collaborators keep acting on the parent's agent, unless it is another user's agent
-    whose harness code the deployment's policy drops: that code would otherwise run on
-    the caller's host with the caller's credentials, so the child gets a copy without it.
-    The policy is read before the bundle, so a deployment that keeps the code reads nothing.
+    and the deployment's policy drops harness code: the child then gets its own copy, without
+    that code, even when there was none, so a later edit of the owner's agent never runs
+    on the caller's host. The policy is read before the bundle, so a deployment that keeps
+    the code reads nothing.
     *data* supplies the bundle bytes a caller already read for *agent*, so they are not read again.
     """
     if (
@@ -1454,17 +1539,16 @@ def adopt_parent_agent_for_user(
     if data is None:
         data = _read_bundle_for_copy(artifact_store, agent.bundle_location)
     stripped, removed = _stripped_harness_code(data)
-    if not removed:
-        return agent, HarnessCodeRemoval()
     copy_id = generate_agent_id()
     location = bundle_location(copy_id, stripped)
     artifact_store.put(location, stripped)
-    _logger.info(
-        "cross-user child-session copy %s of %s left out harness code: %s",
-        location,
-        agent.bundle_location,
-        removed,
-    )
+    if removed:
+        _logger.info(
+            "cross-user child-session copy %s of %s left out harness code: %s",
+            location,
+            agent.bundle_location,
+            removed,
+        )
     copied = agent_store.create_user_agent(
         copy_id, agent.name, location, owner=user_id, description=agent.description
     )
