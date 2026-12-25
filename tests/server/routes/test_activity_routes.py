@@ -30,6 +30,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_U
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _session_status_cache
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled import session_triggers
 from omnigent.server.sharing_settings import DefaultPublicSessions
@@ -581,9 +582,11 @@ async def test_each_status_reports_once_in_order(
     observer = observe_activity()
     events = [
         _status("running", "resp_1"),
-        _status("idle", "resp_1", turn_completed=True),
+        _status("idle", "resp_1", turn_completed=True, turn_outcome="completed"),
         _status("running", "resp_2"),
         _status("failed", "resp_2", output="It broke."),
+        # The session holds its failure over this idle, which still reports.
+        _status("idle", "resp_2"),
     ]
 
     with _triggers_on(db_uri):
@@ -593,10 +596,18 @@ async def test_each_status_reports_once_in_order(
     reported = observer.named("session.status")
     assert [r.attributes for r in reported] == [
         _reported_status("running", "resp_1"),
-        _reported_status("idle", "resp_1", turn_completed=True, harness="opencode-native"),
+        _reported_status(
+            "idle",
+            "resp_1",
+            turn_outcome="completed",
+            turn_completed=True,
+            harness="opencode-native",
+        ),
         _reported_status("running", "resp_2"),
         _reported_status("failed", "resp_2", error_code="native_turn_error"),
+        _reported_status("idle", "resp_2", harness="opencode-native"),
     ]
+    assert _session_status_cache.get(session_id) == "failed"
     assert {(r.session_id, r.http_status, r.request) for r in reported} == {
         (session_id, None, None)
     }

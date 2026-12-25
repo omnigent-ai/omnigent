@@ -32,8 +32,9 @@ didn't reach is absent.
     steers or stops a turn. ``policy_verdict``: ``"allow"`` when an input policy ran and
     passed, its verdict when it denied the event.
 ``session.status``
-    A harness's status for a session was published, reported at once rather than with
-    the ``session.input`` that carried it. ``status``, ``response_id``,
+    A status edge a session's harness reported, reported at once rather than with the
+    ``session.input`` that carried it. A trailing idle that a failed session holds back
+    from its shown status is still reported. ``status``, ``response_id``,
     ``turn_outcome``, ``turn_completed``, ``error_code`` (the turn error's code), and
     ``harness`` when the server resolved the session's harness to handle the status.
 ``session.turn_ended``
