@@ -6,20 +6,10 @@ import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
 
-# Default workspace id stamped on every row and used as the leading
-# member of every composite primary key. 0 is the single-workspace /
-# unassigned sentinel: with no workspace bound to the request, all rows
-# live in workspace 0.
+# 0 is the single-workspace / unassigned sentinel; leading member of every primary key.
 DEFAULT_WORKSPACE_ID = 0
 
-# Ambient per-request workspace id. Stores are process-wide singletons, so
-# the active workspace can't ride on the store instance — it lives here.
-# OSS leaves this at the default (single-workspace 0); a multi-tenant
-# deployment (e.g. universe) sets it per request from the authenticated
-# context (via ``workspace_scope`` in middleware). Reads and inserts
-# resolve it through ``current_workspace_id()`` so the same store code
-# scopes to the caller's workspace without threading the id through every
-# signature — keeping this file byte-identical across deployments.
+# Per-request workspace id; multi-tenant middleware binds it with ``workspace_scope``.
 _current_workspace_id: ContextVar[int] = ContextVar(
     "omnigent_workspace_id", default=DEFAULT_WORKSPACE_ID
 )
