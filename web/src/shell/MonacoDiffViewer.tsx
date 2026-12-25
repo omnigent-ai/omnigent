@@ -290,7 +290,7 @@ export function MonacoDiffViewer({
   }, []);
 
   // Comments anchor into the current ("after") content == the saved file, so
-  // they're always offset-valid here; gate only on edit permission.
+  // they're always offset-valid here; gate only on comment permission.
   const commentButton = useMonacoCommentLayer({
     editorRef: modifiedEditorRef,
     mounted,
