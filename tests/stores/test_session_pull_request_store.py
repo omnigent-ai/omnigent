@@ -375,6 +375,8 @@ def test_display_order_pages_and_summaries(store: SessionPullRequestStore) -> No
         session: (summary.primary.url if summary.primary else None, summary.synced)
         for session, summary in summaries.items()
     } == {SESSION: (B, True), OTHER: (A, False)}
+    assert summaries[SESSION].additional_numbers == (42, 1, 2)
+    assert summaries[OTHER].additional_numbers == ()
 
 
 def test_an_unreadable_document_is_left_alone(store: SessionPullRequestStore, db_uri: str) -> None:

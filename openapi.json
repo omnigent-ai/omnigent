@@ -1261,6 +1261,42 @@
         "title": "ChartSource",
         "type": "object"
       },
+      "ChildQuestionWake": {
+        "description": "The parent reservation and deadline a runner is trying to announce.",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "elicitation_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Elicitation Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "generation": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Generation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "elicitation_id",
+          "generation",
+          "expires_at"
+        ],
+        "title": "ChildQuestionWake",
+        "type": "object"
+      },
       "ChildSessionList": {
         "description": "Paginated list of child sessions; `data` is a page of `ChildSessionSummary`.",
         "properties": {
@@ -4357,6 +4393,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the tool was interrupted before completing.",
+            "title": "Cancelled"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -5554,6 +5602,45 @@
         "title": "MCPServerSummary",
         "type": "object"
       },
+      "MainSessionChoice": {
+        "additionalProperties": false,
+        "description": "Body naming the caller's new Main session.",
+        "properties": {
+          "session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionChoice",
+        "type": "object"
+      },
+      "MainSessionState": {
+        "description": "The caller's Main session.",
+        "properties": {
+          "session_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The caller's Main session, or `None` when they have none: never created, archived, or deleted.",
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "MainSessionState",
+        "type": "object"
+      },
       "ManagedMemorySettings": {
         "additionalProperties": false,
         "description": "The caller's workspace-wide choice, independent of service availability.",
@@ -5571,7 +5658,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\nOne bounded batch of the owner's items; `agent_id` scopes it to one\nposting agent, `dismiss` closes open items with `not_now` instead of\nmarking them read, and `after`/`newer_than` bound the walk's range.",
         "properties": {
           "after": {
             "anyOf": [
@@ -5596,6 +5683,23 @@
               }
             ],
             "title": "Agent Id"
+          },
+          "dismiss": {
+            "default": false,
+            "title": "Dismiss",
+            "type": "boolean"
+          },
+          "newer_than": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newer Than"
           }
         },
         "title": "MarkAllReadRequest",
@@ -8561,6 +8665,23 @@
             "title": "Description",
             "type": "string"
           },
+          "harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harnesses"
+          },
           "id": {
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -9097,6 +9218,11 @@
             "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
+          "factory_project_settings_changes": {
+            "default": false,
+            "title": "Factory Project Settings Changes",
+            "type": "boolean"
+          },
           "factory_project_updates": {
             "default": false,
             "title": "Factory Project Updates",
@@ -9133,6 +9259,11 @@
             "title": "Harness Install Enabled",
             "type": "boolean"
           },
+          "inbox_dismiss_all": {
+            "default": false,
+            "title": "Inbox Dismiss All",
+            "type": "boolean"
+          },
           "inbox_items_available": {
             "default": false,
             "title": "Inbox Items Available",
@@ -9160,6 +9291,11 @@
               }
             ],
             "title": "Login Url"
+          },
+          "managed_host_sandbox_profile": {
+            "default": false,
+            "title": "Managed Host Sandbox Profile",
+            "type": "boolean"
           },
           "managed_sandboxes_enabled": {
             "title": "Managed Sandboxes Enabled",
@@ -9428,6 +9564,11 @@
             },
             "title": "Session Event Types",
             "type": "array"
+          },
+          "session_fork_continuation": {
+            "default": false,
+            "title": "Session Fork Continuation",
+            "type": "boolean"
           },
           "session_fork_workspaces": {
             "default": true,
@@ -11221,6 +11362,18 @@
             "description": "Optional per-event LLM model override used when this event starts a fresh agent turn. Distinct from the session's bound agent; it substitutes for the agent spec's `llm.model` for that turn.",
             "title": "Model Override"
           },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional identity limiting a runner wake to a live child question."
+          },
           "tools": {
             "anyOf": [
               {
@@ -11336,6 +11489,18 @@
             "default": false,
             "description": "Opt-in for the DANGEROUS codex-native full-bypass (`--dangerously-bypass-approvals-and-sandbox`) on the fork. The source's bypass label is ALWAYS dropped on a fork (a bypass-armed source can never silently re-arm its clone), so this is the only way a fork enables it \u2014 an explicit, banner-gated opt-in from the dialog, mirroring the new-session approval selector. `True` stamps `omnigent.codex_native.bypass_sandbox` on the fork; `False` / omitted leaves the fork in Codex's normal approval/sandbox stance. Only meaningful for a codex-native target; ignored otherwise.",
             "title": "Codex Bypass Sandbox",
+            "type": "boolean"
+          },
+          "continuation": {
+            "default": false,
+            "description": "The fork carries the source's conversation on rather than starting a new one, as a rewind does. It is shared as the source is (the source's grants, and its public access only where still allowed) instead of with the creation defaults, and only the source's owner may ask. A history of more than `FORK_CONTINUATION_MAX_ITEMS` items, or a source with more than `CONTINUATION_MAX_GRANTS` grants, is refused with a 400 rather than copied in part, and so is the field while `GET /v1/info` does not report `session_fork_continuation`. Mutually exclusive with `side_chat`.",
+            "title": "Continuation",
+            "type": "boolean"
+          },
+          "empty": {
+            "default": false,
+            "description": "With `continuation`, the fork copies none of the source's items, as a rewind to before the first prompt does; it is still shared as the source is. Mutually exclusive with `up_to_response_id`.",
+            "title": "Empty",
             "type": "boolean"
           },
           "host_id": {
@@ -11587,6 +11752,17 @@
           "call_id": {
             "title": "Call Id",
             "type": "string"
+          },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled"
           },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
@@ -11876,7 +12052,7 @@
               }
             ],
             "default": null,
-            "description": "Optional active response id for terminal-backed integrations, e.g. `\"codex_turn_abc123\"`.",
+            "description": "Id of the turn the Stop targeted, when the server knew it, e.g. `\"resp_abc123\"` or `\"codex_turn_abc123\"`. Clients ignore the event for display when it names a different active turn.",
             "title": "Response Id"
           }
         },
@@ -12387,6 +12563,22 @@
       "SessionListItem": {
         "description": "Lightweight session summary for `GET /v1/sessions` list responses.\n\nSame shape as `SessionResponse` minus `items`.",
         "properties": {
+          "additional_pull_request_numbers": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "int64",
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Numbers of the other linked pull requests, in display order, for finding sessions by PR number.",
+            "title": "Additional Pull Request Numbers"
+          },
           "agent_id": {
             "description": "Durable identifier of the bound agent.",
             "title": "Agent Id",
@@ -12856,6 +13048,34 @@
             ],
             "description": "Id for the new sandbox host, 32 lowercase hex characters; `None` lets the server mint one.",
             "title": "Host Id"
+          },
+          "sandbox_profile_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sandbox profile for a session with no host and no saved profile, such as an import; `None` takes the provider's default. Only when `GET /v1/info` reports `managed_host_sandbox_profile`.",
+            "title": "Sandbox Profile Id"
+          },
+          "sandbox_profile_revision": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Revision the caller saw for `sandbox_profile_id`; a changed profile is refused with 409.",
+            "title": "Sandbox Profile Revision"
           },
           "sandbox_provider": {
             "anyOf": [
@@ -13336,8 +13556,14 @@
         "type": "object"
       },
       "SessionProjectSummary": {
-        "description": "One entry of `GET /v1/sessions/projects` \u2014 a sidebar project folder.\n\nDual-read union of first-class projects and legacy `omni_project`\nlabel-projects, keyed by name.",
+        "description": "A first-class project folder in `GET /v1/sessions/projects`.",
         "properties": {
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the project's config enables Factory.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "icon": {
             "anyOf": [
               {
@@ -13347,34 +13573,28 @@
                 "type": "null"
               }
             ],
-            "description": "The project's chosen emoji icon (a unicode grapheme), read from its `config`; `None` when unset or for a label-only folder, so the sidebar falls back to the default folder glyph.",
+            "description": "Chosen emoji icon from `config`, or `None` when unset.",
             "title": "Icon"
           },
           "id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "First-class project id when one exists, or `None` for a label-only project not yet promoted to the `projects` table.",
-            "title": "Id"
+            "description": "Required project id.",
+            "title": "Id",
+            "type": "string"
           },
           "muted": {
             "default": false,
-            "description": "Whether the owner muted notifications for every session in the project, read from its `config`; `False` for a label-only folder.",
+            "description": "Whether the owner muted the project's notifications.",
             "title": "Muted",
             "type": "boolean"
           },
           "name": {
-            "description": "Project name (the folder's display name and union key).",
+            "description": "Project display name.",
             "title": "Name",
             "type": "string"
           }
         },
         "required": [
+          "id",
           "name"
         ],
         "title": "SessionProjectSummary",
@@ -14762,6 +14982,12 @@
             "title": "Usage Included",
             "type": "boolean"
           },
+          "waiting": {
+            "default": false,
+            "description": "`True` while the session's turn has ended but it waits on background work, such as sub-agents or workers it started. `status` still reads `\"running\"` then; clients that know this field treat the turn as finished, so the composer is free. `False` otherwise.",
+            "title": "Waiting",
+            "type": "boolean"
+          },
           "workspace": {
             "anyOf": [
               {
@@ -15270,6 +15496,17 @@
             ],
             "default": null,
             "title": "Model Override"
+          },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "tools": {
             "anyOf": [
@@ -17914,7 +18151,7 @@
                 "type": "null"
               }
             ],
-            "description": "File this session into a first-class project (see `designs/PROJECTS_PRD.md`). A non-empty id moves the session into that project; the empty string `\"\"` unfiles it. **Omitting** the field leaves membership unchanged; an explicit `null` is rejected (400) so it can't silently unfile. Owner-only: because projects are owner-private, only the session owner may file it, and only into a project they own \u2014 the server verifies both. Independent of the legacy `omni_project` label, which is set via `labels`.",
+            "description": "File this session into a first-class project (see `designs/PROJECTS_PRD.md`). A non-empty id moves the session into that project; the empty string `\"\"` unfiles it. **Omitting** the field leaves membership unchanged; an explicit `null` is rejected (400) so it can't silently unfile. Owner-only: because projects are owner-private, only the session owner may file it, and only into a project they own \u2014 the server verifies both.",
             "title": "Project Id"
           },
           "reasoning_effort": {
@@ -21964,7 +22201,7 @@
     },
     "/v1/inbox/items/mark-read": {
       "post": {
-        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "description": "Mark one batch of the caller's unread items read \u2014 or, with\n`dismiss`, close its open items with the `not_now` resolution \u2014 and\nreport the unread total after.",
         "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
         "requestBody": {
           "content": {
@@ -22080,6 +22317,66 @@
         "summary": "Info",
         "tags": [
           "system"
+        ]
+      }
+    },
+    "/v1/main-session": {
+      "get": {
+        "operationId": "read_main_session_v1_main_session_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Main Session",
+        "tags": [
+          "main_session"
+        ]
+      },
+      "put": {
+        "operationId": "choose_main_session_v1_main_session_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MainSessionChoice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MainSessionState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Choose Main Session",
+        "tags": [
+          "main_session"
         ]
       }
     },
@@ -25063,7 +25360,7 @@
     },
     "/v1/sessions/projects": {
       "get": {
-        "description": "Return the caller's project summaries in their preferred display order.\n\nDual-reads both project representations and unions them by name:\n- **First-class projects** (`project_store`) \u2014 carry an `id` and\n  appear even when empty (the whole point of the first-class entity).\n- **Legacy label-projects** (implicit `omni_project` label) \u2014 exist\n  while at least one owned session carries the label; `id` is\n  `None` until such a project is promoted to first-class.\n\nA name present in both sources collapses to one entry that keeps the\nfirst-class `id`. Filing is owner-only, so both halves are scoped to\nthe caller (label-projects to their owned sessions, first-class to\ntheir owned rows) \u2014 a project shared to them but owned by another user\ndoes not surface as one of their own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
+        "description": "Return the caller's project summaries in their preferred display order.\n\nOnly first-class projects owned by the caller appear, including empty\nprojects. Shared projects do not appear as the caller's own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
         "operationId": "list_session_projects_v1_sessions_projects_get",
         "responses": {
           "200": {
@@ -27194,7 +27491,7 @@
     },
     "/v1/sessions/{session_id}/managed-host": {
       "post": {
-        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, or a sandbox this server has not configured; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
+        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host. Only an attach may choose a sandbox\nprofile, and only for a session with none saved.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, a sandbox this server has not configured, or a sandbox profile the session can't take; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
         "operationId": "move_session_to_managed_host_v1_sessions__session_id__managed_host_post",
         "parameters": [
           {
@@ -32065,7 +32362,7 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.\nEvery non-template create by a shared project's Lead is marked as a Home candidate.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {
