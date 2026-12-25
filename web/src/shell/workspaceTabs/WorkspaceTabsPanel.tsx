@@ -75,7 +75,7 @@ import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useT
 import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
-import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { canCommentLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { getPullRequestStatus } from "@/lib/pullRequestStatus";
 import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { supportsSideChat } from "@/lib/sideChat";
@@ -796,24 +796,17 @@ function WorkspaceTabsPanelImpl({
     };
   };
 
-  /** A recent place as the new-tab page lists it: the open tab's own title, or the place's. */
+  /** A recent (closed) place as the new-tab page lists it, titled from the place. */
   const recentOf = (recent: RecentPlace): NewTabRecent => {
-    const openTab = recent.openTabId === undefined ? undefined : store.findTab(recent.openTabId);
-    const title = openTab
-      ? titleOf(openTab)
-      : (() => {
-          const placed = placeTitle(recent.place, {
-            otherFilePaths: filePaths,
-            agentName:
-              recent.place.kind === "agent"
-                ? agentLabels[subagentTabId(recent.place.id)]
-                : undefined,
-            chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
-            spaceName: spaceTabs.nameOf(recent.place),
-            connecting: false,
-          });
-          return { ...placed, icon: PLACE_ICONS[placed.icon] };
-        })();
+    const placed = placeTitle(recent.place, {
+      otherFilePaths: filePaths,
+      agentName:
+        recent.place.kind === "agent" ? agentLabels[subagentTabId(recent.place.id)] : undefined,
+      chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
+      spaceName: spaceTabs.nameOf(recent.place),
+      connecting: false,
+    });
+    const title = { ...placed, icon: PLACE_ICONS[placed.icon] };
     const path =
       recent.place.kind === "files" && recent.place.path !== undefined
         ? recent.place.path
@@ -1064,6 +1057,8 @@ function WorkspaceTabsPanelImpl({
         : [],
     ),
   );
+  // The Workspace settings' pinned pages and first page, as far as this session can show them.
+  const tabSettings = useWorkspaceTabSettings();
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1110,6 +1105,7 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    settingsPins: { pinned: tabSettings.pinned },
     // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
     ownsDesktopClose: (event) =>
       event.browserViewId !== null
@@ -1139,8 +1135,6 @@ function WorkspaceTabsPanelImpl({
       tab,
       label: tab === "changes" ? LOCAL_CHANGES_LABEL : WORKSPACE_PANEL_TABS[tab].label,
     }));
-  // The Workspace settings' pinned pages and first page, as far as this session can show them.
-  const tabSettings = useWorkspaceTabSettings();
   const openablePages = openablePanels.map((panel) => panel.tab).join(",");
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
   const tabCount = tabs.length;
@@ -1553,7 +1547,7 @@ function WorkspaceTabsPanelImpl({
                 onReveal?.();
               }}
               onCommentOnFile={
-                isEditorLevel(permissionLevel)
+                canCommentLevel(permissionLevel)
                   ? (request) => {
                       void openWorkspaceLink(
                         conversationId,

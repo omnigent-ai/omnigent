@@ -4554,11 +4554,17 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
+@pytest.mark.parametrize("tunnel_found", [True, False], ids=["tunnel-found", "no-tunnel"])
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    tunnel_found: bool,
 ) -> None:
-    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica."""
+    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
+
+    A wake no request started keeps the forced resume only when it found this replica's tunnel
+    to the host, whose heartbeats can keep the row online.
+    """
     from omnigent.server.routes import sessions as sessions_module
 
     host_store = HostStore(db_uri)
@@ -4604,17 +4610,20 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     runner_deregistered: list[tuple[str, bool]] = []
     fresh_host_conn = SimpleNamespace(last_frame_at=time.time())
     fresh_runner_session = object()
-    host_registry_state: dict[str, object | None] = {"conn": fresh_host_conn}
+    host_registry_state: dict[str, object | None] = {
+        "conn": fresh_host_conn if tunnel_found else None
+    }
 
     def _finish_wake(**kwargs: object) -> None:
-        del kwargs
-        calls.append("wake")
+        calls.append(f"wake skip_if_running={kwargs['skip_if_running']}")
         tracker.begin(conv.id)
         tracker.finish(conv.id)
 
-    def _deregister_host(host_id: str) -> None:
+    def _deregister_host(host_id: str) -> bool:
         host_deregistered.append(host_id)
+        removed = host_registry_state["conn"] is not None
         host_registry_state["conn"] = None
+        return removed
 
     monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
     app_state = SimpleNamespace(
@@ -4642,10 +4651,149 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             conversation_store=conv_store,
         )
     assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == ["wake"]
+    assert calls == [f"wake skip_if_running={not tunnel_found}"]
     assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
     # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
     assert runner_deregistered == [("runner_stale_tunnel", False)]
+
+
+@pytest.mark.parametrize(
+    ("connect_s", "ticks_s", "silent_s", "woken"),
+    [
+        # 30 s into a 60 s ping cycle the host has nothing to answer yet.
+        (60.0, [60.0], 30.0, False),
+        (60.0, [60.0], 59.0, False),
+        # Just past one interval, the tunnel counts as stale. A healthy host's next
+        # pong may come a little later than that, by its round-trip jitter and the
+        # ping loop's lateness: the same slack 30 s pings have against the flat 30 s.
+        (60.0, [60.0], 60.01, True),
+        # After a cut to 30 s, the pong to the last 60 s-paced ping may still come.
+        (60.0, [60.0, 30.0], 59.0, False),
+        (60.0, [60.0, 30.0, 30.0], 30.01, True),
+        # A 120 s hook pings every 60 s (half the window), so the wait is 60 s too.
+        (120.0, [120.0], 59.0, False),
+        (120.0, [120.0], 60.01, True),
+        # The default cadence keeps the flat 30 s.
+        (30.0, [30.0], 29.0, False),
+        (30.0, [30.0], 30.01, True),
+        # A hook below 30 s still pings every 30 s, so the wait stays 30 s.
+        (10.0, [10.0], 29.0, False),
+    ],
+    ids=[
+        "30s-into-60s-pings",
+        "just-under-one-60s-interval",
+        "one-60s-interval-plus-epsilon",
+        "cut-to-30s-awaiting-the-last-60s-pong",
+        "cut-to-30s-one-interval-plus-epsilon-after-a-30s-ping",
+        "120s-hook-just-under-its-60s-ceiling",
+        "120s-hook-one-60s-interval-plus-epsilon",
+        "default-just-under-30s",
+        "default-one-30s-interval-plus-epsilon",
+        "10s-hook-keeps-the-30s-wait",
+    ],
+)
+async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    connect_s: float,
+    ticks_s: list[float],
+    silent_s: float,
+    woken: bool,
+) -> None:
+    """A healthy managed host stays registered while quiet between its pongs."""
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes.host_tunnel import _PingSilenceWindow, host_ping_interval_s
+
+    host_id = "7c1e5a93b2d84f06a9e3c5b1d7f2a648"
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="managed-quiet-islo",
+        user_id=RESERVED_USER_LOCAL,
+        token="tok-quiet-islo",
+        provider="islo",
+        sandbox_id="sb-quiet-islo",
+        token_expires_at=2**31 - 1,
+    )
+    host_store.upsert_on_connect(
+        host_id=host_id, name="managed-quiet-islo", user_id=RESERVED_USER_LOCAL
+    )
+    conv = conv_store.create_conversation(
+        agent_id=None, host_id=host_id, workspace="/root/workspace"
+    )
+    fake = FakeSandboxLauncher(can_resume=True)
+    fake.provider = "islo"  # type: ignore[misc]
+    fake.is_running = lambda _sandbox_id: True  # type: ignore[method-assign]
+    config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: fake,
+            token_ttl_s=3600,
+            provider="islo",
+        )
+    )
+    tracker = ManagedLaunchTracker()
+    wakes: list[str] = []
+
+    def _finish_wake(**kwargs: object) -> None:
+        del kwargs
+        wakes.append("wake")
+        tracker.begin(conv.id)
+        tracker.finish(conv.id)
+
+    monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
+    registry = HostRegistry()
+    conn = registry.register(
+        host_id,
+        ws=Mock(),
+        hello=HostHelloFrame(version="0", frame_protocol_version=1, name="managed-quiet-islo"),
+        owner=None,
+        workspace_id=0,
+    )
+
+    def interval_s(hook_s: float) -> float:
+        return host_ping_interval_s(
+            SimpleNamespace(host_ping_interval_s=lambda: hook_s, host_liveness_ttl_s=lambda: 120)
+        )
+
+    # The gap the ping loop publishes after these ticks, reading each through the hook
+    # with a 120 s liveness window, which allows pings up to 60 s apart.
+    window = _PingSilenceWindow(interval_s(connect_s))
+    for tick_s in ticks_s:
+        window.next_tick(interval_s(tick_s))
+    conn.ping_gap_s = window.gap_s
+    # Keep the silence boundary independent of database and scheduling delays.
+    current_time = time.time()
+    monkeypatch.setattr(time, "time", lambda: current_time)
+    conn.last_frame_at = current_time - silent_s
+    app_state = SimpleNamespace(
+        host_store=host_store,
+        sandbox_config=config,
+        managed_launches=tracker,
+        host_registry=registry,
+    )
+
+    async def wake() -> bool:
+        return await sessions_module._maybe_wake_stale_resumable_managed_sandbox(
+            session_id=conv.id,
+            conv=conv,
+            app_state=app_state,
+            conversation_store=conv_store,
+        )
+
+    if woken:
+        # The silent tunnel is dropped and the wake runs; the online row then sends
+        # the caller to the replica the host reconnects to.
+        with pytest.raises(OmnigentError) as exc:
+            await wake()
+        assert exc.value.code == ErrorCode.WRONG_REPLICA
+        assert wakes == ["wake"]
+        assert registry.get(host_id) is None
+    else:
+        assert await wake() is False
+        assert wakes == []
+        assert registry.get(host_id) is conn
 
 
 _KEYED_HOST_ID = "5f2a9c81d4e64b0f9a7c3e1b2d8f4a60"
