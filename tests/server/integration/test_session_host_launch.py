@@ -2978,10 +2978,16 @@ async def test_message_relaunch_pre_connect_exit_withholds_log_tail_from_non_own
         owner: str | None,
         *,
         had_connected: bool | None = None,
+        workspace_id: int | None = None,
     ) -> None:
         del owner
         real_record(
-            self, runner_id, error, owner="host-owner@example.com", had_connected=had_connected
+            self,
+            runner_id,
+            error,
+            owner="host-owner@example.com",
+            had_connected=had_connected,
+            workspace_id=workspace_id,
         )
 
     monkeypatch.setattr(RunnerExitReports, "record", _record_as_host_owner)

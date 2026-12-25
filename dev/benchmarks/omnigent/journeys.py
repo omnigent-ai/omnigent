@@ -15,10 +15,9 @@ v1 journeys are pure HTTP/API (server + DB, no runner, no LLM):
   ``external_conversation_item`` (see :meth:`BenchEnvironment.seed_items`).
 - ``fork_session`` — fork a session (deep-copy its items), then DELETE.
 - ``add_comment`` — create a review comment on a file (DB write).
-- ``list_projects`` — the sidebar project list (dual-read union of first-class
-  projects + legacy ``omni_project`` label-projects).
+- ``list_projects`` — the sidebar list of first-class projects.
 - ``list_project_sessions`` — a project folder's session list, the
-  ``?project=`` dual-read filter behind clicking a project in the sidebar.
+  ``?project=`` membership filter behind clicking a project in the sidebar.
 
 ``read_runner_file`` needs a runner but no LLM turn: it plants a file in the
 runner environment (setup) and times the server → runner filesystem read proxy.
@@ -436,7 +435,7 @@ async def _setup_project_name(env: BenchEnvironment) -> str:
     into first-class projects), so the folder fetch resolves a realistically
     populated project. When none exists (empty-DB smoke path) we file one session
     under a fresh project so the ``?project=`` filter still exercises the real
-    dual-read path instead of an empty match.
+    membership path instead of an empty match.
     """
     assert env.client is not None
     listing = await env.client.get("/v1/sessions/projects")
@@ -1149,7 +1148,7 @@ ALL_JOURNEYS: dict[str, Journey] = {
             kind="latency",
             measure=_measure_list_projects,
             concurrency_safe=True,
-            description="GET /v1/sessions/projects — sidebar project list (dual-read union).",
+            description="GET /v1/sessions/projects — first-class sidebar project list.",
         ),
         Journey(
             name="list_project_sessions",
@@ -1157,7 +1156,7 @@ ALL_JOURNEYS: dict[str, Journey] = {
             measure=_measure_list_project_sessions,
             setup=_setup_project_name,
             concurrency_safe=True,
-            description="GET /v1/sessions?project= — a project folder's sessions (dual-read).",
+            description="GET /v1/sessions?project= — a project folder's sessions.",
         ),
         Journey(
             name="fork_session",

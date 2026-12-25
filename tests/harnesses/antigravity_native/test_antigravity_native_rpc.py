@@ -1376,6 +1376,54 @@ def test_cancel_cascade_steps_false_on_transport_error(
     assert rpc.cancel_cascade_steps(52548, "conv-uuid") is False
 
 
+def test_cancel_cascade_invocation_posts_the_running_cascade_and_csrf(
+    monkeypatch: pytest.MonkeyPatch,
+    authenticated_agy: dict[int, Mock],
+) -> None:
+    """The cancel RPC targets the exact cascade over the port's authenticated transport."""
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["headers"] = request.headers
+        seen["body"] = request.content
+        return httpx.Response(200, json={})
+
+    rpc._PLAIN_HTTP_RPC_PORTS.add(52548)
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handler))
+
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4)
+    assert seen["url"] == (
+        "http://127.0.0.1:52548/exa.language_server_pb.LanguageServerService/"
+        "CancelCascadeInvocation"
+    )
+    headers = seen["headers"]
+    assert isinstance(headers, httpx.Headers)
+    assert headers["x-codeium-csrf-token"] == "first"
+    body = seen["body"]
+    assert isinstance(body, bytes)
+    assert json.loads(body) == {"cascadeId": "running-cascade"}
+
+
+def test_cancel_cascade_invocation_fails_closed_on_rpc_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected or unreachable cancel request is not reported as accepted."""
+    monkeypatch.setattr(
+        rpc,
+        "_HTTP_TRANSPORT",
+        httpx.MockTransport(lambda request: httpx.Response(503, json={"error": "busy"})),
+    )
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+
+    def raise_transport(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(raise_transport))
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.4) is False
+    assert rpc.cancel_cascade_invocation(52548, "running-cascade", timeout_s=0.0) is False
+
+
 # ---------------------------------------------------------------------------
 # handle_user_interaction (unary RPC, Task 3)
 # ---------------------------------------------------------------------------
