@@ -240,9 +240,11 @@ class _ConversationStore:
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
+        *,
+        require_conversation: bool = False,
     ) -> None:
         """Merge label updates into an in-memory conversation."""
-        del updated_at
+        del updated_at, require_conversation
         conv = self._conversations[conversation_id]
         conv.labels.update(updates)
 
@@ -2445,6 +2447,53 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     assert target.workspace == "/home/alice/workspace"
     assert target.git_branch == "feature/clear"
     assert target.labels == sandbox_labels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deleted_mid_transfer", [False, True])
+async def test_transfer_writes_sandbox_labels_only_while_the_target_exists(
+    db_uri: str,
+    runner_globals_reset: None,
+    deleted_mid_transfer: bool,
+) -> None:
+    """A target deleted after its placement is written keeps no orphan sandbox labels."""
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.server.routes._sessions.orchestration import WAKE_LABEL_KEYS
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    del runner_globals_reset
+    host_id = uuid.uuid4().hex
+    seed = SqlAlchemyConversationStore(db_uri)
+    source = seed.create_conversation()
+    target = seed.create_conversation()
+    seed.set_host_id(source.id, host_id, "/workspace/project")
+    seed.set_labels(source.id, {REQUESTED_HOST_ID_LABEL_KEY: host_id})
+
+    class _DeletesTargetAfterPlacement(SqlAlchemyConversationStore):
+        def set_host_id(self, conversation_id: str, *args: Any, **kwargs: Any) -> Conversation:
+            placed = super().set_host_id(conversation_id, *args, **kwargs)
+            if deleted_mid_transfer:
+                asyncio.run(self.delete_conversation(conversation_id))
+            return placed
+
+    store = _DeletesTargetAfterPlacement(db_uri)
+    set_runner_router(
+        _FakeRunnerRouter(_FakeRunnerClient(payload={"id": "terminal_bash_s1"}))  # type: ignore[arg-type]
+    )
+    transport = httpx.ASGITransport(app=_sessions_app(store))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        transfer = client.post(
+            f"/v1/sessions/{source.id}/resources/terminals/terminal_bash_s1/transfer",
+            json={"target_session_id": target.id},
+        )
+        if deleted_mid_transfer:
+            with pytest.raises(ConversationNotFoundError):
+                await transfer
+        else:
+            assert (await transfer).status_code == 200
+
+    expected = {} if deleted_mid_transfer else {REQUESTED_HOST_ID_LABEL_KEY: host_id}
+    assert seed.get_labels(target.id, WAKE_LABEL_KEYS) == expected
 
 
 @pytest.mark.asyncio

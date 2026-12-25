@@ -2810,7 +2810,9 @@ def register_resources_routes(
                     target_session_id, host_id, conv.workspace, conv.git_branch
                 )
                 if sandbox_labels:
-                    conversation_store.set_labels(target_session_id, sandbox_labels)
+                    conversation_store.set_labels(
+                        target_session_id, sandbox_labels, require_conversation=True
+                    )
 
             await asyncio.to_thread(_carry_placement)
 
