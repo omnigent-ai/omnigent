@@ -2398,7 +2398,7 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     source.workspace = "/home/alice/workspace"
     source.git_branch = "feature/clear"
     sandbox_labels = {
-        REQUESTED_HOST_ID_LABEL_KEY: "host_arca",
+        REQUESTED_HOST_ID_LABEL_KEY: source.host_id,
         f"{MANAGED_REPO_LABEL_KEY}.0": "https://git.example.com/team/app.git#main",
     }
     source.labels = {**sandbox_labels, "team": "platform"}
