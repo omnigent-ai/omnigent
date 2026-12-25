@@ -361,6 +361,7 @@ class _Plan:
     relay: bool = False
     # A listed recipient has no session yet, so the event stays pending after its tier.
     hold: bool = False
+    reviewer_session_id: str | None = None
     router_id: str | None = None
     skip_on_refusal: bool = False
 
@@ -1832,15 +1833,24 @@ class FactoryNotifications:
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
         """Return the latest observed event and its settlement, if still ours to settle."""
-        if event.kind == "comment" and event.actor.session_id is not None:
+        if (
+            event.kind == "comment"
+            and event.actor.session_id is not None
+            and await asyncio.to_thread(self._agent_role_mentions_enabled)
+        ):
             # Push and poll must not spend the same remaining turn during a delivery await.
             key = (event.workspace_id, event.project_id, event.ticket_id)
             async with self._relay_locks.setdefault(key, asyncio.Lock()):
-                return await self._deliver_event(project, event, load_roles)
-        return await self._deliver_event(project, event, load_roles)
+                return await self._deliver_event(project, event, load_roles, mentions_enabled=True)
+        return await self._deliver_event(project, event, load_roles, mentions_enabled=False)
 
     async def _deliver_event(
-        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None
+        self,
+        project: Project,
+        event: TicketEvent,
+        load_roles: _HopRoles | None,
+        *,
+        mentions_enabled: bool,
     ) -> tuple[TicketEvent, int] | None:
         writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
         route = (
@@ -1869,10 +1879,20 @@ class FactoryNotifications:
                     "Ticket event %s skipped after receipt admission deadline", event.id
                 )
             return (event, state) if state is not None else None
+
+        def relay_exhausted(tier: dict[str, Any]) -> bool:
+            return (
+                mentions_enabled
+                and tier["relay"]
+                and not self._relay_allowed(event, mentions_enabled=True)
+            )
+
         current = route.get("current")
-        if current and current["relay"] and not self._relay_allowed(event):
+        if current and relay_exhausted(current):
             if any(route.get("done", {}).values()) or self._relay_started(event):
                 return event, NOTIFICATION_QUEUED
+            if not _agent_authored(event):
+                return event, NOTIFICATION_DIGEST_PENDING
             fallback = await asyncio.to_thread(
                 self._agent_comment,
                 project,
@@ -1916,9 +1936,13 @@ class FactoryNotifications:
                 hold=current["hold"],
             )
         else:
-            plan = await asyncio.to_thread(self._plan, project, event, roles)
+            plan = await asyncio.to_thread(
+                self._plan, project, event, roles, mentions_enabled=mentions_enabled
+            )
         if isinstance(plan, int):
-            if any(route.get("done", {}).values()) or self._relay_started(event):
+            if any(route.get("done", {}).values()) or (
+                mentions_enabled and self._relay_started(event)
+            ):
                 return event, NOTIFICATION_QUEUED
             return event, plan
         actor = TurnActor(event.actor.user_id)
@@ -1946,6 +1970,7 @@ class FactoryNotifications:
                 "automatic": plan.automatic,
                 "relay": plan.relay,
                 "hold": plan.hold,
+                **({"reviewer": plan.reviewer_session_id} if plan.reviewer_session_id else {}),
                 **({"after": tier[0].after} if tier and tier[0].after else {}),
                 **({"router": plan.router_id} if plan.router_id else {}),
             }
@@ -1965,7 +1990,11 @@ class FactoryNotifications:
                     for session_id, saved in known.items()
                     if saved and session_id not in recipients
                 }
-                if accepted_elsewhere and not (current or proposed)["hold"]:
+                if (
+                    accepted_elsewhere
+                    and not (current or proposed)["hold"]
+                    and not (current or proposed).get("reviewer")
+                ):
                     handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
                     workers = {*handoff.get("pending", []), *handoff.get("answered", [])}
                     return (
@@ -2021,10 +2050,11 @@ class FactoryNotifications:
                             return None
                         event = replace(event, notification_state=claimed_state)
             pending = False
+            reviewer = current.get("reviewer") if mentions_enabled else None
             ambiguous_recipients: set[str] = set()
             capacity_deferrals: dict[str, tuple[int, int]] = {}
             for delivery in tier:
-                if current["relay"] and not self._relay_allowed(event):
+                if relay_exhausted(current):
                     break
                 if self._clock() >= recipient_deadline(delivery.session.id):
                     continue
@@ -2089,8 +2119,10 @@ class FactoryNotifications:
                     if accepted:
                         taken.add(delivery.session.id)
                         if current["relay"]:
-                            self._record_relay(event, delivery.session.id)
-                        if current["hold"]:
+                            self._record_relay(
+                                event, delivery.session.id, per_recipient=mentions_enabled
+                            )
+                        if current["hold"] or (reviewer and not writes_enabled):
                             self._held_deliveries[stable_id] = None
                             while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
                                 self._held_deliveries.popitem(last=False)
@@ -2131,11 +2163,11 @@ class FactoryNotifications:
                     for item in current["deliveries"]
                 )
             # A full window leaves no budget to retry the remaining peers of this fan-out.
-            if current["relay"] and taken and not self._relay_allowed(event):
+            if taken and relay_exhausted(current):
                 return event, NOTIFICATION_QUEUED
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending or current["hold"]:
+            if pending or current["hold"] or (reviewer and reviewer not in taken):
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
@@ -2392,7 +2424,12 @@ class FactoryNotifications:
     # ── Planning, on a worker thread ────────────────────────────────────────
 
     def _plan(
-        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None = None
+        self,
+        project: Project,
+        event: TicketEvent,
+        load_roles: _HopRoles | None = None,
+        *,
+        mentions_enabled: bool | None = None,
     ) -> _Plan | int:
         if event.kind == "output" and _agent_authored(event):
             return NOTIFICATION_SKIPPED
@@ -2404,7 +2441,9 @@ class FactoryNotifications:
         if event.kind == "comment" and event.actor.session_id is None:
             return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
-        plan = self._review(project, ticket, event, load_roles)
+        if mentions_enabled is None:
+            mentions_enabled = event.kind == "comment" and self._agent_role_mentions_enabled()
+        plan = self._review(project, ticket, event, load_roles, mentions_enabled=mentions_enabled)
         if isinstance(plan, _Plan):
             return plan
         if not _agent_authored(event):
@@ -2412,7 +2451,9 @@ class FactoryNotifications:
         if event.kind == "comment":
             if plan is not None:
                 return plan
-            return self._agent_comment(project, ticket, event, load_roles)
+            return self._agent_comment(
+                project, ticket if mentions_enabled else None, event, load_roles
+            )
         if self._routine_agent_update(project, event):
             return NOTIFICATION_SKIPPED
         return NOTIFICATION_DIGEST_PENDING
@@ -2420,7 +2461,7 @@ class FactoryNotifications:
     def _agent_comment(
         self, project: Project, ticket: Ticket | None, event: TicketEvent, load_roles: _HopRoles
     ) -> _Plan | int:
-        """Without a ticket, only resolve the fallback for an exhausted reservation."""
+        """Without a ticket, only resolve the legacy digest or skip decision."""
         if _comment_escalates(event):
             return NOTIFICATION_DIGEST_PENDING
         text = str(event.payload.get("text") or "")
@@ -2431,12 +2472,12 @@ class FactoryNotifications:
         names = {role.id: role.name for role in roles.values()}
         if router_id in mentioned_roles(text, names):
             return NOTIFICATION_DIGEST_PENDING
-        if ticket is None or not self._agent_role_mentions_enabled():
+        if ticket is None:
             return NOTIFICATION_SKIPPED
         targets = self._mention_targets(
             roles, mentioned_roles(text, names, strict=True), event, router_id
         )
-        if not targets or not self._relay_allowed(event):
+        if not targets or not self._relay_allowed(event, mentions_enabled=True):
             return NOTIFICATION_SKIPPED
         sessions = self._role_sessions(project, targets, load_roles)
         if not sessions:
@@ -2864,7 +2905,13 @@ class FactoryNotifications:
         yield None
 
     def _review(
-        self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
+        self,
+        project: Project,
+        ticket: Ticket,
+        event: TicketEvent,
+        load_roles: _HopRoles,
+        *,
+        mentions_enabled: bool,
     ) -> _Plan | int | None:
         """Return None outside review, or a review handoff, relay or settlement decision."""
         settings = factory_settings(project.config)
@@ -2946,10 +2993,12 @@ class FactoryNotifications:
                     router_id,
                     included_reviewer=reviewer_ids[0] if reviewer and not informational else None,
                 )
-                if "@" in text and _agent_authored(event) and self._agent_role_mentions_enabled()
+                if mentions_enabled and "@" in text and _agent_authored(event)
                 else []
             )
-            if (informational and not targets) or not self._relay_allowed(event):
+            if (informational and not targets) or not self._relay_allowed(
+                event, mentions_enabled=mentions_enabled
+            ):
                 return fallback
             tier = []
             if not informational and reviewer is not None:
@@ -2971,8 +3020,15 @@ class FactoryNotifications:
                     tier.append(_Delivery(session, turn))
             if informational and not tier:
                 return fallback
-            return _Plan([tier] if tier else [], relay=True, skip_on_refusal=informational)
-        if not self._relay_allowed(event):
+            needs_reviewer = mentions_enabled and not informational
+            return _Plan(
+                [tier] if tier else [],
+                relay=True,
+                skip_on_refusal=informational,
+                hold=needs_reviewer and reviewer is None,
+                reviewer_session_id=reviewer.id if needs_reviewer and reviewer else None,
+            )
+        if not self._relay_allowed(event, mentions_enabled=mentions_enabled):
             return fallback
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
@@ -3020,23 +3076,30 @@ class FactoryNotifications:
         relays = self._relays.get((event.workspace_id, event.project_id, event.ticket_id), ())
         return any(event_id == event.id for event_id, _, _ in relays)
 
-    def _relay_allowed(self, event: TicketEvent) -> bool:
+    def _relay_allowed(self, event: TicketEvent, *, mentions_enabled: bool | None = None) -> bool:
         now = self._clock()
         relays = self._relays.setdefault(
             (event.workspace_id, event.project_id, event.ticket_id), deque()
         )
         while relays and now - relays[0][2] >= RELAY_WINDOW_SECONDS:
             relays.popleft()
-        return len(relays) < RELAY_LIMIT or (
-            len(relays) < RELAY_LIMIT + AGENT_MENTION_LIMIT - 1 and self._relay_started(event)
+        if len(relays) < RELAY_LIMIT:
+            return True
+        if mentions_enabled is None:
+            mentions_enabled = self._agent_role_mentions_enabled()
+        return self._relay_started(event) and (
+            not mentions_enabled or len(relays) < RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
         )
 
-    def _record_relay(self, event: TicketEvent, session_id: str) -> None:
+    def _record_relay(
+        self, event: TicketEvent, session_id: str, *, per_recipient: bool = True
+    ) -> None:
         """A retry after a failed outbox update must not charge the same recipient twice."""
         relays = self._relays.setdefault(
             (event.workspace_id, event.project_id, event.ticket_id), deque()
         )
         if not any(
-            event_id == event.id and recipient == session_id for event_id, recipient, _ in relays
+            event_id == event.id and (not per_recipient or recipient == session_id)
+            for event_id, recipient, _ in relays
         ):
             relays.append((event.id, session_id, self._clock()))

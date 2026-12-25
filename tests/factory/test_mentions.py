@@ -68,6 +68,19 @@ def test_strict_role_mentions_after_url(separator: str) -> None:
     assert mentioned_roles(f"https://x.io/@Reviewer{separator}@QA", roles, strict=True) == ["qa"]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://x.io/pr/1@Reliability", ["gate"]),
+        ("see https://x.io/pr/1 @Reliability", ["gate"]),
+        ("https://user@Reliability/pr/1", []),
+    ],
+)
+def test_strict_role_mentions_at_url_path_boundaries(text: str, expected: list[str]) -> None:
+    """A role can follow a PR path directly while URL userinfo stays inside the URL."""
+    assert mentioned_roles(text, {"gate": "Reliability"}, strict=True) == expected
+
+
 # The text the board's Wake button posts: the router's name alone on its line, then the note.
 _WAKE = "@{}\nWake from the board: this ticket has had no one on it for 2h. Please look."
 
