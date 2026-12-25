@@ -1,5 +1,14 @@
 import { useState } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +23,7 @@ import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { useHomeSpaceNoticeDismissal } from "./FactoryHomeSpaceNotice";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
 
@@ -309,6 +319,13 @@ function renderWithProviders(
   return { ...view, client };
 }
 
+// Waits until every query, including ones a settled query enables, has finished.
+async function settleQueries(client: QueryClient, passes = 3): Promise<void> {
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await act(async () => {});
+  if (passes > 1) await settleQueries(client, passes - 1);
+}
+
 afterEach(() => {
   cleanup();
   toast.dismiss();
@@ -399,8 +416,18 @@ describe("Factory Home Space", () => {
           "page",
         );
         fireEvent.click(within(nav).getByRole("link", { name: "Home" }));
-        const current = scenario === "conflict" ? "Ops Runbook" : "Project Overview";
-        expect(await screen.findByText(`Space content for ${current}`)).toBeInTheDocument();
+        const current = scenario === "conflict" ? "ops_2" : "overview_1";
+        await waitFor(() =>
+          expect(within(nav).getByRole("link", { name: "Home" })).toHaveAttribute(
+            "aria-current",
+            "page",
+          ),
+        );
+        expect(await screen.findByTestId("mock-space-view")).toHaveAttribute(
+          "data-space-id",
+          current,
+        );
+        expect(server.requests.some((r) => r.path === `/v1/spaces/${current}`)).toBe(true);
       },
     );
 
@@ -440,8 +467,8 @@ describe("Factory Home Space", () => {
       expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
     });
 
-    it.each(["viewer", "linked", "spaces off", "beta off", "old server"])(
-      "does not suggest or read candidates for %s",
+    it.each(["eligible", "viewer", "linked", "spaces off", "beta off", "old server"])(
+      "suggests and reads candidates only when eligible (%s)",
       async (scenario) => {
         ownership.owned = scenario !== "viewer";
         const server = stubServer({
@@ -450,14 +477,17 @@ describe("Factory Home Space", () => {
           betaAvailable: scenario !== "beta off",
           omitHomeSpaceField: scenario === "old server",
         });
-        renderWithProviders(
+        const { client } = renderWithProviders(
           <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
           { spaces: scenario !== "spaces off" },
         );
-        if (scenario === "beta off") await screen.findByTestId("factory-ticket-board");
-        else await screen.findByRole("navigation", { name: "Project views" });
-        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
-        expect(server.requests.filter((r) => r.path === "/v1/spaces")).toHaveLength(0);
+        await screen.findByTestId("factory-ticket-board");
+        await settleQueries(client);
+        // The eligible row shows the same settle point is late enough for the read to start.
+        const eligible = scenario === "eligible";
+        expect(server.requests.some((r) => r.path === "/v1/spaces")).toBe(eligible);
+        if (eligible) await screen.findByRole("note", { name: "Home space" });
+        else expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
       },
     );
 
@@ -480,15 +510,20 @@ describe("Factory Home Space", () => {
       expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
       view.unmount();
       const server = stubServer({ homeSpaceId: null, mandate: "Ship the board." });
-      renderWithProviders(
+      const { client } = renderWithProviders(
         <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
       );
-      await screen.findByRole("navigation", { name: "Project views" });
-      await waitFor(() =>
-        expect(server.requests.some((r) => r.path === `${PROJECT}/factory`)).toBe(true),
-      );
+      await screen.findByTestId("factory-ticket-board");
+      await settleQueries(client);
+      expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true);
       expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
       expect(server.requests.filter((r) => r.path === "/v1/spaces")).toHaveLength(0);
+      // The choice is stored per project, so another project still gets its suggestion.
+      const other = renderHook(() => useHomeSpaceNoticeDismissal("proj_other"));
+      expect(other.result.current.dismissed).toBe(false);
+      expect(
+        renderHook(() => useHomeSpaceNoticeDismissal(PROJECT_ID)).result.current.dismissed,
+      ).toBe(true);
     });
 
     it("reads no candidates until the team roster shows setup is done", async () => {
@@ -528,7 +563,7 @@ describe("Factory Home Space", () => {
       "page",
     );
     expect(screen.queryByTestId("factory-home-space")).not.toBeInTheDocument();
-    expect(unlinked.requests.some((r) => /^\/v1\/spaces\//.test(r.path))).toBe(false);
+    expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
     unmount();
 
     const linked = stubServer({ homeSpaceId: "overview_1" });
