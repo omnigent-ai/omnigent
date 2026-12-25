@@ -87,6 +87,8 @@ def require_owned_session(
     grant_page_limit: int | None = None,
     grant_cache: dict[str, SessionPermission | None] | None = None,
     checked_project_id: str | None = None,
+    editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve a direct grant on a session and its root, without administrator bypass.
 
@@ -102,6 +104,9 @@ def require_owned_session(
     *checked_project_id* names a project verified in this request not to share input with
     others. It applies only to the requested session; parents and side-chat sources are checked
     separately.
+    *editor_cache* reuses direct-editor decisions within one request for the same user
+    and grant-page bound; overflow remains a refused decision.
+    *project_input_check* may retain the loaded project within this authorization attempt.
     """
     if label_keys is not None:
         label_keys = tuple(
@@ -160,15 +165,23 @@ def require_owned_session(
                 and current.id == session_id
                 and current.project_id == checked_project_id
             )
-            if owner_private and (
-                _shared_with_editors(current.id, user_id, permissions, page_limit=grant_page_limit)
-                or (not project_input_checked and project_shares_input(user_id, current))
-            ):
-                raise OmnigentError(
-                    "Sessions shared with edit access cannot send messages, launch "
-                    "independent sessions or organize other sessions and projects",
-                    code=ErrorCode.FORBIDDEN,
-                )
+            if owner_private:
+                if editor_cache is not None and current.id in editor_cache:
+                    has_editors = editor_cache[current.id]
+                else:
+                    has_editors = _shared_with_editors(
+                        current.id, user_id, permissions, page_limit=grant_page_limit
+                    )
+                    if editor_cache is not None:
+                        editor_cache[current.id] = has_editors
+                if has_editors or (
+                    not project_input_checked and project_input_check(user_id, current)
+                ):
+                    raise OmnigentError(
+                        "Sessions shared with edit access cannot send messages, launch "
+                        "independent sessions or organize other sessions and projects",
+                        code=ErrorCode.FORBIDDEN,
+                    )
             # Same-project messages record their author here. Grants still gate access.
             if project_message_check is not None and project_shares_input(user_id, current):
                 project_message_check(current, chain)
@@ -194,6 +207,9 @@ def require_private_bound_source(
     conversation_cache: dict[str, Conversation | None] | None = None,
     owner_private: bool = False,
     grant_cache: dict[str, SessionPermission | None] | None = None,
+    grant_page_limit: int | None = None,
+    editor_cache: dict[str, bool] | None = None,
+    project_input_check: Callable[[str, Conversation], bool] = project_shares_input,
 ) -> Conversation:
     """Resolve the header's source as a private owned session on the caller's runner."""
     source = require_owned_session(
@@ -206,6 +222,9 @@ def require_private_bound_source(
         conversation_cache=conversation_cache,
         owner_private=owner_private,
         grant_cache=grant_cache,
+        grant_page_limit=grant_page_limit,
+        editor_cache=editor_cache,
+        project_input_check=project_input_check,
     )
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
     if not token or not source.runner_id or token_bound_runner_id(token) != source.runner_id:

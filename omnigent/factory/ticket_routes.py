@@ -32,6 +32,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
 )
+from omnigent.factory.work_rules import approval_id_input
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -150,6 +151,13 @@ class TicketEdit(BaseModel):
             "Meanwhile: review the tests."
         ],
     )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
+    )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
     outputs: list[Output] = Field(
@@ -169,14 +177,20 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
+    id: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
     sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
 
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated key request alias; remove in 0.30.0.
+        return approval_id_input(value)
+
     @model_validator(mode="after")
     def validate_scope(self) -> "TicketSignOff":
-        if (self.sha is not None) != (self.key in ("approved", "owner-ok") and not self.withdraw):
+        if (self.sha is not None) != (self.id in ("approved", "owner-ok") and not self.withdraw):
             raise ValueError("Supply a full commit SHA only for commit approvals")
         return self
 

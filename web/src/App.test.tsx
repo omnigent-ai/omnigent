@@ -109,8 +109,12 @@ vi.mock("@/extensions/ExtensionProvider", () => ({
   ],
 }));
 
-import App from "./App";
+import App, { resetPageNavigationForTesting } from "./App";
+
 import { useOmnigentPageView } from "@/lib/analytics";
+import { resetSpaceNavigationTrackerForTests, spaceOpenIsInApp } from "@/spaces/ui/spaceNavigation";
+
+beforeEach(resetPageNavigationForTesting);
 
 const chunkError = vi.hoisted(
   () => new TypeError("Failed to fetch dynamically imported module: /assets/old.js"),
@@ -524,6 +528,28 @@ describe("Automation routes", () => {
     renderRoute("/tasks/st_1", { factory: true, automations_v2: false });
     expect(await screen.findByText("task detail page")).toBeInTheDocument();
     expect(screen.queryByText("not found")).toBeNull();
+  });
+});
+
+describe("space open navigation tracking", () => {
+  afterEach(() => {
+    cleanup();
+    resetSpaceNavigationTrackerForTests();
+  });
+
+  it("records app route changes even when a host drops the location key and state", () => {
+    resetSpaceNavigationTrackerForTests();
+    render(
+      <CapabilitiesProvider info={FALLBACK_SERVER_INFO}>
+        <MemoryRouter initialEntries={["/"]}>
+          <App />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    const hostLocation = { key: "default", state: null };
+    expect(spaceOpenIsInApp(hostLocation)).toBe(false);
+    fireEvent.click(screen.getByRole("link", { name: "Another chat" }));
+    expect(spaceOpenIsInApp(hostLocation)).toBe(true);
   });
 });
 

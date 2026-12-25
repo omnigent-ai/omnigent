@@ -183,7 +183,7 @@ describe("a strip following the Workspace settings", () => {
     expect(reloaded.store.applyTabSettings(settings(["tasks"], "tasks"), showsAll)).toBe(false);
   });
 
-  it("pins the first of several Files tabs for Files, and adds no other", () => {
+  it("pins the first of several Files tabs for Files, and adds no other", async () => {
     const filesTab = (id: string): WorkspaceTab => ({
       id,
       place: { kind: "files" },
@@ -200,6 +200,12 @@ describe("a strip following the Workspace settings", () => {
     store.applyTabSettings(settings(["files"], "files"), showsAll);
     expect(strip(store)).toEqual(["files (pinned)", "files"]);
     expect(store.findTab("F1")?.pinned).toBe(true);
+    // The menu's pin row follows the same tab, and no other tab is a settings page's.
+    expect(store.settingsPageOf("F1")).toBe("files");
+    expect(store.settingsPageOf("F2")).toBeUndefined();
+    const other = await store.open({ place: { kind: "search" } }, { opener: "user" });
+    if (!other.ok) throw new Error("the search tab opens");
+    expect(store.settingsPageOf(other.tabId)).toBeUndefined();
   });
 
   it("gives a strip saved before this record the current settings once", () => {
