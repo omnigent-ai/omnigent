@@ -48,10 +48,11 @@ from omnigent.server.feature_flags import (
 )
 from omnigent.server.routes._agent_origin import runner_hosts_session
 from omnigent.server.routes._auth_helpers import (
-    get_user_id as _get_user_id,
+    SessionAccess,
+    is_session_owner,
 )
 from omnigent.server.routes._auth_helpers import (
-    is_session_owner,
+    get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
@@ -176,7 +177,7 @@ def register_browser_routes(
         )
 
     async def _require_session_owner(
-        user_id: str | None, session_id: str, route: str, conversation: Conversation | None
+        user_id: str | None, session_id: str, route: str, access: SessionAccess
     ) -> None:
         """Only the owner's app claims and resolves actions: they run in the owner's browser.
 
@@ -185,6 +186,7 @@ def register_browser_routes(
         """
         if _bridge_authority.single_owner(permission_store):
             return
+        conversation = access.conversation
         if conversation is None:
             # Ownership is decided on the root session's id, so no labels are needed.
             conversation = await asyncio.to_thread(
@@ -196,6 +198,7 @@ def register_browser_routes(
             conversation,
             auth_provider=auth_provider,
             permission_store=permission_store,
+            user_grant_level=access.user_grant_level,
         ):
             return
         enforced = _bridge_authority.is_enforced()
@@ -466,7 +469,7 @@ def register_browser_routes(
             # An embedded claim runs in the owner's browser, so only the owner's app may take it.
             # Checked before the head start, so a refused claim waits for nothing.
             await _require_session_owner(
-                user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, access.conversation
+                user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, access
             )
             mac_action = _mac_chrome_action(session_id, action_id)
             remaining = (
@@ -617,7 +620,7 @@ def register_browser_routes(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
         await _require_session_owner(
-            user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, access.conversation
+            user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, access
         )
         claim_token = body.get("claim_token")
         expected = _browser_action_claims.get(action_id)

@@ -23,7 +23,7 @@ from opentelemetry.util.types import Attributes
 
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime.telemetry import telemetry_guarded
-from omnigent.server.auth import AuthProvider, local_single_user_enabled
+from omnigent.server.auth import LEVEL_OWNER, AuthProvider, local_single_user_enabled
 from omnigent.server.routes._auth_helpers import is_session_owner
 from omnigent.stores.conversation_store import Conversation
 from omnigent.stores.permission_store import PermissionStore
@@ -99,16 +99,22 @@ def is_owner(
     *,
     auth_provider: AuthProvider | None,
     permission_store: PermissionStore | None,
+    user_grant_level: int | None = None,
 ) -> bool:
     """Whether *user_id* owns the session *conversation* (its root's owner).
 
     A server with no permission store, or in local single-user mode, has one user
     and no collaborators, so every caller is the owner.
+
+    :param user_grant_level: The caller's own grant on *conversation*, as the access check
+        read it. A top-level session's owner is decided from it without another read.
     """
     if single_owner(permission_store):
         return True
     if conversation is None:
         return False
+    if conversation.parent_conversation_id is None and auth_provider is not None:
+        return user_id is not None and (user_grant_level or 0) >= LEVEL_OWNER
     return is_session_owner(
         user_id,
         conversation,

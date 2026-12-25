@@ -23,6 +23,7 @@ from omnigent.server.routes.sessions import routes_browser
 from omnigent.server.routes.sessions.routes_browser import register_browser_routes
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 OWNER = {"X-Forwarded-Email": "owner@example.com"}
 EDITOR = {"X-Forwarded-Email": "editor@example.com"}
@@ -275,3 +276,22 @@ def test_authority_reads_load_no_labels(tmp_path: Path, monkeypatch: pytest.Monk
     response = _request_action(client, session_id, {RUNNER_TUNNEL_TOKEN_HEADER: RUNNER_TOKEN})
     assert response.status_code == 200, response.text
     assert reads == [()]
+
+
+@pytest.mark.parametrize("caller", [OWNER, EDITOR], ids=["owner", "editor"])
+@pytest.mark.parametrize("route", ["action_claim", "action_result"])
+def test_owner_check_reuses_the_grant_the_access_check_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, caller: dict[str, str]
+) -> None:
+    monkeypatch.delenv(browser_bridge_authority.ENFORCED_ENV)
+    client, session_id = _bridge(tmp_path)
+
+    with recorded_statements(f"sqlite:///{tmp_path / 'bridge.db'}") as statements:
+        client.post(
+            f"/sessions/{session_id}/browser/{route}/baction_unknown",
+            json={"claim_token": "guess", "result": {}},
+            headers=caller,
+        )
+
+    grant_reads = [sql for sql in statements if "session_permissions" in sql]
+    assert len(grant_reads) == 1, grant_reads
