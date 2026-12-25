@@ -30,7 +30,7 @@ import socket
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,8 +46,12 @@ from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
-from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES, claude_sdk_permission_mode
-from omnigent.runner.identity import strip_runner_auth_secrets
+from omnigent.native.permission_modes import (
+    CLAUDE_PREAPPROVED_MODES,
+    GENIE_PERMISSION_MODE_ENV,
+    claude_sdk_permission_mode,
+)
+from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
     HarnessZygoteClient,
@@ -497,6 +501,9 @@ class _SubprocessEntry:
         apply it in-process.
     :param acp_config: ACP startup options, excluding the live model selection.
     :param os_env_config: Serialized OS policy installed when this worker started.
+    :param permission_identity: What fixed the harness's approval handling at spawn (see
+        :func:`_permission_identity`), or ``None`` for a harness that reads none. Fixed for
+        the subprocess, like the model.
     """
 
     def __init__(
@@ -509,6 +516,7 @@ class _SubprocessEntry:
         acp_config: dict[str, str] | None = None,
         os_env_config: str | None = None,
         claude_sdk_preapproved: bool = False,
+        permission_identity: tuple[str | None, bool] | None = None,
     ) -> None:
         self.process = process
         self.client = client
@@ -518,7 +526,28 @@ class _SubprocessEntry:
         self.acp_config = acp_config or {}
         self.os_env_config = os_env_config
         self.claude_sdk_preapproved = claude_sdk_preapproved
+        self.permission_identity = permission_identity
         self.last_used_at: float = 0.0
+
+
+def _permission_identity(harness: str, env: Mapping[str, str]) -> tuple[str | None, bool] | None:
+    """
+    Return what fixes *harness*'s approval handling at spawn, or ``None`` if nothing does.
+
+    Genie reads its permission mode, and whether the session is an automation's (which
+    decides whether Approve for me without a reviewer asks or refuses), once at spawn.
+
+    :param harness: Canonical harness name, e.g. ``"genie"``.
+    :param env: The spawn env, read over this process's own, e.g. a turn's env.
+    :returns: ``(mode, unattended)``, e.g. ``("approve-for-me", True)``.
+    """
+    if harness != "genie":
+        return None
+
+    def read(key: str) -> str | None:
+        return env.get(key, os.environ.get(key))
+
+    return read(GENIE_PERMISSION_MODE_ENV), read(EXECUTION_SOURCE_ENV_VAR) == "automation"
 
 
 def _model_env_key(harness: str) -> str:
@@ -941,6 +970,20 @@ class HarnessProcessManager:
                     harness,
                 )
                 respawn_reason = "harness_respawn_agent_switch"
+            elif (
+                entry is not None
+                and harness != "any"
+                and env is not None
+                and (identity := _permission_identity(harness, env)) is not None
+                and entry.permission_identity != identity
+            ):
+                # Genie reads these once at spawn, so a turn with another mode, or one an
+                # automation now runs, respawns.
+                _logger.info(
+                    "permission mode changed for conversation %s; respawning",
+                    conversation_id,
+                )
+                respawn_reason = "harness_respawn_permission_mode_switch"
             elif (
                 entry is not None
                 and harness != "any"
@@ -1490,6 +1533,7 @@ class HarnessProcessManager:
                 os_env_config=effective_env.get(_os_env_key(harness)),
                 claude_sdk_preapproved=harness == "claude-sdk"
                 and claude_sdk_permission_mode(effective_env) in CLAUDE_PREAPPROVED_MODES,
+                permission_identity=_permission_identity(harness, effective_env),
             )
         except BaseException:
             # From spawn onward the process must have exactly one owner:

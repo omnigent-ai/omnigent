@@ -378,7 +378,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12401)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12401, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -446,7 +448,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_resu
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12402)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12402, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)

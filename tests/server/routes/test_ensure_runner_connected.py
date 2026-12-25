@@ -244,11 +244,20 @@ async def test_workspace_refusal_records_canonical_owner_scoped_error(
     recorded: dict[str, Any] = {}
 
     class _Reports:
-        def record(self, runner_id: str, error: str, owner: str | None) -> None:
-            recorded.update(runner_id=runner_id, error=error, owner=owner)
+        def record(
+            self,
+            runner_id: str,
+            error: str,
+            owner: str | None,
+            *,
+            workspace_id: int | None = None,
+        ) -> None:
+            recorded.update(
+                runner_id=runner_id, error=error, owner=owner, workspace_id=workspace_id
+            )
 
     conv = _conv(host_id="host_1", workspace="/trusted/workspace")
-    host_conn = SimpleNamespace(owner="alice@example.com")
+    host_conn = SimpleNamespace(owner="alice@example.com", workspace_id=7)
     app_state = SimpleNamespace(
         host_registry=SimpleNamespace(get=lambda _hid: host_conn),
         runner_exit_reports=_Reports(),
@@ -268,6 +277,7 @@ async def test_workspace_refusal_records_canonical_owner_scoped_error(
         "runner_id": "runner_new",
         "error": "workspace path does not exist: /trusted/workspace",
         "owner": "alice@example.com",
+        "workspace_id": 7,
     }
 
 

@@ -55,7 +55,7 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     TunnelRegistry,
     caller_workspace_id,
     runner_workspace_scope_enforced,
-    warn_unenforced_workspace_mismatch,
+    warn_workspace_mismatch,
 )
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
@@ -358,8 +358,8 @@ def create_runner_tunnel_router(
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
         if not online and runner_exit_reports is not None:
             # Host-daemon report that the runner process died (exit code
-            # + log tail). Owner-scoped inside get_visible, so other
-            # users' runners reveal nothing (same W6-2 posture as above).
+            # + log tail). Owner- and workspace-scoped inside get_visible, so
+            # other users' runners reveal nothing (same W6-2 posture as above).
             error = runner_exit_reports.get_visible(runner_id, user_id)
             if error is not None:
                 result["error"] = error
@@ -622,7 +622,7 @@ def create_runner_tunnel_router(
                 if runner_workspace_scope_enforced():
                     await ws.close(code=4004, reason="runner binding was replaced")
                     return
-                warn_unenforced_workspace_mismatch(
+                warn_workspace_mismatch(
                     "Runner %s registered in workspace %s is being replaced from workspace %s; "
                     "OMNIGENT_RUNNER_WORKSPACE_SCOPE is not enforced",
                     runner_id,

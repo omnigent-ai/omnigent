@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { toast } from "sonner";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type Branding } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { GridWorkspace } from "./GridWorkspace";
 import type { ReactNode } from "react";
 import { gridSessionIds, splitGrid } from "./gridLayout";
@@ -59,11 +60,16 @@ function Probe() {
   );
 }
 
-function tree(path: string, enabled = true, children: ReactNode = <Probe />) {
+function tree(
+  path: string,
+  enabled = true,
+  children: ReactNode = <Probe />,
+  branding: Branding | null = null,
+) {
   const element = <GridSessionsProvider>{children}</GridSessionsProvider>;
   return (
     <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled } }}
+      info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled }, branding }}
     >
       <MemoryRouter initialEntries={[path]}>
         <Routes>
@@ -280,8 +286,13 @@ it("never accesses anonymous grids and preserves the session subtree through ide
 });
 
 it("distinguishes loading identity, unavailable identity and a missing saved grid", () => {
-  const grid = () =>
-    tree("/grid/missing", true, <GridWorkspace active={false}>{null}</GridWorkspace>);
+  // The app root titles the tab, since an unavailable grid doesn't.
+  function TitledGrid() {
+    useFallbackDocumentTitle();
+    return <GridWorkspace active={false}>{null}</GridWorkspace>;
+  }
+  let branding: Branding | null = null;
+  const grid = () => tree("/grid/missing", true, <TitledGrid />, branding);
   identity.viewer = null;
   identity.ready = false;
   const view = render(grid());
@@ -293,4 +304,14 @@ it("distinguishes loading identity, unavailable identity and a missing saved gri
   view.rerender(grid());
   expect(screen.getByText(/isn’t saved on this device/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  // Branding that arrives after the first load still names the tab.
+  branding = {
+    app_name: "Acme Agent",
+    heading: null,
+    logos: { main: null, loading: null, favicon: null },
+    powered_by: false,
+  };
+  view.rerender(grid());
+  expect(screen.getByRole("heading")).toHaveTextContent("Grid unavailable");
+  expect(document.title).toBe("Acme Agent");
 });

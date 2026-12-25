@@ -1,3 +1,9 @@
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  createProject as apiCreateProject,
+  listProjects as apiListProjects,
+  projectAfterCreateConflict,
+} from "@/lib/projectsApi";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
@@ -137,11 +143,7 @@ import {
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 import { AgentHarnessPicker } from "@/shell/NewChatDialog";
 import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
-import {
-  useProjects,
-  useResolveOrCreateProjectId,
-  useSetConversationMuted,
-} from "@/hooks/useConversations";
+import { useProjects, useSetConversationMuted } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { usePolicyRegistry } from "@/hooks/usePolicies";
@@ -159,7 +161,17 @@ import {
 } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
-import { nativeAgentHasModelSettings } from "@/lib/nativeCodingAgents";
+import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
+import {
+  nativeAgentHasModelSettings,
+  nativeCodingAgentForAvailableAgent,
+} from "@/lib/nativeCodingAgents";
+import {
+  workspaceTrustDisclosureCopy,
+  workspaceTrustFolderKey,
+  workspaceTrustPreAnswered,
+} from "@/lib/workspaceTrustDisclosure";
+import { WorkspaceTrustNotice } from "@/components/composer/WorkspaceTrustNotice";
 import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
   NEW_AUTOMATION_PERMISSION_MODES,
@@ -398,7 +410,7 @@ function ScheduledTaskDialogContent({
     isSuccess: projectsLoaded,
     isError: projectsFailed,
   } = useProjects({ enabled: open && projectsSupported });
-  const resolveProjectId = useResolveOrCreateProjectId();
+  const queryClient = useQueryClient();
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
@@ -757,7 +769,8 @@ function ScheduledTaskDialogContent({
   );
   // A new automation's default schedule runs at a random minute, so the automations that keep
   // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
-  // and replaces only the untouched default.
+  // and replaces only the untouched default. With automation_random_minute off, it stays 9:00.
+  const randomDraftMinute = isFeatureEnabled(info, "automation_random_minute");
   const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const draftMinuteChosenRef = useRef(false);
 
@@ -932,10 +945,11 @@ function ScheduledTaskDialogContent({
   useEffect(() => {
     if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
     draftMinuteChosenRef.current = true;
+    if (!randomDraftMinute) return;
     const randomized = randomMinuteScheduleModel();
     draftScheduleRef.current = randomized;
     setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
-  }, [open, isEdit, curationPending]);
+  }, [open, isEdit, curationPending, randomDraftMinute]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -1097,6 +1111,21 @@ function ScheduledTaskDialogContent({
     open,
   );
   const supportsModel = harnessSettings.supportsModel;
+  // Only harnesses whose workspace trust Omnigent answers at launch show the notice.
+  const workspaceTrustPreAnsweredHarnesses = useWorkspaceTrustPreAnsweredHarnesses(open);
+  const workspaceTrustAgentName =
+    harnessSettings.harness &&
+    workspaceTrustPreAnswered(harnessSettings.harness, workspaceTrustPreAnsweredHarnesses)
+      ? (nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? harnessSettings.harness)
+      : null;
+  const workspaceTrustDisclosure = workspaceTrustAgentName
+    ? workspaceTrustDisclosureCopy(workspaceTrustAgentName)
+    : null;
+  // Same folder identity the new-session form keys its dismissal by. A new
+  // unpinned automation's folder is not known yet, so it offers no dismissal.
+  const workspaceTrustFolder = sandboxMode
+    ? workspaceTrustFolderKey({ repoUrls: [splitSandboxWorkspace(sandboxWorkspace).url] })
+    : workspaceTrustFolderKey({ hostId, folderPath: workspace });
   const supportsPermission = harnessSettings.permissions.length > 0;
   const approvalSkippingAccepted = acceptsApprovalSkippingModes(info);
   // A saved mode the server would refuse edits as the harness default, so saving sends null.
@@ -2087,7 +2116,18 @@ function ScheduledTaskDialogContent({
         effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
         pickedProjectId,
         savedProjectId,
-        resolveProjectId,
+        async (requestedName) => {
+          const existing =
+            projects.find((project) => project.name === requestedName) ??
+            (await apiListProjects()).find((project) => project.name === requestedName);
+          if (existing) return existing.id;
+          const created = await apiCreateProject(requestedName).catch((creationError: unknown) =>
+            projectAfterCreateConflict(requestedName, creationError),
+          );
+          setPickedProjectId(created.id);
+          void queryClient.invalidateQueries({ queryKey: ["projects"] });
+          return created.id;
+        },
       );
       if (editingTask) {
         // Continued-session edits omit launch settings, except to clear a stored mode
@@ -2475,6 +2515,11 @@ function ScheduledTaskDialogContent({
                         workflowField={workflowField}
                         instructionsAreDetails={workflowChoice !== null}
                         hideInstructions={!showsInstructions}
+                        defaultInstructions={
+                          !isEdit && factoryIntakePreset && !sourceSession && !workflowChoice
+                            ? initialPrompt
+                            : undefined
+                        }
                         mcpService={triggerMcpNote}
                         instructionsMaxChars={messageBudget.instructionsMaxChars}
                         instructionsUpgradeHint={messageBudget.upgradeHint}
@@ -2725,6 +2770,18 @@ function ScheduledTaskDialogContent({
                             }}
                           />
                         )}
+                      </div>
+                    )}
+
+                    {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                      <div className="min-w-0 sm:col-span-6">
+                        <WorkspaceTrustNotice
+                          layout="line"
+                          disclosure={workspaceTrustDisclosure}
+                          displayName={workspaceTrustAgentName}
+                          testId="task-workspace-trust"
+                          folderKey={workspaceTrustFolder}
+                        />
                       </div>
                     )}
 
@@ -3024,54 +3081,64 @@ function ScheduledTaskDialogContent({
                               <span className="text-ui text-muted-foreground">
                                 {sandboxMode ? "Repository" : "Workspace"}
                               </span>
-                              {sandboxMode ? (
-                                <Select
-                                  value={sandboxWorkspace || PROVIDER_DEFAULT}
-                                  onValueChange={(value) =>
-                                    setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
-                                  }
-                                  onOpenChange={handleSelectOpenChange}
-                                  componentId="tasks.scheduled.sandbox_repository"
-                                >
-                                  <SelectTrigger asChild hideIcon>
-                                    <ComposerHarnessTrigger
-                                      label="Repository"
-                                      model={workspaceSummary}
-                                      icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                      className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                      data-testid="task-sandbox-repository"
-                                    />
-                                  </SelectTrigger>
-                                  <SelectContent position="popper" align="end">
-                                    <SelectItem value={PROVIDER_DEFAULT}>
-                                      Provider default
-                                    </SelectItem>
-                                    {savedSandboxWorkspace &&
-                                      !sandboxRepoCatalog.some(
-                                        (repo) => repo.url === savedSandboxWorkspace,
-                                      ) && (
-                                        <SelectItem value={savedSandboxWorkspace}>
-                                          {savedSandboxWorkspace}
-                                        </SelectItem>
-                                      )}
-                                    {sandboxRepoCatalog.map((repo) => (
-                                      <SelectItem key={repo.url} value={repo.url}>
-                                        {repo.name}
+                              <span className="flex min-w-0 items-center gap-1">
+                                {sandboxMode ? (
+                                  <Select
+                                    value={sandboxWorkspace || PROVIDER_DEFAULT}
+                                    onValueChange={(value) =>
+                                      setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
+                                    }
+                                    onOpenChange={handleSelectOpenChange}
+                                    componentId="tasks.scheduled.sandbox_repository"
+                                  >
+                                    <SelectTrigger asChild hideIcon>
+                                      <ComposerHarnessTrigger
+                                        label="Repository"
+                                        model={workspaceSummary}
+                                        icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                        className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                        data-testid="task-sandbox-repository"
+                                      />
+                                    </SelectTrigger>
+                                    <SelectContent position="popper" align="end">
+                                      <SelectItem value={PROVIDER_DEFAULT}>
+                                        Provider default
                                       </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
-                              ) : (
-                                <ComposerHarnessTrigger
-                                  label="Workspace"
-                                  model={workspaceSummary}
-                                  icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                  disabled={hostId === "" || workspaceHostOffline}
-                                  className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                  data-testid="task-workspace-trigger"
-                                  onClick={() => setWorkspaceBrowserOpen(true)}
-                                />
-                              )}
+                                      {savedSandboxWorkspace &&
+                                        !sandboxRepoCatalog.some(
+                                          (repo) => repo.url === savedSandboxWorkspace,
+                                        ) && (
+                                          <SelectItem value={savedSandboxWorkspace}>
+                                            {savedSandboxWorkspace}
+                                          </SelectItem>
+                                        )}
+                                      {sandboxRepoCatalog.map((repo) => (
+                                        <SelectItem key={repo.url} value={repo.url}>
+                                          {repo.name}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                ) : (
+                                  <ComposerHarnessTrigger
+                                    label="Workspace"
+                                    model={workspaceSummary}
+                                    icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                    disabled={hostId === "" || workspaceHostOffline}
+                                    className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                    data-testid="task-workspace-trigger"
+                                    onClick={() => setWorkspaceBrowserOpen(true)}
+                                  />
+                                )}
+                                {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                                  <WorkspaceTrustNotice
+                                    disclosure={workspaceTrustDisclosure}
+                                    displayName={workspaceTrustAgentName}
+                                    testId="task-workspace-trust-field"
+                                    folderKey={workspaceTrustFolder}
+                                  />
+                                )}
+                              </span>
                             </div>
                           )}
 
@@ -3158,6 +3225,10 @@ function ScheduledTaskDialogContent({
                                   )}
                                   <ProjectPicker
                                     currentProject={projectName || null}
+                                    onCreate={(next) => {
+                                      setProjectChoice(next);
+                                      setPickedProjectId(null);
+                                    }}
                                     onSelect={(next) => {
                                       setProjectChoice(next);
                                       setPickedProjectId(
@@ -3489,18 +3560,18 @@ function unresolvedProjectText(
 /**
  * The project field to send for a pick, and nothing when it is unchanged. An
  * existing project is sent by the id captured when it was picked; a typed name
- * is created (or found) first, as moving a session does.
+ * creates a first-class project before the task is saved.
  */
 async function projectChangeInput(
   choice: string | null,
   pickedId: string | null,
   savedProjectId: string | null,
-  resolveProjectId: (name: string) => Promise<string>,
+  projectIdForName: (name: string) => Promise<string>,
 ): Promise<{ projectId?: string | null }> {
   if (choice === null) return {};
   if (choice === "") return savedProjectId !== null ? { projectId: null } : {};
   if (pickedId !== null) return pickedId === savedProjectId ? {} : { projectId: pickedId };
-  return { projectId: await resolveProjectId(choice) };
+  return { projectId: await projectIdForName(choice) };
 }
 
 const TRIGGER_SCHEDULE_MODEL: ScheduleModel = {

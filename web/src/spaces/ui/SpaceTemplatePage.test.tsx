@@ -43,6 +43,7 @@ describe("a template's link", () => {
     });
 
     expect(await screen.findByRole("heading", { name: "Onboarding course" })).toBeInTheDocument();
+    expect(document.title).toBe("Onboarding course · Spaces");
     expect(screen.getByText("Template from alice@example.com")).toBeInTheDocument();
     expect(screen.getByText("lessons: 2 records")).toBeInTheDocument();
     expect(getSpaceTemplate).toHaveBeenCalledWith("tpl-1", expect.anything());
