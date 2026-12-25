@@ -134,7 +134,7 @@ export function parseFileReference(raw: string, source: FileReferenceSource): Fi
   if (!path || path === "/" || path === "~" || path === "." || path === "..") return null;
   const segments = path.split("/");
   if (segments.some((segment) => segment !== segment.trim())) return null;
-  if (source !== "link" && /(^|\s)(?:-{1,2}\w|--(?=\s|$))/.test(path)) return null; // command flags
+  if (source !== "link" && /(^|\s)(?:-{1,2}\w|--(?=\s|$))/.test(path)) return null;
   if (source !== "link" && COMMAND_PREFIX.test(path)) return null;
 
   const anchored = /^(?:\/|~\/|\.\.?\/)/.test(path);

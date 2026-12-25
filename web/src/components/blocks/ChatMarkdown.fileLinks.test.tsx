@@ -1863,29 +1863,18 @@ describe("file path menus across chat output", () => {
 });
 
 describe("file references beyond backticks and links", () => {
-  function listing(entries: { path: string; type?: "file" | "directory" }[]): Response {
+  function listing(paths: string[]): Response {
     return jsonResponse({
       object: "list",
-      data: entries.map(({ path, type = "file" }) => ({
-        name: path.split("/").pop(),
-        path,
-        type,
-        bytes: type === "file" ? 5 : null,
-      })),
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
       has_more: false,
     });
   }
 
-  function routeFetch(
-    listed: string[],
-    found: string[] = [],
-    searchPages: Record<string, Response> = {},
-  ): void {
-    fetchMock.mockImplementation(async (url: string) => {
-      if (!url.includes("/search?")) return listing(listed.map((path) => ({ path })));
-      const name = new URL(url, "http://test").searchParams.get("q") ?? "";
-      return searchPages[name] ?? listing(found.map((path) => ({ path })));
-    });
+  function routeFetch(listed: string[], found: string[] = []): void {
+    fetchMock.mockImplementation(async (url: string) =>
+      listing(url.includes("/search?") ? found : listed),
+    );
   }
 
   it("links a bare prose path at its cited line, leaving the sentence punctuation", () => {

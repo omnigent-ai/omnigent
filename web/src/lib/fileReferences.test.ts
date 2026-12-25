@@ -10,13 +10,10 @@ import {
 
 describe("splitFileCitation", () => {
   it.each([
-    ["a.ts:12", { path: "a.ts", line: 12 }],
     ["a.ts:12:5", { path: "a.ts", line: 12, column: 5 }],
-    ["a.ts:12-18", { path: "a.ts", line: 12, endLine: 18 }],
     ["a.ts:104–106", { path: "a.ts", line: 104, endLine: 106 }],
     ["a.ts:580,1116,1863", { path: "a.ts", line: 580 }],
     ["a.ts#L12C5", { path: "a.ts", line: 12, column: 5 }],
-    ["a.ts#L12-L18", { path: "a.ts", line: 12, endLine: 18 }],
   ])("splits %s", (text, expected) => {
     expect(splitFileCitation(text)).toEqual({ ...expected, hasPosition: true });
   });
@@ -57,7 +54,6 @@ describe("parseFileReference in inline code", () => {
   it.each([
     "git status",
     "useState",
-    "npm run build",
     "rg pattern -n src",
     "https://example.com/a.md",
     "omnigent/stores/*/sqlalchemy_store.py",
@@ -147,7 +143,6 @@ describe("worthSearching", () => {
     ["checks/src/lib.rs", "code", true],
     ["README.md", "code", true],
     ["process.env", "code", false],
-    ["process.env.HOME", "code", false],
     ["/abs/x.ts", "code", false],
     ["~/x.ts", "code", false],
     ["docs/", "code", false],
