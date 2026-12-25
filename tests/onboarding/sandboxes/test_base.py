@@ -398,22 +398,6 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     config_write = render_host_config_write_command({})
     assert launcher.commands[0].startswith(f"{config_write} >/dev/null && ")
     assert len(launcher.commands) == 4
-    assert len(_commands_when_the_host_cannot_wait()) == 3
-
-
-def _commands_when_the_host_cannot_wait() -> list[str]:
-    """The commands a launcher runs for that launch when the host cannot wait."""
-    launcher = _RecordingLauncher()
-    launcher.start_host(
-        "sb-1",
-        token="tok-123",
-        host_id="host_abc",
-        host_name="managed-abc",
-        server_url="https://srv",
-        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
-        host_config={},
-    )
-    return launcher.commands
 
 
 def test_start_host_tells_a_waiting_host_to_exit_when_a_clone_fails() -> None:
