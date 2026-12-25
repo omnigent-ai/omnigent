@@ -7102,6 +7102,7 @@ async def _maybe_relaunch_managed_sandbox(
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
+    stale_tunnel_dropped_at: int | None = None,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7141,6 +7142,9 @@ async def _maybe_relaunch_managed_sandbox(
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
+    :param stale_tunnel_dropped_at: Epoch second at which this replica dropped its
+        stale tunnel to the host, or ``None``. A wake no request started then leaves
+        a running sandbox alone only on a heartbeat after it.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7208,6 +7212,7 @@ async def _maybe_relaunch_managed_sandbox(
                 skip_if_running=not (
                     isinstance(request, Request) if request_driven is None else request_driven
                 ),
+                stale_tunnel_dropped_at=stale_tunnel_dropped_at,
             )
         else:
             _kick_managed_relaunch(
@@ -7531,8 +7536,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     ):
         return False
 
-    if host_registry is not None:
-        host_registry.deregister(conv.host_id)
+    stale_tunnel_dropped_at: int | None = None
+    if host_registry is not None and host_registry.deregister(conv.host_id):
+        # That tunnel's pings kept the host row fresh until now, so only a later
+        # heartbeat shows the host connected on another replica.
+        stale_tunnel_dropped_at = now_epoch()
     if tunnel_registry is not None and conv.runner_id is not None:
         # A stale tunnel is torn down, not handed to another replica.
         tunnel_registry.deregister(conv.runner_id, retire=False)
@@ -7560,6 +7568,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
+        stale_tunnel_dropped_at=stale_tunnel_dropped_at,
     )
 
 
@@ -8178,6 +8187,7 @@ def _kick_managed_wake(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    stale_tunnel_dropped_at: int | None = None,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8198,6 +8208,7 @@ def _kick_managed_wake(
         provider=provider,
         keyed_wake=keyed_wake,
         skip_if_running=skip_if_running,
+        stale_tunnel_dropped_at=stale_tunnel_dropped_at,
     )
 
 
@@ -8213,6 +8224,7 @@ def _kick_managed_wake_impl(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    stale_tunnel_dropped_at: int | None = None,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8237,6 +8249,8 @@ def _kick_managed_wake_impl(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
+    :param stale_tunnel_dropped_at: When this replica dropped its stale tunnel to the host,
+        or ``None`` (see :func:`resume_managed_host`).
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8271,6 +8285,7 @@ def _kick_managed_wake_impl(
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
             skip_if_running=skip_if_running,
+            stale_tunnel_dropped_at=stale_tunnel_dropped_at,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8292,6 +8307,7 @@ async def _run_managed_wake(
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    stale_tunnel_dropped_at: int | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8329,6 +8345,8 @@ async def _run_managed_wake(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`).
+    :param stale_tunnel_dropped_at: When this replica dropped its stale tunnel to the host,
+        or ``None`` (see :func:`resume_managed_host`).
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -8405,6 +8423,7 @@ async def _run_managed_wake(
                 repos=repos,
                 force=True,
                 skip_if_running=skip_if_running,
+                stale_tunnel_dropped_at=stale_tunnel_dropped_at,
                 on_stage=_on_stage,
                 agent_name=agent_name,
                 slice_key_enabled=(

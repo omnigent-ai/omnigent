@@ -5353,6 +5353,7 @@ async def resume_managed_host(
     repos: Sequence[RepoWorkspace] = (),
     force: bool = False,
     skip_if_running: bool = False,
+    stale_tunnel_dropped_at: int | None = None,
     on_stage: SandboxStageObserver | None = None,
     agent_name: str | None = None,
     slice_key_enabled: bool = False,
@@ -5411,6 +5412,9 @@ async def resume_managed_host(
         host is then live on another replica. Every other case resumes as before,
         including a running sandbox whose host is online nowhere. Ignored while
         ``managed_resume_single_flight`` is off.
+    :param stale_tunnel_dropped_at: Epoch second at which this replica dropped its
+        stale tunnel to the host, or ``None``. That tunnel kept the row online until
+        then, so *skip_if_running* then needs a heartbeat after it.
     :param on_stage: Progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
@@ -5565,19 +5569,24 @@ async def resume_managed_host(
             if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
             # The row is read only once the provider reports the sandbox running.
-            if (
-                skip_if_running
-                and await _provider_reports_running(launcher, host_id, sandbox_id)
-                and await asyncio.to_thread(host_store.is_online, host_id)
-            ):
-                _logger.info(
-                    "Not resuming managed host %s without a request: its sandbox is running "
-                    "and the host is live on another replica",
-                    host_id,
-                )
-                if launch_state is not None:
-                    launch_state.left_running_host = True
-                return
+            if skip_if_running and await _provider_reports_running(launcher, host_id, sandbox_id):
+                current = await asyncio.to_thread(host_store.get_host, host_id)
+                if (
+                    current is not None
+                    and host_is_live(current)
+                    and (
+                        stale_tunnel_dropped_at is None
+                        or current.updated_at > stale_tunnel_dropped_at
+                    )
+                ):
+                    _logger.info(
+                        "Not resuming managed host %s without a request: its sandbox is "
+                        "running and the host is live on another replica",
+                        host_id,
+                    )
+                    if launch_state is not None:
+                        launch_state.left_running_host = True
+                    return
             # A cancelled wake keeps the lease until its resume, host start and registration
             # wait finish, so another replica can't resume the same sandbox meanwhile.
             await await_joined(wake(launcher, host, sandbox_id=sandbox_id))

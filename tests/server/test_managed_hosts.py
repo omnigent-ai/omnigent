@@ -4977,20 +4977,23 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 
 
 @pytest.mark.parametrize(
-    ("running", "row_online", "resumed"),
+    ("running", "row_online", "dropped_before_row_s", "resumed"),
     [
         # Only a running sandbox whose host is live on another replica is left alone.
-        (True, True, False),
+        (True, True, None, False),
+        # A heartbeat after this replica dropped its stale tunnel is another replica's.
+        (True, True, 1, False),
         # Running but online nowhere: the forced resume re-execs the host, as before.
-        (True, False, True),
+        (True, False, None, True),
         # An idle-paused host can keep a fresh row after its tunnel drops, so only a
         # provider that reports the sandbox running skips.
-        (False, True, True),
-        (None, True, True),
-        (click.ClickException("status lookup failed"), True, True),
+        (False, True, None, True),
+        (None, True, None, True),
+        (click.ClickException("status lookup failed"), True, None, True),
     ],
     ids=[
         "running-online-skips",
+        "heartbeat-after-dropped-tunnel-skips",
         "running-offline-resumes",
         "fresh-row-stopped-resumes",
         "unknown-resumes",
@@ -4999,7 +5002,11 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 )
 @pytest.mark.usefixtures("resume_single_flight")
 async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
-    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
+    db_uri: str,
+    running: bool | Exception | None,
+    row_online: bool,
+    dropped_before_row_s: int | None,
+    resumed: bool,
 ) -> None:
     """A wake no request started leaves a host alone only while it is live on another replica."""
     host_store = HostStore(db_uri)
@@ -5011,7 +5018,14 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     )
 
     await resume_managed_host(
-        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
+        host.host_id,
+        host_store,
+        _injected_config(fake),
+        force=True,
+        skip_if_running=True,
+        stale_tunnel_dropped_at=(
+            None if dropped_before_row_s is None else host.updated_at - dropped_before_row_s
+        ),
     )
 
     # A resume re-arms the row for the token its restarted host presents; a skip keeps
@@ -5028,15 +5042,18 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
 
 
-@pytest.mark.parametrize("joins", [False, True], ids=["request-starts-wake", "request-joins-wake"])
+@pytest.mark.parametrize(
+    "caller", ["request-starts-wake", "request-joins-wake", "timer-starts-wake"]
+)
 @pytest.mark.usefixtures("resume_single_flight")
-async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tunnel(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, joins: bool
+async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caller: str
 ) -> None:
-    """A side chat's request wakes its source's host even while the provider reports it running.
+    """A wake behind this replica's stale tunnel resumes the host the provider reports running.
 
-    Recovery passes no request on, so its routing key doesn't guard the source's wake. A request
-    that joins a wake no request started still gets the host resumed once that wake skips it.
+    A side chat's recovery passes no request on, so its routing key doesn't guard the source's
+    wake. A request that joins a wake no request started still gets the host resumed once that
+    wake skips it. A timer's wake resumes it too: only the dropped tunnel kept its row online.
     """
     from starlette.requests import Request
 
@@ -5082,7 +5099,7 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
     )
     requestless: asyncio.Task[bool] | None = None
     release = threading.Event()
-    if joins:
+    if caller == "request-joins-wake":
         status_calls = 0
         held = threading.Event()
         report_status = fake.is_running
@@ -5091,7 +5108,9 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
             nonlocal status_calls
             status_calls += 1
             if status_calls == 2:
-                # The requestless wake's skip check waits until the request has joined it.
+                # Another replica's tunnel heartbeats after this one dropped its own, so the
+                # requestless wake skips; its skip check waits until the request has joined it.
+                host_store.heartbeat(host.host_id, observed_at=now_epoch() + 1)
                 held.set()
                 assert release.wait(10)
             return report_status(sandbox_id)
@@ -5109,7 +5128,17 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
         host_reads = _record_host_reads(monkeypatch, host_store)
 
     recovery = asyncio.create_task(
-        orchestration._recover_side_chat_runner_via_source(
+        # A timer dispatch wakes the session itself, with no request.
+        orchestration.ensure_runner_connected(
+            session_id=source.id,
+            conv=source,
+            app_state=app_state,
+            conversation_store=conv_store,
+            runner_router=None,
+            unattended=True,
+        )
+        if caller == "timer-starts-wake"
+        else orchestration._recover_side_chat_runner_via_source(
             side_chat,
             request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
             app_state=app_state,
@@ -5129,7 +5158,7 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
         await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
-    # The host restarted on another replica's tunnel, so the client re-addresses there.
+    # The restarted host connected on another replica's tunnel, so the caller is sent there.
     assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert fake.resumed == [host.sandbox_id]
     (started,) = fake.host_starts
