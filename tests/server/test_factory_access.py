@@ -620,6 +620,7 @@ async def test_ticketed_project_delete_leaves_sessions_untouched(
         "tickets",
         "tickets-only",
         "tickets-owner-off",
+        "tables-not-ready",
     ],
 )
 async def test_factory_project_session_cleanup_and_delete(
@@ -636,15 +637,33 @@ async def test_factory_project_session_cleanup_and_delete(
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
             return user_id in enabled_users if feature is Feature.FACTORY else False
 
-    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    projects = SqlAlchemyProjectStore(
+        db_uri, factory_tables_ready=lambda: cleanup_case != "tables-not-ready"
+    )
+    app = _build_app(
+        db_uri, tmp_path, SqlProjectShareProvider(db_uri), LiveFlags(), project_store=projects
+    )
     sessions = SqlAlchemyConversationStore(db_uri)
-    projects = SqlAlchemyProjectStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     try:
         async with _client(app) as client:
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
             delete_url = f"/v1/projects/{project_id}"
+            if cleanup_case == "tables-not-ready":
+                before = sessions.get_conversation(session_id)
+                with recorded_statements(db_uri, own_work_only=True) as statements:
+                    refused = await client.post(cleanup_url, headers=AS_ALICE)
+                    strict = await client.delete(
+                        delete_url, headers=AS_ALICE, params={"require_session_cleanup": "true"}
+                    )
+                for response in (refused, strict):
+                    assert response.status_code == 409, response.text
+                    assert response.json()["error"]["cleanup_code"] == "factory_off"
+                    assert "Factory is off" in response.json()["error"]["message"]
+                assert not any(map(is_write_statement, statements))
+                assert sessions.get_conversation(session_id) == before
+                return
             if cleanup_case in {"tickets", "tickets-only", "tickets-owner-off"}:
                 from omnigent.entities import MessageData, NewConversationItem
                 from omnigent.factory.ticket_store import EventActor

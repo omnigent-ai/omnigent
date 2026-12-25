@@ -1464,6 +1464,7 @@ class _RunnerHandle:
     stop_requested: bool = False
     stop_in_progress: bool = False
     stop_evidence: bool = False
+    exit_observed_during_stop: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
@@ -3044,6 +3045,12 @@ class HostProcess:
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
+        if (
+            frame.stop_evidence
+            and handle.exit_observed_during_stop
+            and frame.runner_id not in self._runners
+        ):
+            confirmed = True
         return (
             HostStopRunnerResultFrame(
                 request_id=frame.request_id,
@@ -3268,12 +3275,12 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
-            if (
-                handle.stop_evidence
-                and not handle.stop_in_progress
-                and runner_id not in self._runners
-            ):
-                self._session_stops.completed(handle.session_id or "", runner_id)
+            if handle.stop_evidence and runner_id not in self._runners:
+                if handle.stop_in_progress:
+                    # Retain this handle's exit; publish only after teardown finishes.
+                    handle.exit_observed_during_stop = True
+                else:
+                    self._session_stops.completed(handle.session_id or "", runner_id)
             # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return

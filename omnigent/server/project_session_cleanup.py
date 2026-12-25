@@ -7,7 +7,7 @@ import hashlib
 import json
 import secrets
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -27,7 +27,9 @@ from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.project_cleanup_walks import (
     CLEANUP_CERTIFICATE_KEYS,
     CLEANUP_CERTIFICATE_STATEMENTS,
+    CLEANUP_WALK_PAYLOAD_BYTES,
     CleanupAncestry,
+    CleanupCollectionTooLarge,
     CleanupPending,
     cleanup_teardown_scope,
     cleanup_walk_scope,
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _ARCHIVE_CONCURRENCY = 32
+_CLEANUP_FINGERPRINT_SCALAR_BYTES = 2048
 
 
 def project_fence_options(
@@ -83,10 +86,32 @@ def require_cleanup_family_size(count: int) -> None:
         )
 
 
+def _require_bounded_fingerprint(bindings: Sequence[Sequence[str | int | None]]) -> None:
+    """Bound stored scalars before JSON escaping can expand them by up to six times."""
+    if len(bindings) > MAX_SESSION_FAMILY_MEMBERS:
+        raise CleanupCollectionTooLarge
+    size = 0
+    for binding in bindings:
+        for value in binding:
+            if isinstance(value, str):
+                if len(value) > _CLEANUP_FINGERPRINT_SCALAR_BYTES:
+                    raise CleanupCollectionTooLarge
+                length = len(value.encode("utf-8"))
+                if length > _CLEANUP_FINGERPRINT_SCALAR_BYTES:
+                    raise CleanupCollectionTooLarge
+                size += length
+            # Allow bounded JSON delimiters, nulls, booleans and stored integers.
+            size += 32
+            if size > CLEANUP_WALK_PAYLOAD_BYTES:
+                raise CleanupCollectionTooLarge
+
+
 def _completion_certificate_value(targets: Mapping[str, Conversation | None]) -> str | None:
     if any(target is None for target in targets.values()):
         return None
-    bindings = [
+    if len(targets) > MAX_SESSION_FAMILY_MEMBERS:
+        raise CleanupCollectionTooLarge
+    bindings: list[list[str | int | None]] = [
         [
             target.id,
             target.parent_conversation_id,
@@ -102,6 +127,7 @@ def _completion_certificate_value(targets: Mapping[str, Conversation | None]) ->
         for _, target in sorted(targets.items())
         if target is not None
     ]
+    _require_bounded_fingerprint(bindings)
     return hashlib.sha256(json.dumps(bindings).encode()).hexdigest()
 
 
@@ -140,9 +166,9 @@ async def _completion_certificate_matches(
 
 
 def _member_teardown_value(member: Conversation) -> str:
-    serialized = json.dumps(
-        [member.project_id, member.host_id, member.workspace, member.git_branch]
-    )
+    binding = [member.project_id, member.host_id, member.workspace, member.git_branch]
+    _require_bounded_fingerprint([binding])
+    serialized = json.dumps(binding)
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
@@ -867,10 +893,10 @@ def factory_project_resolver(factory: FactoryRuntime | None) -> Callable[[Projec
 def project_cleanup_available(project: Project, factory: FactoryRuntime | None) -> bool:
     """Ticket cleanup disables the project setting while member cleanup may still resume."""
     return (
-        factory is not None
+        "factory" in project.config
+        and factory is not None
         and factory.may_be_enabled()
         and factory.enabled_for(project.user_id)
-        and "factory" in project.config
         and factory.tables_ready()
     )
 

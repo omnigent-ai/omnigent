@@ -158,6 +158,7 @@ async def _unconfirmed_teardown() -> bool:
         pytest.param("ordinary", "cancelled", False, id="ordinary-evidence-off-cancelled"),
         pytest.param("ordinary", "reaped", False, id="ordinary-stop-after-tracked-launch"),
         pytest.param("ordinary", "late_exit", True, id="evidence-stop-after-untracked-launch"),
+        pytest.param("ordinary", "cleanup_exit", True, id="evidence-stop-during-tab-cleanup"),
         pytest.param("ordinary", "replaced_exit", True, id="late-exit-after-replacement"),
     ],
 )
@@ -193,7 +194,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     process.pid = 12345
     process.poll.return_value = None
     process.terminate.side_effect = terminate
-    late_exit = outcome in {"late_exit", "replaced_exit"}
+    late_exit = outcome in {"late_exit", "replaced_exit", "cleanup_exit"}
     process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0)
@@ -217,14 +218,20 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         assert await host._session_stop_status("other", "runner") == "unknown"
 
     if late_exit:
+        from contextlib import ExitStack
         from types import SimpleNamespace
 
+        import httpx
+        import respx
+
+        from omnigent.host.chrome_browser_host import ChromeBrowserHost
         from omnigent.host.frames import (
             HostHelloFrame,
             HostSessionStopStatusFrame,
             HostSessionStopStatusResultFrame,
         )
         from omnigent.process_logging import process_log_dir
+        from omnigent.runner.chrome_browser_state import update_state
         from omnigent.runner.lifetime_lock import runner_lifetime_lock_path
         from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
         from omnigent.stores.host_store import HostStore
@@ -235,6 +242,8 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         store = SqlAlchemyConversationStore(db_uri)
         app, _ = _app(db_uri, tmp_path, "factory", conversation_store=store)
         watcher = peer = cleanup = None
+        resources = ExitStack()
+        tabs_entered, tabs_released = asyncio.Event(), asyncio.Event()
         try:
             async with _client(app) as client:
                 session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
@@ -246,6 +255,29 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 assert store.set_runner_id(session_id, runner_id)
                 handle.session_id = session_id
                 host._runners = {runner_id: handle}
+                if outcome == "cleanup_exit":
+                    chrome = ChromeBrowserHost(tmp_path / "chrome")
+                    chrome._port = 9222
+                    host._chrome_browser = chrome
+
+                    def tabs(state):
+                        state.tabs[session_id] = ["tab"]
+                        state.session_runners[session_id] = runner_id
+
+                    update_state(chrome.state_file, tabs)
+                    transport = resources.enter_context(
+                        respx.mock(assert_all_called=False, assert_all_mocked=False)
+                    )
+                    transport.get("http://127.0.0.1:9222/json/version").respond(503)
+
+                    async def close_tab(_request):
+                        tabs_entered.set()
+                        await tabs_released.wait()
+                        return httpx.Response(200)
+
+                    transport.get("http://127.0.0.1:9222/json/close/tab").mock(
+                        side_effect=close_tab
+                    )
                 assert not handle.stop_evidence
                 lock_path = runner_lifetime_lock_path(process_log_dir("runner"), runner_id)
                 assert not lock_path.exists()
@@ -305,10 +337,14 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 await asyncio.wait_for(entered.wait(), timeout=5)
                 assert host._session_stops.status(session_id, runner_id) == "teardown_in_progress"
                 release.set()
-                refused = await asyncio.wait_for(cleanup, timeout=10)
-                assert refused.status_code == 409, refused.text
-                assert len(stop_results) == 1 and stop_results[0].exit_confirmed is False
-                assert host._session_stops.status(session_id, runner_id) == "unknown"
+                if outcome == "cleanup_exit":
+                    await asyncio.wait_for(tabs_entered.wait(), timeout=5)
+                    assert not host._session_stops.has_confirmed_exit(session_id, runner_id)
+                else:
+                    refused = await asyncio.wait_for(cleanup, timeout=10)
+                    assert refused.status_code == 409, refused.text
+                    assert len(stop_results) == 1 and stop_results[0].exit_confirmed is False
+                    assert host._session_stops.status(session_id, runner_id) == "unknown"
                 assert host._session_stops.runner_may_be_running(runner_id)
                 assert store.get_conversation(session_id).project_id == project_id
                 host._session_stops.started(session_id, "replacement")
@@ -322,6 +358,18 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                     host._session_stops.started("replacement", runner_id)
                 process.returncode = 0
                 await asyncio.wait_for(watcher, timeout=5)
+                if outcome == "cleanup_exit":
+                    assert handle.stop_in_progress
+                    assert (
+                        host._session_stops.status(session_id, runner_id) == "teardown_in_progress"
+                    )
+                    assert not host._session_stops.has_confirmed_exit(session_id, runner_id)
+                    assert store.get_conversation(session_id).project_id == project_id
+                    tabs_released.set()
+                    completed = await asyncio.wait_for(cleanup, timeout=10)
+                    assert len(stop_results) == 1 and stop_results[0].exit_confirmed is True
+                    assert completed.status_code == 200, completed.text
+                    assert host._session_stops.has_confirmed_exit(session_id, runner_id)
                 assert host._session_stops.status(session_id, "replacement") == "running"
                 assert not host._session_stops.has_confirmed_exit(session_id, "replacement")
                 assert host._session_stops.status("other", runner_id) == "unknown"
@@ -340,6 +388,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 assert archived is not None and archived.archived and archived.project_id is None
         finally:
             release.set()
+            tabs_released.set()
             process.returncode = 0
             if cleanup is not None:
                 await asyncio.wait_for(asyncio.gather(cleanup, return_exceptions=True), timeout=10)
@@ -348,6 +397,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             if peer is not None:
                 peer.cancel()
                 await asyncio.gather(peer, return_exceptions=True)
+            resources.close()
             app.state.factory.close()
         return
 

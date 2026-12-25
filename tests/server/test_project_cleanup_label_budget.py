@@ -17,8 +17,9 @@ from tests.server.test_factory_access import AGENT_ID, ALICE, AS_ALICE, _app, _c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("workspace_case", ["bounded", "oversized", "multibyte"])
 async def test_cleanup_label_reads_remain_projected(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, workspace_case: str
 ) -> None:
     class FactoryOn(FeatureFlags):
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
@@ -28,21 +29,54 @@ async def test_cleanup_label_reads_remain_projected(
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
     try:
+        if workspace_case == "oversized" and engine.dialect.name != "sqlite":
+            pytest.skip("This backend enforces the stored workspace character limit")
         async with _client(app) as client:
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
             from omnigent.db.db_models import SqlConversationMetadata
 
-            with store._engine.begin() as db:
-                db.execute(
-                    sa.update(SqlConversationMetadata)
-                    .where(SqlConversationMetadata.id == root)
-                    .values(workspace="/tmp/" + "directory/" * 40)
+            if workspace_case != "bounded":
+                from omnigent.entities import MessageData, NewConversationItem
+
+                assert store.set_conversation_project(root, None)
+                workspace = "x" * 4096 if workspace_case == "oversized" else "界" * 1024
+                created = await client.post(
+                    "/v1/sessions",
+                    headers=AS_ALICE,
+                    json={"agent_id": AGENT_ID, "project_id": project, "workspace": workspace},
                 )
+                assert created.status_code == 201, created.text
+                root = created.json()["id"]
+                history = store.append(
+                    root,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="saved-response",
+                            data=MessageData(
+                                role="user",
+                                content=[{"type": "input_text", "text": "Keep this history"}],
+                            ),
+                        )
+                    ],
+                )
+            else:
+                with store._engine.begin() as db:
+                    db.execute(
+                        sa.update(SqlConversationMetadata)
+                        .where(SqlConversationMetadata.id == root)
+                        .values(workspace="/tmp/" + "directory/" * 40)
+                    )
             sibling = store.create_conversation(agent_id=AGENT_ID, project_id=project)
             store.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
             unrelated = {f"user.label.{n}": "value" for n in range(256)}
             store.set_labels(root, unrelated)
             store.set_labels(sibling.id, unrelated)
+            if workspace_case != "bounded":
+                archived = await client.patch(
+                    f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
+                )
+                assert archived.status_code == 200, archived.text
             reads: list[str] = []
 
             def record(_conn, _cursor, statement, _params, _ctx, _many):
@@ -59,6 +93,17 @@ async def test_cleanup_label_reads_remain_projected(
                     await asyncio.gather(*list(orchestration._detached_stop_tasks))
             finally:
                 sa.event.remove(engine, "before_cursor_execute", record)
+            if workspace_case != "bounded":
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "cleanup_collection_too_large"
+                assert error["retryable"] is False
+                kept = store.get_conversation(root)
+                assert kept is not None and kept.archived and kept.project_id == project
+                assert kept.workspace == workspace and kept.labels.items() >= unrelated.items()
+                assert store.list_items(root).data == history
+                assert store.get_conversation(sibling.id).project_id == project
+                return
             assert response.status_code == 200, response.text
             assert response.json()["remaining"] is False
             assert reads
@@ -73,6 +118,25 @@ async def test_cleanup_label_reads_remain_projected(
                 assert len(kept.labels[_MEMBER_TEARDOWN_LABEL]) == 64
     finally:
         app.state.factory.close()
+
+
+def test_cleanup_certificate_caps_total_binding_bytes(db_uri: str) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.server.project_session_cleanup import (
+        _completion_certificate_value,
+        _member_teardown_value,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    members = [store.create_conversation(workspace="x" * 2000) for _ in range(9)]
+    assert all(len(_member_teardown_value(member)) == 64 for member in members)
+    with pytest.raises(OmnigentError) as refused:
+        _completion_certificate_value({member.id: member for member in members})
+    assert refused.value.fields == {
+        "cleanup_code": "cleanup_collection_too_large",
+        "retryable": False,
+    }
+    assert all(store.get_conversation(member.id) is not None for member in members)
 
 
 @pytest.mark.asyncio
