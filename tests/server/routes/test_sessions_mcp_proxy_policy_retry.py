@@ -985,12 +985,12 @@ async def test_retry_dispatches_policy_owned_arguments(
                 assert "error" not in result
                 expected = retry_transform if retry_transform is not None else original_arguments
                 assert len(dispatched) == 1
+                assert execution_actors == ([approved_actor] if execution == "callback" else [])
                 assert dispatched[0]["params"]["arguments"] == expected
                 assert evaluations[-1].request_data == {
                     "name": "example__lookup",
                     "arguments": expected,
                 }
-                assert execution_actors == ([approved_actor] if execution == "callback" else [])
                 if retry_action == PolicyAction.ASK:
                     assert store.get_conversation(_SESSION_ID).labels == {"review": "accepted"}
                     assert eid not in _pending_policy_ask_writes

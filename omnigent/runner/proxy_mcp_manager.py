@@ -420,10 +420,8 @@ class ProxyMcpManager:
         TOOL_CALL and TOOL_RESULT policies before forwarding to the real MCP
         server.
 
-        **Local execution**: with a ``local_executor``, runner-local tools ask the
-        server to return them after its TOOL_CALL gate instead of calling back into
-        this runner; the tool then runs in process and its output goes back for
-        TOOL_RESULT review only when the server says a policy may read it.
+        **Local execution**: with a ``local_executor``, the server may return a
+        runner-local tool after its TOOL_CALL gate to run here in process.
 
         **ASK policy / approval flow**: when the Omnigent server returns an
         ``InputRequiredResult`` (MCP MRTR spec), this method parks on the
@@ -794,7 +792,6 @@ class ProxyMcpManager:
             if (
                 local_executor is not None
                 and result.get("resultType") == MCP_LOCAL_EXECUTE_RESULT_TYPE
-                and MCP_LOCAL_EXECUTE_PARAM in cast("_JsonObject", payload["params"])
             ):
                 return await self._execute_locally(local_executor, result, tool_name)
 
