@@ -1,5 +1,5 @@
 // The sidebar's pull request list asks the catalog to read a row the pointer rests on, and with
-// the catalog off attaches no hover handler at all.
+// the catalog off tracks no rest at all.
 
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -100,13 +100,6 @@ function renderList() {
   return rowElement;
 }
 
-/** The React props of the element holding the rows, where the list spreads hover handlers. */
-function hoverProps(rowElement: HTMLElement): Record<string, unknown> {
-  const scroller = rowElement.closest<HTMLElement>("[data-pull-request-layout]")!;
-  const key = Object.keys(scroller).find((name) => name.startsWith("__reactProps"))!;
-  return (scroller as unknown as Record<string, Record<string, unknown>>)[key];
-}
-
 afterEach(() => {
   cleanup();
   fixture.hoverRow = null;
@@ -152,13 +145,16 @@ describe("the sidebar's pull request list", () => {
     outside.remove();
   });
 
-  it("attaches no hover handler where the catalog doesn't serve the list", () => {
+  it("starts no rest where the catalog doesn't serve the list", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const rowElement = renderList();
+    const timers = vi.getTimerCount();
 
-    const props = hoverProps(rowElement);
-    expect(props.onPointerOver).toBeUndefined();
-    expect(props.onPointerLeave).toBeUndefined();
-    expect(props.onFocus).toBeUndefined();
-    expect(props.onBlur).toBeUndefined();
+    fireEvent.pointerOver(rowElement, { pointerType: "mouse" });
+    act(() => rowElement.querySelector<HTMLElement>("button")!.focus());
+    // The document's own zero-delay work for the focus runs; a rest's delay would still wait.
+    act(() => vi.advanceTimersByTime(0));
+
+    expect(vi.getTimerCount()).toBe(timers);
   });
 });

@@ -24,7 +24,12 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
   pullRequestMetadataClient: () => (gate.on ? gate.client : null),
 }));
 // The session's capability probe: a reload starts with it in flight, then it says what's served.
-const route = vi.hoisted(() => ({ decided: true, served: true }));
+const route = vi.hoisted(() => ({
+  decided: true,
+  served: true,
+  // The metadata capabilities served, where a test names them; else all of them.
+  metadataCapabilities: null as Set<string> | null,
+}));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestPageRoute: () =>
@@ -34,7 +39,10 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
         ? { route: "server", key: "k", served: new Set() }
         : null,
   usePullRequestCapabilityServed: (_sessionId: string, capability: string) =>
-    route.decided && route.served && capability.startsWith("pull_request_metadata."),
+    route.decided &&
+    route.served &&
+    (route.metadataCapabilities?.has(capability) ??
+      capability.startsWith("pull_request_metadata.")),
   usePullRequestMethodServed: (_sessionId: string, method: string) =>
     route.decided &&
     route.served &&
@@ -68,7 +76,12 @@ import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 import { PullRequestMetadataScheduler } from "@/lib/pullRequestMetadata/scheduler";
 import { setSessionHost } from "@/lib/sessionHost";
 import type { Namespace } from "@/lib/pullRequestMetadata/store";
-import type { ListStatsCall, MetadataTransport } from "@/lib/pullRequestMetadata/transport";
+import {
+  COLD_FILL_CAPABILITY,
+  REVALIDATE_CAPABILITY,
+  type ListStatsCall,
+  type MetadataTransport,
+} from "@/lib/pullRequestMetadata/transport";
 import { useReferencedPullRequest } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import type { PullRequestReferenceScopeValue } from "@/lib/pullRequestReferences/scope";
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -293,6 +306,7 @@ beforeEach(() => {
   gate.schedulerAsked = 0;
   route.decided = true;
   route.served = true;
+  route.metadataCapabilities = null;
   setSessionHost(SESSION, READER.hostId);
   reads.infoOptions = [];
   reads.lookups = [];
@@ -360,7 +374,7 @@ describe("the Pull Requests list on the catalog", () => {
     expect(hovered[0].validators[URL]?.readCi).toBe(false);
   });
 
-  it("takes no hovers while the list is inactive, or with the flag off", async () => {
+  it("takes no hovers while the list is inactive, with the flag off, or where the host serves only cold fills", async () => {
     const off = renderList();
     expect(off.result.current.hoverRow).toBeNull();
     off.unmount();
@@ -370,6 +384,20 @@ describe("the Pull Requests list on the catalog", () => {
     const inactive = renderList(undefined, { active: false });
     await settle();
     expect(inactive.result.current.hoverRow).toBeNull();
+    inactive.unmount();
+
+    // The catalog serves the list's rows, but a rest's revalidation has nowhere to go.
+    route.metadataCapabilities = new Set([COLD_FILL_CAPABILITY]);
+    const coldFillOnly = renderList();
+    await settle();
+    expect(coldFillOnly.result.current.rows).toHaveLength(1);
+    expect(coldFillOnly.result.current.hoverRow).toBeNull();
+    coldFillOnly.unmount();
+
+    route.metadataCapabilities = new Set([COLD_FILL_CAPABILITY, REVALIDATE_CAPABILITY]);
+    const both = renderList();
+    await settle();
+    expect(both.result.current.hoverRow).not.toBeNull();
   });
 
   it("never reads a merged row again on its own", async () => {

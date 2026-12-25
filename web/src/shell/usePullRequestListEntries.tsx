@@ -1150,7 +1150,8 @@ export function usePullRequestListEntries(
     rowCommands,
     mergeDialog,
     changeInFlightFor,
-    hoverRow: active && metadataAsks ? hoverRow : null,
+    // A rest asks for a revalidation: a host serving cold fills alone gets no rest timers.
+    hoverRow: active && metadataAsks && metadata?.revalidates ? hoverRow : null,
   };
 }
 

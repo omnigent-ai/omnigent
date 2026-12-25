@@ -496,9 +496,10 @@ export class PullRequestMetadataScheduler {
    * The user rested on these shown rows. This tab reads each one it keeps soon, with others
    * hovered within a second in one conditional REST call that asks no CI, unless it recorded an
    * answer for it within a minute. Any read of the row answers the hover; a failed one drops it.
-   * Hovers are never forwarded: another tab may read the same row.
+   * Hovers are never forwarded: another tab may read the same row. A hidden tab takes none.
    */
   hover(targets: readonly Target[]): void {
+    if (!this.activity.current().visible) return;
     const now = this.now();
     let queued = false;
     for (const target of targets) {
@@ -661,6 +662,8 @@ export class PullRequestMetadataScheduler {
     if (this.role === "forwarder" && visible && !this.leaderVisible)
       this.post({ type: "want-leader", namespace: this.namespace, tabId: this.tabId });
     if (this.role === "leader" && visible) this.stepDownAsked = false;
+    // Hiding the tab ends the user's rest: a hover held for the reader's minute or a pause goes.
+    if (!visible) for (const state of this.targets.values()) state.hovered = false;
     this.schedule();
   }
 
@@ -1079,7 +1082,7 @@ export class PullRequestMetadataScheduler {
       this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt, hover);
     for (const state of batch) {
       state.inFlight = false;
-      // A hover's attempt paces only hovers, never the schedule.
+      // A failed hover paces nothing: neither the schedule nor the next hover.
       if (failed && !hover) state.askedAt = this.now();
       if (failed && mode === "cold_fill") state.coldTriedAt = this.now();
       if (state.refresh) {
@@ -1172,7 +1175,7 @@ export class PullRequestMetadataScheduler {
       // What a hover's cooldown counts from: an answer recorded, never a failed attempt.
       if (outcome === "recorded" || outcome === "missing") state.recordedAt = this.now();
       if (outcome === "deferred") continue;
-      // The schedule confirms from its own reads: a hover's answer doesn't move it.
+      // A hover's answer moves the schedule only where the host read CI for it (set above).
       if (!hover) state.askedAt = this.now();
       if (mode === "cold_fill") state.coldTriedAt = this.now();
     }

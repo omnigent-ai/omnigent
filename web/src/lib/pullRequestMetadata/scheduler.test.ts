@@ -13,6 +13,7 @@ import type { AutomaticReadPacers } from "@/lib/githubAutomaticReads";
 
 import { DUE_STEP_MS, IDLE_AFTER_MS } from "./pacing";
 import {
+  CALLS_PER_READER_PER_MINUTE,
   COALESCE_MS,
   PullRequestMetadataScheduler,
   type ActivitySource,
@@ -1940,6 +1941,36 @@ describe("the user's hovers, read by the tab they happen in", () => {
     expect(revalidations(transport)).toHaveLength(1);
   });
 
+  it("lets go of a hover held for the reader's minute once the tab is hidden", async () => {
+    const urls = Array.from({ length: 7 }, (_, index) => urlOf(index + 1));
+    const { transport, scheduler, activity } = await shownRow({ urls });
+    await advance(2 * 60_000);
+    // Six rested rows, one a call, spend the reader's minute.
+    await repeat(6, async (index) => {
+      scheduler.hover([{ ...TARGET, url: urls[index] }]);
+      await hoverSettles();
+    });
+    expect(revalidations(transport)).toHaveLength(CALLS_PER_READER_PER_MINUTE);
+    const readsOfLast = () =>
+      revalidations(transport).filter(({ call }) => call.prUrls.includes(urls[6]));
+
+    scheduler.hover([{ ...TARGET, url: urls[6] }]);
+    await hoverSettles();
+    expect(readsOfLast()).toHaveLength(0);
+
+    // Hidden while it waits: the minute frees, and the hidden tab reads nothing.
+    activity.set({ visible: false });
+    await advance(2 * 60_000);
+    expect(readsOfLast()).toHaveLength(0);
+    // Shown again, it isn't read until the user rests on it again.
+    activity.set({ visible: true });
+    await advance(30_000);
+    expect(readsOfLast()).toHaveLength(0);
+    scheduler.hover([{ ...TARGET, url: urls[6] }]);
+    await hoverSettles();
+    expect(readsOfLast()).toHaveLength(1);
+  });
+
   it("sends nothing for a hover where the host serves only cold fills", async () => {
     const { transport, scheduler, coldFills } = await shownRow();
     transport.capabilities = new Set([COLD_FILL_CAPABILITY]);
@@ -2429,6 +2460,28 @@ describe("the user's hovers, read by the tab they happen in", () => {
     await advance(2 * DUE_STEP_MS, 500);
 
     expect(reads.map(({ url }) => url)).toEqual([URL]);
+  });
+
+  it("sends no hover whose reservation comes back after the tab was hidden, or one rested on while hidden", async () => {
+    const { transport, scheduler, activity } = await shownRow();
+    await advance(2 * 60_000);
+    const answerReservation = holdNextReservation(scheduler);
+
+    scheduler.hover([TARGET]);
+    await vi.advanceTimersByTimeAsync(1000);
+    // Hidden and shown again while the reservation is out: the rest ended with the hide.
+    activity.set({ visible: false });
+    activity.set({ visible: true });
+    answerReservation(true);
+    await advance(30_000);
+    expect(revalidations(transport)).toHaveLength(0);
+
+    activity.set({ visible: false });
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    activity.set({ visible: true });
+    await advance(30_000);
+    expect(revalidations(transport)).toHaveLength(0);
   });
 
   it("is read by the tab it happens in, never forwarded to the leader", async () => {

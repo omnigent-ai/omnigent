@@ -1584,6 +1584,22 @@ describe("PullRequestListPage", () => {
       expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
     });
 
+    it("asks for the row the pointer already rests on once the catalog starts serving the list", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fixture.rows = [row()];
+      const { rerender } = renderList();
+      fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
+
+      const hoverRow = vi.fn();
+      fixture.hoverRow = hoverRow;
+      rerender();
+      act(() => vi.advanceTimersByTime(299));
+      expect(hoverRow).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+
+      expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
     it("asks for the keyboard's row once it rests there, and nothing once the list loses focus first", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const hoverRow = vi.fn();

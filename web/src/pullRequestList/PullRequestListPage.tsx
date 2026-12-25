@@ -575,6 +575,10 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   useEffect(() => {
     if (rowReadAhead && pointerRow.current) rowReadAhead.pointerEnter(pointerRow.current);
   }, [rowReadAhead]);
+  // So does the catalog's rest, when the list turns active or the catalog starts serving it.
+  useEffect(() => {
+    if (hoverCue && pointerRow.current) hoverCue.pointerEnter(pointerRow.current);
+  }, [hoverCue]);
   // The keyboard rests on the active row only while the list has focus.
   const keyboardRestOn = useCallback(
     (url: string | undefined) => {
