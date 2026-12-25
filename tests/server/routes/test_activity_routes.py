@@ -1005,8 +1005,10 @@ _TOOL_CALL = {
             [("r1", 1, True), ("r2", 0, False)],
         ),
         ([_turn_end("r1")], [("r1", None, False)]),
+        # A restart times the turn's first token again, not from the earlier start's text.
+        ([_turn_start("r1"), _TEXT, _turn_start("r1"), _turn_end("r1")], [("r1", 0, False)]),
     ],
-    ids=["turns", "no-start-seen"],
+    ids=["turns", "no-start-seen", "restarted-after-text"],
 )
 async def test_a_relayed_turn_reports_its_end(
     db_uri: str, events: list[dict[str, Any]], ended: list[tuple[str, int | None, bool]]
