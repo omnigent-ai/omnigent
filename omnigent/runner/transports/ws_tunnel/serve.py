@@ -170,8 +170,8 @@ _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
 _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
     TUNNEL_KEEPALIVE_PING_INTERVAL_S + TUNNEL_KEEPALIVE_PING_TIMEOUT_S
 )
-_IDLE_SILENCE_SERVER_PINGS = 3
-_REQUEST_SILENCE_SERVER_PINGS = 4
+_IDLE_SILENCE_SERVER_PINGS = 9
+_REQUEST_SILENCE_SERVER_PINGS = 12
 # Close timeout for a *graceful* (idle-reaper) shutdown. Larger than the
 # snappy reconnect close above because completing the WebSocket close
 # handshake is what confirms the server read our end-of-stream ([DONE])

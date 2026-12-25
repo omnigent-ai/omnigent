@@ -71,6 +71,7 @@ SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
 BYTE_PROGRESS_PING_INTERVAL_S = 5.0
 PING_MISS_THRESHOLD = 3
+BYTE_PROGRESS_PING_MISS_THRESHOLD = 9
 _LOOP_STALL_TOLERANCE_S = 1.0
 _PING_TIMEOUT_CLOSE_S = 1.0
 RUNNER_ID_MISMATCH_CLOSE_CODE = 4004
@@ -641,7 +642,7 @@ def create_runner_tunnel_router(
             session.diagnostics.settings.update(
                 tunnel_side="server",
                 app_ping_interval_s=ping_interval_s,
-                app_silence_timeout_s=ping_interval_s * PING_MISS_THRESHOLD,
+                app_silence_timeout_s=ping_interval_s * _ping_miss_threshold(ws),
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             session.diagnostics.frame_received()
@@ -1133,6 +1134,12 @@ def _ping_interval_s(ws: WebSocket) -> float:
     return PING_INTERVAL_S if _receive_progress(ws) is None else BYTE_PROGRESS_PING_INTERVAL_S
 
 
+def _ping_miss_threshold(ws: WebSocket) -> int:
+    if _receive_progress(ws) is None:
+        return PING_MISS_THRESHOLD
+    return BYTE_PROGRESS_PING_MISS_THRESHOLD
+
+
 async def _sleep_reports_stall(seconds: float) -> bool:
     started = time.monotonic()
     await asyncio.sleep(seconds)
@@ -1172,6 +1179,7 @@ async def _ping_loop(
     """
     last_received_at = _receive_progress(ws)
     interval_s = _ping_interval_s(ws)
+    miss_threshold = _ping_miss_threshold(ws)
     last_liveness_touch = -math.inf
     stalled = False
     if last_received_at is None and not managed_host_keepalive.is_enabled():
@@ -1183,7 +1191,7 @@ async def _ping_loop(
             return
         if last_received_at is not None:
             elapsed = min(elapsed, time.monotonic() - last_received_at())
-        if not stalled and elapsed > interval_s * PING_MISS_THRESHOLD:
+        if not stalled and elapsed > interval_s * miss_threshold:
             # Runner tunnel went silent past the liveness window. A sleeping or
             # offline machine is the usual peer cause and reconnects on its own;
             # whether a turn was lost is logged per session by the disconnect
@@ -1195,7 +1203,7 @@ async def _ping_loop(
                 logging.WARNING if local_stall else logging.INFO,
                 "Runner %s missed %d ping intervals (%.0fs since last frame); declaring dead",
                 runner_id,
-                PING_MISS_THRESHOLD,
+                miss_threshold,
                 elapsed,
                 extra=debug_event(
                     "runner_ping_timeout",
@@ -1216,9 +1224,17 @@ async def _ping_loop(
             close = asyncio.ensure_future(ws.close(code=4003, reason="ping timeout"))
 
             def _log_close_error(task: asyncio.Future[None]) -> None:
-                if not task.cancelled() and task.exception() is not None:
+                if task.cancelled() or (error := task.exception()) is None:
+                    return
+                if isinstance(error, RuntimeError):
                     _logger.debug(
                         "Runner %s websocket already closed during ping timeout", runner_id
+                    )
+                else:
+                    _logger.warning(
+                        "Runner %s websocket close failed during ping timeout",
+                        runner_id,
+                        exc_info=error,
                     )
 
             close.add_done_callback(_log_close_error)
