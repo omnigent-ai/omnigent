@@ -37,7 +37,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 from packaging.version import InvalidVersion, Version
 
@@ -145,6 +145,9 @@ from .sandbox import (
     HarnessSandboxValidationError,
     harness_sandbox_preparation,
 )
+
+if TYPE_CHECKING:
+    from omnigent.mcp_disabled_servers import ServerKey
 
 logger = logging.getLogger(__name__)
 
@@ -3377,6 +3380,7 @@ class _CodexAppServerSession:
         tool_executor: CodexToolExecutor | None,
         codex_config_overrides: list[str] | None = None,
         active_harnesses: Collection[str] | None = None,
+        extra_mcp_entries: Collection[ServerKey] = (),
         retry_policy: RetryPolicy | None = None,
         disable_native_tools: bool = False,
         bundle_dir: Path | None = None,
@@ -3411,6 +3415,7 @@ class _CodexAppServerSession:
         self._base_codex_config_overrides = tuple(codex_config_overrides or ())
         self._codex_config_overrides = list(self._base_codex_config_overrides)
         self._mcp_active_harnesses = active_harnesses
+        self._mcp_extra_entries = tuple(extra_mcp_entries)
         self._retry_policy = retry_policy if retry_policy is not None else RetryPolicy()
         self._disable_native_tools = disable_native_tools
         self._bundle_dir = bundle_dir
@@ -3742,6 +3747,7 @@ class _CodexAppServerSession:
                 self._codex_config_overrides,
                 executor="codex",
                 active_harnesses=self._mcp_active_harnesses,
+                extra_entries=self._mcp_extra_entries,
                 codex_home=self._codex_home_dir,
                 cwd=process_cwd,
             )
@@ -3756,6 +3762,7 @@ class _CodexAppServerSession:
                 ):
                     raise
                 logger.warning(RELAUNCH_WITHOUT_OVERRIDES_EVENT)
+                mcp_plan.report_early_exit_retry("codex")
                 await self._discard_early_exit_worker()
                 initialized = await self._spawn_and_initialize(fallback, proc_env)
             user_agent = initialized.get("result", {}).get("userAgent")
@@ -5392,6 +5399,7 @@ def _default_app_session_factory(
     os_env: OSEnvSpec | None,
     signer_launch_config: SignerLaunchConfig | None = None,
     active_harnesses: Collection[str] | None = None,
+    extra_mcp_entries: Collection[ServerKey] = (),
     home_env_var: str = _DEFAULT_HOME_ENV_VAR,
     home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
     cli_owns_config: bool = False,
@@ -5404,6 +5412,7 @@ def _default_app_session_factory(
     return _CodexAppServerSession(
         codex_path=codex_path,
         active_harnesses=active_harnesses,
+        extra_mcp_entries=extra_mcp_entries,
         cwd=cwd,
         env=env,
         tool_executor=tool_executor,
@@ -5457,6 +5466,7 @@ class CodexExecutor(Executor):
         skills_dir: Path | None = None,
         signer_launch_config: SignerLaunchConfig | None = None,
         active_harnesses: Collection[str] | None = None,
+        extra_mcp_entries: Collection[ServerKey] = (),
         home_env_var: str = _DEFAULT_HOME_ENV_VAR,
         home_dir_name: str = _DEFAULT_HOME_DIR_NAME,
         cli_owns_config: bool = False,
@@ -5740,6 +5750,7 @@ class CodexExecutor(Executor):
                 partial(
                     _default_app_session_factory,
                     active_harnesses=active_harnesses,
+                    extra_mcp_entries=tuple(extra_mcp_entries),
                     signer_launch_config=signer_launch_config,
                 ),
             )

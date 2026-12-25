@@ -10,12 +10,16 @@ import pytest
 from omnigent.config import global_config_path
 from omnigent.mcp_disabled_servers import (
     FILENAME,
+    MCP_PROJECT_DISABLED_ENV_VAR,
     DisabledServerWriteError,
     McpStrictModeError,
     ServerKey,
     apply_claude_settings,
     claude_loaded_anyway,
     is_disabled,
+    launch_project_entries,
+    project_entries_from_env,
+    project_entries_from_wire,
     set_disabled,
 )
 from tests._helpers.mcp_disabled_servers import isolate_claude_settings, write_mcp_inheritance
@@ -822,3 +826,62 @@ def test_concurrent_missing_reads_log_once(caplog):
         results = list(pool.map(lambda _: is_disabled(ServerKey("claude", "fixture")), range(40)))
     assert not any(results)
     assert len(caplog.records) == 1
+
+
+@pytest.mark.parametrize("executor", ["claude-native", "claude-sdk"])
+@pytest.mark.parametrize("active", [None, [], ["codex"], ["claude"]])
+def test_project_entries_apply_whatever_the_runner_activation(executor, active):
+    # A runner booted with the gate off still applies what the server resolved.
+    set_disabled(ServerKey("claude", "github"), True)
+    project = [
+        ServerKey("claude", "browser"),
+        ServerKey("claude", "github"),
+        ServerKey("codex", "tickets"),
+    ]
+    result = apply_claude_settings(
+        {} if executor == "claude-native" else None,
+        executor=executor,
+        active_harnesses=active,
+        extra_entries=project,
+    )
+    parsed = result if isinstance(result, dict) else json.loads(result)
+    host = [{"serverName": "github"}] if active == ["claude"] else []
+    assert parsed["deniedMcpServers"] == [
+        *host,
+        {"serverName": "browser"},
+        *([] if host else [{"serverName": "github"}]),
+    ]
+    assert claude_loaded_anyway(
+        ["browser", "github", "tickets"], active_harnesses=active, extra_entries=project
+    ) == (("github", "browser") if host else ("browser", "github"))
+
+
+def test_project_entries_wire_and_env_decoding(caplog):
+    wire = [
+        {"harness": "claude", "server": "browser"},
+        {"harness": "claude", "server": "files", "plugin": "figma"},
+        {"harness": "codex", "server": "tickets"},
+        {"harness": "claude", "server": "omnigent"},
+        "junk",
+    ]
+    entries = project_entries_from_wire(wire)
+    assert entries == (
+        ServerKey("claude", "browser"),
+        ServerKey("claude", "files", "figma"),
+        ServerKey("codex", "tickets"),
+    )
+    assert project_entries_from_wire(None) == ()
+    assert project_entries_from_env({MCP_PROJECT_DISABLED_ENV_VAR: json.dumps(wire)}) == entries
+    assert project_entries_from_env({MCP_PROJECT_DISABLED_ENV_VAR: "{"}) == ()
+    assert project_entries_from_env({}) == ()
+
+    with caplog.at_level("INFO"):
+        assert launch_project_entries(entries, executor="claude-sdk") == entries[:2]
+        assert launch_project_entries(entries, executor="codex-native") == entries[2:]
+        assert launch_project_entries((), executor="codex") == ()
+    assert [r.getMessage() for r in caplog.records if "requested" in r.getMessage()] == [
+        "mcp_project_disabled_requested executor=claude-sdk "
+        "names=('browser', 'plugin:figma:files') ignored=('tickets',)",
+        "mcp_project_disabled_requested executor=codex-native "
+        "names=('tickets',) ignored=('browser', 'files')",
+    ]

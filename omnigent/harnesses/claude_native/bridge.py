@@ -118,6 +118,7 @@ if TYPE_CHECKING:
 
     from omnigent.inner.terminal import TerminalInstance
     from omnigent.llms.context_window import ModelPricing
+    from omnigent.mcp_disabled_servers import ServerKey
 
 from omnigent.inner.hook_scripts.subagent_router import (
     AGENT_TOOL_MATCHER as CLAUDE_SUBAGENT_TOOL_MATCHER,
@@ -4927,6 +4928,7 @@ def augment_claude_args(
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
     active_harnesses: Collection[str] | None = None,
+    extra_mcp_entries: Collection[ServerKey] = (),
     defer_inherited_mcp_discovery: bool = False,
 ) -> list[str]:
     """
@@ -4985,6 +4987,7 @@ def augment_claude_args(
         ``UserPromptSubmit`` first-message routing hook is registered.
         ``False`` keeps every prompt off the routing round trip.
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
+    :param extra_mcp_entries: The session's project MCP disables.
     :param defer_inherited_mcp_discovery: ``True`` when the caller resolves the
         launch cwd and environment later and then calls
         :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
@@ -5009,6 +5012,7 @@ def augment_claude_args(
     hook_settings = _apply_native_mcp_settings(
         hook_settings,
         active_harnesses=active_harnesses,
+        extra_mcp_entries=extra_mcp_entries,
         cwd=workspace,
         env=None,
         discover_inherited=not defer_inherited_mcp_discovery,
@@ -5095,6 +5099,7 @@ def apply_claude_launch_mcp_policy(
     active_harnesses: Collection[str] | None,
     claude_args: Sequence[str] = (),
     launch_env_resolved: bool = False,
+    extra_mcp_entries: Collection[ServerKey] = (),
 ) -> None:
     """
     Apply inherited MCP policy and bypass consent for Claude's launch context.
@@ -5111,6 +5116,7 @@ def apply_claude_launch_mcp_policy(
     :param launch_env_resolved: ``True`` when *env* is Claude's real launch
         environment, not a fallback for an unmodeled wrapper. Settings-derived
         bypass consent is only added then.
+    :param extra_mcp_entries: The session's project MCP disables.
     :raises McpStrictModeError: When strict mode cannot narrow the inherited settings.
     """
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
@@ -5118,6 +5124,7 @@ def apply_claude_launch_mcp_policy(
     updated = _apply_native_mcp_settings(
         settings,
         active_harnesses=active_harnesses,
+        extra_mcp_entries=extra_mcp_entries,
         cwd=cwd,
         env=env,
         discover_inherited=True,
@@ -5225,10 +5232,48 @@ def _preaccept_settings_bypass(
     return requested
 
 
+def apply_claude_project_mcp_denials(
+    bridge_dir: Path, extra_mcp_entries: Collection[ServerKey]
+) -> None:
+    """Deny a session's project MCP servers in invocation settings built without them.
+
+    For a launch whose settings file another process wrote, such as the
+    ``omnigent claude`` wrapper's. A missing or unreadable file is left alone.
+
+    :param bridge_dir: Bridge directory holding the invocation settings.
+    :param extra_mcp_entries: The session's project MCP disables.
+    """
+    if not extra_mcp_entries:
+        return
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    try:
+        settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        _logger.warning(
+            "mcp_project_disabled_not_applied path=%s reason=%s",
+            settings_path,
+            type(error).__name__,
+        )
+        return
+    if not isinstance(settings, dict):
+        return
+    updated = _apply_native_mcp_settings(
+        settings,
+        active_harnesses=None,
+        extra_mcp_entries=extra_mcp_entries,
+        cwd=None,
+        env=None,
+        discover_inherited=False,
+    )
+    if updated is not settings:
+        _write_json_file(settings_path, updated)
+
+
 def _apply_native_mcp_settings(
     settings: dict[str, object],
     *,
     active_harnesses: Collection[str] | None,
+    extra_mcp_entries: Collection[ServerKey] = (),
     cwd: Path | None,
     env: Mapping[str, str] | None,
     discover_inherited: bool,
@@ -5242,6 +5287,7 @@ def _apply_native_mcp_settings(
         settings,
         executor="claude-native",
         active_harnesses=active_harnesses,
+        extra_entries=extra_mcp_entries,
         cwd=cwd,
         env=env,
         discover_inherited=discover_inherited,

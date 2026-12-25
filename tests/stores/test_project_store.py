@@ -128,6 +128,8 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         "AND project_shares.project_id = ? AND project_shares.user_id IN (?)",
         "DELETE FROM preferences WHERE preferences.workspace_id = ? AND preferences.user_id = ? "
         f"AND preferences.{preference_key} = ?",
+        "DELETE FROM preferences WHERE preferences.workspace_id = ? AND preferences.user_id = ? "
+        f"AND preferences.{preference_key} = ?",
         "DELETE FROM project_ticket_counters WHERE project_ticket_counters.workspace_id = ? "
         "AND project_ticket_counters.project_id = ?",
         "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
@@ -175,8 +177,12 @@ def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
     assert not any(
         table in sql
         for sql in deferred
-        for table in ("project_tickets", "project_identities", "project_shares", "preferences")
+        for table in ("project_tickets", "project_identities", "project_shares")
     )
+    # Only the MCP-disables cleanup, which every project deletion runs.
+    assert [sql for sql in deferred if "preferences" in sql] == [
+        next(sql for sql in deferred if sql.startswith("DELETE FROM preferences"))
+    ]
     ready = True
     project_id = _factory_project(store)
     with recorded_statements(engines=[store._engine]) as available:

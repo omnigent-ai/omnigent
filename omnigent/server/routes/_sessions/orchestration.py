@@ -226,6 +226,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
+from omnigent.server.project_mcp_disabled import with_mcp_project_disabled
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -8629,10 +8630,13 @@ async def _ensure_runner_session_initialized(
             from omnigent.version import VERSION
 
             init_body, instructions_read = await read_session_init_payload(
-                build_runner_session_init_payload(
+                await with_mcp_project_disabled(
+                    build_runner_session_init_payload(
+                        conv,
+                        server_version=VERSION,
+                        suppress_recovery_turn=suppress_recovery_turn,
+                    ),
                     conv,
-                    server_version=VERSION,
-                    suppress_recovery_turn=suppress_recovery_turn,
                 ),
                 conv,
             )

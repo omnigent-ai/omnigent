@@ -85,6 +85,11 @@ from omnigent.host.harness_startup import (
 from omnigent.inference_config import ModelNotAllowedError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.inner.terminal import build_terminal_os_env_spec, terminal_pane_environment
+from omnigent.mcp_disabled_servers import (
+    ServerKey,
+    launch_project_entries,
+    project_entries_from_wire,
+)
 from omnigent.models.model_override import validate_model_override
 from omnigent.native.failure_telemetry import (
     FailureContext,
@@ -858,6 +863,8 @@ class _CodexNativeLaunchConfig:
     #: offers are left to top-level sessions.
     has_parent: bool = False
     reported_model: str | None = None
+    #: The session's project MCP disables, as the server resolved them.
+    mcp_project_disabled: tuple[ServerKey, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1338,6 +1345,46 @@ _SESSION_METADATA_PARAMS: dict[str, str] = {
     "include_usage": "false",
     "include_live_status": "false",
 }
+# Only harness launches ask for the session's project MCP disables, so other
+# metadata reads cost the server no project reads.
+_NATIVE_LAUNCH_METADATA_PARAMS: dict[str, str] = {
+    **_SESSION_METADATA_PARAMS,
+    "include_mcp_project_disabled": "true",
+}
+
+
+async def fetch_session_mcp_project_disabled(
+    server_client: httpx.AsyncClient | None, session_id: str
+) -> tuple[ServerKey, ...]:
+    """Read a session's project MCP disables for a launch without an init snapshot.
+
+    Fails open: an unreachable server or an older one applies no project disables.
+    """
+    from omnigent.mcp_disabled_servers import project_entries_from_wire
+
+    if server_client is None:
+        return ()
+    try:
+        response = await wait_out_rate_limits(
+            functools.partial(
+                server_client.get,
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                params=_NATIVE_LAUNCH_METADATA_PARAMS,
+                timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
+            ),
+            budget_s=_LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S,
+        )
+        snapshot = response.json() if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        snapshot = None
+    if not isinstance(snapshot, dict):
+        _logger.warning(
+            "mcp_project_disabled_resolve_failed session=%s; project MCP disables not applied",
+            session_id,
+            extra={"session_id": session_id},
+        )
+        return ()
+    return project_entries_from_wire(snapshot.get("mcp_project_disabled"))
 
 
 async def _fetch_native_launch_snapshot(
@@ -1345,6 +1392,7 @@ async def _fetch_native_launch_snapshot(
     server_client: httpx.AsyncClient | None,
     session_id: str,
     runtime_label: str,
+    include_mcp_project_disabled: bool = False,
 ) -> dict[str, Any]:
     """Fetch and validate a session snapshot for a native-terminal launch config.
 
@@ -1363,6 +1411,8 @@ async def _fetch_native_launch_snapshot(
     :param session_id: Session/conversation id, e.g. ``"conv_abc123"``.
     :param runtime_label: Human-readable harness name for error text, e.g.
         ``"Codex"``.
+    :param include_mcp_project_disabled: Also read the session's project MCP
+        disables, for a harness that applies them.
     :returns: The snapshot mapping.
     :raises OmnigentError: Server-attributed (blocking, harness setup) when
         retries are exhausted, the server returns a 5xx, or the body is not a
@@ -1385,7 +1435,11 @@ async def _fetch_native_launch_snapshot(
                 functools.partial(
                     server_client.get,
                     path,
-                    params=_SESSION_METADATA_PARAMS,
+                    params=(
+                        _NATIVE_LAUNCH_METADATA_PARAMS
+                        if include_mcp_project_disabled
+                        else _SESSION_METADATA_PARAMS
+                    ),
                     timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
                 ),
                 budget_s=max(0.0, rate_limit_deadline - _launch_config_clock()),
@@ -1691,6 +1745,7 @@ async def _codex_native_launch_config(
             server_client=server_client,
             session_id=session_id,
             runtime_label="Codex",
+            include_mcp_project_disabled=True,
         )
     terminal_launch_args = _factory_launch_args(snapshot, "codex-native")
     if terminal_launch_args is not None and not (
@@ -1823,6 +1878,7 @@ async def _codex_native_launch_config(
         bridge_id=bridge_id,
         has_parent=bool(snapshot.get("parent_session_id")),
         reported_model=_snapshot_reported_model(snapshot),
+        mcp_project_disabled=project_entries_from_wire(snapshot.get("mcp_project_disabled")),
     )
 
 
@@ -6606,6 +6662,9 @@ async def _auto_create_codex_terminal(
     app_server = await asyncio.to_thread(
         build_codex_native_server,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        extra_mcp_entries=launch_project_entries(
+            launch_config.mcp_project_disabled, executor="codex-native", session_id=session_id
+        ),
         session_id=session_id,
         socket_path=socket_path,
         codex_home=codex_home,
@@ -10284,6 +10343,8 @@ class _ClaudeSessionLaunchMetadata:
     has_parent: bool = False
     #: A side chat resumes its parent's transcript, which is reference context only.
     side_chat: bool = False
+    #: The session's project MCP disables, as the server resolved them.
+    mcp_project_disabled: tuple[ServerKey, ...] = ()
 
 
 def _claude_launch_metadata_from_envelope(
@@ -10322,6 +10383,7 @@ def _claude_launch_metadata_from_envelope(
         reported_model=concrete_reported_model(snapshot.reported_model),
         has_parent=bool(snapshot.parent_session_id),
         side_chat=snapshot.labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        mcp_project_disabled=project_entries_from_wire(snapshot.mcp_project_disabled),
     )
 
 
@@ -10329,7 +10391,7 @@ async def _load_legacy_claude_launch_metadata(
     server_client: httpx.AsyncClient,
     session_id: str,
 ) -> _ClaudeSessionLaunchMetadata:
-    """Fetch Claude launch metadata for servers predating the init envelope."""
+    """Fetch Claude launch metadata for terminal recreation and older servers."""
     from omnigent.harnesses.claude_native.main import _claude_resume_cost_from_snapshot
     from omnigent.runner.subagent_routing import routing_class_from_snapshot
     from omnigent.stores.conversation_store import (
@@ -10341,7 +10403,7 @@ async def _load_legacy_claude_launch_metadata(
     try:
         response = await server_client.get(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
-            params=_SESSION_METADATA_PARAMS,
+            params=_NATIVE_LAUNCH_METADATA_PARAMS,
             timeout=_LAUNCH_CONFIG_FETCH_TIMEOUT_S,
         )
     except httpx.HTTPError:
@@ -10396,6 +10458,7 @@ async def _load_legacy_claude_launch_metadata(
         reported_model=_snapshot_reported_model(snapshot),
         has_parent=bool(snapshot.get("parent_session_id")),
         side_chat=labels.get(SIDE_CHAT_LABEL_KEY) == "1",
+        mcp_project_disabled=project_entries_from_wire(snapshot.get("mcp_project_disabled")),
     )
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
@@ -10426,7 +10489,10 @@ async def _load_claude_launch_metadata(
     session_id: str,
     session_init: RunnerSessionInitEnvelope | None,
 ) -> _ClaudeSessionLaunchMetadata:
-    """Dispatch between the removable legacy and callback-free loaders."""
+    """Read the init envelope, or fetch the session when there is none.
+
+    Terminal recreation launches without an envelope, so the fetch is load-bearing.
+    """
     if session_init is None:
         return await _load_legacy_claude_launch_metadata(server_client, session_id)
     metadata = _claude_launch_metadata_from_envelope(session_init)
@@ -11591,6 +11657,9 @@ async def _auto_create_claude_terminal(
         memory_guidance_task=memory_guidance_task,
     )
     given_project_instructions = latest_session_instructions(session_id)
+    project_mcp_entries = launch_project_entries(
+        launch_metadata.mcp_project_disabled, executor="claude-native", session_id=session_id
+    )
     # A project config that changed since the check above can still refuse the launch here.
     try:
         # Settings writes are drained on cancellation so a retry's files are not overwritten.
@@ -11599,6 +11668,7 @@ async def _auto_create_claude_terminal(
                 augment_claude_args,
                 base_claude_args,
                 active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                extra_mcp_entries=project_mcp_entries,
                 # Strict MCP discovery runs once the wrapper's cwd and environment are known.
                 defer_inherited_mcp_discovery=True,
                 bridge_dir=bridge_dir,
@@ -11700,6 +11770,7 @@ async def _auto_create_claude_terminal(
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
             launch_env_resolved=launch_env_resolved,
+            extra_mcp_entries=project_mcp_entries,
         )
         # The workspace scan in augment_claude_args may not cover where Claude starts.
         hides_cwd = env_wrapper_hides_launch_cwd(
@@ -11785,6 +11856,7 @@ async def _auto_create_claude_terminal(
             bridge_dir=bridge_dir,
             args_start=settings_start,
             active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+            extra_mcp_entries=project_mcp_entries,
             selected_command=launch_command,
             shell_launch_env=shell_launch_env,
         )

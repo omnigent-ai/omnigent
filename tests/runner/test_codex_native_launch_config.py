@@ -258,25 +258,28 @@ async def test_launch_config_reads_the_metadata_only_snapshot(
             "include_liveness": "false",
             "include_usage": "false",
             "include_live_status": "false",
+            "include_mcp_project_disabled": "true",
         }
     ]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "reader",
+    "reader,applies_project_mcp",
     [
-        pytest.param(_orchestration._codex_native_launch_config, id="codex"),
-        pytest.param(_orchestration._pi_native_launch_config, id="pi"),
-        pytest.param(_orchestration._kiro_native_launch_config, id="kiro"),
-        pytest.param(_orchestration._opencode_native_launch_config, id="opencode"),
-        pytest.param(_orchestration._session_payload_for_host_spawn_check, id="host-spawn"),
-        pytest.param(_orchestration._load_legacy_claude_launch_metadata, id="legacy-claude"),
-        pytest.param(_orchestration._claude_native_session_wants_rebuild, id="claude-rebuild"),
+        pytest.param(_orchestration._codex_native_launch_config, True, id="codex"),
+        pytest.param(_orchestration._pi_native_launch_config, False, id="pi"),
+        pytest.param(_orchestration._kiro_native_launch_config, False, id="kiro"),
+        pytest.param(_orchestration._opencode_native_launch_config, False, id="opencode"),
+        pytest.param(_orchestration._session_payload_for_host_spawn_check, False, id="host-spawn"),
+        pytest.param(_orchestration._load_legacy_claude_launch_metadata, True, id="legacy-claude"),
+        pytest.param(
+            _orchestration._claude_native_session_wants_rebuild, False, id="claude-rebuild"
+        ),
     ],
 )
 async def test_native_metadata_reads_skip_usage_aggregation(
-    reader: Callable[..., Awaitable[Any]],
+    reader: Callable[..., Awaitable[Any]], applies_project_mcp: bool
 ) -> None:
     """Launch and resume metadata reads opt out of expensive response-only work."""
     requests: list[httpx.Request] = []
@@ -300,11 +303,13 @@ async def test_native_metadata_reads_skip_usage_aggregation(
 
     assert len(requests) == 1
     assert requests[0].url.path == "/v1/sessions/conv_1"
+    # Only harnesses that apply project MCP disables ask the server for them.
     assert dict(requests[0].url.params) == {
         "include_items": "false",
         "include_liveness": "false",
         "include_usage": "false",
         "include_live_status": "false",
+        **({"include_mcp_project_disabled": "true"} if applies_project_mcp else {}),
     }
     assert requests[0].extensions["timeout"]["read"] == 20.0
 
@@ -504,6 +509,7 @@ async def test_transient_timeout_recovers_on_retry(retry_sleeps: list[float]) ->
                 "include_liveness": "false",
                 "include_usage": "false",
                 "include_live_status": "false",
+                "include_mcp_project_disabled": "true",
             }
         ]
         * 2

@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 if TYPE_CHECKING:
+    from omnigent.mcp_disabled_servers import ServerKey
     from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
@@ -215,6 +216,42 @@ class ProjectStore(ABC):
     ) -> ProjectOrderPreference:
         """Save owned IDs; unranked projects append. Null retains IDs in alphabetical mode."""
         raise NotImplementedError
+
+    def get_mcp_disabled(
+        self, project_id: str, *, user_id: str | None
+    ) -> builtins.list[ServerKey] | None:
+        """The MCP servers an owned project disables, or ``None`` if not found or not owned.
+
+        This default stores none, so every project reads as not found.
+        """
+        del project_id, user_id
+        return None
+
+    def set_mcp_disabled(
+        self, project_id: str, *, user_id: str | None, key: ServerKey, disabled: bool
+    ) -> builtins.list[ServerKey] | None:
+        """Add or remove one disable on an owned project, keeping the others.
+
+        :returns: The project's disables after the write, or ``None`` if not found
+            or not owned.
+        :raises DisabledServerWriteError: If *key* is not a valid server key.
+        :raises ProjectMcpDisabledLimitError: If the write exceeds the project cap.
+        """
+        raise NotImplementedError
+
+    def resolve_mcp_disabled(
+        self, project_id: str, *, project: Project | None = None
+    ) -> builtins.list[ServerKey] | None:
+        """A launch's disables from its project, read under the project owner.
+
+        Never return this to a caller other than the project owner or the
+        session's runner.
+
+        :param project: The already-loaded project, to skip reading it again.
+        :returns: The disables, or ``None`` when the project does not exist.
+        """
+        del project_id, project
+        return None
 
     def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
         """Projects by id, whoever owns them, for deciding a caller's access.

@@ -53,7 +53,7 @@ from collections.abc import (
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from types import ModuleType
-from typing import Any, NamedTuple, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeAlias, cast
 from urllib.parse import urlsplit
 
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary, stable_user_id
@@ -156,6 +156,9 @@ from .sandbox import (
     with_additional_write_roots,
     with_spawn_env_allowlist,
 )
+
+if TYPE_CHECKING:
+    from omnigent.mcp_disabled_servers import ServerKey
 
 logger = logging.getLogger(__name__)
 
@@ -2817,6 +2820,7 @@ class ClaudeSDKExecutor(Executor):
         *,
         cwd: str | None = None,
         active_harnesses: Collection[str] | None = None,
+        extra_mcp_entries: Collection[ServerKey] = (),
         os_env: OSEnvSpec | None = None,
         model: str | None = None,
         permission_mode: str = "auto",
@@ -2998,6 +3002,7 @@ class ClaudeSDKExecutor(Executor):
         self._gateway_vocabulary: _GatewayModelVocabulary | None = None
 
         self._mcp_active_harnesses = active_harnesses
+        self._mcp_extra_entries = tuple(extra_mcp_entries)
 
         # Eagerly resolve the gateway transport env so errors surface at
         # construction time.
@@ -4834,6 +4839,7 @@ class ClaudeSDKExecutor(Executor):
             ),
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
+            extra_entries=self._mcp_extra_entries,
             cwd=self._cwd,
             # The SDK starts the CLI with this process's environment plus *env*.
             env={**os.environ, **env},
@@ -5529,6 +5535,7 @@ class ClaudeSDKExecutor(Executor):
                             for name in claude_loaded_anyway(
                                 _init_mcp_server_names(data),
                                 active_harnesses=self._mcp_active_harnesses,
+                                extra_entries=self._mcp_extra_entries,
                             ):
                                 logger.warning("mcp_disabled_server_not_applied server=%s", name)
 

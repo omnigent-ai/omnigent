@@ -57,6 +57,7 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
 import { ConnectHostDialog } from "./NewChatDialog";
+import { ProjectMcpDisabledField } from "./ProjectMcpDisabledField";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
 
@@ -827,6 +828,14 @@ export function ProjectSettingsDialog({
               onPendingChange={setFactoryPending}
               prepareEnable={() => saveSettings(true)}
               disabled={updateConfig.isPending || (!factoryEnabled && (isLoading || loadFailed))}
+            />
+          )}
+
+          {projectId !== null && (
+            <ProjectMcpDisabledField
+              projectId={projectId}
+              hostId={modelCatalogHostId}
+              onDropdownOpenChange={onDropdownOpenChange}
             />
           )}
 

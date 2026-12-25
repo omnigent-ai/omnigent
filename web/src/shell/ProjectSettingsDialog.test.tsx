@@ -75,6 +75,9 @@ vi.mock("@/projectHome/FactoryOptInField", async (importOriginal) => {
   };
 });
 
+// Saves on its own, apart from this form; covered by its own tests.
+vi.mock("./ProjectMcpDisabledField", () => ({ ProjectMcpDisabledField: () => null }));
+
 // Hoisted so the vi.mock factory can reference it; per-test overrides let
 // cases control the host-resolved model catalog (default: empty, so the
 // Claude static-alias fallback is what populates the picker).

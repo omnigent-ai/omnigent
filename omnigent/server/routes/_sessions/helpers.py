@@ -197,6 +197,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
 )
+from omnigent.server.project_mcp_disabled import with_mcp_project_disabled
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -13307,10 +13308,13 @@ async def _notify_runner_of_bundled_child(
                 # The route forwards any initial input itself right after
                 # this notify, so a recovery turn would run it twice.
                 body, instructions_read = await read_session_init_payload(
-                    build_runner_session_init_payload(
+                    await with_mcp_project_disabled(
+                        build_runner_session_init_payload(
+                            conversation,
+                            server_version=VERSION,
+                            suppress_recovery_turn=True,
+                        ),
                         conversation,
-                        server_version=VERSION,
-                        suppress_recovery_turn=True,
                     ),
                     conversation,
                 )

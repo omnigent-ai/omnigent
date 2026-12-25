@@ -172,6 +172,10 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.project_mcp_disabled import (
+    ProjectMcpDisabledResolver,
+    register_project_mcp_disabled_resolver,
+)
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -3748,6 +3752,19 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         install_background_title_coordinator(background_title_coordinator)
+        # Reads nothing while no MCP harness family is active.
+        unregister_project_mcp_disabled = (
+            register_project_mcp_disabled_resolver(
+                ProjectMcpDisabledResolver(
+                    project_store=project_store,
+                    conversation_store=conversation_store,
+                    gate=app_mcp_disabled_servers,
+                    feature_flags=resolved_feature_flags,
+                )
+            )
+            if project_store is not None
+            else None
+        )
         # Reads only for forks, so other sessions' inits need no worker thread.
         unregister_fork_environment_instructions = register_session_instructions_provider(
             ForkEnvironmentInstructionsProvider(conversation_store)
@@ -3818,6 +3835,8 @@ def create_app(
             if unregister_factory_instructions is not None:
                 unregister_factory_instructions()
             unregister_fork_environment_instructions()
+            if unregister_project_mcp_disabled is not None:
+                unregister_project_mcp_disabled()
             if unregister_factory_tools is not None:
                 unregister_factory_tools()
             install_background_title_coordinator(None)
@@ -6284,6 +6303,8 @@ def create_app(
                 auth_provider=auth_provider,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                mcp_disabled_servers=app_mcp_disabled_servers,
+                feature_flags=resolved_feature_flags,
             ),
             prefix="/v1",
             tags=["projects"],
