@@ -553,6 +553,18 @@ the header menu), and each place is a separate entry point.
   have owner-level access, because the session response carries no owner.
 - `delete`: confirmed, then removed from the list and the server.
 - `export`: Export in the header menu saves the transcript as a local file.
+- `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
+  role menu on the add form and each person's role menu offer Viewer and Editor.
+  With the server's `comment_sharing` feature on, both also offer **Commenter**
+  between them: a Commenter reads the session and its files and can leave
+  comments, but can't send messages or change files. With the feature off,
+  Commenter isn't offered, but an existing Commenter grant still shows as
+  Commenter. Under read-only sharing the add form drops Editor, so it offers
+  Viewer, plus Commenter with the feature on, and each person's role shows as a
+  fixed label. General access offers only Viewer and Editor. The info button
+  beside **Viewers can see files** explains file access by role: Commenters
+  always see files and can comment, and Editors can also change files
+  (`tests/e2e_ui/collaboration/test_comment_permission_level.py`).
 - `unread`: Mark as unread flags a session to revisit and survives a reload,
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
