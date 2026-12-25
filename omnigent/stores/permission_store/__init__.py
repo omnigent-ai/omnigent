@@ -14,7 +14,7 @@ and so do spaces, keyed by ``space_id``, behind
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from typing import TypeVar
 
 from omnigent.entities import (
@@ -643,6 +643,19 @@ class PermissionStore(ABC):
         :raises OmnigentError: ``INVALID_INPUT`` when *limit* is out of range.
         """
         return [], None
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the ids among *scheduled_task_ids* that anyone holds a grant on.
+
+        This default reads each task's first grant; stores override it with one query.
+        """
+        return frozenset(
+            task_id
+            for task_id in dict.fromkeys(scheduled_task_ids)
+            if self.list_for_scheduled_task(task_id, limit=1)[0]
+        )
 
     def resolve_scheduled_task_access(
         self,
