@@ -43,6 +43,7 @@ from omnigent.server.project_session_cleanup import (
     RunnerExitEvidenceUnavailable,
     apply_project_family_cleanup,
     preflight_project_family_archive,
+    project_cleanup_available,
     project_uses_factory,
     require_cleanup_family_size,
     require_family_in_project,
@@ -450,7 +451,7 @@ def create_projects_router(
         user_id: str | None,
         project: Project,
     ) -> dict[str, bool | int]:
-        if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
+        if not project_cleanup_available(project, getattr(request.app.state, "factory", None)):
             raise OmnigentError(
                 "Factory is off; archive and unfile sessions individually "
                 "before deleting the project.",
@@ -543,10 +544,10 @@ def create_projects_router(
             )
 
         async def read_remaining_members() -> int | None:
-            if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
+            if not project_cleanup_available(project, getattr(request.app.state, "factory", None)):
                 return None
             current = await asyncio.to_thread(project_store.get, project.id, user_id=user_id)
-            if current is None or not project_uses_factory(
+            if current is None or not project_cleanup_available(
                 current, getattr(request.app.state, "factory", None)
             ):
                 return None
@@ -672,15 +673,7 @@ def create_projects_router(
                 if require_session_cleanup:
                     if project is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-                    if (
-                        factory is not None
-                        and factory_data_available
-                        and not factory_enabled(project.config)
-                    ):
-                        # Ticket cleanup disables the project setting, not the owner's gate.
-                        live_cleanup = factory.may_be_enabled() and factory.enabled_for(
-                            project.user_id
-                        )
+                    live_cleanup = project_cleanup_available(project, factory)
                     if not live_cleanup:
                         raise OmnigentError(
                             "Session cleanup is unavailable because Factory is off; archive "

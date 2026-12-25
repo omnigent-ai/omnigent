@@ -864,6 +864,17 @@ def factory_project_resolver(factory: FactoryRuntime | None) -> Callable[[Projec
     return uses_factory
 
 
+def project_cleanup_available(project: Project, factory: FactoryRuntime | None) -> bool:
+    """Ticket cleanup disables the project setting while member cleanup may still resume."""
+    return (
+        factory is not None
+        and factory.may_be_enabled()
+        and factory.enabled_for(project.user_id)
+        and "factory" in project.config
+        and factory.tables_ready()
+    )
+
+
 def project_uses_factory(project: Project, factory: FactoryRuntime | None) -> bool:
     """Honor the owner's live flag and the project's plain Factory setting."""
     return factory_project_resolver(factory)(project)

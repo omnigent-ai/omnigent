@@ -683,14 +683,17 @@ async def test_factory_project_session_cleanup_and_delete(
                 assert disabled is not None and disabled.config["factory"]["enabled"] is False
                 if cleanup_case == "tickets":
                     await _file(client, session_id, project_id)
+                    sessions.update_conversation(session_id, archived=False)
+                    permissions.grant(BOB, session_id, LEVEL_OWNER)
+                    permissions.revoke(ALICE, session_id)
                     refused = await client.delete(delete_url, headers=AS_ALICE, params=strict)
                     assert refused.status_code == 409, refused.text
                     assert refused.json()["error"]["cleanup_code"] == "members_remaining"
                     assert refused.json()["error"]["remaining_members"] == 1
-                    unfiled = await client.patch(
-                        f"/v1/sessions/{session_id}", headers=AS_ALICE, json={"project_id": ""}
-                    )
-                    assert unfiled.status_code == 200, unfiled.text
+                    resumed = await client.post(cleanup_url, headers=AS_ALICE)
+                    assert resumed.status_code == 200, resumed.text
+                    assert resumed.json()["remaining_members"] == 0
+                    assert resumed.json()["remaining"] is False
                 if cleanup_case == "tickets-owner-off":
                     enabled_users.remove(ALICE)
                     with recorded_statements(db_uri, own_work_only=True) as statements:

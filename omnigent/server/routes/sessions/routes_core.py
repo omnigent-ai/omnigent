@@ -174,8 +174,8 @@ from omnigent.server.project_cleanup_walks import (
 from omnigent.server.project_session_cleanup import (
     _completion_certificate_value,
     factory_project_resolver,
+    project_cleanup_available,
     project_fence_options,
-    project_uses_factory,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -5581,7 +5581,7 @@ def register_core_routes(
                 if project_store is not None
                 else None
             )
-            if current_project is None or not project_uses_factory(
+            if current_project is None or not project_cleanup_available(
                 current_project, getattr(request.app.state, "factory", None)
             ):
                 raise OmnigentError(
