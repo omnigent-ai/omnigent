@@ -3598,16 +3598,20 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Return the public id of a stored session; stores that map ids override this."""
         return stored
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        source = self.get_conversation(session_id)
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        source = self.get_conversation(session_id, label_keys=label_keys)
         if source is None:
             return []
         family_id = source.family_id
         if family_id is None:
             return [source]
-        return self.get_session_families([family_id])[family_id]
+        return self.get_session_families([family_id], label_keys=label_keys)[family_id]
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:
             return families
@@ -3622,7 +3626,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .order_by(SqlConversationMetadata.family_id, SqlConversationMetadata.id)
                     .limit(len(family_batch) * MAX_SESSION_FAMILY_MEMBERS + 1)
                 ).all()
-            members = self.get_conversations([row.id for row in rows])
+            members = self.get_conversations([row.id for row in rows], label_keys=label_keys)
             for row in rows:
                 if row.id in members:
                     families[row.family_id].append(members[row.id])

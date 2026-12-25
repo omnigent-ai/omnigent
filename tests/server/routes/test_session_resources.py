@@ -5469,13 +5469,17 @@ class _FamilyConversationStore(_ConversationStore):
             workspace="/workspace/project-worktrees/inherited",
         )
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
         """
         Return the session's family members, or just the session when it has none.
 
         :param session_id: Session to look up.
+        :param label_keys: Ignored; the canned members carry no unrelated labels.
         :returns: Family members, empty for an unknown session.
         """
+        del label_keys
         source = self._conversations.get(session_id)
         if source is None:
             return []
@@ -5488,10 +5492,16 @@ class _FamilyConversationStore(_ConversationStore):
         ]
 
 
+def _family_app(conversation_store: _ConversationStore, **router_options: Any) -> FastAPI:
+    app = _sessions_app(conversation_store, **router_options)
+    app.state.feature_flags = FeatureFlags(frozenset({Feature.FAMILY_RELATIVE_FILE_READS}))
+    return app
+
+
 @pytest.fixture
 async def family_client(runner_globals_reset: None) -> AsyncIterator[httpx.AsyncClient]:
     del runner_globals_reset
-    transport = httpx.ASGITransport(app=_sessions_app(_FamilyConversationStore()))
+    transport = httpx.ASGITransport(app=_family_app(_FamilyConversationStore()))
     async with httpx.AsyncClient(transport=transport, base_url="http://server") as c:
         yield c
 
@@ -5567,7 +5577,8 @@ async def test_filesystem_family_scope_reads_the_member_workspace(
             {"scope": "family", "base": "host"},
             400,
         ),
-        ("/shot.png", {"scope": "family"}, 400),
+        ("/shots//shot.png", {"scope": "family"}, 400),
+        ("/shot.png", {"scope": "family", "download": "true"}, 400),
         # Extra leading slashes that browse normalization would otherwise collapse.
         (
             "/%2F%2Fworkspace/project-worktrees/worker/shot.png",
@@ -5601,8 +5612,17 @@ async def test_filesystem_family_scope_rejects_reads_outside_member_workspaces(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("workspace/project-worktrees/worker/shot.png", {"scope": "family", "base": "host"}),
+        ("shot.png", {"scope": "family"}),
+    ],
+)
 async def test_filesystem_family_scope_reads_only_the_primary_environment(
     family_client: httpx.AsyncClient,
+    path: str,
+    query: dict[str, str],
 ) -> None:
     """Recorded workspaces root the primary environment, not a terminal's."""
     fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
@@ -5610,8 +5630,8 @@ async def test_filesystem_family_scope_reads_only_the_primary_environment(
 
     response = await family_client.get(
         f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/terminal_runner_s1"
-        "/filesystem/workspace/project-worktrees/worker/shot.png",
-        params={"scope": "family", "base": "host"},
+        f"/filesystem/{path}",
+        params=query,
     )
 
     assert response.status_code == 400, response.text
@@ -5620,6 +5640,13 @@ async def test_filesystem_family_scope_reads_only_the_primary_environment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "query"),
+    [
+        ("workspace/project-worktrees/worker/shot.png", {"scope": "family", "base": "host"}),
+        ("shot.png", {"scope": "family"}),
+    ],
+)
 @pytest.mark.parametrize(
     "store_options",
     [
@@ -5632,18 +5659,19 @@ async def test_filesystem_family_scope_reads_only_the_primary_environment(
 async def test_filesystem_family_scope_fails_closed_without_a_host_or_bounded_workspace(
     runner_globals_reset: None,
     store_options: dict[str, Any],
+    path: str,
+    query: dict[str, str],
 ) -> None:
     del runner_globals_reset
-    app = _sessions_app(_FamilyConversationStore(**store_options))
+    app = _family_app(_FamilyConversationStore(**store_options))
     fake_runner = _FakeRunnerClient(payload=_fs_list_payload())
     set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://server"
     ) as client:
         response = await client.get(
-            f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default"
-            "/filesystem/workspace/project-worktrees/worker/shot.png",
-            params={"scope": "family", "base": "host"},
+            f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem/{path}",
+            params=query,
         )
 
     assert response.status_code == 404, response.text
@@ -5733,6 +5761,254 @@ async def test_filesystem_family_scope_requires_browse_access_to_both_sessions(
     else:
         assert fake_runner.calls == []
         assert "X-Omnigent-File-Scope" not in response.headers
+
+
+# Each same-host member workspace a relative ``shot.png`` is tried in: the deeper
+# worker wins its twin's path, and the other host, "/" and same-root members never qualify.
+_FAMILY_RELATIVE_MEMBER_IDS = (
+    _FAMILY_WORKER_ID,
+    _FAMILY_NESTED_WORKER_ID,
+    _FAMILY_ENCLOSING_ID,
+    _FAMILY_INHERITED_HOST_ID,
+)
+
+
+def _family_relative_runner(*holder_ids: str, status_code: int = 404) -> _FakeRunnerClient:
+    """A runner where only *holder_ids* have ``shot.png``; other reads get *status_code*."""
+    png = {
+        "object": "session.environment.filesystem.file_content",
+        "path": "shot.png",
+        "content_type": "image/png",
+        "encoding": "base64",
+        "content": "iVBORw0KGgo=",
+        "bytes": 8,
+    }
+    return _FakeRunnerClient(
+        payload={"error": {"code": "not_found", "message": "No such file"}},
+        status_code=status_code,
+        responses={
+            f"/v1/sessions/{member_id}/resources/environments/default"
+            "/filesystem/shot.png?limit=20&order=desc&scope=workspace": (200, png)
+            for member_id in holder_ids
+        },
+    )
+
+
+def _probed_session_ids(fake_runner: _FakeRunnerClient) -> list[str]:
+    return [url.split("/")[3] for _, url in fake_runner.calls]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder_id", _FAMILY_RELATIVE_MEMBER_IDS)
+async def test_filesystem_family_scope_reads_a_relative_path_from_the_one_member_with_it(
+    family_client: httpx.AsyncClient,
+    holder_id: str,
+) -> None:
+    """A relative family read tries each member workspace and serves the single copy."""
+    fake_runner = _family_relative_runner(holder_id)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem/shot.png",
+        params={"scope": "family"},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Omnigent-File-Scope"] == "family"
+    assert response.headers["Access-Control-Expose-Headers"] == "X-Omnigent-File-Scope"
+    assert response.json()["content"] == "iVBORw0KGgo="
+    assert _probed_session_ids(fake_runner) == list(_FAMILY_RELATIVE_MEMBER_IDS)
+    assert all(
+        url.endswith("/filesystem/shot.png?limit=20&order=desc&scope=workspace")
+        for _, url in fake_runner.calls
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("holder_ids", "status_code", "status"),
+    [
+        ((), 404, 404),
+        # Two copies cannot say which one the reply meant.
+        ((_FAMILY_WORKER_ID, _FAMILY_ENCLOSING_ID), 404, 404),
+        # A member that fails to answer is not taken as missing the file.
+        ((_FAMILY_ENCLOSING_ID,), 500, 502),
+    ],
+)
+async def test_filesystem_family_scope_serves_no_relative_path_without_a_single_copy(
+    family_client: httpx.AsyncClient,
+    holder_ids: tuple[str, ...],
+    status_code: int,
+    status: int,
+) -> None:
+    fake_runner = _family_relative_runner(*holder_ids, status_code=status_code)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem/shot.png",
+        params={"scope": "family"},
+    )
+
+    assert response.status_code == status, response.text
+    assert "X-Omnigent-File-Scope" not in response.headers
+    if status == 404:
+        assert response.json()["detail"] == (
+            "No session in this family has a readable workspace holding that path"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("granted_ids", "probed_ids", "status"),
+    [
+        # The worker's grant covers its sub-agent.
+        (
+            (_FAMILY_SOURCE_ID, _FAMILY_WORKER_ID),
+            [_FAMILY_WORKER_ID, _FAMILY_INHERITED_HOST_ID],
+            200,
+        ),
+        # The unshared worker's copy reads the same as no copy at all.
+        ((_FAMILY_SOURCE_ID,), [], 404),
+    ],
+)
+async def test_filesystem_family_scope_reads_relative_paths_only_from_shared_members(
+    runner_globals_reset: None,
+    granted_ids: tuple[str, ...],
+    probed_ids: list[str],
+    status: int,
+) -> None:
+    del runner_globals_reset
+    permissions = _StubPermissionStore()
+    for session_id in granted_ids:
+        permissions.add_grant("alice@example.com", session_id, LEVEL_EDIT)
+    app = _family_app(
+        _FamilyConversationStore(),
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    fake_runner = _family_relative_runner(_FAMILY_WORKER_ID)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        response = await client.get(
+            f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem/shot.png",
+            params={"scope": "family"},
+            headers={"X-Forwarded-Email": "alice@example.com"},
+        )
+
+    assert response.status_code == status, response.text
+    assert _probed_session_ids(fake_runner) == probed_ids
+
+
+@pytest.mark.asyncio
+async def test_filesystem_family_scope_reads_no_relative_path_past_the_member_limit(
+    family_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server.routes.sessions import routes_resources
+
+    monkeypatch.setattr(
+        routes_resources, "_FAMILY_RELATIVE_READ_LIMIT", len(_FAMILY_RELATIVE_MEMBER_IDS) - 1
+    )
+    fake_runner = _family_relative_runner(_FAMILY_WORKER_ID)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    response = await family_client.get(
+        f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem/shot.png",
+        params={"scope": "family"},
+    )
+
+    assert response.status_code == 404, response.text
+    assert fake_runner.calls == []
+
+
+@pytest.mark.asyncio
+async def test_filesystem_family_scope_refuses_relative_paths_while_its_flag_is_off(
+    runner_globals_reset: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off, a relative family read is refused before any family lookup or runner read."""
+    del runner_globals_reset
+    store = _FamilyConversationStore()
+    family_lookups: list[str] = []
+    get_session_family = store.get_session_family
+
+    def record_family_lookup(session_id: str, **options: Any) -> list[Conversation]:
+        family_lookups.append(session_id)
+        return get_session_family(session_id, **options)
+
+    monkeypatch.setattr(store, "get_session_family", record_family_lookup)
+    fake_runner = _family_relative_runner(_FAMILY_WORKER_ID)
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    files = f"/v1/sessions/{_FAMILY_SOURCE_ID}/resources/environments/default/filesystem"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=_sessions_app(store)), base_url="http://server"
+    ) as client:
+        relative = await client.get(f"{files}/shot.png", params={"scope": "family"})
+        assert relative.status_code == 400, relative.text
+        assert family_lookups == []
+        assert fake_runner.calls == []
+
+        absolute = await client.get(
+            f"{files}/workspace/project-worktrees/worker/shot.png",
+            params={"scope": "family", "base": "host"},
+        )
+
+    assert absolute.status_code == 200, absolute.text
+    assert absolute.headers["X-Omnigent-File-Scope"] == "family"
+
+
+_STORED_HOST_ID = "ab" * 16
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("holders", "status"), [(("first",), 200), (("first", "second"), 404)])
+async def test_filesystem_family_scope_reads_a_relative_path_from_a_stored_family(
+    runner_globals_reset: None,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    holders: tuple[str, ...],
+    status: int,
+) -> None:
+    """A stored family serves the single copy, loading only its members' routing labels."""
+    del runner_globals_reset
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    unrelated = {f"example.note.{index}": "x" for index in range(40)}
+    source = store.create_conversation(
+        host_id=_STORED_HOST_ID, workspace="/workspace/project/app", labels=unrelated
+    )
+    workers: dict[str, str] = {}
+    for name in ("first", "second"):
+        worker = store.create_conversation(
+            host_id=_STORED_HOST_ID,
+            workspace=f"/workspace/project-worktrees/{name}",
+            labels=unrelated,
+        )
+        store.add_new_sibling(source.id, worker.id, user_id=None)
+        workers[name] = worker.id
+    member_label_keys: list[tuple[str, ...] | None] = []
+    fetch_labels_bulk = sqlalchemy_store._fetch_labels_bulk
+
+    def record_label_keys(session, conversation_ids, *, keys=None):
+        member_label_keys.append(keys)
+        return fetch_labels_bulk(session, conversation_ids, keys=keys)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels_bulk", record_label_keys)
+    fake_runner = _family_relative_runner(*(workers[name] for name in holders))
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    transport = httpx.ASGITransport(app=_family_app(store))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        response = await client.get(
+            f"/v1/sessions/{source.id}/resources/environments/default/filesystem/shot.png",
+            params={"scope": "family"},
+        )
+
+    assert response.status_code == status, response.text
+    assert sorted(_probed_session_ids(fake_runner)) == sorted(workers.values())
+    assert member_label_keys and None not in member_label_keys
 
 
 @contextlib.asynccontextmanager

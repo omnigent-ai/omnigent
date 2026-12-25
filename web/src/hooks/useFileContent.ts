@@ -127,7 +127,8 @@ export async function fetchWorkspaceVideoBlob(
 
 /**
  * A confined read the server must acknowledge: `workspace` reads only the session's own
- * workspace; `family` reads a host-absolute path from a same-family session's workspace.
+ * workspace; `family` reads a host-absolute path from a same-family session's workspace,
+ * or a relative path from the one other same-family workspace that has it.
  */
 export type FileReadScope = "workspace" | "family";
 
@@ -138,8 +139,8 @@ export async function fetchFileContent(
   options: { scope?: FileReadScope; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
   const { sshTarget, ...query } = options;
-  // The workspace API reads only inside the workspace, so it serves either scope.
-  if (!browseLocationBase(path)) {
+  // The workspace API reads only the session's own workspace, which a family read looks past.
+  if (!browseLocationBase(path) && query.scope !== "family") {
     const viaApi = await readFileViaWorkspaceApi(conversationId, path, signal, sshTarget);
     if (viaApi) return viaApi;
   }

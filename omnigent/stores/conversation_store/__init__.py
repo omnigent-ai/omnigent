@@ -2354,12 +2354,22 @@ class ConversationStore(ABC):
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        """Return family members in stable creation order, including archived members."""
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Return family members in stable creation order, including archived members.
+
+        :param label_keys: Exact label keys to load for each member; ``None`` loads all.
+        """
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
-        """Batch-load bounded families in stable creation order, including archived members."""
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
+        """Batch-load bounded families in stable creation order, including archived members.
+
+        :param label_keys: Exact label keys to load for each member; ``None`` loads all.
+        """
         raise NotImplementedError
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:

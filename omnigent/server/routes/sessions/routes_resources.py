@@ -57,7 +57,12 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_terminal_name,
 )
 from omnigent.planes.image_admission import image_admission_gate
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -492,6 +497,8 @@ _FAMILY_FILE_SCOPE_HEADERS = {
     "X-Omnigent-File-Scope": "family",
     "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
 }
+# Most member workspaces a relative family read tries; a larger family gets a 404.
+_FAMILY_RELATIVE_READ_LIMIT = 16
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _attachment_upload_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1722,51 +1729,86 @@ def register_resources_routes(
             return True, "/" + client_path.lstrip("/")
         return False, client_path
 
-    def _family_workspace_match(
-        source: Conversation, absolute_path: str
-    ) -> tuple[str, str] | None:
-        """Pick the same-host family member whose workspace holds *absolute_path*.
+    def _family_workspace_matches(
+        source: Conversation, path: str, *, relative: bool
+    ) -> list[tuple[str, str]]:
+        """Pick the same-host family workspaces that may hold *path*.
+
+        An absolute path names one file, held by the deepest member workspace
+        containing it. A relative path is tried under each other member's
+        workspace, and each candidate resolves the same way.
 
         :param source: The displayed session.
-        :param absolute_path: Canonical host-absolute path.
-        :returns: ``(member_session_id, path_relative_to_its_workspace)``, or
-            ``None`` when no other member qualifies.
+        :param path: Canonical host-absolute path, or a canonical workspace-relative
+            one when *relative*.
+        :param relative: Whether *path* is relative to a member's workspace.
+        :returns: Distinct ``(member_session_id, path_relative_to_its_workspace)``
+            pairs, in family order; empty when no other member qualifies.
         """
         try:
-            family = conversation_store.get_session_family(source.id)
+            family = conversation_store.get_session_family(
+                source.id, label_keys=ROUTING_LABEL_KEYS
+            )
         except NotImplementedError:
-            return None
-        host_owner = routing_host_session(source, conversation_store)
+            return []
+        loaded: dict[str, Conversation | None] = {member.id: member for member in family}
+        host_owner = routing_host_session(
+            source, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=loaded
+        )
         # Without a known host nothing shows that a member's files share this
         # session's filesystem, and without a known workspace the own-workspace
         # exclusion below cannot be applied.
         source_workspace = source.workspace or (host_owner.workspace if host_owner else None)
         if host_owner is None or host_owner.host_id is None or not source_workspace:
-            return None
+            return []
         source_host_id = host_owner.host_id
-        # The displayed session reads its own workspace with ``scope=workspace``,
-        # so a member rooted at the same or an enclosing directory never serves it.
-        # A "/" workspace holds every path.
+        # A "/" or relative workspace leaves no bounded outside to read from.
         source_root = source_workspace.rstrip("/")
-        if not source_root.startswith("/") or absolute_path.startswith(f"{source_root}/"):
+        if not source_root.startswith("/"):
+            return []
+        # A "/" workspace would hold every host path, so it never matches.
+        member_roots = [
+            (member, root)
+            for member in family
+            if member.id != source.id
+            and (root := (member.workspace or "").rstrip("/")).startswith("/")
+        ]
+        same_host: dict[str, bool] = {}
+
+        def deepest_member(absolute_path: str) -> tuple[str, str] | None:
+            # The displayed session reads its own workspace with ``scope=workspace``,
+            # so a member rooted at the same or an enclosing directory never serves it.
+            if absolute_path.startswith(f"{source_root}/"):
+                return None
+            holders = sorted(
+                (
+                    (member, root)
+                    for member, root in member_roots
+                    if absolute_path.startswith(f"{root}/")
+                ),
+                key=lambda holder: len(holder[1]),
+                reverse=True,
+            )
+            for member, root in holders:
+                # The reply cites a path on the displayed session's host; a member on
+                # another host may record the same path for different files, and its
+                # reads route through another host's tunnel.
+                if member.id not in same_host:
+                    owner = routing_host_session(
+                        member, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=loaded
+                    )
+                    same_host[member.id] = owner is not None and owner.host_id == source_host_id
+                if same_host[member.id]:
+                    return member.id, absolute_path[len(root) + 1 :]
             return None
-        match: tuple[str, str] | None = None
-        matched_root_length = -1
-        for member in family:
-            # A "/" workspace would hold every host path, so it never matches.
-            root = (member.workspace or "").rstrip("/")
-            if member.id == source.id or not root.startswith("/"):
-                continue
-            if not absolute_path.startswith(f"{root}/") or len(root) <= matched_root_length:
-                continue
-            # The reply cites a path on the displayed session's host; a member on
-            # another host may record the same path for different files, and its
-            # reads route through another host's tunnel.
-            if routing_host_id(member, conversation_store) != source_host_id:
-                continue
-            match = (member.id, absolute_path[len(root) + 1 :])
-            matched_root_length = len(root)
-        return match
+
+        candidates = [f"{root}/{path}" for _, root in member_roots] if relative else [path]
+        matches: list[tuple[str, str]] = []
+        for candidate in candidates:
+            match = deepest_member(candidate)
+            if match is not None and match not in matches:
+                matches.append(match)
+        return matches
 
     async def _family_workspace_target(
         source: Conversation, absolute_path: str
@@ -1788,10 +1830,80 @@ def register_resources_routes(
         """
         if posixpath.normpath(absolute_path) != absolute_path or absolute_path.startswith("//"):
             raise HTTPException(status_code=400, detail="Family scope requires a canonical path")
-        match = await asyncio.to_thread(_family_workspace_match, source, absolute_path)
-        if match is None:
+        matches = await asyncio.to_thread(
+            _family_workspace_matches, source, absolute_path, relative=False
+        )
+        if not matches:
             raise _family_path_not_found()
-        return match
+        return matches[0]
+
+    async def _read_family_relative_file(
+        request: Request,
+        source: Conversation,
+        relative_path: str,
+        params: dict[str, str],
+        host_params: dict[str, Any],
+    ) -> dict[str, Any] | _RunnerJSONResponse:
+        """Read a relative path from the one family workspace that has it.
+
+        A reply often names a file the way a nested worker did in its own
+        workspace (e.g. ``shots/shot.png`` in a sibling git worktree). Each
+        same-host member workspace outside the displayed one is tried, as an
+        ordinary workspace-scoped read under that member's own browse
+        authorization, and only a single copy is served.
+
+        :param request: The incoming request, for each member's authorization.
+        :param source: The displayed session, already authorized for browsing.
+        :param relative_path: Workspace-relative path, e.g. ``"shots/shot.png"``.
+        :param params: Listing query params for the runner read.
+        :param host_params: Listing args for a host-served read, without ``path``.
+        :returns: The single member's read result.
+        :raises HTTPException: 400 for a non-canonical path, 404 when no readable
+            member workspace or more than one has it.
+        """
+        if ntpath.isabs(relative_path) or any(
+            segment in ("", ".", "..") for segment in relative_path.split("/")
+        ):
+            raise HTTPException(status_code=400, detail="Family scope requires a canonical path")
+        targets = await asyncio.to_thread(
+            _family_workspace_matches, source, relative_path, relative=True
+        )
+        # Every candidate has to be read to show the copy is unique.
+        if len(targets) > _FAMILY_RELATIVE_READ_LIMIT:
+            raise _family_path_not_found()
+        found: dict[str, Any] | _RunnerJSONResponse | None = None
+        for member_id, member_path in targets:
+            try:
+                conv, owner = await _authorize_browse_read_with_owner(
+                    member_id, request, member_path
+                )
+            except OmnigentError:
+                continue
+            query = urllib.parse.urlencode({**params, "scope": "workspace"})
+            try:
+                result = await _fs_get_forwarding_json(
+                    member_id,
+                    conv,
+                    op="list_or_read",
+                    host_params={**host_params, "path": member_path},
+                    runner_path=(
+                        f"/v1/sessions/{member_id}/resources/environments"
+                        f"/{_runner_environment_segment(DEFAULT_ENVIRONMENT_ID)}/filesystem"
+                        f"/{_runner_path_segment(member_path, absolute=False)}?{query}"
+                    ),
+                    filesystem_refusals="runner_message" if owner else "generic_message",
+                )
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.NOT_FOUND:
+                    raise
+                continue
+            if found is not None:
+                # Two workspaces have the file, so the path cannot say which one the reply meant.
+                raise _family_path_not_found()
+            found = result
+        if found is None:
+            raise _family_path_not_found()
+        return found
 
     def _family_path_not_found() -> HTTPException:
         """The one answer for a family path with no readable member workspace.
@@ -4350,8 +4462,9 @@ def register_resources_routes(
             attachment with no size cap instead of the capped JSON
             envelope. A directory rejects it with 400.
         :param scope: ``workspace`` also confines owner reads, including symlinks.
-            ``family`` takes a host-absolute path and reads it from the family
-            session whose workspace holds it, confined like ``workspace``.
+            ``family`` reads a host-absolute path from the family session whose
+            workspace holds it, or a relative path from the one other family
+            workspace that has it, confined like ``workspace``.
         :returns: File content or directory listing, or the raw file.
         """
         params: dict[str, str] = {"limit": str(limit), "order": order}
@@ -4369,20 +4482,28 @@ def register_resources_routes(
         absolute, relative_path = _resolve_browse_path(request, relative_path)
         family_scope = scope == "family"
         if family_scope:
-            # ``base=host`` with the path's leading slash dropped, as the client sends
-            # it; checked before browse normalization collapses extra leading slashes.
-            # Matching uses recorded workspaces, which root the primary environment;
-            # a terminal environment may be rooted elsewhere.
+            # Absolute paths arrive as ``base=host`` minus their leading slash, so a raw
+            # leading slash is refused before normalization collapses it. Recorded
+            # workspaces root only the primary environment.
+            flags = getattr(request.app.state, "feature_flags", FeatureFlags())
             if (
-                not absolute
-                or download
+                download
                 or requested_path.startswith("/")
+                or (not absolute and not flags.enabled(Feature.FAMILY_RELATIVE_FILE_READS))
                 or environment_id != DEFAULT_ENVIRONMENT_ID
             ):
-                raise HTTPException(
-                    status_code=400, detail="Family scope reads an absolute file path"
-                )
+                raise HTTPException(status_code=400, detail="Family scope reads a file path")
             source = await _authorize_browse_read(session_id, request)
+            if not absolute:
+                result = await _read_family_relative_file(
+                    request,
+                    source,
+                    relative_path,
+                    params,
+                    {"limit": limit, "after": after, "before": before, "order": order},
+                )
+                response.headers.update(_FAMILY_FILE_SCOPE_HEADERS)
+                return _skip_gzip_for_binary(request, response, result)
             # From here on this is an ordinary workspace-scoped read of the member
             # session, under that session's own browse authorization.
             session_id, relative_path = await _family_workspace_target(source, relative_path)
