@@ -57,7 +57,11 @@ function useAttachedElement(ref: RefObject<HTMLElement | null>) {
  * Offset of `listRef` from the top of the scroll content, kept current as the
  * sections above it grow, shrink, expand, or collapse.
  */
-function useListScrollMargin(listRef: RefObject<HTMLElement | null>, scroller: HTMLElement | null) {
+function useListScrollMargin(
+  listRef: RefObject<HTMLElement | null>,
+  scroller: HTMLElement | null,
+  items: readonly unknown[],
+) {
   const [margin, setMargin] = useState(0);
   const measure = useCallback(() => {
     const list = listRef.current;
@@ -66,8 +70,22 @@ function useListScrollMargin(listRef: RefObject<HTMLElement | null>, scroller: H
       list.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
     setMargin((previous) => (Math.abs(previous - next) < 0.5 ? previous : next));
   }, [listRef, scroller]);
-  // Layout above the list can change on any render of the section.
-  useLayoutEffect(measure);
+  useLayoutEffect(measure, [measure, items]);
+  const pendingFrame = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (pendingFrame.current !== null) return;
+    pendingFrame.current = requestAnimationFrame(() => {
+      pendingFrame.current = null;
+      measure();
+    });
+  });
+  useEffect(
+    () => () => {
+      if (pendingFrame.current !== null) cancelAnimationFrame(pendingFrame.current);
+      pendingFrame.current = null;
+    },
+    [],
+  );
   useLayoutEffect(() => {
     if (!scroller || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -107,7 +125,7 @@ export function VirtualSessionRows<Item extends { id: string }>({
 }) {
   const listRef = useRef<HTMLUListElement>(null);
   const scrollElement = useAttachedElement(scrollElementRef);
-  const scrollMargin = useListScrollMargin(listRef, scrollElement);
+  const scrollMargin = useListScrollMargin(listRef, scrollElement, items);
   const indexById = useMemo(() => new Map(items.map((item, index) => [item.id, index])), [items]);
   const [interactedId, setInteractedId] = useState<string | null>(null);
   // Kept apart from the last pointed-at row: a touch scroll presses other rows while a rename

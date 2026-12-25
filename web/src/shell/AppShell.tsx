@@ -505,11 +505,12 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? (serverConversationId ?? null)
       : null,
   );
+  const readsBoundSession = !activeConv;
   const boundSessionStatus = useChatStore((s) =>
-    s.conversationId === serverConversationId ? s.sessionStatus : null,
+    readsBoundSession && s.conversationId === serverConversationId ? s.sessionStatus : null,
   );
   const boundBackgroundTaskCount = useChatStore((s) =>
-    s.conversationId === serverConversationId ? s.backgroundTaskCount : 0,
+    readsBoundSession && s.conversationId === serverConversationId ? s.backgroundTaskCount : 0,
   );
   const actionConversation = useMemo<Conversation | null>(() => {
     if (!isKnownTopLevel || !isOwnerLevel(permissionLevel)) return null;
@@ -1124,17 +1125,17 @@ function AppShellImpl() {
   // in `starting` (a relaunch the moment a message is sent — `turnActive`) is
   // coming up. Snapshot fallback so an off-sidebar/child session still gets its
   // `host_id`.
-  const chatStatus = useChatStore((s) => s.status);
+  const turnStreaming = useChatStore((s) => s.status === "streaming");
   // Server session status (driven by `session.status` SSE + snapshot). A
   // `failed` session suppresses the terminal-startup spinner so a crashed
   // runner shows only the error banner, not a spinner that can never resolve.
-  const sessionStatus = useChatStore((s) => s.sessionStatus);
+  const sessionFailed = useChatStore((s) => s.sessionStatus === "failed");
   // Set when this client launches a runner outside the send path (a host
   // switch); extends the liveness startup grace so the move spins.
   const runnerLaunchedAt = useChatStore((s) => s.runnerLaunchedAt);
   const livenessRow = activeConv ?? livenessRowFromSession(activeSession);
   const liveness = useSessionLiveness(conversationId ?? undefined, livenessRow, {
-    turnActive: chatStatus === "streaming",
+    turnActive: turnStreaming,
     launchedAt: runnerLaunchedAt,
   });
   // Workspace relays and terminal inventory stay on the URL-scoped agent.
@@ -3447,12 +3448,12 @@ function AppShellImpl() {
   // window but can never come up — so drop the spinner and let the error banner
   // stand alone. A runner *disconnect* also marks the session failed, though,
   // and that status lingers until the relaunched runner pushes a fresh edge —
-  // so an in-flight send (`chatStatus === "streaming"`, which is what upgrades
+  // so an in-flight send (`turnStreaming`, which is what upgrades
   // liveness to `starting`) overrides the suppression: the host is relaunching
   // the runner right now and the user must see the spinner, not a silent gap.
   // If the relaunch fails, the fresh `session.status: failed` edge settles the
   // local send lifecycle back to `idle` and the suppression re-engages.
-  // `sessionStatus` (declared above) is set by both the live
+  // `sessionFailed` (declared above) is set by both the live
   // `session.status:failed` push and the snapshot reload.
   // A host switch tears down the old runner, which can push a lingering
   // `failed` before the new one connects — so a just-requested launch lifts
@@ -3491,7 +3492,7 @@ function AppShellImpl() {
   const terminalStartingUp =
     !isNativeSubagentMirror &&
     !terminalsAvailable &&
-    (sessionStatus !== "failed" || chatStatus === "streaming" || launchPending) &&
+    (!sessionFailed || turnStreaming || launchPending) &&
     (livenessRowPending ||
       launchPending ||
       sandboxLaunching ||
@@ -3503,7 +3504,7 @@ function AppShellImpl() {
           liveness.kind === "starting" ||
           liveness.kind === "unknown")) ||
       // A send in flight is this client (re)launching the runner now.
-      (chatStatus === "streaming" && liveness.kind !== "online") ||
+      (turnStreaming && liveness.kind !== "online") ||
       freshOnlineGrace);
   // A rail-opened shell (any open terminal key other than the agent's
   // own terminal) takes over the main view chrome-free:

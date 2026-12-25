@@ -30,21 +30,58 @@ import {
   useEffect,
   useId,
   useMemo,
+  useLayoutEffect,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { isTempConvId } from "@/store/chatStore";
 import { type RunnerHealthInput, useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSession } from "@/hooks/useSession";
 
-const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
-const HostHealthContext = createContext<Map<string, boolean | null>>(new Map());
+interface MapStore<V> {
+  get: () => Map<string, V>;
+  set: (next: Map<string, V>) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createMapStore<V>(initial: Map<string, V>): MapStore<V> {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: (next) => {
+      if (next === current) return;
+      current = next;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+}
+
+function usePublishedMap<V>(map: Map<string, V>): MapStore<V> {
+  const [store] = useState(() => createMapStore(map));
+  useLayoutEffect(() => store.set(map), [store, map]);
+  return store;
+}
+
+function useMapStoreEntry<V>(store: MapStore<V>, key: string | undefined): V | undefined {
+  return useSyncExternalStore(store.subscribe, () =>
+    key === undefined ? undefined : store.get().get(key),
+  );
+}
+
+const RunnerHealthContext = createContext<MapStore<boolean>>(createMapStore(new Map()));
+const HostHealthContext = createContext<MapStore<boolean | null>>(createMapStore(new Map()));
 // Bound-host version per session, for the info popover's version footer.
 // Sourced from the `/health` poll only — that poll always covers the open
 // session (the only place the popover is shown), so the stream/sidebar
 // path the online maps merge isn't needed here.
-const HostVersionContext = createContext<Map<string, string | null>>(new Map());
+const HostVersionContext = createContext<MapStore<string | null>>(createMapStore(new Map()));
 
 // Lets a transient view register extra sessions into the single fallback
 // poll while it's mounted (keyed per-consumer so registrants don't clobber
@@ -192,11 +229,17 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
     return map;
   }, [polledHealth]);
 
+  const runnerHealthStore = usePublishedMap(runnerHealth);
+  const hostHealthStore = usePublishedMap(hostHealth);
+  const hostVersionStore = usePublishedMap(hostVersion);
+
   return (
     <RunnerHealthRegistryContext.Provider value={register}>
-      <RunnerHealthContext.Provider value={runnerHealth}>
-        <HostHealthContext.Provider value={hostHealth}>
-          <HostVersionContext.Provider value={hostVersion}>{children}</HostVersionContext.Provider>
+      <RunnerHealthContext.Provider value={runnerHealthStore}>
+        <HostHealthContext.Provider value={hostHealthStore}>
+          <HostVersionContext.Provider value={hostVersionStore}>
+            {children}
+          </HostVersionContext.Provider>
         </HostHealthContext.Provider>
       </RunnerHealthContext.Provider>
     </RunnerHealthRegistryContext.Provider>
@@ -206,9 +249,7 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
 // `undefined` = not yet polled. Callers must treat it as "unknown" and
 // not block — only `false` means "known offline, skip the request".
 export function useSessionRunnerOnline(sessionId: string | undefined): boolean | undefined {
-  const map = useContext(RunnerHealthContext);
-  if (!sessionId) return undefined;
-  return map.get(sessionId);
+  return useMapStoreEntry(useContext(RunnerHealthContext), sessionId || undefined);
 }
 
 /**
@@ -225,9 +266,7 @@ export function useSessionRunnerOnline(sessionId: string | undefined): boolean |
  * "host down".
  */
 export function useSessionHostOnline(sessionId: string | undefined): boolean | null | undefined {
-  const map = useContext(HostHealthContext);
-  if (!sessionId) return undefined;
-  return map.get(sessionId);
+  return useMapStoreEntry(useContext(HostHealthContext), sessionId || undefined);
 }
 
 /**
@@ -241,9 +280,7 @@ export function useSessionHostOnline(sessionId: string | undefined): boolean | n
  * callers treat both `null` and `undefined` as "nothing to show".
  */
 export function useSessionHostVersion(sessionId: string | undefined): string | null | undefined {
-  const map = useContext(HostVersionContext);
-  if (!sessionId) return undefined;
-  return map.get(sessionId);
+  return useMapStoreEntry(useContext(HostVersionContext), sessionId || undefined);
 }
 
 /**
@@ -263,5 +300,6 @@ export function useRunnerHealthRegistration(sessions: RunnerHealthInput[]): Map<
     register(key, sessions);
     return () => register(key, null);
   }, [register, key, sessions]);
-  return useContext(RunnerHealthContext);
+  const store = useContext(RunnerHealthContext);
+  return useSyncExternalStore(store.subscribe, store.get);
 }
