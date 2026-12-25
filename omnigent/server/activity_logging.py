@@ -23,8 +23,8 @@ new session still finishes.
     that isn't logged; a multipart create that uploads its agent logs every failure
     once its form is read. ``bundled``: ``True`` for that multipart create.
     ``joined``: ``True`` when the create lost a race to start a project identity's
-    session to one that became ready; it then returns that session, or raises an error
-    naming it. A role's start never sets it: it logs the session it stores, even when
+    session to one that became ready; it then returns that session or raises an error.
+    A role's start never sets it: it logs the session it stores, even when
     it then loses that race and returns the winner or fails.
 ``session.forked``
     ``POST /v1/sessions/{id}/fork``.
