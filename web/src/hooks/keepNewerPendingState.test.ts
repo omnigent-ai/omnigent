@@ -204,6 +204,49 @@ describe("keepStreamedLiveness", () => {
     expect(result.data[0]?.host_online).toBe(true);
   });
 
+  it("keeps a row the stream pushed while the list request was in flight", async () => {
+    let respond: ((response: Response) => void) | undefined;
+    vi.mocked(authenticatedFetch).mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    const request = fetchConversationsPage({
+      queryClient: new QueryClient(),
+      searchQuery: "",
+      includeArchived: false,
+      visibility: "mine",
+      limit: 10,
+    });
+    noteStreamLiveness([
+      { ...livenessRow("sess_pushed"), status: "idle", title: "Renamed", runner_online: true },
+    ]);
+    respond!(
+      jsonListResponse([
+        livenessRow("sess_pushed", { status: "running", title: "Old" }),
+        livenessRow("sess_other", { status: "running" }),
+      ]),
+    );
+
+    const fetched = await request;
+    expect(fetched.data[0]).toMatchObject({ status: "idle", title: "Renamed" });
+    expect(fetched.data[1]?.status).toBe("running");
+  });
+
+  it("keeps the later runner reading when both carry runner_observed_at", () => {
+    const since = currentLivenessOrder();
+    noteStreamLiveness([{ id: "sess_observed", runner_online: false, runner_observed_at: 10 }]);
+
+    const fetched = page([
+      livenessRow("sess_observed", { runner_online: true, runner_observed_at: 20 }),
+    ]);
+    expect(keepStreamedLiveness(fetched, since).data[0]).toMatchObject({
+      runner_online: true,
+      runner_observed_at: 20,
+    });
+  });
+
   it("preserves streamed liveness across main, pinned, and project-folder list fetches", async () => {
     noteStreamLiveness([
       {

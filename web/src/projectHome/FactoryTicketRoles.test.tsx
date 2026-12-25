@@ -387,7 +387,9 @@ async function cardSocketJourney(
     socket.open();
     socket.emit({
       type: "snapshot",
-      items: reducedPolling ? [row()] : [{ ...row(), id: "sidebar-session" }],
+      items: reducedPolling
+        ? [{ ...row(), id: "sidebar-session" }, row()]
+        : [{ ...row(), id: "sidebar-session" }],
     });
   });
   expect.soft(sidebarIds()).toEqual(expectedSidebarIds);
@@ -442,6 +444,7 @@ async function cardSocketJourney(
     serverPolicy = false;
     vi.setSystemTime(Date.now() + 600_001);
     await act(async () => {
+      socket.emit({ type: "heartbeat" });
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.advanceTimersByTimeAsync(300);
       socket.emit({ type: "snapshot", items: [{ ...row(), id: "sidebar-session" }] });
@@ -456,6 +459,7 @@ async function cardSocketJourney(
     serverPolicy = true;
     vi.setSystemTime(Date.now() + 600_001);
     await act(async () => {
+      socket.emit({ type: "heartbeat" });
       document.dispatchEvent(new Event("visibilitychange"));
       await vi.advanceTimersByTimeAsync(300);
       socket.emit({ type: "snapshot", items: [{ ...row(), status: "running" }] });

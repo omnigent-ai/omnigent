@@ -54,7 +54,7 @@ import {
 
 /** A frame pushed by the server over the updates stream. */
 export type SessionUpdatesFrame =
-  | { type: "snapshot"; items: SessionListWireItem[] }
+  | { type: "snapshot"; items: SessionListWireItem[]; watched?: string[] }
   | { type: "changed"; items: SessionListWireItem[] }
   | { type: "removed"; ids: string[] }
   // A watched session was newly shared with the viewer; its row may be unchanged.
@@ -89,6 +89,7 @@ type FrameListener = (frame: SessionUpdatesFrame) => void;
 // do. Exported so the watchdog test can advance fake timers to the exact
 // threshold rather than hard-coding the literal.
 export const HEARTBEAT_WATCHDOG_MS = 70_000;
+const WAKE_SILENCE_MS = 40_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
@@ -179,11 +180,13 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   // waited: the window those 429s opened doesn't hold it back, a later 429's does.
   private recoveredAtRefusals: number | null = null;
   private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastFrameAt = 0;
   private started = false;
   // Watch-sets sent on this connection that the server hasn't answered yet, oldest first.
   private unansweredWatches: string[][] = [];
   // The watch-set behind the server's latest snapshot on this connection.
   private serverWatched: ReadonlySet<string> = new Set();
+  private snapshotAnswered = false;
 
   private readonly path: string;
   // Project change kinds this socket opts in to; sent only on a per-project route.
@@ -219,6 +222,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
     }
+    if (typeof window !== "undefined") window.addEventListener("online", this.onOnline);
     this.unsubscribeRecovered = subscribeServerRecovered(this.onServerRecovered);
     if (this.routedProjectId !== null) this.redial();
     else this.connect();
@@ -234,6 +238,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this.onVisibilityChange);
     }
+    if (typeof window !== "undefined") window.removeEventListener("online", this.onOnline);
     this.unsubscribeRecovered?.();
     this.unsubscribeRecovered = null;
     this.clearWatchdog();
@@ -374,8 +379,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     // A new connection starts with the server watching nothing.
     this.unansweredWatches = [];
     this.serverWatched = new Set();
+    this.snapshotAnswered = false;
     ws.onopen = () => {
       this.openedAt = Date.now();
+      this.lastFrameAt = this.openedAt;
       if (projectId !== null) this.failedProjectOpens = 0;
       this.setConnected(true);
       // Start the silence watchdog: from here we expect at least a
@@ -451,6 +458,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    */
   private readonly onVisibilityChange = (): void => {
     if (document.hidden || !this.started) return;
+    if (this.recycleIfSilent()) return;
     if (this.reconnectTimer !== null && this.ws === null && this.hiddenRetryPending) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -464,6 +472,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       } else this.connect();
     }
   };
+
+  private readonly onOnline = (): void => {
+    this.recycleIfSilent();
+  };
+
+  private recycleIfSilent(): boolean {
+    if (!this.connected || Date.now() - this.lastFrameAt <= WAKE_SILENCE_MS) return false;
+    this.stop();
+    this.start();
+    return true;
+  }
 
   /**
    * A request got through after refused ones, so the limit may have lifted: a reconnect
@@ -558,6 +577,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     // Any inbound message — even a heartbeat or one we can't parse — proves
     // the link is alive, so push the silence deadline out.
     this.armWatchdog();
+    this.lastFrameAt = Date.now();
     if (typeof event.data !== "string") return;
     let frame: SessionUpdatesFrame;
     try {
@@ -567,7 +587,11 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     }
     if (frame.type === "snapshot") {
       const answered = this.unansweredWatches.shift();
-      if (answered !== undefined) this.serverWatched = new Set(answered);
+      if (answered !== undefined) {
+        this.serverWatched = new Set(answered);
+        if (!this.snapshotAnswered) frame = { ...frame, watched: answered };
+        this.snapshotAnswered = true;
+      }
     }
     const dispatch = () => {
       for (const listener of this.listeners) listener(frame);

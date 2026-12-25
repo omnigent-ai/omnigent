@@ -57,6 +57,7 @@ import {
   settleOpenSessionRow,
   unmarkRecentlyCreated,
   type ConversationsInfiniteData,
+  nullsToUndefined,
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
@@ -311,6 +312,7 @@ export interface Conversation {
    * (`undefined`) in focused test routers or older servers.
    */
   runner_online?: boolean | null;
+  runner_observed_at?: number | null;
   /**
    * Whether the host that launched this session's runner is reachable —
    * the host tunnel is live even if the runner itself isn't. Distinct
@@ -878,8 +880,8 @@ export function keepNewerPendingState(
 
 /**
  * Fill omitted `runner_online` / `host_online` fields from the updates stream's
- * liveness ledger, and let reports arriving after the read started win over
- * fields an HTTP response did include.
+ * liveness ledger, and let a row the stream pushed after the read started win over
+ * the response, keeping the later `runner_observed_at` reading when both carry one.
  */
 export function keepStreamedLiveness(
   page: ConversationsPage,
@@ -890,30 +892,55 @@ export function keepStreamedLiveness(
     const streamed = streamLiveness(row.id);
     if (streamed === undefined) return row;
     const newerThanRead = streamed.order > sinceOrder;
+    const base = newerThanRead ? { ...row, ...streamedRowFields(streamed.row) } : row;
+    const observedAt = row.runner_observed_at;
+    const streamedObservedAt = streamed.runnerObservedAt;
+    const runnerNewer =
+      typeof observedAt === "number" && typeof streamedObservedAt === "number"
+        ? streamedObservedAt > observedAt
+        : newerThanRead;
     let nextRunner = row.runner_online;
+    let nextObservedAt = observedAt;
     if (streamed.runnerOnline !== undefined) {
       const sameRunner =
-        streamed.runnerId === undefined || (row.runner_id ?? null) === streamed.runnerId;
-      if (newerThanRead || (row.runner_online === undefined && sameRunner)) {
+        streamed.runnerId === undefined || (base.runner_id ?? null) === streamed.runnerId;
+      if (runnerNewer || (row.runner_online === undefined && sameRunner)) {
         nextRunner = streamed.runnerOnline;
+        nextObservedAt = streamedObservedAt ?? observedAt;
       }
     }
     let nextHost = row.host_online;
     if (streamed.hasHostOnline) {
-      const sameHost = streamed.hostId === undefined || (row.host_id ?? null) === streamed.hostId;
+      const sameHost = streamed.hostId === undefined || (base.host_id ?? null) === streamed.hostId;
       if (newerThanRead || (row.host_online === undefined && sameHost)) {
         nextHost = streamed.hostOnline;
       }
     }
-    if (nextRunner === row.runner_online && nextHost === row.host_online) return row;
+    if (base === row && nextRunner === row.runner_online && nextHost === row.host_online) {
+      return row;
+    }
     changed = true;
     return {
-      ...row,
+      ...base,
       ...(nextRunner !== undefined ? { runner_online: nextRunner } : {}),
+      ...(nextObservedAt !== undefined ? { runner_observed_at: nextObservedAt } : {}),
       ...(nextHost !== undefined ? { host_online: nextHost } : {}),
     };
   });
   return changed ? { ...page, data } : page;
+}
+
+function streamedRowFields(wire: SessionListWireItem): Partial<Conversation> {
+  const {
+    id: _id,
+    pending_elicitations_count: _count,
+    pending_elicitations_revision: _revision,
+    runner_online: _runnerOnline,
+    runner_observed_at: _runnerObservedAt,
+    host_online: _hostOnline,
+    ...fields
+  } = nullsToUndefined(wire);
+  return fields;
 }
 
 /** Reconcile an HTTP list page with streamed pending and liveness state. */
