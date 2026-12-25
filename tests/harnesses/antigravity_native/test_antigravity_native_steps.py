@@ -232,6 +232,14 @@ class TestPlannerResponseError:
         text = item["content"][0]["text"]
         assert "status ERROR" in text
 
+    def test_confirmed_interrupt_suppresses_the_planner_error_item(self) -> None:
+        """The runner's interrupted marker replaces a confirmed cancellation error."""
+        step = _load("planner_response_text")
+        step["status"] = "CORTEX_STEP_STATUS_ERROR"
+        step["error"] = {"shortError": "context canceled by user", "errorCode": 2}
+
+        assert map_step_to_events(step, conversation_id=_CID) == []
+
     def test_error_planner_includes_error_detail_when_present(self) -> None:
         """Any ``plannerResponse.error`` text is folded into the marker."""
         step = _load("planner_response_text")
@@ -1527,3 +1535,33 @@ class TestStreamProjection:
             step["runCommand"]["exitCode"] = exit_code
             _, output = self._pair_step(step, label="literal_marker")
             assert output["output"] == "[exit code: 2]\n"
+
+
+def test_cancelled_tool_output_carries_cancellation() -> None:
+    step = _load("run_command_waiting")
+    assert map_step_to_events(step, conversation_id=_CID) == []
+    step["status"] = "CORTEX_STEP_STATUS_CANCELED"
+    call, output = map_step_to_events(step, conversation_id=_CID)
+    assert _item(call)["call_id"] == _item(output)["call_id"]
+    assert _item(output)["cancelled"] is True
+    assert _item(output)["output"] == "[Cancelled — tool execution was interrupted.]"
+
+
+def test_denied_tool_error_is_not_cancelled() -> None:
+    """A denied approval's ERROR payload stays an error, not a cancellation."""
+    step = {
+        "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+        "status": "CORTEX_STEP_STATUS_ERROR",
+        "metadata": {"toolCall": {"id": "tool-1", "name": "run_command"}},
+        "error": {"shortError": "permission denied", "fullError": "The tool was denied."},
+        "runCommand": {
+            "commandLine": "echo example",
+            "proposedCommandLine": "echo example",
+            "blocking": True,
+            "combinedOutput": {},
+        },
+    }
+    events = map_step_to_events(step, conversation_id=_CID)
+    assert len(events) == 2
+    assert "status ERROR" in str(events[1].data)
+    assert "Cancelled" not in str(events[1].data)

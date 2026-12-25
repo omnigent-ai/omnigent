@@ -21,7 +21,8 @@ export const WIRE_SESSION_PAGE = {
       created_at: 1_700_000_000,
       updated_at: 1_700_000_000,
       title: "Example title",
-      labels: { omni_project: "Example" },
+      project_id: "Example",
+      labels: {},
       pending_elicitations_count: 0,
       pending_elicitations_revision: 0,
       background_work_running: false,
@@ -118,7 +119,7 @@ export const WIRE_FULL_ROW = {
   created_at: 1_700_000_000,
   updated_at: 1_700_000_100,
   title: "Example title",
-  labels: { omni_project: "Example", "omnigent.pinned": "1700000000000" },
+  labels: { "omnigent.pinned": "1700000000000" },
   runner_id: "run_1",
   host_id: "host_1",
   runner_online: true,
@@ -159,6 +160,7 @@ export const WIRE_FULL_ROW = {
     is_draft: false,
     state_checked_at: 1_700_000_080.5,
   },
+  additional_pull_request_numbers: [6, 5],
   pull_requests_synced: true,
 } as const;
 
@@ -201,5 +203,6 @@ export const WIRE_STREAMED_ROW = {
   parent_session_id: null,
   project_id: null,
   pull_request: null,
+  additional_pull_request_numbers: null,
   pull_requests_synced: false,
 } as const;

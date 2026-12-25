@@ -1,3 +1,4 @@
+// Guards the plain-text fast path's matches and Unicode fallbacks against CodeMirror's cursor.
 import { SearchQuery } from "@codemirror/search";
 import { Text } from "@codemirror/state";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -101,6 +102,32 @@ function rangeOf(
 }
 
 describe("plainMatches", () => {
+  it.each([
+    ["a lone low surrogate", "\uDC00", false],
+    ["a lone high surrogate", "\uD800", false],
+    ["a low surrogate at the start", "\uDC00a", false],
+    ["a low surrogate at the end", "a\uDC00", false],
+    ["a high surrogate at the start", "\uD800a", false],
+    ["a high surrogate at the end", "a\uD800", false],
+    ["a valid pair", "\uD83D\uDE00", true],
+    ["a valid pair at the start", "\uD83D\uDE00a", true],
+    ["a valid pair at the end", "a\uD83D\uDE00", true],
+    ["a lone low surrogate after a valid pair", "\uD83D\uDE00\uDC00", false],
+    ["a lone high surrogate before a valid pair", "\uD800\uD83D\uDE00", false],
+    ["a reversed pair", "\uDC00\uD800", false],
+  ])("handles %s", (_label, search, supported) => {
+    const text = ` ${search} `;
+    const doc = docOf(text);
+    const query = new SearchQuery({ search, literal: true, caseSensitive: true });
+    const matches = fastMatches(query, doc);
+    if (supported) {
+      expect(matches).toEqual([{ from: 1, to: 1 + search.length, precise: true }]);
+      expect(matches).toEqual(cursorMatches(query, doc));
+    } else {
+      expect(matches).toBeNull();
+    }
+  });
+
   it("matches CodeMirror's cursor exactly, whatever the text and options", () => {
     let fastRuns = 0;
     let wholeWordRuns = 0;
@@ -192,7 +219,6 @@ describe("plainMatches", () => {
     ["a decomposing character", "café café", "cafe", {}],
     ["a dotted capital I", "İstanbul", "i", {}],
     ["a whole word next to non-ASCII text", "naжve na", "na", { wholeWord: true }],
-    ["a query with a lone surrogate", "😀", "\uD83D", { caseSensitive: true }],
     ["an astral character that folds to two letters", "\u{1F190}", "j", {}],
   ])("leaves %s to CodeMirror's cursor", (_label, text, search, options) => {
     const query = new SearchQuery({ search, ...options });

@@ -116,6 +116,7 @@ STARTUP_FAILURE_DETAIL_LABEL_KEYS = (
     STARTUP_FAILURE_SETTLED_BY_LABEL,
 )
 MAX_PENDING_INPUTS = 100
+MAX_STORED_PENDING_INPUTS = 2 * MAX_PENDING_INPUTS
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
@@ -180,13 +181,18 @@ FORK_CARRY_HISTORY_LABEL_KEY = "omnigent.fork.carry_history"
 # normal approval/sandbox stance.
 CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY = "omnigent.codex_native.bypass_sandbox"
 
-# Retired project label: clients older than 0.27.0 and 0.27–0.28 runners send "".
-# In 0.29.0, remove the runner send, store family clears and server delete together.
+# Retired project label: web clients and 0.27–0.28 runners still send "". In 0.29.0, remove
+# the web and runner sends, the store's family clears and the server delete together.
 RETIRED_PROJECT_LABEL_KEY = "omni_project"
 
 # Codex collaboration mode of a codex-native session (``"plan"`` / ``"default"``),
 # persisted by the in-session Plan toggle or seeded by the New Session screen.
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
+
+
+def pending_input_is_waiting(status: str, startup_state: str | None) -> bool:
+    """Whether a saved input appears in the session's waiting queue."""
+    return status != "failed" and not (startup_state == "cancelled" and status == "incomplete")
 
 
 class DailyCostState(TypedDict):
@@ -241,6 +247,10 @@ SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 # Lets the parent's transcript show a link under that response. Absent on side chats
 # created before it existed and on parents without a response yet.
 SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
+
+# Most items a continuation fork (a rewind's destination) copies. Reading the history is
+# bounded by this, so a longer one is refused rather than materialized or cut short.
+FORK_CONTINUATION_MAX_ITEMS = 10_000
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -368,6 +378,22 @@ def failed_unbound_startup(conversation: Conversation) -> bool:
     )
 
 
+def failed_managed_launch_reason(conv: Conversation) -> str | None:
+    """Read a hostless launch's durable failure; an empty string means legacy detail is absent."""
+    if (
+        conv.host_id is not None
+        or conv.runner_id is not None
+        or conv.labels.get(STARTUP_LABEL) != "failed"
+    ):
+        return None
+    if conv.labels.get(STARTUP_FAILURE_SETTLED_BY_LABEL, "") != conv.labels.get(
+        STARTUP_SETTLED_BY_LABEL, ""
+    ):
+        # An older replica settled a later launch without replacing these detail labels.
+        return ""
+    return "".join(conv.labels.get(key, "") for key in STARTUP_FAILURE_LABEL_KEYS)
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -381,6 +407,14 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# The same identity provenance keys are reserved on client, spec and policy writes.
+PROJECT_IDENTITY_LABEL_KEYS = frozenset(
+    {
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    }
+)
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
@@ -492,6 +526,8 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # The launch choice belongs to the source session, not its fork.
+    "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
     # and neither does the closure of the source's queue during a continuation.
     "omnigent.factory_forwarded_caps",
@@ -868,7 +904,7 @@ class ConversationStore(ABC):
         return [], None
 
     def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
-        """Return all startup inputs (at most ``MAX_PENDING_INPUTS``) in submission order."""
+        """Return startup inputs in submission order, including failed and cancelled leftovers."""
         items: list[ConversationItem] = []
         after: int | None = None
         while True:
@@ -876,6 +912,26 @@ class ConversationStore(ABC):
             items.extend(page)
             if after is None:
                 return items
+
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        """Read a bounded prefix of selected startup statuses in submission order."""
+        raise NotImplementedError
+
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        """Read waiting inputs and recent failures with bounded transcript neighbors."""
+        raise NotImplementedError
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
+        raise NotImplementedError
 
     def transition_pending_input(
         self,
@@ -914,7 +970,7 @@ class ConversationStore(ABC):
         return None
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
-        """Atomically settle the startup label against current pending rows.
+        """Atomically settle saved inputs and the startup label under the conversation lock.
 
         Cancelling a failed launch preserves its failure and marks unsent inputs
         failed. Other cancellations delete unsent inputs and cancel submitted ones.
@@ -1011,6 +1067,7 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        self.saved_message_delivery_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -1858,7 +1915,8 @@ class ConversationStore(ABC):
             the first turn).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share, ``False``
-            clears it (edit-only again), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -2073,6 +2131,25 @@ class ConversationStore(ABC):
         Return false without writing if another runner has taken the session.
         """
         raise NotImplementedError
+
+    @abstractmethod
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
+    ) -> bool:
+        """Atomically upsert labels only while selected current values match.
+
+        A ``None`` expected value means the label must be absent. Returns
+        ``False`` when any expected value changed. When launch args are supplied,
+        compare and commit those in the metadata database first. A later label
+        conflict or failure can leave the args committed without updated labels.
+        """
+        ...
 
     @abstractmethod
     def delete_label(
@@ -3261,6 +3338,7 @@ class ConversationStore(ABC):
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3410,11 +3488,16 @@ class ConversationStore(ABC):
             marked. Either way the fork is tracked when the source's root is.
             ``None`` (tracking off) reads nothing beyond the source's own labels,
             so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no item in the source conversation, or
             if both are set.
         """

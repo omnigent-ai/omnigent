@@ -56,6 +56,7 @@ from omnigent.inner.terminal import (
     TerminalInstance,
     build_terminal_os_env_spec,
     create_terminal_instance,
+    sdk_default_sandbox_applies,
 )
 
 logger = logging.getLogger(__name__)
@@ -343,8 +344,9 @@ class TerminalRegistry:
                 )
             elif model_access_factory is not None:
                 model_access = await asyncio.to_thread(model_access_factory)
-        if model_access is not None and environment_spec.sandbox is None:
-            # Only SDK-owned terminals inherit implicit process containment.
+        if sdk_default_sandbox_applies(
+            environment_spec, sdk_model_access=model_access is not None
+        ):
             environment_spec.sandbox = _default_sandbox_for_platform()
             spec = replace(spec, os_env=environment_spec)
             # The effective environment already contains the cwd override.

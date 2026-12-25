@@ -64,11 +64,11 @@ export function ProjectLinkMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuItem onSelect={() => onAction("rename")}>Rename…</DropdownMenuItem>
-        <DropdownMenuItem onSelect={() => onAction("move")}>Move to…</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onAction("rename")}>Rename</DropdownMenuItem>
+        <DropdownMenuItem onSelect={() => onAction("move")}>Move to</DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" onSelect={() => onAction("delete")}>
-          Delete…
+          Delete
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -309,7 +309,7 @@ export function ProjectFileDelete({
         disabled={disabled}
         onClick={(event) => setTrigger(event.currentTarget)}
       >
-        {iconOnly ? <Trash2Icon aria-hidden className="size-4" /> : "Delete file…"}
+        {iconOnly ? <Trash2Icon aria-hidden className="size-4" /> : "Delete file"}
       </Button>
       {trigger && (
         <DeleteFileDialog {...props} trigger={trigger} onClose={() => setTrigger(null)} />

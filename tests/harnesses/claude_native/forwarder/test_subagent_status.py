@@ -27,6 +27,14 @@ from tests.harnesses.claude_native.forwarder._support import (
 )
 
 
+async def _get_status_request(server: Any, **kwargs: Any) -> dict[str, Any]:
+    """Ignore unrelated permission observations in status-only tests."""
+    while True:
+        request = await _get_recorded_request(server, **kwargs)
+        if request["body"].get("type") != "external_permission_mode_change":
+            return request
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["502", "request_error", "read_timeout"])
 async def test_production_loop_recovers_child_after_prolonged_transient_failures(
@@ -283,9 +291,9 @@ async def test_forwarder_ignores_subagent_stop_failure_hook(
         # Exactly one status POST: the parent's failed. The subagent
         # StopFailure (recorded first) must be skipped, so no second
         # status POST ever arrives — the bounded wait below must time out.
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -391,9 +399,9 @@ async def test_forwarder_ignores_subagent_stop_failure_without_subagents_path(
         )
     )
     try:
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -452,9 +460,9 @@ async def test_forwarder_parent_stop_failure_not_affected_by_background_session_
         )
     )
     try:
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -599,9 +607,9 @@ async def test_forwarder_ignores_subagent_stop_hook(
         # Exactly one status POST: the parent's idle. The subagent ``Stop``
         # (recorded first) must be skipped, so no second status POST arrives —
         # the bounded wait below must time out.
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

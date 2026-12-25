@@ -134,6 +134,26 @@ function canonicalAddress(address) {
   return groups.map((g) => g.toString(16)).join(":");
 }
 
+/**
+ * `canonicalAddress` for matching this machine's own addresses: a NAT64 form
+ * (64:ff9b::/96) also collapses to its embedded IPv4. Through a NAT64 gateway
+ * it reaches this machine when that IPv4 is one of its addresses.
+ *
+ * @param {string} address
+ */
+function canonicalOwnAddress(address) {
+  const groups = parseIpv4(address) ? null : parseIpv6(address);
+  if (
+    groups &&
+    groups[0] === 0x64 &&
+    groups[1] === 0xff9b &&
+    groups.slice(2, 6).every((g) => g === 0)
+  ) {
+    return [groups[6] >> 8, groups[6] & 0xff, groups[7] >> 8, groups[7] & 0xff].join(".");
+  }
+  return canonicalAddress(address);
+}
+
 /** True if `host` is a dotted-quad IPv4 or an IPv6 literal. */
 function isIpLiteral(host) {
   return parseIpv4(host) !== null || parseIpv6(host) !== null;
@@ -473,6 +493,7 @@ module.exports = {
   isRefusedLoopbackPort,
   isOwnAddress,
   canonicalAddress,
+  canonicalOwnAddress,
   isProxyAddress,
   isLoopbackPreviewUrl,
   isDirectOnly,

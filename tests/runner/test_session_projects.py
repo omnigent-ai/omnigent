@@ -24,6 +24,8 @@ SUB_AGENT = "d" * 32
 PARENT = "e" * 32
 PROJECT_ID = "f" * 32
 READ_SHARED = "0" * 32
+# A comment grant is stored as 5, numerically above owner (4).
+COMMENT_SHARED = "5" * 32
 MISSING = "1" * 31 + "2"
 CHECKED_INFO = {"session_move_source_checks": True}
 
@@ -99,6 +101,9 @@ def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = No
             # Already in the target project, so only the owner check keeps it from "unchanged".
             shared = {"id": READ_SHARED, "project_id": PROJECT_ID, "permission_level": 1}
             return httpx.Response(200, json=shared)
+        if request.method == "GET" and path.endswith(COMMENT_SHARED):
+            shared = {"id": COMMENT_SHARED, "project_id": PROJECT_ID, "permission_level": 5}
+            return httpx.Response(200, json=shared)
         if request.method == "GET" and path.endswith(MISSING):
             return httpx.Response(404, json={"detail": "Session not found"})
         if request.method == "GET":
@@ -117,6 +122,7 @@ def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = No
         (SUB_AGENT, f"sub-agent sessions follow their parent's project; update {PARENT} instead"),
         (FAMILY_MEMBER, f"this session shares its family's project; update {PARENT} instead"),
         (READ_SHARED, "only the session's owner can change its project"),
+        (COMMENT_SHARED, "only the session's owner can change its project"),
         (MISSING, "session not found or not visible to you (Session not found)"),
     ],
 )
@@ -167,6 +173,16 @@ async def test_update_files_the_session_and_sends_the_source_header(project, sna
         "project_id": project_id,
         "labels": {RETIRED_PROJECT_LABEL_KEY: ""},
     }
+
+
+async def test_update_sends_nothing_when_already_filed_without_the_retired_label():
+    requests: list[httpx.Request] = []
+    async with _client(_session_server(requests, snapshot={"project_id": PROJECT_ID})) as client:
+        result = json.loads(
+            await execute_session_update({"session_id": SOURCE, "project": "Q3"}, client, SOURCE)
+        )
+    assert result["status"] == "unchanged"
+    assert not [r for r in requests if r.method == "PATCH"]
 
 
 async def test_update_maps_a_family_refusal_from_the_server():

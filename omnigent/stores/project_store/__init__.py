@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
@@ -28,6 +28,12 @@ from omnigent.entities import Project
 FACTORY_CONFIG_KEY = "factory"
 # Kept outside the seal so membership changes need no encryption key.
 APPROVAL_MEMBERSHIP = "factory_approval_membership"
+
+
+def factory_config_enabled(config: Mapping[str, Any]) -> bool:
+    """Whether a project's *config* turns Factory on, read from its plain flag."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    return isinstance(settings, dict) and settings.get("enabled") is True
 
 
 class ProjectOrderPreference(TypedDict):

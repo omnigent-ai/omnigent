@@ -13,7 +13,7 @@ from enum import StrEnum
 class WorkspaceGate(StrEnum):
     """The access a method needs.
 
-    ``BROWSE`` is the file routes' gate: edit access, or read access once the owner
+    ``BROWSE`` is the file routes' gate: comment access, or read access once the owner
     shares the workspace's files. ``SESSION_OWNER`` passes only the holder of the
     session's own owner grant, or anyone where permissions are off; an admin doesn't.
     """
