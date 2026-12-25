@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
+import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
 import { shikiManualChunk } from "./vite.shiki";
 import { streamdownManualChunk } from "./vite.streamdown";
@@ -55,7 +56,6 @@ const { target: OMNIGENT_URL, orgId: ORG_ID } = resolveTarget(
 );
 // Mint tokens from this Databricks CLI profile instead of matching by host.
 const DATABRICKS_PROFILE = process.env.OMNIGENT_DATABRICKS_PROFILE || undefined;
-const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const devTlsCert = process.env.OMNIGENT_DEV_TLS_CERT;
 const devTlsKey = process.env.OMNIGENT_DEV_TLS_KEY;
 
@@ -80,7 +80,10 @@ function reportRefreshFailure(message: string) {
 function refreshToken(host: string): Promise<void> {
   const target = new URL(host);
   // A Databricks token never travels in cleartext, except to this machine.
-  if (target.protocol === "http:" && !LOOPBACK_HOSTNAMES.has(target.hostname)) {
+  if (
+    target.protocol === "http:" &&
+    !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname)
+  ) {
     reportRefreshFailure(`refusing to send it over plain http to ${host}; use https`);
     return Promise.resolve();
   }
@@ -253,8 +256,8 @@ const useAuth =
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
 // The browser sees only this UI's origin, so say when the proxied server runs on another machine.
-// Unit tests stay independent of the developer's OMNIGENT_URL.
-if (!process.env.VITEST && !LOOPBACK_HOSTNAMES.has(parsed.hostname)) {
+// Builds see it too, for `omnidev ui --prod`; unit tests ignore the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !isLocalServerOrigin(parsed.origin)) {
   process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
 }
 

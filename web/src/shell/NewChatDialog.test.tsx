@@ -681,9 +681,7 @@ describe("resolveThisMachineHostId", () => {
     expect(resolveThisMachineHostId(null, true, ["host_online"])).toBe("host_online");
     expect(resolveThisMachineHostId(null, true, ["host_a", "host_b"])).toBeNull();
     expect(resolveThisMachineHostId(null, false, ["host_online"])).toBeNull();
-  });
 
-  it("infers no host when the desktop shell has none or a dev UI proxies to another machine", () => {
     vi.mocked(isElectronShell).mockReturnValue(true);
     onTestFinished(() => {
       vi.mocked(isElectronShell).mockReturnValue(false);

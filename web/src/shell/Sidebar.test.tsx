@@ -50,6 +50,7 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
+import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
 import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
 import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
@@ -6483,12 +6484,12 @@ describe("Sidebar view options", () => {
   });
 
   it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
-    vi.stubGlobal("omnigentDesktop", {
-      kind: "electron",
-      getHostIdentity: async () => ({ cliInstalled: true, hostId: null }),
-    });
+    const getHostIdentity = vi.fn(async () => ({ cliInstalled: true, hostId: null }));
+    vi.stubGlobal("omnigentDesktop", { kind: "electron", getHostIdentity });
+    resetDesktopHostIdForTests();
     onTestFinished(() => {
       vi.unstubAllGlobals();
+      resetDesktopHostIdForTests();
     });
     localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
     isServerLocalMock.mockReturnValue(true);
@@ -6501,6 +6502,7 @@ describe("Sidebar view options", () => {
     const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
       "session-row-meta",
     );
+    expect(getHostIdentity).toHaveBeenCalled();
     expect(meta).toHaveTextContent(/^Remote/);
     expect(meta).not.toHaveTextContent(/^This /);
   });
