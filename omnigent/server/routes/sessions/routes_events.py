@@ -120,6 +120,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
+    level_satisfies,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -358,6 +359,7 @@ from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
+    settle_pending_count_writes,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
@@ -2252,7 +2254,7 @@ def register_events_routes(
                 if (
                     owner_checked
                     and conv.root_conversation_id == conv.id
-                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                    and level_satisfies(author_access.user_grant_level, LEVEL_OWNER)
                 ):
                     # The grant read was on the root itself.
                     author_foreign = False
@@ -3386,6 +3388,7 @@ def register_events_routes(
                 conversation_store,
                 resolved_by=created_by,
             )
+            await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(
@@ -5731,7 +5734,7 @@ def register_events_routes(
             is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
             if not effective_admin(is_admin):
                 grant = await asyncio.to_thread(permission_store.get, user_id, session_id)
-                if grant is None or grant.level < LEVEL_OWNER:
+                if grant is None or grant.level != LEVEL_OWNER:
                     if grant is not None:
                         raise OmnigentError(
                             "Only the session owner can delete this session",

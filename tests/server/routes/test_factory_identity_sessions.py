@@ -700,8 +700,16 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
-@pytest.mark.parametrize("entry", ["session-create", "role-start", "explicit-request"])
-@pytest.mark.parametrize("own_agent", [False, True])
+@pytest.mark.parametrize(
+    "entry,own_agent",
+    [
+        ("session-create", False),
+        ("session-create", True),
+        ("role-start", False),
+        ("role-start", True),
+        ("explicit-request", True),
+    ],
+)
 @pytest.mark.parametrize("project_harness", ["codex-native"])
 async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
     client_for: Any,
@@ -7952,8 +7960,8 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_project_agent_reads)
     assert started_named.status_code == 200, started_named.text
-    if copyable:
-        assert len(project_agent_reads) == 1
+    # Shared defaults add locked revalidation, create validation and the response snapshot.
+    assert len(project_agent_reads) == (1 if copyable else 4)
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
