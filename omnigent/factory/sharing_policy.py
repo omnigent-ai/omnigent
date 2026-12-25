@@ -13,13 +13,13 @@ cap; project session access stays capped either way.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -211,7 +211,13 @@ class SharingPolicyProvider:
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """The inner levels, READ at most under the read-only modes, and none under
         ``restricted_read_only`` for a session in a home, root or unknown directory."""
         mode = factory_sharing_mode(self._state)
@@ -226,11 +232,10 @@ class SharingPolicyProvider:
             if level in GRANTABLE_LEVELS
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
-            found = (
-                self._conversations.get_conversations(list(levels), label_keys=())
-                if self._conversations is not None
-                else {}
-            )
+            found = dict(sessions) if sessions is not None else {}
+            missing = [session_id for session_id in levels if session_id not in found]
+            if missing and self._conversations is not None:
+                found.update(self._conversations.get_conversations(missing, label_keys=()))
             levels = {
                 session_id: level
                 for session_id, level in levels.items()

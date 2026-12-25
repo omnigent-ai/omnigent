@@ -156,6 +156,81 @@ async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
     assert bool(next(iter(backlog.stalls.values())).noted_at) is capable
 
 
+@pytest.mark.parametrize(
+    "created_by,factory_live,expects_note,status",
+    [
+        (None, True, True, None),
+        (ALICE, None, False, None),
+        (BOB, None, False, "running"),
+        (BOB, None, False, "waiting"),
+        (BOB, False, False, "running"),
+    ],
+    ids=[
+        "local-agent-message",
+        "runtime-notice",
+        "runner-running",
+        "runner-waiting",
+        "explicitly-inactive",
+    ],
+)
+async def test_sdk_backlog_dispatch_preserves_factory_liveness(
+    sender_session: Any,
+    db_uri: str,
+    created_by: str | None,
+    factory_live: bool | None,
+    expects_note: bool,
+    status: str | None,
+) -> None:
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    app, store, conv, runner, sent = sender_session
+    store.update_conversation(conv.id, harness_override="claude-sdk")
+    store.set_labels(conv.id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"})
+    store.set_labels(conv.id, {_TURN_ACTOR_LABEL: ALICE})
+    conv = store.get_conversation(conv.id)
+    assert conv is not None
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    typed = [
+        {
+            "type": "input_text",
+            "text": "Continue the work" if expects_note else "[System: interrupted]",
+        }
+    ]
+    conv.live_status = status
+    with recorded_statements(db_uri) as statements:
+        result = await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": typed,
+                    **({"origin": RUNTIME_MESSAGE_ORIGIN} if not expects_note else {}),
+                },
+            ),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=created_by,
+            user_authored=False,
+            factory=app.state.factory,
+            factory_live=factory_live,
+        )
+    assert result.accepted
+    assert bool(framework_notices(sent[-1]["content"])) is expects_note
+    assert bool(backlog.notes) is expects_note
+    assert store.get_labels(conv.id, (_TURN_ACTOR_LABEL,))[_TURN_ACTOR_LABEL] == (
+        ALICE if status is not None and factory_live is not False else created_by or ALICE
+    )
+    expected_reads = int(created_by is not None and factory_live is not False)
+    assert sum("FROM projects" in sql for sql in statements) == expected_reads
+    assert sum("FROM project_identities" in sql for sql in statements) == expected_reads
+
+
 @pytest.mark.parametrize("harness", ["codex-native", "claude-sdk"])
 async def test_overlapping_backlog_forwards_reserve_one_note(
     sender_session: Any, harness: str

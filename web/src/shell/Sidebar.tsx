@@ -7,6 +7,7 @@ import {
 } from "@/lib/nestedSessionDrafts";
 import {
   EVERY_SESSION_FAMILY_COLLAPSED,
+  continuesSessionFamily,
   heldFolderRows,
   orderSessionFamilies,
   isIndentedSibling,
@@ -56,6 +57,8 @@ import {
   useSidebarTeamSessions,
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
+  useFactoryRoleSessionActionsHidden,
+  isCachedFactoryRoleCurrentSession,
   isFactorySessionSummary,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -2516,6 +2519,7 @@ function ProjectFolder({
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
     isListed,
     query.data?.pages.length,
+    continuesSessionFamily,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -3790,6 +3794,9 @@ function ConversationList({
     conversationsQuery.hasNextPage,
     conversationsQuery.fetchNextPage,
     listRows.findIndex((c) => c.id === resolvedActiveId),
+    undefined,
+    undefined,
+    continuesSessionFamily,
   );
   const sections = useMemo(() => {
     const sharedCount = Math.min(loadedSections.shared.length, displayPagination.rows.length);
@@ -4212,6 +4219,11 @@ function ConversationList({
       if (
         (action.kind === "move" || action.kind === "ungroup") &&
         event.active.data.current?.canMoveProject === false
+      )
+        return;
+      if (
+        (action.kind === "pin" || action.kind === "unpin") &&
+        event.active.data.current?.canPin === false
       )
         return;
       if (action.kind === "move") {
@@ -6577,6 +6589,7 @@ export function ConversationMenuItems({
   reorder?: { previousId?: string; nextId?: string };
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const info = useServerInfo();
   useMutedProjects();
   const isMuted = isSessionMuted(conversation);
@@ -6760,17 +6773,21 @@ export function ConversationMenuItems({
       )}
       {/* Desktop pins from the hover button unless Settings hides it; archived
           rows omit Pin (archive outranks pin). */}
-      {onTogglePinned && !kanbanCard && !isArchived && !isIndentedSibling(conversation) && (
-        <C.Item
-          data-testid="pin-conversation"
-          disabled={pinSaving || (!isPinned && atPinCap)}
-          className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
-          onSelect={() => onTogglePinned(conversation.id)}
-        >
-          {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
-          {isPinned ? "Unpin" : "Pin"}
-        </C.Item>
-      )}
+      {onTogglePinned &&
+        !kanbanCard &&
+        !isArchived &&
+        !roleActionsHidden &&
+        !isIndentedSibling(conversation) && (
+          <C.Item
+            data-testid="pin-conversation"
+            disabled={pinSaving || (!isPinned && atPinCap)}
+            className={cn("mobile-touch-target", showQuickActions && "md:hidden")}
+            onSelect={() => onTogglePinned(conversation.id)}
+          >
+            {isPinned ? <PinOffIcon className="size-3.5" /> : <PinIcon className="size-3.5" />}
+            {isPinned ? "Unpin" : "Pin"}
+          </C.Item>
+        )}
       {/* Single-user mode has no other users to share with — omit the item
           entirely rather than showing it disabled. */}
       {!kanbanCard &&
@@ -6993,7 +7010,7 @@ export function ConversationMenuItems({
             </TooltipContent>
           </Tooltip>
         ))}
-      {isOwner ? (
+      {roleActionsHidden ? null : isOwner ? (
         <C.Item
           className="mobile-touch-target"
           data-testid="archive-conversation"
@@ -7619,6 +7636,7 @@ function ConversationRowImpl({
   reorderIndex?: number;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const roleActionsHidden = useFactoryRoleSessionActionsHidden(conversation);
   const atPinCap = useContext(PinCapacityContext);
   const pinSaving = useContext(PinSavingContext);
   let pinTooltip = isPinned ? "Unpin" : "Pin";
@@ -8014,6 +8032,7 @@ function ConversationRowImpl({
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
       canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
+      canPin: !roleActionsHidden,
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -8482,6 +8501,7 @@ function ConversationRowImpl({
               (archive outranks pin), so there's no pin action even on hover. */}
           {showQuickActions &&
             !isArchived &&
+            !roleActionsHidden &&
             !familyIndented &&
             !isIndentedSibling(conversation) && (
               <Tooltip disableHoverableContent>
@@ -8524,7 +8544,7 @@ function ConversationRowImpl({
           {/* Archive is owner-only, same as the kebab's Archive item; non-owners
               don't get the quick affordance and instead see that item disabled
               with an explanation. */}
-          {showQuickActions && isOwner && (
+          {showQuickActions && isOwner && !roleActionsHidden && (
             <Tooltip disableHoverableContent>
               <TooltipContent
                 shortcut={
@@ -9984,6 +10004,7 @@ function BulkActionBar({
   onProjectAssigned?: (projectName: string) => void;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const factoryOn = useFactoryFeature();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -10025,18 +10046,21 @@ function BulkActionBar({
   );
   const deleteSourceAutomations = useDeleteSourceAutomations();
 
-  const archivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived === true),
-    [ownedSelected],
+  // A role's current session offers no Archive, so archiving the selection leaves it out.
+  // Read from the cached rosters each render; nothing is fetched.
+  const archivableSelected = ownedSelected.filter(
+    (c) => !isCachedFactoryRoleCurrentSession(queryClient, c, factoryOn),
   );
-
-  const nonArchivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived !== true),
-    [ownedSelected],
-  );
+  const archivedSelected = archivableSelected.filter((c) => c.archived === true);
+  const nonArchivedSelected = archivableSelected.filter((c) => c.archived !== true);
 
   const allSelectedSameArchiveGroup =
-    ownedSelected.length > 0 && (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+    archivableSelected.length > 0 &&
+    (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+  // Owned rows that are all a role's current session leave nothing to archive.
+  const showArchive =
+    (ownedSelected.length === 0 || archivableSelected.length > 0) &&
+    !(allSelectedSameArchiveGroup && archivedSelected.length > 0);
 
   const count = selectedIds.size;
   const isBusy = bulkArchive.isPending || bulkDelete.isPending || bulkMove.isPending;
@@ -10198,7 +10222,8 @@ function BulkActionBar({
       unread: unreadSelected.length,
       flaggable: flaggableSelected.length,
       owned: ownedSelected.length,
-      ownedArchived: archivedSelected.length,
+      archivable: archivableSelected.length,
+      archivableArchived: archivedSelected.length,
       canMove: canMoveSelection,
       busy: isBusy,
     },
@@ -10277,7 +10302,7 @@ function BulkActionBar({
                 <TooltipContent side="bottom">Mark as unread</TooltipContent>
               </Tooltip>
             )}
-            {!(allSelectedSameArchiveGroup && archivedSelected.length > 0) && (
+            {showArchive && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

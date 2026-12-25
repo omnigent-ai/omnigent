@@ -88,14 +88,17 @@ export type SessionListWireItem = Partial<Conversation> & { id: string };
  * manage. Converting null → undefined here keeps streamed rows in the list's
  * shape, so a cleared field reads as empty and the sentinel is never tripped.
  *
+ * `host_online` keeps its `null`: it means "not host-bound", distinct from absent
+ * ("not observed"), and list reads fill the same `null` from the liveness ledger.
+ *
  * @param wire - A wire item from a snapshot/changed frame.
- * @returns A copy with every `null` value replaced by `undefined`; keys are
- *   kept (with `undefined` values) so the diff still sees a cleared field.
+ * @returns A copy with `null` values replaced by `undefined` (except
+ *   `host_online`); keys are kept so the diff still sees a cleared field.
  */
 export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(wire)) {
-    out[key] = value === null ? undefined : value;
+    out[key] = value === null && key !== "host_online" ? undefined : value;
   }
   return out as SessionListWireItem;
 }
