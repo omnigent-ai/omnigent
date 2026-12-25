@@ -104,7 +104,10 @@ from omnigent.native.failure_telemetry import (
 )
 from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
-from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
+from omnigent.runner.transports.ws_tunnel.event_delivery import (
+    RunnerEventDispatcher,
+    TunnelEventClient,
+)
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
@@ -6750,22 +6753,40 @@ async def _forward_available_items(
     batch_bytes = 2  # JSON array brackets.
 
     async def flush_batch() -> bool:
-        """Post the queued backlog in one request; False ends this pass with the cursor kept."""
+        """Post the queued items in batches; False ends this pass with the cursor kept."""
         nonlocal updated, posted_this_pass, batch_bytes
         queued = list(batch)
         batch.clear()
         batch_bytes = 2
-        assert batch_capability is not None
-        if posted_this_pass:
+        applied = 0
+        draining = retry_tracker.draining
+        if draining and posted_this_pass:
             await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         try:
-            await _post_external_conversation_item_batch(
-                client,
-                session_id=session_id,
-                items=[_PendingSubagentItem(item=_capped_for_upload(entry)) for entry in queued],
-            )
+            if draining:
+                assert batch_capability is not None
+                await _post_external_conversation_item_batch(
+                    client,
+                    session_id=session_id,
+                    items=[
+                        _PendingSubagentItem(item=_capped_for_upload(entry)) for entry in queued
+                    ],
+                )
+                applied = len(queued)
+            else:
+                assert isinstance(client, TunnelEventClient)
+                applied, response = await _post_external_conversation_item_events(
+                    client, session_id=session_id, items=queued
+                )
+                if applied < len(queued):
+                    response.raise_for_status()
         except httpx.HTTPError as exc:
-            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422:
+            if (
+                draining
+                and isinstance(exc, httpx.HTTPStatusError)
+                and exc.response.status_code == 422
+            ):
+                assert batch_capability is not None
                 # Servers predating event arrays reject them; the backlog goes one item at a time.
                 batch_capability.supported = False
                 _logger.info(
@@ -6776,27 +6797,29 @@ async def _forward_available_items(
             # The first queued item retries on its own next, under the per-item rules.
             # The batch never gives up an item; its own per-item post does.
             decision = retry_tracker.record_failure(
-                f"item:{queued[0].source_id}",
+                f"item:{queued[applied].source_id}",
                 exc,
                 session_id=session_id,
                 give_up_after_budget=False,
             )
+            retry_tracker.draining = True
             _logger.warning(
-                "Failed to forward a backlog of Claude transcript items; session=%s items=%s "
+                "Failed to forward a batch of Claude transcript items; session=%s items=%s "
                 "attempt=%s next_retry_s=%.3f http_status=%s",
                 session_id,
-                len(queued),
+                len(queued) - applied,
                 decision.attempts,
                 decision.delay_s,
                 _http_status_for_log(exc),
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+        if not applied:
             return False
-        if batch_capability.supported is None:
+        if draining and batch_capability is not None and batch_capability.supported is None:
             batch_capability.supported = True
         posted_this_pass += 1
-        for entry in queued:
+        for entry in queued[:applied]:
             retry_tracker.clear(f"item:{entry.source_id}")
             await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=entry)
             seen.add(entry.source_id)
@@ -6814,7 +6837,7 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
-        return True
+        return applied == len(queued)
 
     for item in items:
         if item.source_id in seen:
@@ -6924,9 +6947,11 @@ async def _forward_available_items(
             retry_tracker.draining = True
             return updated
         if (
-            retry_tracker.draining
-            and batch_capability is not None
-            and batch_capability.supported is not False
+            (
+                isinstance(client, TunnelEventClient)
+                if not retry_tracker.draining
+                else batch_capability is not None and batch_capability.supported is not False
+            )
             # An item retrying after a failed batch goes on its own, then batching resumes.
             and not retry_tracker.has_retry_state(retry_key)
             and not (item.item_type == "message" and item.data.get("role") == "user")
@@ -7556,6 +7581,37 @@ async def _post_external_conversation_item(
     ):
         await asyncio.to_thread(
             input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+        )
+
+
+async def _post_external_conversation_item_events(
+    client: TunnelEventClient,
+    *,
+    session_id: str,
+    items: Sequence[ClaudeTranscriptItem],
+) -> tuple[int, httpx.Response]:
+    """Post ordered transcript items over the runner tunnel, several per batch.
+
+    :param client: Tunnel-backed Omnigent HTTP client.
+    :param session_id: Omnigent session/conversation id.
+    :param items: Transcript items in transcript order.
+    :returns: How many leading items were applied, and the response that ended delivery.
+    """
+    from omnigent.runtime import telemetry
+
+    for item in items:
+        _log_transcript_failure(session_id, item)
+    with (
+        telemetry.session_scope(session_id),
+        telemetry.span(
+            "claude_native.forward",
+            attributes={"omnigent.response_id": items[-1].response_id},
+        ),
+    ):
+        return await client.post_events(
+            f"/v1/sessions/{session_id}/events",
+            session_id,
+            [_external_conversation_item_event(_capped_for_upload(item)) for item in items],
         )
 
 
