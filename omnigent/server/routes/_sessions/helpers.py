@@ -29,7 +29,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
 from pathlib import PurePath
@@ -1877,7 +1877,19 @@ async def _collect_descendant_conversation_ids(
     if cleanup:
         budget = current_cleanup_budget()
         assert budget is not None
-        walk = descendant_walks.setdefault(root_id, DescendantWalk([(root_id, None)], {root_id}))
+        previous = descendant_walks.setdefault(
+            root_id, DescendantWalk([(root_id, None)], {root_id})
+        )
+        # Each request owns its cursor and completed snapshot across page reads.
+        walk = replace(
+            previous,
+            pending=list(previous.pending),
+            seen=set(previous.seen),
+            descendants=list(previous.descendants),
+            runner_ids=set(previous.runner_ids),
+            targets=dict(previous.targets),
+            ancestry=dict(previous.ancestry),
+        )
         budget.descendant_snapshots[root_id] = walk
         try:
             while walk.pending:
@@ -1905,10 +1917,15 @@ async def _collect_descendant_conversation_ids(
                         walk.descendants.append(child_id)
                         walk.pending.append((child_id, None))
         except CleanupCollectionTooLarge:
-            descendant_walks.pop(root_id, None)
+            if descendant_walks.get(root_id) is previous:
+                descendant_walks.pop(root_id, None)
             raise
+        finally:
+            # An invalidation or another checkout's publication wins over this copy.
+            if descendant_walks.get(root_id) is previous:
+                descendant_walks[root_id] = walk
         walk.complete = True
-        return walk.descendants
+        return list(walk.descendants)
 
     descendant_ids: list[str] = []
     seen = {root_id}

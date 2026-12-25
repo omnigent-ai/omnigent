@@ -3406,7 +3406,8 @@ export function useDeleteProject() {
         });
         try {
           const previous = lastCleanup.current;
-          if (confirmCleanup && previous?.id === id) {
+          const resuming = confirmCleanup && previous?.id === id;
+          if (resuming) {
             attempt.begin({
               remaining_members: previous.attempt.remainingMembers,
               remaining_members_truncated: previous.attempt.remainingTruncated,
@@ -3414,6 +3415,7 @@ export function useDeleteProject() {
               tickets_remaining: previous.attempt.ticketsRemaining,
             });
           } else {
+            lastCleanup.current = null;
             try {
               await apiDeleteProject(id, attempt);
               return { status: "deleted", succeeded: [], failed: [] };
@@ -3430,7 +3432,7 @@ export function useDeleteProject() {
             }
           }
           lastCleanup.current = { id, attempt };
-          if (!confirmCleanup)
+          if (!resuming)
             return {
               status: "needs_cleanup_confirmation",
               ticketCount: attempt.ticketsRemaining ? "unknown" : 0,
@@ -3459,7 +3461,13 @@ export function useDeleteProject() {
           }
           return { status: "deleted", succeeded: [], failed: [] };
         } catch (error) {
-          if (error instanceof ProjectCleanupPaused) return paused();
+          if (error instanceof ProjectCleanupPaused) {
+            if (lastCleanup.current?.attempt === attempt) return paused();
+            throw new Error(
+              "Could not load the project cleanup summary. Click Delete again to retry.",
+              { cause: error },
+            );
+          }
           throw error;
         }
       }

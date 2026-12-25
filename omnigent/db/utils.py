@@ -1695,49 +1695,6 @@ def insert_fts_bulk(
         )
 
 
-def insert_fts_bulk_with_rowids(
-    session: Session, rows: list[tuple[str, str, str]]
-) -> tuple[int, int] | None:
-    """Reserve contiguous FTS rowids under the caller's write transaction."""
-    if not rows or not (session.bind and _supports_fts5(session.bind.dialect.name)):
-        return None
-    last = session.scalar(text(f"SELECT rowid FROM {_FTS_TABLE} ORDER BY rowid DESC LIMIT 1"))
-    first = (last or 0) + 1
-    for offset in range(0, len(rows), 200):
-        chunk = rows[offset : offset + 200]
-        placeholders = ", ".join(f"(:r{i}, :i{i}, :c{i}, :s{i})" for i in range(len(chunk)))
-        params: dict[str, str | int] = {}
-        for index, (item_id, conversation_id, search_text) in enumerate(chunk):
-            params.update(
-                {
-                    f"r{index}": first + offset + index,
-                    f"i{index}": item_id,
-                    f"c{index}": conversation_id,
-                    f"s{index}": search_text,
-                }
-            )
-        session.execute(
-            text(
-                f"INSERT INTO {_FTS_TABLE}(rowid, item_id, conversation_id, search_text) "
-                f"VALUES {placeholders}"
-            ),
-            params,
-        )
-    return first, first + len(rows) - 1
-
-
-def delete_fts_by_rowid_range(session: Session, conversation_id: str, low: int, high: int) -> None:
-    """Remove at most one hundred reserved FTS rowids, checking their owner."""
-    assert 0 <= high - low < 100
-    session.execute(
-        text(
-            f"DELETE FROM {_FTS_TABLE} WHERE rowid BETWEEN :low AND :high "
-            "AND conversation_id = :cid"
-        ),
-        {"low": low, "high": high, "cid": conversation_id},
-    )
-
-
 def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
     """
     Remove all FTS rows for a conversation (SQLite-family dialects only).

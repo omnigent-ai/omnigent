@@ -93,7 +93,6 @@ from omnigent.db.utils import (
     _supports_fts5,
     build_search_snippet,
     delete_fts_by_conversation_ids,
-    delete_fts_by_rowid_range,
     ensure_fts_table,
     extract_search_text,
     generate_conversation_id,
@@ -101,7 +100,6 @@ from omnigent.db.utils import (
     get_or_create_conversation_engine,
     get_or_create_engine,
     insert_fts_bulk,
-    insert_fts_bulk_with_rowids,
     is_postgresql_family,
     make_named_managed_session_maker,
     now_epoch,
@@ -240,6 +238,7 @@ from omnigent.stores.host_store import (
     host_is_live,
     lock_host_for_binding,
 )
+from omnigent.stores.project_store import ProjectAdmissionError
 from omnigent.stores.project_store.sqlalchemy_store import require_project_for_filing
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
@@ -2576,57 +2575,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ) from exc
             raise
 
-    def _discard_unbound_conversation(
-        self,
-        conversation_id: str,
-        *,
-        copied_history: bool = False,
-        fts_rowids: tuple[int, int] | None = None,
-    ) -> None:
+    def _discard_unbound_conversation(self, conversation_id: str) -> None:
         """Undo an unpublished conversation when metadata admission was rejected."""
-
-        if copied_history:
-            # Remove reserved search rows first so failures leave history recoverable.
-            if fts_rowids is not None:
-                first, last = fts_rowids
-                for low in range(first, last + 1, 100):
-                    high = min(low + 99, last)
-                    run_write_transaction(
-                        self._conv_session_immediate,
-                        "discard_unbound_conversation_search",
-                        lambda session, lo=low, hi=high: delete_fts_by_rowid_range(
-                            session, conversation_id, lo, hi
-                        ),
-                    )
-
-            def discard_items(session: Session) -> bool:
-                keys = session.execute(
-                    select(SqlConversationItem.id, SqlConversationItem.created_at)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                    )
-                    .order_by(SqlConversationItem.position)
-                    .limit(_DELETE_ITEM_BATCH_SIZE)
-                ).all()
-                if not keys:
-                    return False
-                session.execute(
-                    delete(SqlConversationItem).where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
-                            [tuple(key) for key in keys]
-                        ),
-                    )
-                )
-                return True
-
-            while run_write_transaction(
-                self._conv_session_immediate, "discard_unbound_conversation_items", discard_items
-            ):
-                pass
-            discard_fork_journal(self._session_immediate, conversation_id)
 
         def write(session: Session) -> bool:
             keys = list(
@@ -10985,6 +10935,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta_ref: SqlConversationMetadata | None = meta_sess.get(
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
+            if fence_project:
+                require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
 
         if copy_inference_snapshot:
             _validate_inference_snapshot(
@@ -11553,10 +11505,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if extra_labels:
                 fork_labels.update(extra_labels)
 
-        copied_fts_rowids: tuple[int, int] | None = None
-
         def insert_ap(session: Session) -> SqlConversation:
-            nonlocal copied_fts_rowids
             if (
                 session.get(
                     SqlConversation,
@@ -11573,10 +11522,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Explicit multi-row INSERTs avoid comment-sensitive MySQL
             # executemany rewriting (see _bulk_insert_conversation_items).
             _bulk_insert_conversation_items(session, prepared_item_rows)
-            if fence_project and project_id is not None:
-                copied_fts_rowids = insert_fts_bulk_with_rowids(session, fts_rows)
-            else:
-                insert_fts_bulk(session, fts_rows)
+            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
@@ -11604,9 +11550,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Write fork metadata (and cloned agent if any) to the Omnigent DB.
         def insert_metadata(
             meta_sess: Session,
+            destination_project_id: str | None = project_id,
+            *,
+            check_admission: bool = True,
         ) -> SqlConversationMetadata:
-            if fence_project:
-                require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
+            if fence_project and check_admission:
+                require_project_for_filing(
+                    meta_sess, destination_project_id, fence_project=fence_project
+                )
             fork_meta = SqlConversationMetadata(
                 id=new_conv_id,
                 kind=encoded_default_kind,
@@ -11616,7 +11567,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if source_meta_ref and copy_inference_snapshot
                     else None
                 ),
-                project_id=project_id,
+                project_id=destination_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )
             if continue_source:
@@ -11663,12 +11614,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "insert_fork_metadata",
                 insert_metadata,
             )
-        except OmnigentError:
-            if fence_project:
-                self._discard_unbound_conversation(
-                    new_conv_id, copied_history=True, fts_rowids=copied_fts_rowids
-                )
-            raise
+        except ProjectAdmissionError:
+            # A destination refusal after copying must not discard the fork's history.
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                lambda session: insert_metadata(session, None, check_admission=False),
+            )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 

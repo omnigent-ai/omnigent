@@ -5586,6 +5586,94 @@ describe("useDeleteProject", () => {
     expect(remaining).toBe(0);
   });
 
+  it.each(["rate-limit", "routing"] as const)(
+    "requires the first available summary after a refused probe (%s)",
+    async (refusal) => {
+      vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+      resetRateLimitWindowForTests();
+      onTestFinished(resetRateLimitWindowForTests);
+      let probes = 0;
+      let remaining = 1;
+      let tickets = 3;
+      let confirmed = false;
+      const posts: string[] = [];
+      fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
+        const path = String(input);
+        const json = (body: unknown, status = 200) =>
+          new Response(JSON.stringify(body), { status });
+        if (init?.method === "DELETE") {
+          if (++probes <= 2)
+            return refusal === "rate-limit"
+              ? json({ error: { code: "rate_limited", message: "Wait" } }, 429)
+              : json(
+                  { error: { code: "wrong_replica", replay_safe: true, slice_key: "host-a" } },
+                  400,
+                );
+          if (remaining || tickets)
+            return json(
+              {
+                error: {
+                  code: "conflict",
+                  cleanup_code: "members_remaining",
+                  remaining_members: remaining,
+                  cleanup_batch_size: 100,
+                  tickets_remaining: true,
+                  message: "Cleanup remains",
+                },
+              },
+              409,
+            );
+          return json({ deleted: true });
+        }
+        expect(confirmed).toBe(true);
+        posts.push(path);
+        if (path.endsWith("sessions:cleanup")) {
+          remaining = 0;
+          return json({ remaining: false, remaining_members: 0, progressed: true });
+        }
+        expect(path.endsWith("tickets:delete-all")).toBe(true);
+        tickets = 0;
+        return json({ deleted: 3, removed_rows: 3, remaining: 0 });
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(
+        ["projects"],
+        [{ id: "p_1", name: "Board", project_sessions_cleanup: true }],
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useDeleteProject(), { wrapper });
+      await act(async () => {
+        await expect(result.current.mutateAsync({ id: "p_1", name: "Board" })).rejects.toThrow(
+          "cleanup summary",
+        );
+      });
+      expect(posts).toEqual([]);
+      await act(async () => {
+        expect(
+          await result.current.mutateAsync({ id: "p_1", name: "Board", confirmCleanup: true }),
+        ).toMatchObject({
+          status: "needs_cleanup_confirmation",
+          ticketCount: "unknown",
+          remainingMembers: 1,
+        });
+      });
+      expect(posts).toEqual([]);
+      expect(tickets).toBe(3);
+      confirmed = true;
+      await act(async () => {
+        expect(
+          (await result.current.mutateAsync({ id: "p_1", name: "Board", confirmCleanup: true }))
+            .status,
+        ).toBe("deleted");
+      });
+      expect(posts).toEqual([
+        "/v1/projects/p_1/sessions:cleanup",
+        "/v1/projects/p_1/tickets:delete-all",
+      ]);
+    },
+  );
+
   it.each([undefined, false])(
     "keeps the legacy flow when cleanup capability is %s",
     async (capability) => {

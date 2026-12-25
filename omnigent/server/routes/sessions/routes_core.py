@@ -172,6 +172,7 @@ from omnigent.server.project_cleanup_walks import (
     discard_cleanup_walks,
 )
 from omnigent.server.project_session_cleanup import (
+    _completion_certificate_value,
     factory_project_resolver,
     project_fence_options,
     project_uses_factory,
@@ -5458,37 +5459,57 @@ def register_core_routes(
                     tasks = {}
                     request.app.state.project_cleanup_stop_tasks = tasks
                 key = (current_workspace_id(), lifecycle_id)
-                task = tasks.get(key)
-                if task is None:
-                    task = _spawn_archive_stop(
-                        lifecycle_id,
-                        conversation_store,
-                        runner_router,
-                        getattr(request.app.state, "host_registry", None),
-                        require_stop_ack=True,
-                        cleanup_descendant_ids=cleanup_descendant_ids,
-                        **options,
-                    )
-                    tasks[key] = task
+                budget = current_cleanup_budget()
+                assert budget is not None
+                walk = budget.descendant_snapshots[lifecycle_id]
+                snapshot = _completion_certificate_value({**walk.ancestry, **walk.targets})
+                deadline = asyncio.get_running_loop().time() + 30.0
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        stopped = False
+                        break
+                    entry = tasks.get(key)
+                    if entry is None:
+                        task = _spawn_archive_stop(
+                            lifecycle_id,
+                            conversation_store,
+                            runner_router,
+                            getattr(request.app.state, "host_registry", None),
+                            require_stop_ack=True,
+                            cleanup_descendant_ids=cleanup_descendant_ids,
+                            **options,
+                        )
+                        entry = (snapshot, task)
+                        tasks[key] = entry
 
-                    def forget(done: asyncio.Task[bool]) -> None:
-                        if tasks.get(key) is done:
-                            tasks.pop(key, None)
+                        def forget(done: asyncio.Task[bool], expected=entry) -> None:
+                            if tasks.get(key) is expected:
+                                tasks.pop(key, None)
 
-                    task.add_done_callback(forget)
-                try:
-                    stopped = await asyncio.wait_for(asyncio.shield(task), timeout=30.0)
-                except TimeoutError:
-                    stopped = False
-                except asyncio.CancelledError:
-                    caller = asyncio.current_task()
-                    if caller is not None and caller.cancelling():
-                        raise
-                    stopped = False
-                except CleanupCollectionTooLarge:
-                    if not cleanup_overflow:
-                        raise
-                    stopped = False
+                        task.add_done_callback(forget)
+                    retained_snapshot, task = entry
+                    try:
+                        stopped = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+                    except TimeoutError:
+                        stopped = False
+                        break
+                    except asyncio.CancelledError:
+                        caller = asyncio.current_task()
+                        if caller is not None and caller.cancelling():
+                            raise
+                        stopped = False
+                        break
+                    except CleanupCollectionTooLarge:
+                        if not cleanup_overflow:
+                            raise
+                        stopped = False
+                        break
+                    if retained_snapshot == snapshot:
+                        break
+                    # Completion proves only the retained task's original bindings.
+                    if tasks.get(key) is entry:
+                        tasks.pop(key, None)
                 if cleanup_overflow:
                     raise CleanupPending
                 if not stopped:

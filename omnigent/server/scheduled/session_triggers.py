@@ -1183,10 +1183,18 @@ def _is_event_automation_session(
 
 
 def _cached_conversation(
-    store: ConversationStore, session_id: str, cache: dict[str, Conversation | None]
+    store: ConversationStore,
+    session_id: str,
+    cache: dict[str, Conversation | None],
+    *,
+    bounded_labels: bool = False,
 ) -> Conversation | None:
     if session_id not in cache:
-        cache[session_id] = store.get_conversation(session_id)
+        cache[session_id] = (
+            store.get_conversation(session_id, label_keys=())
+            if bounded_labels
+            else store.get_conversation(session_id)
+        )
     return cache[session_id]
 
 
@@ -1212,19 +1220,12 @@ def _continued_project(
         convs: dict[str, Conversation | None] = {} if conversations is None else conversations
         store = wiring.conversation_store
 
-        def read(session_id: str) -> Conversation | None:
-            if session_id not in convs:
-                convs[session_id] = (
-                    store.get_conversation(session_id, label_keys=())
-                    if bounded_labels
-                    else store.get_conversation(session_id)
-                )
-            return convs[session_id]
-
-        conv = read(session_id)
+        conv = _cached_conversation(store, session_id, convs, bounded_labels=bounded_labels)
         root = None
         if conv is not None and conv.project_id is None and _access_root_id(conv) != conv.id:
-            root = read(_access_root_id(conv))
+            root = _cached_conversation(
+                store, _access_root_id(conv), convs, bounded_labels=bounded_labels
+            )
         cache[session_id] = _session_project(conv, root) if conv is not None else None
     return cache[session_id]
 

@@ -2042,3 +2042,190 @@ async def test_cleanup_preview_counts_collaborator_activity_across_pages(
             assert not frames
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("race", ["walk", "retained_stop"])
+async def test_cleanup_concurrent_descendants_stop_before_detachment(
+    runtime_init: None, db_uri: str, tmp_path: Path, race: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    from omnigent.db import current_query_name
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.stores.host_store import HostStore
+    from tests._helpers.async_tasks import format_await_chain
+    from tests._helpers.polling import poll_until_async
+
+    class FactoryOn(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == ALICE
+
+    app, _ = _app(db_uri, tmp_path, FactoryOn())
+    store = SqlAlchemyConversationStore(db_uri)
+    hosts = HostStore(db_uri)
+    for host_id in ("a" * 32, "d" * 32):
+        hosts.upsert_on_connect(host_id, "example", ALICE)
+    app.state.host_store = hosts
+    root_page = threading.Event()
+    child_page = threading.Event()
+    release_root = threading.Event()
+    release_child = threading.Event()
+    archived = threading.Event()
+    page_lock = threading.Lock()
+    old_stop = asyncio.Event()
+    release_old_stop = asyncio.Event()
+    new_stop = asyncio.Event()
+    release_new_stop = asyncio.Event()
+    root = child_id = new_id = ""
+    stopped: list[str] = []
+    requests: list[asyncio.Task] = []
+    previous_client = get_runner_client()
+    set_runner_client(None)
+    generations = ("b" * 32, "c" * 32)
+
+    async def control(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path.endswith("/events")
+        target = request.url.path.split("/")[3]
+        if target == child_id and race == "retained_stop" and not old_stop.is_set():
+            old_stop.set()
+            await release_old_stop.wait()
+        if target == new_id:
+            new_stop.set()
+            await release_new_stop.wait()
+        stopped.append(target)
+        return httpx.Response(200)
+
+    def interleave_pages(_conn, _cursor, sql, params, *_args):
+        operation = current_query_name() or ""
+        if operation.endswith("archive_project_member") and sql == "BEGIN IMMEDIATE":
+            archived.set()
+        if (
+            race != "walk"
+            or not archived.is_set()
+            or not operation.endswith("list_child_conversation_ids_page")
+        ):
+            return
+        gate = None
+        with page_lock:
+            if (
+                any(value in (root, bytes.fromhex(root)) for value in params)
+                and not root_page.is_set()
+            ):
+                root_page.set()
+                gate = release_root
+            elif (
+                any(value in (child_id, bytes.fromhex(child_id)) for value in params)
+                and not child_page.is_set()
+            ):
+                child_page.set()
+                gate = release_child
+        if gate is not None:
+            assert gate.wait(15), "Child-page barrier was not released"
+
+    sa.event.listen(store._engine, "before_cursor_execute", interleave_pages)
+    try:
+        async with (
+            _client(app) as client,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(control), base_url="https://runner.example.com"
+            ) as runner,
+        ):
+            for generation in generations:
+                app.state.runner_router._clients[generation] = runner
+                app.state.tunnel_registry.register(
+                    generation,
+                    AsyncMock(),
+                    HelloFrame(
+                        runner_version="test",
+                        frame_protocol_version=1,
+                        harnesses=["claude-sdk"],
+                        envs=["os_sandbox"],
+                        capabilities=[],
+                    ),
+                )
+            root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            child = store.create_conversation(
+                agent_id=AGENT_ID, parent_conversation_id=root, runner_id=generations[0]
+            )
+            child_id = child.id
+            store.set_host_id(child.id, "a" * 32, workspace="/tmp/example")
+            if race == "walk":
+                grandchild = store.create_conversation(
+                    agent_id=AGENT_ID, parent_conversation_id=child.id, runner_id=generations[1]
+                )
+                new_id = grandchild.id
+                store.set_host_id(new_id, "d" * 32, workspace="/tmp/example")
+            url = f"/v1/projects/{project}/sessions:cleanup"
+            first = asyncio.create_task(client.post(url, headers=AS_ALICE))
+            requests.append(first)
+            if race == "walk":
+                assert await asyncio.to_thread(root_page.wait, 10)
+                second = asyncio.create_task(client.post(url, headers=AS_ALICE))
+                requests.append(second)
+                assert await asyncio.to_thread(child_page.wait, 10)
+                release_root.set()
+                completing = first
+            else:
+                await asyncio.wait_for(old_stop.wait(), 10)
+                timed_out = await asyncio.wait_for(first, 35)
+                assert timed_out.status_code == 409, timed_out.text
+                assert store.get_conversation(root).project_id == project
+                added = store.create_conversation(
+                    agent_id=AGENT_ID, parent_conversation_id=root, runner_id=generations[1]
+                )
+                new_id = added.id
+                store.set_host_id(new_id, "d" * 32, workspace="/tmp/example")
+                before_retry = asyncio.all_tasks()
+                completing = asyncio.create_task(client.post(url, headers=AS_ALICE))
+                requests.append(completing)
+
+                def retry_is_joining() -> bool:
+                    for task in asyncio.all_tasks() - before_retry:
+                        frames = format_await_chain(task.get_coro())
+                        if any(
+                            frame.endswith(":_set_session_archived") for frame in frames
+                        ) and any(frame.endswith(":wait_for") for frame in frames):
+                            return True
+                    return False
+
+                await poll_until_async(retry_is_joining, timeout_s=10, interval_s=0.01)
+                assert child_id not in stopped
+                release_old_stop.set()
+            waiter = asyncio.create_task(new_stop.wait())
+            try:
+                await asyncio.wait(
+                    {completing, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED
+                )
+                assert new_stop.is_set(), "New descendant was omitted from teardown"
+                assert store.get_conversation(root).project_id == project
+                assert new_id not in stopped
+                release_new_stop.set()
+                response = await asyncio.wait_for(completing, 10)
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+                assert new_id in stopped
+                assert store.get_conversation(root).project_id is None
+            finally:
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+            release_child.set()
+            for response in await asyncio.gather(*requests):
+                assert response.status_code in (200, 409), response.text
+    finally:
+        release_root.set()
+        release_child.set()
+        release_old_stop.set()
+        release_new_stop.set()
+        await asyncio.gather(*requests, return_exceptions=True)
+        await asyncio.gather(*list(orchestration._detached_stop_tasks), return_exceptions=True)
+        sa.event.remove(store._engine, "before_cursor_execute", interleave_pages)
+        for generation in generations:
+            app.state.runner_router._clients.pop(generation, None)
+            app.state.tunnel_registry.deregister(generation, retire=False)
+        set_runner_client(previous_client)
+        app.state.factory.close()

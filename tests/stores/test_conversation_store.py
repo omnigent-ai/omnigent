@@ -9156,14 +9156,21 @@ def test_fork_conversation_files_into_project(
     when the source itself is filed (the route resolves ownership)."""
     from sqlalchemy import func, select
 
+    from omnigent.db import current_query_name
     from omnigent.db.db_models import SqlConversationItem, SqlSessionJournalHead
     from omnigent.db.utils import _supports_fts5
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
     conversation_store = request.getfixturevalue(store_fixture)
     project_id = "b" * 32
     projects = SqlAlchemyProjectStore(conversation_store.storage_location)
+    lifecycle = FactoryFileLifecycle(
+        SqlAlchemyFileStore(conversation_store.storage_location),
+        conversation_store.storage_location,
+    )
     projects.create(project_id, "Board", None)
-    source = conversation_store.create_conversation(title="src")
+    source = conversation_store.create_conversation(title="source")
     conversation_store.set_conversation_project(source.id, project_id)
     history = conversation_store.append(
         source.id,
@@ -9178,64 +9185,32 @@ def test_fork_conversation_files_into_project(
             for index in range(101)
         ],
     )
-
-    filed_fork = conversation_store.fork_conversation(source.id, project_id=project_id)
+    filed_fork = conversation_store.fork_conversation(
+        source.id, project_id=project_id, fence_project=True
+    )
     assert filed_fork.project_id == project_id
     assert conversation_store.get_conversation(filed_fork.id).project_id == project_id
+    unrelated = conversation_store.fork_conversation(source.id)
+    assert unrelated.project_id is None
+    unrelated_history = conversation_store.list_items(unrelated.id, limit=len(history)).data
 
-    unfiled_fork = conversation_store.fork_conversation(source.id)
-    assert unfiled_fork.project_id is None
-
-    assert projects.delete(project_id, user_id=None)
-    from omnigent.errors import OmnigentError
-
-    for continue_source in (False, True):
-        unfiled = conversation_store.fork_conversation(
-            source.id, continue_source=continue_source, fence_project=True
-        )
-        assert unfiled.project_id is None
-        unrelated_history = conversation_store.list_items(unfiled.id, limit=len(history)).data
+    lifecycle.mark_project_deleting(project_id)
+    for missing in (False, True):
+        if missing:
+            assert projects.delete(project_id, user_id=None)
         rejected_id = uuid.uuid4().hex
-        inserted_after = False
-
-        def insert_unrelated_after(connection, _cursor, sql, *_args, conversation_id=unfiled.id):
-            nonlocal inserted_after
-            if not inserted_after and sql.startswith("DELETE FROM conversation_items_fts "):
-                inserted_after = True
-                connection.execute(
-                    text(
-                        "INSERT INTO conversation_items_fts"
-                        "(item_id, conversation_id, search_text) "
-                        "VALUES ('after-copy', :id, 'Unrelated history')"
-                    ),
-                    {"id": conversation_id},
-                )
-
-        event.listen(
-            conversation_store._conv_engine, "before_cursor_execute", insert_unrelated_after
-        )
-        request.addfinalizer(
-            lambda listener=insert_unrelated_after: (
-                event.remove(conversation_store._conv_engine, "before_cursor_execute", listener)
-                if event.contains(
-                    conversation_store._conv_engine, "before_cursor_execute", listener
-                )
-                else None
-            )
-        )
         with (
-            recorded_statements(engines=[conversation_store._conv_engine]) as statements,
-            pytest.raises(OmnigentError, match="Project not found"),
+            recorded_statements(
+                engines=[conversation_store._engine, conversation_store._conv_engine]
+            ) as statements,
+            pytest.raises(
+                OmnigentError, match="Project not found" if missing else "deletion is in progress"
+            ),
         ):
             conversation_store.fork_conversation(
-                source.id,
-                conversation_id=rejected_id,
-                project_id=project_id,
-                continue_source=continue_source,
-                fence_project=True,
+                source.id, conversation_id=rejected_id, project_id=project_id, fence_project=True
             )
-        assert conversation_store.get_conversation(source.id) is not None
-        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+        assert not any(sql.startswith("INSERT") for sql in statements), statements
         assert conversation_store.get_conversation(rejected_id) is None
         with conversation_store._engine.connect() as connection:
             assert (
@@ -9255,44 +9230,69 @@ def test_fork_conversation_files_into_project(
                 )
                 == 0
             )
-            if _supports_fts5(conversation_store._conv_engine.dialect.name):
-                assert (
-                    connection.scalar(
-                        text(
-                            "SELECT count(*) FROM conversation_items_fts "
-                            "WHERE conversation_id = :id"
-                        ),
-                        {"id": rejected_id},
-                    )
-                    == 0
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+
+    for continue_source in (False, True):
+        projects.create(project_id, "Board", None)
+        raced = False
+
+        def start_deletion(_connection, _cursor, sql, *_args):
+            nonlocal raced
+            if (
+                not raced
+                and sql == "BEGIN IMMEDIATE"
+                and (current_query_name() or "").endswith("insert_fork_metadata")
+            ):
+                raced = True
+                lifecycle.mark_project_deleting(project_id)
+
+        event.listen(conversation_store._engine, "before_cursor_execute", start_deletion)
+        try:
+            fork = conversation_store.fork_conversation(
+                source.id,
+                project_id=project_id,
+                continue_source=continue_source,
+                fence_project=True,
+            )
+        finally:
+            event.remove(conversation_store._engine, "before_cursor_execute", start_deletion)
+        assert raced
+        assert fork.project_id is None
+        assert conversation_store.get_conversation(fork.id).project_id is None
+        copied = conversation_store.list_items(fork.id, limit=len(history)).data
+        assert [item.data for item in copied] == [item.data for item in history]
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+        assert (
+            conversation_store.list_items(unrelated.id, limit=len(history)).data
+            == unrelated_history
+        )
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == fork.id)
                 )
-                assert connection.scalar(
-                    text(
-                        "SELECT count(*) FROM conversation_items_fts WHERE conversation_id = :id"
-                    ),
-                    {"id": source.id},
-                ) == len(history)
-                unrelated_fts = connection.execute(
+                == 1
+            )
+        with conversation_store._conv_engine.connect() as connection:
+            for session_id, items in (
+                (source.id, history),
+                (unrelated.id, unrelated_history),
+                (fork.id, copied),
+            ):
+                if not _supports_fts5(connection.dialect.name):
+                    continue
+                rows = connection.execute(
                     text(
                         "SELECT item_id, search_text FROM conversation_items_fts "
                         "WHERE conversation_id = :id"
                     ),
-                    {"id": unfiled.id},
+                    {"id": session_id},
                 ).all()
-                assert len(unrelated_fts) == len(history) + 1
-                assert set(unrelated_fts) == {
-                    (item.id, "Saved source history") for item in unrelated_history
-                } | {("after-copy", "Unrelated history")}
-                fts_deletes = [
-                    sql
-                    for sql in statements
-                    if sql.startswith("DELETE FROM conversation_items_fts ")
-                ]
-                assert len(fts_deletes) == 2
-                assert all("rowid BETWEEN" in sql for sql in fts_deletes)
-        event.remove(
-            conversation_store._conv_engine, "before_cursor_execute", insert_unrelated_after
-        )
+                assert len(rows) == len(items)
+                assert set(rows) == {(item.id, "Saved source history") for item in items}
+        assert projects.delete(project_id, user_id=None)
 
 
 def test_fork_copies_terminal_launch_args_by_default(
