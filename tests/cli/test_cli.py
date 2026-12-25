@@ -7136,11 +7136,7 @@ def test_bare_omnigent_tty_dispatches_to_start(
 def test_omnigent_server_flag_dispatches_to_start(
     monkeypatch: pytest.MonkeyPatch, argv: list[str]
 ) -> None:
-    """``omnigent --server <url>`` hosts on that server instead of launching the default agent.
-
-    It is the same host start as bare ``omnigent``, so it is rewritten to
-    ``start`` even without a terminal.
-    """
+    """``omnigent --server <url>`` runs ``start``, even without a terminal."""
     from omnigent import cli as cli_module
 
     monkeypatch.setattr(sys, "argv", ["omnigent", *argv])
@@ -7160,16 +7156,17 @@ def test_omnigent_server_flag_dispatches_to_start(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["--server", "https://ws.example", "-p", "hi"],
         ["--server", "https://ws.example", "--harness", "claude"],
         ["--server"],
         ["--server", "--no-open"],
+        ["--server", "local"],
+        ["--server="],
     ],
 )
 def test_omnigent_server_with_other_options_stays_run(
     monkeypatch: pytest.MonkeyPatch, argv: list[str]
 ) -> None:
-    """A ``--server`` with a run option, or with no value, keeps the run shorthand."""
+    """A ``--server`` with a run option, no value, or a local alias keeps the run shorthand."""
     from omnigent import cli as cli_module
 
     monkeypatch.setattr(sys, "argv", ["omnigent", *argv])

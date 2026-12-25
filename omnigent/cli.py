@@ -2629,28 +2629,25 @@ _START_SHORTHAND_FLAGS = frozenset({"--no-open", "--open-in-desktop", "--non-int
 
 
 def _is_start_shorthand(argv: list[str]) -> bool:
-    """Return True when *argv* holds only ``omnigent start`` options.
-
-    Used by :func:`main` to run ``omnigent --server <url>`` as
-    ``omnigent start --server <url>``: it connects this machine as a host for
-    that server and opens its web UI, like bare ``omnigent`` does, instead of
-    launching the default agent. A ``--server`` without a value, or any flag
-    ``start`` doesn't take, returns False.
+    """Return True when *argv* holds only ``omnigent start`` options with a remote ``--server``.
 
     :param argv: CLI arguments without the program name, e.g.
         ``["--server", "https://example.com", "--no-open"]``.
-    :returns: ``True`` when every argument is a ``start`` option.
+    :returns: ``True`` when ``main`` should run ``argv`` as ``start``.
     """
-    if not argv:
-        return False
     tokens = iter(argv)
     for token in tokens:
-        if token in _START_SHORTHAND_FLAGS or token.startswith("--server="):
+        if token in _START_SHORTHAND_FLAGS:
             continue
-        if token != "--server":
+        if token.startswith("--server="):
+            value = token.removeprefix("--server=")
+        elif token == "--server":
+            value = next(tokens, None)
+            if value is None or value.startswith("-"):
+                return False
+        else:
             return False
-        value = next(tokens, None)
-        if value is None or value.startswith("-"):
+        if _is_local_server_request(value):
             return False
     return True
 
