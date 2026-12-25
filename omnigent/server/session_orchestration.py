@@ -14,7 +14,13 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, level_satisfies
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    level_satisfies,
+)
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
@@ -46,8 +52,8 @@ def _shared_with_editors(
             grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
         else:
             grants, cursor = permissions.list_for_session(session_id, limit=page_limit)
-        # A Comment grant's raw level is above Edit's but cannot add input, so rank levels.
-        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_EDIT) for g in grants):
+        # A commenter adds input too: the agent reads their comments.
+        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_COMMENT) for g in grants):
             return True
         if cursor is None:
             return False

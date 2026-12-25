@@ -144,14 +144,15 @@ def owned_session(
 
 @pytest.mark.parametrize(
     ("level", "refused"),
-    [(LEVEL_READ, False), (LEVEL_COMMENT, False), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)],
+    [(LEVEL_READ, False), (LEVEL_COMMENT, True), (LEVEL_EDIT, True), (LEVEL_MANAGE, True)],
 )
-def test_private_session_check_ignores_comment_grants(
+def test_private_session_check_counts_comment_grants(
     owned_session: tuple[SqlAlchemyConversationStore, SqlAlchemyPermissionStore, Conversation],
     level: int,
     refused: bool,
 ) -> None:
-    # Peer messages and launches refuse sessions others can add input to; a commenter cannot.
+    # Owner-private checks refuse sessions others can add input to; a commenter's comments
+    # reach the agent, so a Comment grant counts.
     conversations, permissions, conversation = owned_session
     permissions.grant("collaborator@example.com", conversation.id, level)
 
