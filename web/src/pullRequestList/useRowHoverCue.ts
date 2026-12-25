@@ -17,24 +17,32 @@ export function useRowHoverCue(hoverRow: ((url: string) => void) | null): RowRea
   const latest = useRef(hoverRow);
   latest.current = hoverRow;
   const enabled = hoverRow !== null;
-  const rests = useMemo(
-    () =>
-      enabled
-        ? createRowReadAhead({
-            delayMs: ROW_HOVER_CUE_MS,
-            setTimer: (work, ms) => {
-              const handle = setTimeout(work, ms);
-              return () => clearTimeout(handle);
-            },
-            start: (url) => {
-              latest.current?.(url);
-              // A read once started runs to its end.
-              return () => {};
-            },
-          })
-        : null,
-    [enabled],
-  );
+  const rests = useMemo(() => {
+    if (!enabled) return null;
+    const tracker = createRowReadAhead({
+      delayMs: ROW_HOVER_CUE_MS,
+      setTimer: (work, ms) => {
+        const handle = setTimeout(work, ms);
+        return () => clearTimeout(handle);
+      },
+      start: (url) => {
+        latest.current?.(url);
+        // A read once started runs to its end.
+        return () => {};
+      },
+    });
+    // A hidden tab starts no rest, nor resumes one: shown again, the row needs a new one.
+    const shown = () => document.visibilityState !== "hidden";
+    return {
+      ...tracker,
+      pointerEnter: (url: string) => {
+        if (shown()) tracker.pointerEnter(url);
+      },
+      focus: (url: string | null) => {
+        if (url === null || shown()) tracker.focus(url);
+      },
+    };
+  }, [enabled]);
   useEffect(() => {
     if (!rests) return undefined;
     // Hiding the tab ends a rest still under its delay; shown again, the row needs a new one.

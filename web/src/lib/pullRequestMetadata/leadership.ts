@@ -57,8 +57,6 @@ export const browserChannel: ChannelFactory = (name) => {
 export interface RateWindow {
   /** Whether a call for `readerKey` may go now; if so, it's counted. */
   reserve: (readerKey: string, now: number) => Promise<boolean>;
-  /** Give back the call counted for `readerKey` at `at`, which won't go. */
-  release: (readerKey: string, at: number) => void;
 }
 
 export const RATE_WINDOW_MS = 60_000;
@@ -75,11 +73,6 @@ export function memoryRateWindow(perMinute: number): RateWindow {
       }
       sent.set(readerKey, [...recent, now]);
       return true;
-    },
-    release: (readerKey, at) => {
-      const times = sent.get(readerKey) ?? [];
-      const index = times.indexOf(at);
-      if (index >= 0) sent.set(readerKey, times.toSpliced(index, 1));
     },
   };
 }

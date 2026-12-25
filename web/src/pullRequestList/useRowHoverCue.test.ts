@@ -98,6 +98,22 @@ describe("useRowHoverHandlers, with the catalog off or the list inactive", () =>
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it("starts no rest for a pointer already on a row when the catalog turns on in a hidden tab", () => {
+    const hoverRow = vi.fn();
+    const { result, rerender } = renderHook(({ cue }) => useRowHoverHandlers(cue), {
+      initialProps: { cue: null as ((url: string) => void) | null },
+    });
+    result.current.onPointerOver(over(URL));
+    setVisibility("hidden");
+
+    rerender({ cue: hoverRow });
+    vi.advanceTimersByTime(100);
+    setVisibility("visible");
+    vi.advanceTimersByTime(1000);
+
+    expect(hoverRow).not.toHaveBeenCalled();
+  });
+
   it("asks for the row the pointer already rests on once the catalog starts serving the list", () => {
     const hoverRow = vi.fn();
     const { result, rerender } = renderHook(({ cue }) => useRowHoverHandlers(cue), {

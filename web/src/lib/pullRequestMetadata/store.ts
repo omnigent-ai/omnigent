@@ -428,25 +428,6 @@ export class PullRequestMetadataStore {
     return allowed;
   }
 
-  /** Give back the call `reserveCall` counted for `readerKey` at `at`, which won't go. */
-  async releaseCall(readerKey: string, at: number): Promise<void> {
-    const transaction = this.database.transaction([NAMESPACES], "readwrite");
-    const done = transactionDone(transaction);
-    const namespaces = transaction.objectStore(NAMESPACES);
-    const record = (await requestResult(namespaces.get(this.namespace.id))) as
-      StoredNamespace | undefined;
-    const times = record?.rateWindow?.[readerKey];
-    const index = Array.isArray(times) ? times.indexOf(at) : -1;
-    if (!record || !times || index < 0) {
-      transaction.abort();
-      await done.catch(() => {});
-      return;
-    }
-    const rateWindow = { ...record.rateWindow, [readerKey]: times.toSpliced(index, 1) };
-    namespaces.put({ ...record, rateWindow } satisfies StoredNamespace);
-    await done;
-  }
-
   /**
    * Sign-out: delete the namespace's entries and give it a new generation, so a tab still
    * holding the old one can't write it again.

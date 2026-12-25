@@ -2490,7 +2490,7 @@ describe("the user's hovers, read by the tab they happen in", () => {
     expect(revalidations(transport)).toHaveLength(0);
   });
 
-  it("sends no hover whose reservation comes back after the tab hid, before it heard so, and gives the slot back", async () => {
+  it("sends no hover whose reservation comes back after the tab hid, before it heard so, and spends its slot for the minute", async () => {
     const urls = Array.from({ length: 7 }, (_, index) => urlOf(index + 1));
     const { transport, scheduler, activity } = await shownRow({ urls, leader: true });
     await advance(2 * 60_000);
@@ -2499,6 +2499,7 @@ describe("the user's hovers, read by the tab they happen in", () => {
     // The second is up and the slot is being reserved in IndexedDB; then the document hides,
     // and the reservation's answer runs before the tab's visibility listener does.
     await vi.advanceTimersByTimeAsync(1000);
+    const reservedAt = Date.now();
     activity.state = { ...activity.state, visible: false };
     await flush();
     expect(revalidations(transport)).toHaveLength(0);
@@ -2507,11 +2508,16 @@ describe("the user's hovers, read by the tab they happen in", () => {
     await hoverSettles();
     expect(revalidations(transport)).toHaveLength(0);
 
-    // The slot came back: six more rows still go within the same minute.
+    // The unsent hover's slot stays spent: five more rows go in the minute, the sixth waits.
     await repeat(6, async (index) => {
       scheduler.hover([{ ...TARGET, url: urls[index + 1] }]);
       await hoverSettles();
     });
+    expect(revalidations(transport)).toHaveLength(CALLS_PER_READER_PER_MINUTE - 1);
+    // Until the minute rolls past that reservation.
+    await advance(reservedAt + 59_000 - Date.now());
+    expect(revalidations(transport)).toHaveLength(CALLS_PER_READER_PER_MINUTE - 1);
+    await advance(2 * DUE_STEP_MS);
     expect(revalidations(transport)).toHaveLength(CALLS_PER_READER_PER_MINUTE);
   });
 
