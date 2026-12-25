@@ -261,6 +261,8 @@ interface ChatHeaderProps {
    * (see AppShell), so a toggle would flip an invisible card.
    */
   hasRailContent: boolean;
+  /** A permanent desktop tool strip opens and closes the workspace. */
+  hasSessionToolStrip?: boolean;
   /** Whether the right workspace panel is currently open. */
   rightPanelOpen: boolean;
   /** Toggle the right workspace panel. */
@@ -418,6 +420,7 @@ export function ChatHeader({
   hasHeaderMenu,
   showFilesPanel,
   hasRailContent,
+  hasSessionToolStrip = false,
   rightPanelOpen,
   onToggleRightPanel,
   pending = false,
@@ -993,8 +996,9 @@ export function ChatHeader({
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}
         {!pending && conversationId && sessionOverviewControl}
-        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it. */}
-        {conversationId && hasRailContent && (
+        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it.
+            A session tool strip opens and closes the panel instead. */}
+        {conversationId && hasRailContent && !hasSessionToolStrip && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button

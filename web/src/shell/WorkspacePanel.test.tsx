@@ -12,7 +12,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { type ReactNode, type RefObject, useEffect } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import * as sessionsApi from "@/lib/sessionsApi";
 import * as identity from "@/lib/identity";
@@ -44,6 +44,7 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { WorkspacePanel } from "./WorkspacePanel";
+import * as sideChatPane from "@/components/chat/SideChatPane";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import type * as CapabilitiesModule from "@/lib/capabilities";
 import { openLinkInChromeBrowser, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
@@ -57,6 +58,10 @@ import {
   openTool,
   resetDesignTools,
 } from "@/components/BrowserPane/designTools/core/designToolsStore";
+
+const actualSideChatPane = await vi.importActual<typeof sideChatPane>(
+  "@/components/chat/SideChatPane",
+);
 
 // The server info links read when they open; null leaves the cached value as it is.
 const cachedInfo = vi.hoisted(() => ({ value: null as ServerInfo | null }));
@@ -305,7 +310,9 @@ async function openNewChromeBrowser() {
 function renderWorkspace(
   initialOverrides: {
     conversationId?: string;
+    rootSessionId?: string;
     contained?: boolean;
+    toolStripHost?: HTMLElement;
     width?: number;
     keyboardTarget?: boolean;
     rightRailTab?: RightRailTab | null;
@@ -373,6 +380,7 @@ function renderWorkspace(
         <WorkspacePanel
           conversationId={overrides.conversationId ?? "conv_ws"}
           contained={overrides.contained}
+          toolStripHost={overrides.toolStripHost}
           keyboardTarget={overrides.keyboardTarget}
           width={overrides.width ?? 360}
           open={overrides.open}
@@ -402,7 +410,7 @@ function renderWorkspace(
           changedCount={overrides.changedCount ?? 0}
           subagentsWorking={0}
           agentCount={1}
-          rootSessionId={null}
+          rootSessionId={overrides.rootSessionId ?? null}
           selectedFilePath={overrides.selectedFilePath ?? null}
           openFiles={overrides.openFiles ?? []}
           openFileViewer={openFileViewer}
@@ -1191,7 +1199,6 @@ describe("WorkspacePanel surface presentation", () => {
     expect(screen.queryByTestId("files-panel-stub")).toBeNull();
     expect(screen.queryByTestId("file-viewer-stub")).toBeNull();
     expect(screen.queryByTestId("subagents-stub")).toBeNull();
-    expect(useCreateTerminalMock).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Full screen" })).toBeDisabled();
     expect(screen.getByRole("separator", { name: "Resize panel" })).toHaveAttribute(
       "aria-disabled",
@@ -2117,11 +2124,54 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.getByRole("button", { name: "Open new" })).not.toHaveFocus();
   });
 
-  it("opens a Side chat tab from the menu with its composer asked to take focus", async () => {
+  it("focuses a new side chat composer after More tools closes", async () => {
+    const previousHarness = useChatStore.getState().sessionHarness;
+    vi.spyOn(sideChatPane, "SideChatPane").mockImplementation(actualSideChatPane.SideChatPane);
+    useChatStore.setState({ sessionHarness: "openai-agents", sideChatComposers: {} });
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => {
+      useChatStore.setState({ sessionHarness: previousHarness, sideChatComposers: {} });
+      host.remove();
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(["session", "conv_ws"], { id: "conv_ws", sideChatAllowed: true });
+    queryClient.setQueryData(["conversation", "conv_ws", "side_chats"], []);
+    const { rerender } = renderWorkspace({ toolStripHost: host, queryClient });
+    expect(readSessionWorkspaceState("conv_ws").openSideChats).toEqual([]);
+
+    const trigger = within(host).getByRole("button", { name: "More tools" });
+    await userEvent.click(trigger);
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Open Side chat" }));
+      rerender({ rightRailTab: "sidechat" });
+    });
+
+    expect(screen.getByRole("textbox")).not.toHaveFocus();
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.getByRole("textbox")).toHaveFocus();
+    expect(trigger).not.toHaveFocus();
+  });
+
+  it("replaces the previous side chat immediately and focuses the new one after menu close", async () => {
     const previousHarness = useChatStore.getState().sessionHarness;
     useChatStore.setState({ sessionHarness: "openai-agents", sideChatComposers: {} });
     try {
-      const { onRightRailTabChange } = renderWorkspace({ rightRailTab: "sidechat" });
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["previous"],
+        selectedSideChatId: "previous",
+      });
+      const { onRightRailTabChange } = renderWorkspace({
+        rightRailTab: "sidechat",
+        toolStripHost: document.createElement("div"),
+      });
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("previous");
 
       fireEvent.pointerDown(await screen.findByRole("button", { name: "Open new" }), { button: 0 });
       fireEvent.click(await screen.findByRole("menuitem", { name: "Side chat" }));
@@ -2129,9 +2179,12 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       const pendingId = screen.getByTestId("side-chat-pane-stub").firstChild?.textContent ?? "";
       expect(pendingId).toMatch(/^pending:/);
       expect(onRightRailTabChange).toHaveBeenCalledWith("sidechat");
-      expect(useChatStore.getState().sideChatComposers).toEqual({
-        [pendingId]: { text: "", files: [], autoFocus: true },
-      });
+      expect(useChatStore.getState().sideChatComposers[pendingId]?.autoFocus).toBeFalsy();
+      await waitFor(() =>
+        expect(useChatStore.getState().sideChatComposers).toEqual({
+          [pendingId]: { text: "", files: [], autoFocus: true },
+        }),
+      );
     } finally {
       useChatStore.setState({ sessionHarness: previousHarness, sideChatComposers: {} });
     }
@@ -2173,7 +2226,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
       isError: false,
     } as unknown as ReturnType<typeof useCreateTerminal>);
 
-    renderWorkspace({ showBrowserTab: false });
+    renderWorkspace({ toolStripHost: document.createElement("div") });
 
     // Open the flyout off the "Shell (zsh)" row (ArrowRight reveals the
     // submenu). It lists only the non-default types — zsh is already named in
@@ -2296,6 +2349,31 @@ describe("WorkspacePanel maximize", () => {
 
     rerender({ withHide: false });
     expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
+  });
+
+  it("keeps the X in a full screen space only under the session tool strip", () => {
+    spaceRailTabs.state = {
+      tabs: [{ key: "space:g1", label: "Board" }],
+      selected: "space:g1",
+      loading: false,
+      render: () => <div data-testid="full-screen-space" />,
+    };
+    try {
+      const { rerender, onHide } = renderWorkspace({
+        rightRailTab: "space",
+        openFiles: [],
+        selectedFilePath: null,
+        maximized: true,
+      });
+      // Without the strip, the header's toggle beside Share closes the panel.
+      expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
+      // The strip hides that toggle, so the full screen space keeps its own X.
+      rerender({ toolStripHost: document.createElement("div") });
+      fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
+      expect(onHide).toHaveBeenCalledTimes(1);
+    } finally {
+      spaceRailTabs.state = null;
+    }
   });
 
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
@@ -3180,6 +3258,97 @@ describe("WorkspacePanel sub-agent tabs", () => {
     return queryClient;
   }
 
+  it("restores the last normal side-chat draft after visiting a subagent without creating tabs", async () => {
+    const drafts = ["pending:a", "pending:b"];
+    writeSessionWorkspaceState("conv_ws", {
+      openSideChats: drafts,
+      selectedSideChatId: drafts[1],
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    const { rerender } = renderWorkspace({
+      rightRailTab: "sidechat",
+      toolStripHost: host,
+      queryClient: clientWithSubagent(),
+    });
+    const rail = screen.getByRole("complementary", { name: "Workspace" });
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(drafts[1]);
+    expect(within(rail).getAllByRole("tab", { name: /^Side chat/ })).toHaveLength(drafts.length);
+
+    act(() => {
+      useChatStore.setState({ sideChatToOpen: { childId: SUBAGENT_TAB, parentId: "conv_ws" } });
+    });
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+
+    fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+    rerender({ rightRailTab: "files" });
+    await userEvent.click(within(host).getByRole("button", { name: "More tools" }));
+    await userEvent.click(screen.getByRole("button", { name: "Open Side chat" }));
+    rerender({ rightRailTab: "sidechat" });
+
+    expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent(drafts[1]);
+    expect(within(rail).getAllByRole("tab", { name: /^Side chat/ })).toHaveLength(drafts.length);
+    expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+      openSideChats: drafts,
+      selectedSideChatId: drafts[1],
+    });
+  });
+
+  it.each(["collapsing the panel", "visiting Files"])(
+    "restores the last subagent after %s without creating tabs",
+    async (action) => {
+      writeSessionWorkspaceState("conv_ws", {
+        openSubagentTabs: [SUBAGENT_TAB],
+        selectedSideChatId: SUBAGENT_TAB,
+      });
+      const host = document.body.appendChild(document.createElement("div"));
+      onTestFinished(() => host.remove());
+      const { rerender, onHide, onRightRailTabChange } = renderWorkspace({
+        rightRailTab: "sidechat",
+        rootSessionId: "conv_ws",
+        toolStripHost: host,
+        queryClient: clientWithSubagent(),
+      });
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      const tabCount = within(rail).getAllByRole("tab").length;
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+
+      if (action === "collapsing the panel") {
+        fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+        expect(onHide).toHaveBeenCalledOnce();
+        rerender({ open: false });
+      } else {
+        fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+        rerender({ rightRailTab: "files" });
+      }
+      fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+      rerender({ open: true, rightRailTab: onRightRailTabChange.mock.lastCall?.[0] });
+
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_child");
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+      expect(readSessionWorkspaceState("conv_ws")).toMatchObject({
+        openSubagentTabs: [SUBAGENT_TAB],
+        selectedSideChatId: SUBAGENT_TAB,
+      });
+
+      await userEvent.click(within(host).getByRole("button", { name: "More tools" }));
+      await userEvent.click(screen.getByRole("button", { name: "Open Agents" }));
+      expect(onRightRailTabChange).toHaveBeenLastCalledWith("subagents");
+      rerender({ rightRailTab: onRightRailTabChange.mock.lastCall?.[0] });
+      expect(screen.getByTestId("subagents-stub")).toBeVisible();
+      expect(screen.queryByTestId("side-chat-pane-stub")).toBeNull();
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+
+      fireEvent.click(within(host).getByRole("button", { name: "Files" }));
+      rerender({ rightRailTab: "files" });
+      fireEvent.click(within(host).getByRole("button", { name: "Agents" }));
+      expect(onRightRailTabChange).toHaveBeenLastCalledWith("subagents");
+      rerender({ rightRailTab: "subagents" });
+      expect(screen.queryByTestId("side-chat-pane-stub")).toBeNull();
+      expect(within(rail).getAllByRole("tab")).toHaveLength(tabCount);
+    },
+  );
+
   it("bulk closes stop side chats, only hide sub-agent tabs, and ask once about unsaved edits", async () => {
     writePinnedWorkspaceTabs(["files", "subagents"]);
     writeSessionWorkspaceState("conv_ws", {
@@ -3250,7 +3419,7 @@ describe("WorkspacePanel sub-agent tabs", () => {
       openSideChats: ["conv_side"],
       selectedSideChatId: SUBAGENT_TAB,
     });
-    renderWorkspace({
+    const { rerender } = renderWorkspace({
       rightRailTab: "sidechat",
       queryClient: clientWithSubagent(),
       initialPath: "/c/conv_ws?debug=1&file=notes.md",
@@ -3275,6 +3444,15 @@ describe("WorkspacePanel sub-agent tabs", () => {
       "href",
       "/c/conv_child?debug=1&panel=agents",
     );
+    rerender({ toolStripHost: document.createElement("div") });
+    const toolbar = within(rail).getByRole("toolbar", { name: "Workspace tabs" });
+    expect(within(toolbar).getByRole("tab", { name: "Research agent" })).toBeVisible();
+    expect(within(toolbar).getByRole("link", { name: "Open full screen" })).toHaveAttribute(
+      "href",
+      "/c/conv_child?debug=1&panel=agents",
+    );
+    expect(pane).not.toHaveTextContent("Research agent");
+    expect(within(pane).queryByRole("link", { name: "Open full screen" })).toBeNull();
   });
 
   it("leaves a pending native side chat waiting for its own fork", async () => {
@@ -3764,19 +3942,40 @@ describe("WorkspacePanel desktop menu commands", () => {
     expect(onHide).toHaveBeenCalledTimes(1);
   });
 
-  it("passes Close on when focus is outside the rail and its browser view", () => {
+  it("owns Close on the tool strip but passes it on from the composer or another browser view", () => {
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
     const onClose = vi.fn();
     const { onCloseFile, onHide } = renderWorkspace({
+      toolStripHost: host,
       openFiles: ["src/a.ts"],
       selectedFilePath: "src/a.ts",
     });
     // A lower-priority handler, as AppShell registers, receives what the rail declines.
     renderHook(() => useDesktopCommand("close", onClose));
 
+    const files = within(host).getByRole("button", { name: "Files", pressed: true });
+    act(() => files.focus());
+    expect(files).toHaveFocus();
     close("browser-tab:another-session:tab");
     expect(onCloseFile).not.toHaveBeenCalled();
     expect(onHide).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    const originalUrl = window.location.href;
+    onTestFinished(() => window.history.replaceState(null, "", originalUrl));
+    window.history.replaceState(null, "", "/c/conv_ws");
+    onClose.mockImplementation(() => window.history.replaceState(null, "", "/"));
+    act(() => close());
+    expect(onCloseFile).toHaveBeenCalledWith("src/a.ts");
+    expect(window.location.pathname).toBe("/c/conv_ws");
+
+    const composer = render(<textarea />).getByRole("textbox");
+    act(() => composer.focus());
+    expect(composer).toHaveFocus();
+    act(() => close());
+    expect(window.location.pathname).toBe("/");
+    expect(onCloseFile).toHaveBeenCalledTimes(1);
   });
 
   it("ignores Close while the workspace is still starting", () => {

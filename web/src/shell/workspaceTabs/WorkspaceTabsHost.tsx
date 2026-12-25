@@ -34,7 +34,12 @@ function useCanReopenTab(conversationId: string): boolean {
 
 export type WorkspaceTabsHostProps = Omit<
   WorkspaceTabsPanelProps,
-  "confirmCloseShell" | "confirmCloseShells" | "endShell" | "historyCommands" | "onHistoryGo"
+  | "confirmCloseShell"
+  | "confirmCloseShells"
+  | "endShell"
+  | "historyCommands"
+  | "onHistoryGo"
+  | "closingTerminalKeys"
 > & {
   /** The session's terminals, which a shell tab's close ends. */
   terminals: readonly TerminalInfo[];
@@ -110,6 +115,11 @@ export function WorkspaceTabsHost({
         confirmCloseShell={shellClose.confirmCloseShell}
         confirmCloseShells={shellClose.confirmCloseShells}
         endShell={shellClose.endShell}
+        closingTerminalKeys={
+          deleteTerminal.isPending && deleteTerminal.variables
+            ? [`terminal:${deleteTerminal.variables}`]
+            : []
+        }
       />
       <CloseShellsDialog
         open={(shellClose.question?.count ?? 0) > 1}

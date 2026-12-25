@@ -13,6 +13,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.browser_ui.conftest import BrowserContract
+from tests.e2e_ui.conftest import open_session_tool
 
 _FILE_PATH = "src/citation_target.py"
 _BEFORE_LINES = [f"# original source line {line}" for line in range(1, 501)]
@@ -348,7 +349,8 @@ def test_markdown_code_block_creation_keeps_caret(
     _mock_markdown_files(page, seeded_session, {path: "```python\noriginal\n```\n\nTail\n"})
     viewer = _open_viewer(page, seeded_session, path, {"diffActive": False})
     editor = viewer.locator(".tiptap")
-    editor.get_by_text("Tail", exact=True).dblclick()
+    # Target the word itself, even when the paragraph spans the width of the editor.
+    editor.get_by_text("Tail", exact=True).dblclick(position={"x": 10, "y": 5})
     page.wait_for_function("window.getSelection()?.toString() === 'Tail'")
     page.keyboard.type("```python")
     page.keyboard.press("Enter")
@@ -534,7 +536,7 @@ def test_content_search_opens_line_and_preserves_results(
     serve_match(351)
     _open_monaco(page, seeded_session)
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Content search", exact=True).click()
+    open_session_tool(page, "Content search")
     search = rail.get_by_role("searchbox", name="Search file contents")
     search.fill("changed")
     expect(rail.get_by_label("Include", exact=True)).not_to_be_visible()
@@ -570,20 +572,24 @@ def test_content_search_opens_line_and_preserves_results(
     expect(search).to_have_value("changed")
     expect(result).to_be_visible()
     for _ in range(2):
-        page.get_by_role("button", name="Collapse right panel", exact=True).click()
+        page.get_by_role("button", name="Close right panel", exact=True).click()
         expect(rail).not_to_be_visible()
         page.keyboard.press("ControlOrMeta+Shift+f")
         expect(rail).to_be_visible()
         expect(search).to_be_focused()
         expect(result).to_be_visible()
 
-    rail.get_by_role("tab", name="Files", exact=True).click()
+    files = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Files", exact=True
+    )
+    shortcut = files.get_attribute("aria-keyshortcuts")
+    assert shortcut
+    page.keyboard.press(shortcut)
     file_search = rail.get_by_role("searchbox", name="Search all files")
     expect(file_search).to_have_attribute("placeholder", "Find files by name")
     expect(rail.get_by_role("group", name="Search mode")).to_have_count(0)
     expect(rail.get_by_role("button", name="Contents", exact=True)).to_have_count(0)
-    rail.get_by_role("button", name="Select panel", exact=True).click()
-    page.get_by_role("menuitem", name="Content search", exact=True).click()
+    open_session_tool(page, "Content search")
     expect(search).to_have_value("changed")
     rail.get_by_role("button", name="Filter files", exact=True).click()
     expect(rail.get_by_label("Include", exact=True)).to_have_value("src/**, *.{py,txt}")
@@ -592,11 +598,15 @@ def test_content_search_opens_line_and_preserves_results(
     result.click()
     page.wait_for_function(_CENTERED_LINE, arg={"text": _AFTER_LINES[350], "diff": False})
     expect(page).to_have_url(re.compile(r"[?&]line=351(?:&|$)"))
-    rail.get_by_role("tab", name="Content search", exact=True).click()
+    open_session_tool(page, "Content search")
     page.reload()
-    expect(rail.get_by_role("tab", name="Content search", exact=True)).to_have_attribute(
-        "aria-selected", "true"
+    page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="More tools", exact=True
+    ).click()
+    expect(page.get_by_role("button", name="Open Content search", exact=True)).to_have_attribute(
+        "aria-pressed", "true"
     )
+    page.keyboard.press("Escape")
     expect(search).to_have_value("")
 
     # Phones reach the same search from the session menu as a full-screen drawer.
@@ -633,7 +643,7 @@ def test_content_search_opens_line_and_preserves_results(
 
     # Widening hands the same query and results to the desktop rail.
     page.set_viewport_size({"width": 1600, "height": 1000})
-    rail.get_by_role("tab", name="Content search", exact=True).click()
+    open_session_tool(page, "Content search")
     expect(search).to_have_value("changed")
     expect(rail.get_by_role("button", name=f"Open {_FILE_PATH} at line 200")).to_be_visible()
 
@@ -672,13 +682,13 @@ def test_source_citation_centers_last_loaded_line(
         Math.abs(b.getBoundingClientRect().top - center)
       )[0].textContent.replace(/\u00a0/g, ' ');
     }""")
-    page.get_by_role("button", name="Collapse right panel").click()
+    page.get_by_role("button", name="Close right panel", exact=True).click()
     # The rail stays mounted at width 0 so its 300ms exit can finish without
     # remounting the editor. Pin the closed rail state instead of expecting
     # the viewer subtree to disappear.
     rail = page.locator('aside[aria-label="Workspace"]')
     expect(rail).to_have_attribute("data-state", "closed")
-    page.get_by_role("button", name="Expand right panel").click()
+    open_session_tool(page, "Files")
     page.wait_for_function(
         _CENTERED_LINE, arg={"text": centered_text, "diff": False}, timeout=30_000
     )

@@ -35,7 +35,7 @@ from tests.e2e.test_runner_tunnel_mid_turn_reconnect_grace_e2e import (
 )
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     set_fallback_mock_llm,
 )
 
@@ -54,9 +54,8 @@ def _get(client: httpx.Client, path: str) -> dict:
 
 
 def _agents_row(page: Page, child_id: str) -> Locator:
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
     row = rail.locator(f'[data-testid="subagent-row"][data-child-session-id="{child_id}"]')
     expect(row).to_be_visible(timeout=30_000)
     return row

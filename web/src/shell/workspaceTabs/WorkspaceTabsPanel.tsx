@@ -46,6 +46,7 @@ import {
   AppWindowIcon,
 } from "lucide-react";
 import {
+  type ComponentProps,
   type CSSProperties,
   memo,
   type ReactNode,
@@ -57,6 +58,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { createPortal } from "react-dom";
 import { toast } from "sonner";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
@@ -155,7 +157,7 @@ import {
   sidebarShellUnit,
   useShownTerminalGroups,
 } from "../SidebarTerminalPanes";
-import { beginClosingShells, readTerminalGroups } from "../terminalGroupsStore";
+import { beginClosingShells, isClosingShell, readTerminalGroups } from "../terminalGroupsStore";
 import { useTerminalOpenRequests } from "../terminalOpenRequest";
 import {
   groupKeys,
@@ -167,6 +169,7 @@ import {
 import { useWideTabsSidebar } from "../useTabsSidebar";
 import { WorkspaceRailEdgeHandle } from "../WorkspaceRailResizeHandle";
 import { WorkspacePanelCloseButton, WorkspaceTabTooltip } from "../WorkspacePanel";
+import { WorkspacePanelHeaderContext } from "@/shell/WorkspacePanelHeader";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import type { NewTabSpace } from "./newTabEntries";
 import { useMountedShellKeys } from "./shellTabBudget";
@@ -200,6 +203,7 @@ import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
+import { SessionToolStrip } from "@/shell/SessionToolStrip";
 
 export interface WorkspaceTabsPanelProps {
   browserActive?: boolean;
@@ -231,6 +235,8 @@ export interface WorkspaceTabsPanelProps {
   resizing?: boolean;
   handleProps: React.HTMLAttributes<HTMLDivElement> & { tabIndex: number };
   tabListRef?: RefObject<HTMLDivElement | null>;
+  /** The session's tool strip host, outside the collapsible rail. Omit for drawers and grids. */
+  toolStripHost?: HTMLElement | null;
   showFilesPanel: boolean;
   showContentSearch?: boolean;
   showGithubTab: boolean;
@@ -249,6 +255,8 @@ export interface WorkspaceTabsPanelProps {
    * are known, since until then its agent's own terminal can pass for a shell.
    */
   terminalKeys: readonly string[] | null;
+  /** Shells whose terminal deletion is in progress. */
+  closingTerminalKeys?: readonly string[];
   /**
    * The agent's pane, where the session's view can show tabs as panes beside the chat: a tab
    * dragged out of the strip opens beside it. Absent or null where it can't.
@@ -368,6 +376,7 @@ function WorkspaceTabsPanelImpl({
   resizing = false,
   handleProps,
   tabListRef,
+  toolStripHost,
   showFilesPanel,
   showContentSearch = false,
   showGithubTab,
@@ -380,6 +389,7 @@ function WorkspaceTabsPanelImpl({
   agentCount,
   rootSessionId,
   terminalKeys,
+  closingTerminalKeys,
   appPaneAgentKey = null,
   autoFocusTerminalKey = null,
   openTerminalTab,
@@ -405,7 +415,21 @@ function WorkspaceTabsPanelImpl({
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
+  const localTabListRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = tabListRef ?? localTabListRef;
+  const [headerHost, setHeaderHost] = useState<HTMLElement | null>(null);
   const { store } = session;
+  const lastSelectedToolTabs = useRef(new Map<string, TabId>());
+  useEffect(() => {
+    lastSelectedToolTabs.current = new Map();
+    const rememberSelection = () => {
+      const tab = store.selectedTab();
+      const toolId = sessionToolId(tab);
+      if (tab && toolId !== null) lastSelectedToolTabs.current.set(toolId, tab.id);
+    };
+    rememberSelection();
+    return store.subscribe(rememberSelection);
+  }, [store]);
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
   // The spaces shown beside the session, as tabs; a full screen space shows alone.
@@ -468,13 +492,23 @@ function WorkspaceTabsPanelImpl({
   const sidebarSelectedTabId =
     selectedTabId !== null && !isShownAsPane(selectedTabId) ? selectedTabId : null;
   const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
+  const selectedToolId = sessionToolId(sidebarSelectedTab);
+  const toolLabel = toolStripHost ? sessionToolLabel(selectedToolId) : null;
+  const belongsToTool = (tab: WorkspaceTabRecord) => sessionToolId(tab) === selectedToolId;
+  const stripTabs = toolStripHost ? sidebarTabs.filter(belongsToTool) : sidebarTabs;
   const stripEntries: StripEntry<TabId>[] = shellSplitsAllowed
     ? projectStrip(
-        sidebarTabs.map((tab) => tab.id),
+        stripTabs.map((tab) => tab.id),
         shellKeyOfTab,
         shellGroups,
       )
-    : sidebarTabs.map((tab) => ({ kind: "tab", id: tab.id }));
+    : stripTabs.map((tab) => ({ kind: "tab", id: tab.id }));
+  // A single overview tab serves as the tool title. Resource tabs sit beside a stable title.
+  const tabIsToolTitle =
+    toolStripHost &&
+    stripTabs.length === 1 &&
+    sidebarSelectedTab &&
+    overviewTabLabel(sidebarSelectedTab) !== null;
   const groupEntryOf = new Map<TabId, ShellGroupEntry>();
   for (const entry of stripEntries) {
     if (entry.kind === "group")
@@ -489,13 +523,14 @@ function WorkspaceTabsPanelImpl({
   // Every strip entry but a pinned one shares one width, and a split shows as one entry.
   // Pinned tabs keep their icon's width and stay put while they all fit their share of the
   // strip; past it, they scroll.
-  const pinnedCount = sidebarTabs.filter(isPinnedTab).length;
+  const pinnedCount = toolStripHost ? 0 : stripTabs.filter(isPinnedTab).length;
+  const newTabButtonRoom = toolStripHost ? 0 : NEW_TAB_BUTTON_ROOM;
   const pinnedNaturalWidth = pinnedCount === 0 ? 0 : pinnedCount * (PINNED_TAB_WIDTH + TAB_GAP) + 1;
   const pinsStayPutIn = (areaWidth: number) =>
-    pinnedNaturalWidth <= pinnedTabsMaxWidth(areaWidth, NEW_TAB_BUTTON_ROOM);
+    pinnedNaturalWidth <= pinnedTabsMaxWidth(areaWidth, newTabButtonRoom);
   const stripWidth = useTabStripWidth(
     stripEntries.length - pinnedCount,
-    (areaWidth) => NEW_TAB_BUTTON_ROOM + (pinsStayPutIn(areaWidth) ? pinnedNaturalWidth : 0),
+    (areaWidth) => newTabButtonRoom + (pinsStayPutIn(areaWidth) ? pinnedNaturalWidth : 0),
   );
   // A split's shells are never pinned: a shell that joins a split leaves the pinned tabs.
   const pinnedInSplitsSignature = tabs
@@ -1082,11 +1117,10 @@ function WorkspaceTabsPanelImpl({
       const group = groupEntryOf.get(tabId);
       return group ? closeShellGroup(group, source) : null;
     },
-    // A split moves as one entry, and a tab moves past a split whole, never between its tabs.
-    // A split's members may sit anywhere in the tab order, so with one shown every move goes
-    // by entries, and one at the strip's end stays put.
+    // Filtered resources move past visible entries, and a split moves as one entry.
+    // Reordering only shown entries keeps hidden tabs in their places.
     moveEntry: (tabId, delta) => {
-      if (groupEntryOf.size === 0) return false;
+      if (!toolStripHost && groupEntryOf.size === 0) return false;
       const from = reorderEntries.findIndex((entry) => entry.tabIds.includes(tabId));
       if (from === -1) return false;
       const over = reorderEntries[from + delta];
@@ -1110,7 +1144,8 @@ function WorkspaceTabsPanelImpl({
     ownsDesktopClose: (event) =>
       event.browserViewId !== null
         ? sidebarBrowserViewIds.has(event.browserViewId)
-        : railRef.current?.contains(document.activeElement) === true,
+        : railRef.current?.contains(document.activeElement) === true ||
+          (open && toolStripHost?.contains(document.activeElement) === true),
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {
@@ -1133,7 +1168,7 @@ function WorkspaceTabsPanelImpl({
     // ⌘K, the "+" menu, the new-tab page and the tab all name Changes as local work.
     .map((tab) => ({
       tab,
-      label: tab === "changes" ? LOCAL_CHANGES_LABEL : WORKSPACE_PANEL_TABS[tab].label,
+      label: sessionToolLabel(tab),
     }));
   const openablePages = openablePanels.map((panel) => panel.tab).join(",");
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
@@ -1275,6 +1310,95 @@ function WorkspaceTabsPanelImpl({
         actions.run(command, origin);
         return;
     }
+  };
+  const sessionTools: ComponentProps<typeof SessionToolStrip>["tools"][number][] = openCommands
+    .filter((command) => command.kind === "panel")
+    .map((command) => {
+      const { icon: Icon } = WORKSPACE_PANEL_TABS[command.tab];
+      return {
+        id: command.tab,
+        label: command.menuLabel,
+        icon: <Icon className="size-4" />,
+        disabled: pending || !isCommandAvailable(command.availability),
+      };
+    });
+  for (const { id, kind, icon: Icon } of [
+    { id: "browser", kind: "browser", icon: GlobeIcon },
+    { id: "shell", kind: "shell", icon: SquareTerminalIcon },
+    { id: "sidechat", kind: "side-chat", icon: MessageSquareIcon },
+  ] as const) {
+    if (kind === "browser" && !showBrowserTab) continue;
+    const command = openCommands.find((candidate) => candidate.kind === kind);
+    const hasTab = stripToolTabs(id).length > 0;
+    if (!command && !hasTab) continue;
+    sessionTools.push({
+      id,
+      label: sessionToolLabel(id),
+      icon: <Icon className="size-4" />,
+      disabled: pending || (!hasTab && (!command || !isCommandAvailable(command.availability))),
+    });
+  }
+  if (showContentSearch && showFilesPanel) {
+    sessionTools.push({
+      id: "content-search",
+      label: WORKSPACE_PANEL_TABS["content-search"].label,
+      icon: <SearchIcon className="size-4" />,
+      disabled: pending,
+    });
+  }
+  function stripToolTabs(id: string) {
+    return sidebarTabs.filter(
+      (tab): tab is WorkspaceTab => !isUnknownTab(tab) && sessionToolId(tab) === id,
+    );
+  }
+  const selectSessionTool = (id: string) => {
+    const tool = sessionTools.find((candidate) => candidate.id === id);
+    if (!tool || tool.disabled) return;
+    const candidates = stripToolTabs(id).filter((tab) => {
+      if (id !== "shell") return true;
+      // Shell's only new-tab page is its chooser, which comes back instead of opening another.
+      if (tab.place.kind === "new") return true;
+      const binding = tab.binding;
+      return (
+        binding?.kind === "terminal" &&
+        !closingTerminalKeys?.includes(binding.key) &&
+        !isClosingShell(conversationId, binding.key) &&
+        terminals.some((terminal) => terminal.running && terminalTabKey(terminal) === binding.key)
+      );
+    });
+    // Keep the last selection even after its visits fall out of the bounded history.
+    const remembered = candidates.find((tab) => tab.id === lastSelectedToolTabs.current.get(id));
+    const { visits, cursor } = store.history.state;
+    const recent = visits
+      .slice(0, cursor + 1)
+      .reverse()
+      .map((visit) => candidates.find((tab) => tab.id === visit.tabId))
+      .find((tab) => tab !== undefined);
+    const existing = remembered ?? recent ?? candidates[0];
+    if (existing) {
+      store.select(existing.id);
+      onReveal?.();
+      return;
+    }
+    if (id === "shell") {
+      // Opening the tool shows the original chooser; only choosing a shell starts one.
+      void store
+        .open({ place: { kind: "new", app: "terminal" } }, { opener: "user" })
+        .then(reportRefusal);
+      onReveal?.();
+      return;
+    }
+    if (id === "content-search") {
+      void openWorkspacePage(conversationId, "content-search").then(reportRefusal);
+      onReveal?.();
+      return;
+    }
+    const command = openCommands.find((candidate) =>
+      candidate.kind === "panel"
+        ? candidate.tab === id
+        : candidate.kind === (id === "sidechat" ? "side-chat" : id),
+    );
+    if (command) runCommand(command);
   };
   useWorkspacePaletteCommands({
     conversationId,
@@ -1694,6 +1818,7 @@ function WorkspaceTabsPanelImpl({
   // the list opens from beside Full screen.
   const tabSearch = !pending && tabs.length > 0 && (
     <WorkspaceTabSearch
+      anchorRef={toolStripHost ? toolbarRef : undefined}
       trailing={wideStrip}
       open={tabSearchOpen}
       onOpenChange={setTabSearchOpen}
@@ -1718,8 +1843,33 @@ function WorkspaceTabsPanelImpl({
   );
 
   const selectedUnknown = tabs.find((tab) => tab.id === selectedTabId && isUnknownTab(tab));
+  const mergedHeader = Boolean(toolStripHost && !spaceTabs.fullScreen);
+  const activeHeaderHost =
+    mergedHeader && open && !inert && !inertPending && !masked && (maximized || width > 0)
+      ? headerHost
+      : null;
 
-  return (
+  const fullScreenButton = !inDrawer && !spaceTabs.fullScreen && (
+    <WorkspaceTabTooltip
+      label={fullScreenCommand?.menuLabel ?? "Full screen"}
+      shortcut={shortcutKeys("workspace.toggleFullScreen")}
+    >
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={fullScreenCommand?.menuLabel ?? "Full screen"}
+        aria-pressed={maximized}
+        onClick={onToggleMaximized}
+        disabled={pending}
+        size="icon-xs"
+        className="flex size-6 text-muted-foreground hover:text-foreground"
+      >
+        {maximized ? <MinimizeIcon className="size-4" /> : <MaximizeIcon className="size-4" />}
+      </Button>
+    </WorkspaceTabTooltip>
+  );
+
+  const rail = (
     <aside
       aria-label="Workspace"
       {...commandRegionProps("workspace")}
@@ -1768,16 +1918,20 @@ function WorkspaceTabsPanelImpl({
         )}
         <WorkspaceSidebarFrame
           stripWidth={stripWidth}
-          tabListRef={tabListRef}
+          tabListRef={toolbarRef}
+          headerActionsRef={mergedHeader ? setHeaderHost : undefined}
           leading={
             // A full screen space fills the bar with its own controls.
             spaceTabs.fullScreen ? null : (
               // ‹ › and the tab list sit together, without the strip's gap.
-              <div className="flex shrink-0 items-center">
+              <div className={cn("flex items-center", mergedHeader ? "min-w-0" : "shrink-0")}>
                 {!pending && onHistoryGo && (
                   <WorkspaceHistoryChevrons commands={historyCommands} onGo={onHistoryGo} />
                 )}
                 {!wideStrip && tabSearch}
+                {mergedHeader && !pending && !tabIsToolTitle && (
+                  <h2 className="truncate px-1 text-ui font-medium">{toolLabel}</h2>
+                )}
               </div>
             )
           }
@@ -1790,16 +1944,20 @@ function WorkspaceTabsPanelImpl({
                     store.select(tabId);
                   },
                   componentId: "chat.right_rail.workspace_tabs",
-                  scope: conversationId,
+                  scope: toolStripHost
+                    ? `${conversationId}:${selectedToolId ?? "other"}`
+                    : conversationId,
                   onReorder: (activeKey, overKey) => {
                     const order = reorderStripEntries(reorderEntries, activeKey, overKey);
                     if (order) reorderShown(order);
                   },
                   ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
+                  // Switch app preserves a tab's position across tools, so index before filtering.
                   entries: tabs
                     .map((tab, index): WorkspaceSidebarStripEntry | null => {
-                      if (isShownAsPane(tab.id)) return null;
+                      if (isShownAsPane(tab.id) || (toolStripHost && !belongsToTool(tab)))
+                        return null;
                       const selected = tab.id === selectedTabId;
                       const groupEntry = groupEntryOf.get(tab.id);
                       if (groupEntry) {
@@ -1866,9 +2024,13 @@ function WorkspaceTabsPanelImpl({
                         };
                       }
                       const title = titleOf(tab);
+                      if (toolLabel) {
+                        const overview = overviewTabLabel(tab);
+                        if (overview) title.label = tabIsToolTitle ? toolLabel : overview;
+                      }
                       // The × is hidden where the tab can't close, not left as a dead control.
                       const closable = closeRefusalFor(tab) === undefined;
-                      const pinned = isPinnedTab(tab);
+                      const pinned = !toolStripHost && isPinnedTab(tab);
                       return {
                         key: tab.id,
                         pinned,
@@ -1909,6 +2071,7 @@ function WorkspaceTabsPanelImpl({
           }
           afterTabs={
             // Below 160px "+" would run under Full screen, so it gives way; ⌘K and its chord still open a tab.
+            !toolStripHost &&
             !pending &&
             !spaceTabs.fullScreen && (
               <div className="contents @max-[160px]/rail:hidden">
@@ -1929,36 +2092,19 @@ function WorkspaceTabsPanelImpl({
               )}
               {!spaceTabs.fullScreen && wideStrip && tabSearch ? (
                 <>
-                  <StripDivider />
+                  {!toolStripHost && <StripDivider />}
                   {tabSearch}
                 </>
               ) : null}
-              {!inDrawer && !spaceTabs.fullScreen && (
-                <WorkspaceTabTooltip
-                  label={fullScreenCommand?.menuLabel ?? "Full screen"}
-                  shortcut={shortcutKeys("workspace.toggleFullScreen")}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label={fullScreenCommand?.menuLabel ?? "Full screen"}
-                    aria-pressed={maximized}
-                    onClick={onToggleMaximized}
-                    disabled={pending}
-                    size="icon-xs"
-                    className="flex size-6 text-muted-foreground hover:text-foreground"
-                  >
-                    {maximized ? (
-                      <MinimizeIcon className="size-4" />
-                    ) : (
-                      <MaximizeIcon className="size-4" />
-                    )}
-                  </Button>
-                </WorkspaceTabTooltip>
-              )}
-              {onHide && !spaceTabs.fullScreen && (
+              {fullScreenButton}
+              {/* A full screen space leaves closing to the header's toggle, which the tool strip hides. */}
+              {onHide && (!spaceTabs.fullScreen || toolStripHost) && (
                 // A narrow strip leaves its room to "+"; the header's toggle still closes the panel.
-                <WorkspacePanelCloseButton onClose={onHide} className="@max-[240px]/rail:hidden" />
+                // Under the tool strip the header has no toggle, so the X stays.
+                <WorkspacePanelCloseButton
+                  onClose={onHide}
+                  className={toolStripHost ? undefined : "@max-[240px]/rail:hidden"}
+                />
               )}
             </>
           }
@@ -1987,7 +2133,11 @@ function WorkspaceTabsPanelImpl({
                 return (
                   <MovableTabPanel key={tab.id} target={paneHost ?? railSlot}>
                     <WorkspaceSidebarTabPanel tabId={tab.id} selected={selected}>
-                      {renderTabContent(tab, selected, paneHost !== undefined)}
+                      <WorkspacePanelHeaderContext.Provider
+                        value={tab.id === sidebarSelectedTabId ? activeHeaderHost : null}
+                      >
+                        {renderTabContent(tab, selected, paneHost !== undefined)}
+                      </WorkspacePanelHeaderContext.Provider>
                     </WorkspaceSidebarTabPanel>
                   </MovableTabPanel>
                 );
@@ -2001,15 +2151,19 @@ function WorkspaceTabsPanelImpl({
                     selectedShellKey === null && HIDDEN_LAYER,
                   )}
                 >
-                  <SidebarTerminalPanes
-                    conversationId={conversationId}
-                    shownKey={selectedShellKey}
-                    mountedKeys={mountedShellKeys}
-                    readOnly={!isOwnerLevel(permissionLevel)}
-                    visible={selectedShellKey !== null && open && !inert}
-                    autoFocusKey={autoFocusTerminalKey}
-                    onFocusShell={selectFocusedShell}
-                  />
+                  <WorkspacePanelHeaderContext.Provider
+                    value={selectedShellKey !== null ? activeHeaderHost : null}
+                  >
+                    <SidebarTerminalPanes
+                      conversationId={conversationId}
+                      shownKey={selectedShellKey}
+                      mountedKeys={mountedShellKeys}
+                      readOnly={!isOwnerLevel(permissionLevel)}
+                      visible={selectedShellKey !== null && open && !inert}
+                      autoFocusKey={autoFocusTerminalKey}
+                      onFocusShell={selectFocusedShell}
+                    />
+                  </WorkspacePanelHeaderContext.Provider>
                 </div>
               )}
               {selectedUnknown && (
@@ -2022,6 +2176,88 @@ function WorkspaceTabsPanelImpl({
       {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
   );
+  return (
+    <>
+      {toolStripHost &&
+        createPortal(
+          <SessionToolStrip
+            tools={sessionTools}
+            activeId={open ? selectedToolId : null}
+            onSelect={selectSessionTool}
+            onCollapse={() => onHide?.()}
+          />,
+          toolStripHost,
+        )}
+      {rail}
+    </>
+  );
+}
+
+/** The tool owning the selected store tab, independent of whether its panel is open. */
+function sessionToolId(tab: WorkspaceTabRecord | undefined) {
+  if (!tab || isUnknownTab(tab)) return null;
+  if (tab.role === "files") return "files";
+  switch (tab.place.kind) {
+    case "files":
+    case "changes":
+    case "tasks":
+      return tab.place.kind;
+    case "pull":
+    case "pulls":
+      return "github";
+    case "agent":
+    case "agents":
+      return "subagents";
+    case "terminal":
+      return "shell";
+    case "web":
+      return "browser";
+    case "chat":
+      return "sidechat";
+    case "search":
+      return "content-search";
+    case "new":
+      return tab.place.app === "terminal" ? "shell" : null;
+    case "space":
+      return null;
+  }
+}
+
+function sessionToolLabel(id: ReturnType<typeof sessionToolId>): string {
+  switch (id) {
+    case "browser":
+      return "Browser";
+    case "shell":
+      return "Shell";
+    case "sidechat":
+      return "Side chat";
+    case "changes":
+      return LOCAL_CHANGES_LABEL;
+    case null:
+      return "Workspace";
+    default:
+      return WORKSPACE_PANEL_TABS[id].label;
+  }
+}
+
+/** The landing page's tab name when a separate heading already names its tool. */
+function overviewTabLabel({ place }: WorkspaceTab): string | null {
+  switch (place.kind) {
+    case "files":
+      return place.path === undefined ? "File tree" : null;
+    case "changes":
+      return !place.range && !place.fileTab ? "Changed files" : null;
+    case "pulls":
+      return "All pull requests";
+    case "agents":
+      return "All agents";
+    case "tasks":
+      return "Task list";
+    case "search":
+      return place.query ? null : "Search text";
+    default:
+      return null;
+  }
 }
 
 function AttentionBar({

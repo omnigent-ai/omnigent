@@ -291,7 +291,7 @@ def _open_terminal_on_a_custom_theme(
     open_right_rail(page)
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     expect(sidebar.get_by_role("combobox", name="Open an app in this tab")).to_be_focused(
         timeout=10_000
     )

@@ -47,7 +47,7 @@ def _open_session(page: Page, base_url: str, session_id: str) -> None:
     expect(page.locator(_COMPOSER).last).to_be_visible(timeout=30_000)
     workspace = page.get_by_role("complementary", name="Workspace")
     if workspace.count():
-        page.get_by_role("button", name="Collapse right panel").click()
+        workspace.get_by_role("button", name="Close right panel", exact=True).click()
     expect(workspace).to_have_count(0)
     _wait_for_stable_width(page, _PANE)
 

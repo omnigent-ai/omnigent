@@ -270,12 +270,14 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.closeMany(targetIds, releaseFor ?? (() => undefined));
   };
 
-  // Moves and Close Others go by the strip's entries, a split being one.
+  // Moves and Close Others go by the strip's entries, a split being one. The pinned edge counts
+  // only the pins among them, as a strip that filters its tabs leaves other pins out.
   const selectedIndex = selectedEntryId === null ? -1 : entryIds.indexOf(selectedEntryId);
   const selectedTab = selectedTabId === null ? undefined : store.findTab(selectedTabId);
+  const entryIdSet = new Set(entryIds);
   const facts: WorkspaceTabListFacts = {
     canReopen,
-    pinnedCount: tabs.filter(isPinnedTab).length,
+    pinnedCount: tabs.filter((tab) => entryIdSet.has(tab.id) && isPinnedTab(tab)).length,
     selectedPinned: selectedTab !== undefined && isPinnedTab(selectedTab),
     selectedPinRefusal: selectedTabId === null ? undefined : pinning?.refusalFor?.(selectedTabId),
     selectedIndex,

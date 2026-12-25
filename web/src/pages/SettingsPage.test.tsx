@@ -35,7 +35,6 @@ import {
   useProjectFolderCollapse,
   useProjectFolderPageSize,
 } from "@/lib/projectFolderPaginationPreferences";
-import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import * as host from "@/lib/host";
 import * as adminView from "@/lib/adminView";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
@@ -1221,175 +1220,13 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:default-transcript-view")).toBe("terminal");
   });
 
-  it("selects and persists the default Workspace tab", () => {
+  it("keeps the Workspace panel control in Appearance after removing the tab settings", () => {
     renderPage("/settings/appearance");
 
-    const group = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
-    const options = within(group).getAllByRole("radio");
-    expect(options).toHaveLength(5);
-    ["Files", "Changes", "Pull Requests", "Agents", "Tasks"].forEach((label, index) => {
-      expect(options[index]).toHaveAccessibleName(label);
-    });
-    expect(screen.getByTestId("workspace-tab-default-files")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBeNull();
-
-    fireEvent.click(screen.getByTestId("workspace-tab-default-subagents"));
-    expect(screen.getByTestId("workspace-tab-default-subagents")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(
-      screen.getByRole("img", {
-        name: "Sidebar preview: Agents, Files, Changes, Pull Requests, Tasks pinned.",
-      }),
-    ).toBeInTheDocument();
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("subagents");
-  });
-
-  it("seeds the preferred Workspace tab and restores it when repinned", () => {
-    localStorage.setItem("omnigent:default-workspace-tab", "changes");
-    renderPage("/settings/appearance");
-
-    expect(screen.getByTestId("workspace-tab-default-changes")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(
-      screen.getByRole("img", {
-        name: "Sidebar preview: Changes, Files, Pull Requests, Agents, Tasks pinned.",
-      }),
-    ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
-    expect(screen.getByTestId("workspace-tab-default-files")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("changes");
-    fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
-    expect(screen.getByTestId("workspace-tab-default-changes")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-  });
-
-  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
-    mocks.workspaceSidebarV2 = true;
-    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
-    renderPage("/settings/appearance");
-    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
-      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
-        "aria-pressed",
-        "false",
-      );
-    }
-    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
-    expect(
-      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
-    ).toBeInTheDocument();
-    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
-    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
-    // A page the session opened from + stays open.
-    expect(readSessionWorkspaceState("opened")).toEqual({
-      rightRailTab: "changes",
-      openPanels: ["changes"],
-    });
-
-    // Another window changes the pins: the buttons and the picker follow without a remount.
-    act(() => {
-      localStorage.setItem("omnigent:pinned-workspace-tabs", '["changes","tasks"]');
-      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
-    });
-    for (const [label, pressed] of [
-      ["Files", "false"],
-      ["Changes", "true"],
-      ["Tasks", "true"],
-    ] as const) {
-      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
-        "aria-pressed",
-        pressed,
-      );
-    }
-    const picker = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
-    expect(
-      within(picker)
-        .getAllByRole("radio")
-        .map((radio) => radio.textContent),
-    ).toEqual(["Changes", "Tasks"]);
-    expect(within(picker).getByRole("radio", { name: "Changes" })).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-
-    // A reset in another window clears them again.
-    act(() => {
-      localStorage.removeItem("omnigent:pinned-workspace-tabs");
-      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
-    });
-    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
-  });
-
-  it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
-    writeSessionWorkspaceState("file", {
-      rightRailTab: "files",
-      openFiles: ["README.md"],
-      selectedFilePath: "README.md",
-    });
-    writeSessionWorkspaceState("browser", {
-      rightRailTab: "browser",
-      openBrowsers: ["one"],
-      selectedBrowserId: "one",
-    });
-    const page = renderPage("/settings/appearance");
-    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
-      const toggle = screen.getByRole("button", { name: `Pin ${label}` });
-      expect(toggle).toHaveAttribute("aria-pressed", "true");
-      fireEvent.click(toggle);
-      expect(toggle).toHaveAttribute("aria-pressed", "false");
-      expect(screen.queryByRole("radio", { name: label })).toBeNull();
-    }
-    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
-    expect(
-      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
-    ).toBeInTheDocument();
-    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe("[]");
-
-    page.unmount();
-    renderPage("/settings/appearance");
-    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
-      "aria-pressed",
-      "false",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
-    expect(screen.getByTestId("workspace-tab-default-changes")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(
-      screen.getByRole("img", { name: "Sidebar preview: Changes pinned." }),
-    ).toBeInTheDocument();
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBeNull();
-    expect(readSessionWorkspaceState("file")).toEqual({
-      openFiles: ["README.md"],
-      selectedFilePath: "README.md",
-    });
-    expect(readSessionWorkspaceState("browser")).toEqual({
-      rightRailTab: "browser",
-      openBrowsers: ["one"],
-      selectedBrowserId: "one",
-    });
+    const panel = screen.getByRole("radiogroup", { name: "Workspace panel" });
+    expect(within(panel).getByRole("radio", { name: "Open" })).toBeInTheDocument();
+    expect(screen.queryByText("Sidebar tabs")).not.toBeInTheDocument();
+    expect(screen.queryByText("Default Workspace tab")).not.toBeInTheDocument();
   });
 
   it("renders the color theme dropdown, defaults to Omnigent, and applies a palette on change", () => {
@@ -1715,8 +1552,6 @@ describe("SettingsPage", () => {
     });
     fireEvent.click(screen.getByTestId("transcript-view-default-terminal"));
     fireEvent.click(screen.getByTestId("workspace-panel-default-open"));
-    fireEvent.click(screen.getByTestId("workspace-tab-default-subagents"));
-    fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
     fireEvent.click(screen.getByTestId("hide-unconfigured-harnesses-toggle"));
     fireEvent.click(screen.getByTestId("fold-assistant-narration-toggle"));
     fireEvent.click(screen.getByTestId("full-width-chat-toggle"));
@@ -1752,7 +1587,6 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:default-transcript-view")).toBe("terminal");
     expect(localStorage.getItem("omnigent:ui-theme-palette")).toBe(JSON.stringify("github"));
     expect(localStorage.getItem("omnigent:default-workspace-panel")).toBe("open");
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBe("subagents");
     expect(localStorage.getItem("omnigent:ui-font-size")).toBe("16");
     expect(localStorage.getItem("omnigent:code-font-size")).toBe("15");
     expect(localStorage.getItem("omnigent:code-font-weight")).toBe("500");
@@ -1792,7 +1626,7 @@ describe("SettingsPage", () => {
     expect((screen.getByTestId("color-theme-select") as HTMLSelectElement).value).toBe("omni");
     expect(document.documentElement.getAttribute("data-theme")).toBeNull();
 
-    // Terminal theme, transcript view, workspace defaults, and harness visibility are restored.
+    // Terminal theme, transcript view, workspace panel default, and harness visibility are restored.
     expect(screen.getByTestId("terminal-theme-auto")).toHaveAttribute("aria-checked", "true");
     expect(screen.getByTestId("transcript-view-default-chat")).toHaveAttribute(
       "aria-checked",
@@ -1800,16 +1634,6 @@ describe("SettingsPage", () => {
     );
     expect(screen.getByTestId("workspace-panel-default-collapsed")).toHaveAttribute(
       "aria-checked",
-      "true",
-    );
-    expect(screen.getByTestId("workspace-tab-default-files")).toHaveAttribute(
-      "aria-checked",
-      "true",
-    );
-    expect(localStorage.getItem("omnigent:default-workspace-tab")).toBeNull();
-    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
-    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
-      "aria-pressed",
       "true",
     );
     expect(screen.getByTestId("hide-unconfigured-harnesses-toggle")).toHaveAttribute(
@@ -2441,20 +2265,15 @@ describe("SettingsPage", () => {
     ).toHaveAttribute("aria-labelledby", "settings-hide-unconfigured-harnesses-label");
   });
 
-  it("renders the sidebar rows and their pins from their Settings catalog entries", () => {
+  it("renders the sidebar rows from their Settings catalog entries", () => {
     renderPage("/settings/appearance");
     for (const id of [
       "workspace-panel-default",
-      "workspace-tabs",
-      "default-workspace-tab",
       "session-row-quick-actions",
       "project-folder-pagination",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }
-    expect(
-      document.querySelector('[data-settings-control="workspace-tabs:pinPullRequests"]'),
-    ).toHaveAttribute("aria-label", "Pin Pull Requests");
     expect(
       document.querySelector('[data-settings-control="project-folder-pagination:pageSize"]'),
     ).toHaveAttribute("aria-label", 'Sessions to show before "Show more"');

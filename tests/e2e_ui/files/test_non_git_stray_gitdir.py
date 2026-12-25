@@ -37,7 +37,7 @@ from tests.e2e_ui.conftest import (
     _build_hello_world_bundle,
     _ensure_runner_online,
     _server_state,
-    open_right_rail,
+    open_session_tool,
 )
 
 
@@ -102,15 +102,16 @@ def test_non_git_workspace_under_stray_gitdir_shows_empty_changes(
 
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
 
     # The changed-files list — where the failure rendered — is the Changes
     # rail tab (a peer of Files). Select it explicitly so the assertion does
     # not depend on the remembered tab from a prior session.
-    changes_tab = rail.get_by_role("tab", name=re.compile("^Changes"))
-    changes_tab.click()
-    expect(changes_tab).to_have_attribute("aria-selected", "true")
+    changes_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Changes", exact=True
+    )
+    open_session_tool(page, "Changes")
+    expect(changes_tab).to_have_attribute("aria-pressed", "true")
 
     # A non-git workspace has no git status to fail: the panel must settle to
     # the normal empty state. A build that misroots the workspace on the

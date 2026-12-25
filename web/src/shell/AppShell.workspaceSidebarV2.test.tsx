@@ -259,6 +259,16 @@ function expectTabsUntouched() {
   expect(tabs.host).toBeNull();
   for (const route of tabRoutes()) expect(route).not.toHaveBeenCalled();
 }
+
+function expectDesktopTabsPanel(open: boolean) {
+  expect(tabs.host).toMatchObject({ placement: "rail", open, inert: !open });
+  const stripHost = tabs.host!.toolStripHost;
+  expect(stripHost).toBeInTheDocument();
+  expect(screen.getByTestId("tabs-host")).not.toContainElement(stripHost!);
+  expect(stripHost!.closest('[inert], [aria-hidden="true"]')).toBeNull();
+  return stripHost;
+}
+
 const showAllPullRequestsRows = () =>
   registeredPaletteCommands().filter((command) => command.label === "Show all pull requests");
 
@@ -520,7 +530,7 @@ describe("workspace_sidebar_v2", () => {
     setViewport(DESKTOP);
     renderShell(info);
 
-    expect(screen.getByRole("tab", { name: /^Files$/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.queryByTestId("tabs-host")).toBeNull();
     expect(screen.queryByTestId("file-action-host")).toBeNull();
     expect(showAllPullRequestsRows()).toHaveLength(0);
@@ -647,8 +657,8 @@ describe("workspace_sidebar_v2", () => {
     writeWorkspacePanelDefault("collapsed");
     setViewport(DESKTOP);
     renderShell(withFlag(true));
-    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Collapse right panel" })).toBeNull();
+    await screen.findByTestId("tabs-host");
+    const stripHost = expectDesktopTabsPanel(false);
 
     await waitFor(() => expect(showAllPullRequestsRows()).toHaveLength(1));
     act(() => showAllPullRequestsRows()[0]!.run());
@@ -657,7 +667,7 @@ describe("workspace_sidebar_v2", () => {
         kind: "overview",
       }),
     );
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    await waitFor(() => expect(expectDesktopTabsPanel(true)).toBe(stripHost));
   });
 
   it("keeps the session's own tab when a session with tasks opens", async () => {
@@ -683,31 +693,29 @@ describe("workspace_sidebar_v2", () => {
   });
 
   it.each([
-    ["reveals it for the agent's first plan", "first-plan", "Collapse right panel"],
-    ["reveals it for a click", "click", "Collapse right panel"],
-  ] as const)(
-    "shows the Tasks page in a collapsed sidebar, and %s",
-    async (_, requestedBy, toggle) => {
-      writeWorkspacePanelDefault("collapsed");
-      const initialChatState = useChatStore.getState();
-      useChatStore.setState({
-        todos: [{ content: "Only item", status: "pending", activeForm: "" }],
-      });
-      onTestFinished(() => useChatStore.setState(initialChatState));
-      setViewport(DESKTOP);
-      renderShell(withFlag(true));
-      expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    ["reveals it for the agent's first plan", "first-plan"],
+    ["reveals it for a click", "click"],
+  ] as const)("shows the Tasks page in a collapsed sidebar, and %s", async (_, requestedBy) => {
+    writeWorkspacePanelDefault("collapsed");
+    const initialChatState = useChatStore.getState();
+    useChatStore.setState({
+      todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+    });
+    onTestFinished(() => useChatStore.setState(initialChatState));
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    await screen.findByTestId("tabs-host");
+    const stripHost = expectDesktopTabsPanel(false);
 
-      act(() =>
-        requestedBy === "click" ? openTasksTab("conv_ws") : showTasksTabBesideChat("conv_ws"),
-      );
+    act(() =>
+      requestedBy === "click" ? openTasksTab("conv_ws") : showTasksTabBesideChat("conv_ws"),
+    );
 
-      await waitFor(() =>
-        expect(workspaceTabsSessions.openWorkspacePage).toHaveBeenCalledWith("conv_ws", "tasks"),
-      );
-      expect(await screen.findByRole("button", { name: toggle })).toBeInTheDocument();
-    },
-  );
+    await waitFor(() =>
+      expect(workspaceTabsSessions.openWorkspacePage).toHaveBeenCalledWith("conv_ws", "tasks"),
+    );
+    await waitFor(() => expect(expectDesktopTabsPanel(true)).toBe(stripHost));
+  });
 
   it("marks the session column as the chat's", () => {
     setViewport(DESKTOP);
@@ -1285,6 +1293,7 @@ describe("showPullRequests", () => {
   it("shows the target in its tab, and reveals and remembers the sidebar", async () => {
     renderShell(withFlag(true));
     await screen.findByTestId("tabs-host");
+    const stripHost = expectDesktopTabsPanel(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
     await waitFor(() =>
@@ -1294,13 +1303,14 @@ describe("showPullRequests", () => {
         { background: undefined },
       ),
     );
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    await waitFor(() => expect(expectDesktopTabsPanel(true)).toBe(stripHost));
     expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
   });
 
   it("opens a background target behind the current tab, and leaves the sidebar as it is", async () => {
     renderShell(withFlag(true));
     await screen.findByTestId("tabs-host");
+    const stripHost = expectDesktopTabsPanel(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Show linked PR behind" }));
     await waitFor(() =>
@@ -1311,21 +1321,22 @@ describe("showPullRequests", () => {
       ),
     );
     await settleRoutes();
-    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(expectDesktopTabsPanel(false)).toBe(stripHost);
     expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
   });
 
   it("opens the classic sidebar's Pull Requests for classic: open, and leaves it for stay", async () => {
     renderShell(withFlag(false));
-    expect(await screen.findByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    const panel = await screen.findByLabelText("Workspace", { selector: "aside" });
+    expect(panel).toHaveAttribute("aria-hidden", "true");
 
     fireEvent.click(screen.getByRole("button", { name: "Show all PRs in place" }));
     await settleRoutes();
-    expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
+    expect(panel).toHaveAttribute("aria-hidden", "true");
     expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
 
     fireEvent.click(screen.getByRole("button", { name: "Show linked PR" }));
-    expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
+    await waitFor(() => expect(panel).toHaveAttribute("aria-hidden", "false"));
     expect(readSessionWorkspaceState("conv_ws").open).toBe(true);
     expect(workspaceTabsSessions.showWorkspacePullRequests).not.toHaveBeenCalled();
   });

@@ -44,7 +44,7 @@ from tests.e2e_ui.conftest import (
     _ensure_runner_online,
     _server_state,
     fetch_with_retry,
-    open_right_rail,
+    open_session_tool,
 )
 
 _FAKE_HOST_ID = "host_browse_sharing"
@@ -195,9 +195,7 @@ def _stub_host_binding(page: Page, session_id: str, *, entry: Path) -> None:
 def _open_files_tree(page: Page, base_url: str, session_id: str) -> None:
     """Navigate to the session and put the Files rail on the folder tree."""
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
+    open_session_tool(page, "Files")
 
 
 def _absolute_fs_url(base_url: str, session_id: str, target: Path) -> str:

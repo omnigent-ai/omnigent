@@ -13,6 +13,7 @@ from tests.browser_ui.files.test_file_line_navigation import (
 from tests.browser_ui.files.test_file_line_navigation import (
     seeded_session as seeded_session_fixture,
 )
+from tests.e2e_ui.conftest import open_session_tool
 
 seeded_session = seeded_session_fixture
 
@@ -54,7 +55,7 @@ def test_hidden_workspace_guards_unsaved_markdown_navigation(
     rail = page.locator('aside[aria-label="Workspace"]')
     dialog = page.get_by_role("dialog", name="Unsaved changes")
     for decision in ("Keep editing", "Discard changes"):
-        page.get_by_role("button", name="Collapse right panel", exact=True).click()
+        page.get_by_role("button", name="Close right panel", exact=True).click()
         expect(rail).to_have_attribute("data-state", "closed")
         page.wait_for_function(
             "el => el.getBoundingClientRect().width < 2", arg=rail.element_handle()
@@ -69,7 +70,7 @@ def test_hidden_workspace_guards_unsaved_markdown_navigation(
         expect(dialog).not_to_be_visible()
         if decision == "Keep editing":
             expect(rail).to_have_attribute("data-state", "closed")
-            page.get_by_role("button", name="Expand right panel", exact=True).click()
+            open_session_tool(page, "Files")
             expect(editor).to_be_visible()
             expect(editor).to_have_text(draft)
         else:

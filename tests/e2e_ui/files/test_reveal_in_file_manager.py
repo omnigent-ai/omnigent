@@ -15,7 +15,7 @@ import httpx
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+from tests.e2e_ui.conftest import fetch_with_retry, open_session_tool
 
 _FILE = "reveal-me.txt"
 _FOLDER = "reveal-dir"
@@ -82,10 +82,8 @@ def _as_local_desktop(page: Page, session_id: str) -> None:
 
 def _files_rail(page: Page, base_url: str, session_id: str) -> Locator:
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
-    return rail
+    open_session_tool(page, "Files")
+    return page.get_by_role("complementary", name="Workspace")
 
 
 def test_reveal_local_file_and_folder(page: Page, workspace: tuple[str, str, str]) -> None:

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
 const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
+const editableFileViewer = vi.hoisted(() => ({ enabled: false }));
 vi.mock("@/shell/markAllReadPaletteCommand", async (importOriginal) => {
   const original = await importOriginal<typeof MarkAllReadPaletteCommandModule>();
   return {
@@ -60,7 +61,7 @@ import { spaceFixture } from "@/spaces/ui/testUtils";
 import { IN_APP_SPACE_OPEN } from "@/spaces/ui/spaceNavigation";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 
-import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
@@ -286,6 +287,7 @@ vi.mock("./FileViewer", () => ({
       data-column={position?.column}
       data-end-line={position?.endLine}
     >
+      {editableFileViewer.enabled && <DirtyFileViewerProbe key={path} path={path} />}
       <button type="button" aria-label="file-viewer: close" onClick={onClose}>
         close
       </button>
@@ -574,23 +576,50 @@ function LocationDisplay() {
  * router transition rather than a re-render.
  */
 /** A file viewer holding unsaved edits: file navigation waits until "allow leaving". */
-function DirtyFileViewerProbe() {
+function DirtyFileViewerProbe({ path }: { path?: string } = {}) {
   const registerNavigationGuard = useContext(FileViewerContext)?.registerNavigationGuard;
   const [allowLeaving, setAllowLeaving] = useState<(() => void) | null>(null);
+  const [edits, setEdits] = useState("");
+  const dirty = useRef(false);
   useLayoutEffect(
-    () => registerNavigationGuard?.((_path, _options, navigate) => setAllowLeaving(() => navigate)),
-    [registerNavigationGuard],
+    () =>
+      registerNavigationGuard?.((destination, _options, navigate) => {
+        if (path !== undefined && (destination === path || !dirty.current)) navigate();
+        else setAllowLeaving(() => navigate);
+      }),
+    [registerNavigationGuard, path],
   );
-  return allowLeaving ? (
+  return (
     <>
-      <button type="button" onClick={allowLeaving}>
-        allow leaving
-      </button>
-      <button type="button" onClick={() => setAllowLeaving(null)}>
-        Keep editing
-      </button>
+      {path !== undefined && (
+        <textarea
+          aria-label="File contents"
+          value={edits}
+          onChange={(event) => {
+            dirty.current = true;
+            setEdits(event.target.value);
+          }}
+        />
+      )}
+      {allowLeaving && (
+        <div role="alertdialog" aria-label="Unsaved edits">
+          <button
+            type="button"
+            onClick={() => {
+              dirty.current = false;
+              setAllowLeaving(null);
+              allowLeaving();
+            }}
+          >
+            allow leaving
+          </button>
+          <button type="button" onClick={() => setAllowLeaving(null)}>
+            Keep editing
+          </button>
+        </div>
+      )}
     </>
-  ) : null;
+  );
 }
 
 function NavProbe() {
@@ -3450,6 +3479,15 @@ describe("space full screen contract", () => {
   });
 });
 
+function mockWideDesktop() {
+  const base = window.matchMedia;
+  const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+    ...base(query),
+    matches: query === "(min-width: 48rem)" || query === "(min-width: 1181px)",
+  }));
+  onTestFinished(() => media.mockRestore());
+}
+
 describe("Sidebar across the md breakpoint", () => {
   // Resizable viewport: matchMedia answers the md queries from `width` and
   // fires change listeners for the queries a resize flips.
@@ -3457,6 +3495,7 @@ describe("Sidebar across the md breakpoint", () => {
     let width = initialWidth;
     const listeners = new Map<string, Set<EventListenerOrEventListenerObject>>();
     const matches = (query: string) => {
+      if (query === "(min-width: 48rem)") return width >= 768;
       if (query === "(min-width: 1181px)") return width >= 1181;
       if (query === "(max-width: 1180.98px)") return width < 1181;
       return false;
@@ -3512,6 +3551,13 @@ describe("Sidebar across the md breakpoint", () => {
     renderShell("/c/conv_abc?file=README.md");
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
 
+    const tools = () => screen.queryByRole("toolbar", { name: "Session tools" });
+    resize(768);
+    expect(tools()).toBeInTheDocument();
+    resize(767);
+    expect(tools()).toBeNull();
+    resize(768);
+    expect(tools()).toBeInTheDocument();
     resize(740);
     act(() => sendCommand({ command: "close", browserViewId: null, closingQuits: false }));
     expect(screen.getByText("home", { exact: true })).toBeInTheDocument();
@@ -4344,6 +4390,97 @@ describe("Session overview", () => {
 });
 
 describe("Right workspace card visibility", () => {
+  it.each([true, false])(
+    "restores a live shell instead of an exited resource (remembered: %s)",
+    async (remembered) => {
+      mockWideDesktop();
+      localStorage.setItem(
+        "omnigent:session-tool-strip",
+        JSON.stringify({ pinned: ["files", "shell"], order: [] }),
+      );
+      mockConversations([{ id: "conv_shell_restore", permission_level: 4 }]);
+      const shellA = { id: "terminal_a", name: "a", session: "s1", running: true };
+      const shellB = { id: "terminal_b", name: "b", session: "s1", running: true };
+      useTerminalsMock.mockReturnValue({
+        terminals: [shellA, shellB],
+        isLoading: false,
+        error: null,
+      });
+      writeSessionWorkspaceState("conv_shell_restore", {
+        open: true,
+        rightRailTab: "files",
+        openTerminals: ["terminal:terminal_a", "terminal:terminal_b"],
+        selectedTerminalKey: remembered ? "terminal:terminal_a" : null,
+      });
+      await act(async () => {
+        renderShell("/c/conv_shell_restore", serverInfo(), {
+          rerenderable: true,
+          seedQueryClient: (client) => {
+            if (remembered) {
+              client.setQueryData(["session-agent", "conv_shell_restore"], { terminals: ["zsh"] });
+            }
+          },
+        });
+      });
+      useTerminalsMock.mockReturnValue({
+        terminals: [{ ...shellA, running: false }, shellB],
+        isLoading: false,
+        error: null,
+      });
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+      if (remembered) fireEvent.click(strip.getByRole("button", { name: "Files" }));
+
+      fireEvent.click(strip.getByRole("button", { name: "Shell" }));
+
+      expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+        "terminal:terminal_b",
+      );
+      expect(screen.getByTitle("b · s1")).toHaveAttribute("aria-current", "true");
+      expect(readSessionWorkspaceState("conv_shell_restore").openTerminals).toContain(
+        "terminal:terminal_a",
+      );
+      fireEvent.click(screen.getByTitle("a · s1"));
+      expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+        "terminal:terminal_a",
+      );
+      useTerminalsMock.mockReturnValue({
+        terminals: [
+          { ...shellA, running: false },
+          { ...shellB, running: false },
+        ],
+        isLoading: false,
+        error: null,
+      });
+      fireEvent.click(screen.getByTestId("rerender-shell"));
+      fireEvent.click(strip.getByRole("button", { name: "Files" }));
+      if (remembered) {
+        const shellC = { ...shellB, id: "terminal_c", name: "c" };
+        const createTerminal = vi.spyOn(await import("@/hooks/useTerminals"), "useCreateTerminal");
+        onTestFinished(() => createTerminal.mockRestore());
+        createTerminal.mockReturnValue({
+          isPending: false,
+          launch: (_terminal: string, callbacks: TerminalLaunchCallbacks) => {
+            useTerminalsMock.mockReturnValue({
+              terminals: [shellC],
+              isLoading: false,
+              error: null,
+            });
+            callbacks.onOpen?.(shellC);
+          },
+        } as unknown as ReturnType<typeof useCreateTerminal>);
+        fireEvent.click(screen.getByTestId("rerender-shell"));
+        expect(strip.getByRole("button", { name: "Shell" })).toBeEnabled();
+        fireEvent.click(strip.getByRole("button", { name: "Shell" }));
+        expect(readSessionWorkspaceState("conv_shell_restore").selectedTerminalKey).toBe(
+          "terminal:terminal_c",
+        );
+      } else {
+        expect(strip.getByRole("button", { name: "Shell" })).toBeDisabled();
+      }
+    },
+  );
+
   it.each([true, false, undefined])(
     "preserves a pinned Tasks tab with native to-dos on workflows=%s",
     (workflows) => {
@@ -4369,6 +4506,7 @@ describe("Right workspace card visibility", () => {
 
   function bindSessionWithTasks({ phone = false } = {}) {
     const viewport: Record<string, boolean> = {
+      "(min-width: 48rem)": !phone,
       "(min-width: 1181px)": !phone,
       "(max-width: 1180.98px)": phone,
     };
@@ -4415,14 +4553,17 @@ describe("Right workspace card visibility", () => {
       renderShell("/c/conv_tasks", serverInfo());
 
       await tasksSettled();
+      const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+      const changes = strip.getByRole("button", { name: "Changes" });
       if (expectOpen) {
         expect(workspaceRail()).toBeInTheDocument();
       } else {
         expect(workspaceRail()).toBeNull();
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        expect(screen.queryByRole("button", { name: "Expand right panel" })).toBeNull();
+        fireEvent.click(changes);
       }
-      expect(screen.getByRole("tab", { name: "Changes" })).toHaveAttribute("aria-selected", "true");
-      expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "false");
+      expect(changes).toHaveAttribute("aria-pressed", "true");
+      expect(workspaceRail()).toBeInTheDocument();
       expect(readSessionWorkspaceState("conv_tasks").rightRailTab).toBe("changes");
     },
   );
@@ -4445,7 +4586,21 @@ describe("Right workspace card visibility", () => {
     );
     await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
 
-    fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+    const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+    const changes = strip.getByRole("button", { name: "Changes" });
+    fireEvent.click(changes);
+    expect(changes).toHaveAttribute("aria-pressed", "true");
+    const header = within(
+      within(workspaceRail()!).getByRole("toolbar", { name: "Workspace tabs" }),
+    );
+    expect(header.queryByRole("button", { name: "Open new" })).toBeNull();
+    expect(header.queryByRole("button", { name: "Select panel" })).toBeNull();
+    expect(header.getByRole("button", { name: "Close right panel" })).toBeEnabled();
+    fireEvent.click(header.getByRole("button", { name: "Full screen" }));
+    expect(workspaceRail()).toHaveAttribute("data-maximized");
+    fireEvent.click(changes);
+    expect(workspaceRail()).toBeNull();
+    expect(changes).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(screen.getByRole("link", { name: "Other chat" }));
     fireEvent.click(screen.getByRole("link", { name: "Chat with tasks" }));
 
@@ -4467,7 +4622,11 @@ describe("Right workspace card visibility", () => {
     act(requestTasksTab);
 
     expect(workspaceRail()).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    expect(within(workspaceRail()!).getByTestId("tasks-panel")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More tools" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it("opens a collapsed rail on the Tasks tab for a click that navigates to its session", async () => {
@@ -4485,7 +4644,11 @@ describe("Right workspace card visibility", () => {
     fireEvent.click(link);
 
     await waitFor(() => expect(workspaceRail()).toBeInTheDocument());
-    expect(screen.getByRole("tab", { name: "Tasks" })).toHaveAttribute("aria-selected", "true");
+    expect(within(workspaceRail()!).getByTestId("tasks-panel")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "More tools" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 
   it.each([
@@ -4680,6 +4843,7 @@ describe("Right workspace card visibility", () => {
   it.each([false, true])(
     "resets desktop growth on session switches with the next rail open=%s",
     async (nextOpen) => {
+      mockWideDesktop();
       const rightSidebarWindow = {
         getWidensWindow: vi.fn().mockResolvedValue(true),
         setWidensWindow: vi.fn().mockResolvedValue(true),
@@ -4705,12 +4869,12 @@ describe("Right workspace card visibility", () => {
         expect(screen.queryByRole("complementary", { name: "Workspace" })).toBeNull();
         expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
 
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Files" }));
         // The shell gets the remembered width, not the width clamped to this narrow window.
         expect(rightSidebarWindow.opened).toHaveBeenCalledExactlyOnceWith(450);
-        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
         expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
-        fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Files" }));
         expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(2);
         expect(rightSidebarWindow.reset).toHaveBeenCalledOnce();
 
@@ -4722,11 +4886,11 @@ describe("Right workspace card visibility", () => {
         expect(rightSidebarWindow.closed).toHaveBeenCalledOnce();
 
         if (!nextOpen) {
-          fireEvent.click(screen.getByRole("button", { name: "Expand right panel" }));
+          fireEvent.click(screen.getByRole("button", { name: "Files" }));
           expect(rightSidebarWindow.opened).toHaveBeenCalledTimes(3);
           expect(rightSidebarWindow.opened).toHaveBeenLastCalledWith(520);
         }
-        fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
+        fireEvent.click(screen.getByRole("button", { name: "Close right panel" }));
         expect(rightSidebarWindow.closed).toHaveBeenCalledTimes(2);
       } finally {
         cleanup();
@@ -5366,6 +5530,7 @@ describe("Right workspace card visibility", () => {
   );
 
   it("preserves a remembered Browser soft tab when the outgoing Files tab becomes unavailable", () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5391,7 +5556,7 @@ describe("Right workspace card visibility", () => {
       ]);
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(sessionShellTree(qc, "/c/conv_from", <SessionNavButton to="/c/conv_to" />));
-      expect(screen.getByRole("tab", { name: /Files/i })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
 
       fireEvent.click(screen.getByTestId("nav-session"));
 
@@ -5576,6 +5741,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("falls back to Files when Browser mode has no open soft tab", async () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5593,8 +5759,8 @@ describe("Right workspace card visibility", () => {
 
       expect(screen.queryByRole("tab", { name: /Browser/i })).toBeNull();
       await waitFor(() =>
-        expect(screen.getByRole("tab", { name: /Files/i })).toHaveAttribute(
-          "aria-selected",
+        expect(screen.getByRole("button", { name: "Files" })).toHaveAttribute(
+          "aria-pressed",
           "true",
         ),
       );
@@ -5605,6 +5771,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("restores Browser after closing a file and retains the file when its background browser closes", async () => {
+    mockWideDesktop();
     vi.stubGlobal("omnigentDesktop", {
       kind: "electron",
       browserOpenOrNavigate: vi.fn(),
@@ -5653,7 +5820,8 @@ describe("Right workspace card visibility", () => {
       expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Open cited file" }));
 
-      fireEvent.click(screen.getByRole("button", { name: "Close Browser 1" }));
+      fireEvent.contextMenu(screen.getByTitle("README.md"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Close other tabs" }));
 
       await waitFor(() =>
         expect(screen.queryByRole("tab", { name: "Browser 1" })).not.toBeInTheDocument(),
@@ -5704,6 +5872,7 @@ describe("Right workspace card visibility", () => {
   });
 
   it("restores the open file tabs per session (independent of the ?file= param)", () => {
+    mockWideDesktop();
     // Seed conv_filemem with two open file tabs, none of which is in the URL.
     // On mount the rail restores both tabs even though no ?file= is present.
     writeSessionWorkspaceState("conv_filemem", {
@@ -5724,9 +5893,55 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByTitle("a.ts")).toBeInTheDocument();
     expect(screen.getByTitle("b.ts")).toBeInTheDocument();
     expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    const fileTabCount = screen.getAllByTitle(/^[ab]\.ts$/).length;
+
+    // Collapsing from the strip drops the file from the address; reopening Files restores it.
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("url-params")).not.toHaveTextContent("file=");
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "b.ts");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("file=b.ts");
+    expect(screen.getAllByTitle(/^[ab]\.ts$/)).toHaveLength(fileTabCount);
   });
 
+  it.each([
+    ["files", "File tree", "false"],
+    ["changes", "Changed files", "true"],
+  ] as const)(
+    "returns from a %s file to its overview and keeps the file tab open",
+    (tab, overview, flatView) => {
+      mockWideDesktop();
+      writeSessionWorkspaceState("conv_overview", {
+        open: true,
+        rightRailTab: tab,
+        openFiles: ["a.ts"],
+        selectedFilePath: "a.ts",
+      });
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null, home: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      mockConversations([{ id: "conv_overview", permission_level: null }]);
+
+      renderShell("/c/conv_overview");
+      expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "a.ts");
+
+      fireEvent.click(screen.getByRole("button", { name: overview }));
+
+      expect(screen.queryByTestId("file-viewer-inline")).toBeNull();
+      expect(screen.getByTestId("files-panel")).toHaveAttribute("data-flat-view", flatView);
+      expect(screen.getByTestId("files-panel").parentElement).not.toHaveClass("invisible");
+      expect(screen.getByTitle("a.ts")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: overview })).toBeNull();
+    },
+  );
+
   it("restores the focused shell per session (switch away and back keeps its xterm)", () => {
+    mockWideDesktop();
     // Tabs derive 1:1 from the live terminal list, so the strip itself needs no
     // restoring — but which shell was FOCUSED persists per session. Seed a
     // selected shell whose terminal is live and assert its tab renders and its
@@ -5740,7 +5955,10 @@ describe("Right workspace card visibility", () => {
       isLoading: false,
     } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
     useTerminalsMock.mockReturnValue({
-      terminals: [{ id: "terminal_bash_s1", name: "bash", session: "s1", running: true }],
+      terminals: [
+        { id: "terminal_zsh_s2", name: "zsh", session: "s2", running: true },
+        { id: "terminal_bash_s1", name: "bash", session: "s1", running: true },
+      ],
       isLoading: false,
       error: null,
     });
@@ -5751,6 +5969,9 @@ describe("Right workspace card visibility", () => {
     // The remembered tab renders in the strip (title = "name · session"), and
     // the persisted active key drives the rail's xterm (stub echoes the id).
     expect(screen.getByTitle("bash · s1")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Agents" }));
+    fireEvent.click(screen.getByRole("button", { name: "More tools" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Shell" }));
     expect(screen.getByTestId("terminal-view-stub")).toHaveTextContent("terminal_bash_s1");
   });
 
@@ -6128,6 +6349,48 @@ describe("AppShell fullscreen file links", () => {
     expect(screen.getByTestId("sidebar")).toHaveAttribute("data-open", "false");
     expect(screen.getByTestId("url-params")).toHaveTextContent("file=AGENTS.md");
     expect(screen.getByTestId("url-params").textContent).not.toContain("fullscreen");
+  });
+
+  it("confirms dirty edits before switching tools and restoring their remembered file", () => {
+    mockWideDesktop();
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    editableFileViewer.enabled = true;
+    onTestFinished(() => {
+      editableFileViewer.enabled = false;
+    });
+    writeSessionWorkspaceState("conv_abc", {
+      open: true,
+      rightRailTab: "changes",
+      selectedFilePath: "AGENTS.md",
+      openFiles: ["AGENTS.md", "README.md"],
+    });
+    renderShell("/c/conv_abc", serverInfo());
+    const strip = within(screen.getByRole("toolbar", { name: "Session tools" }));
+    fireEvent.click(strip.getByRole("button", { name: "Files" }));
+    fireEvent.click(screen.getByRole("button", { name: "files: select README.md" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "File contents" }), {
+      target: { value: "Unsaved changes in file A" },
+    });
+
+    fireEvent.click(strip.getByRole("button", { name: "Changes" }));
+
+    expect(screen.getByRole("alertdialog", { name: "Unsaved edits" })).toBeVisible();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(strip.getByRole("button", { name: "Files" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("alertdialog", { name: "Unsaved edits" })).toBeNull();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "README.md");
+    expect(screen.getByRole("textbox", { name: "File contents" })).toHaveValue(
+      "Unsaved changes in file A",
+    );
+
+    fireEvent.click(strip.getByRole("button", { name: "Changes" }));
+    fireEvent.click(screen.getByRole("button", { name: "allow leaving" }));
+
+    expect(screen.queryByRole("alertdialog", { name: "Unsaved edits" })).toBeNull();
+    expect(screen.getByTestId("file-viewer-inline")).toHaveAttribute("data-path", "AGENTS.md");
+    expect(strip.getByRole("button", { name: "Changes" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("url-params")).toHaveTextContent("file=AGENTS.md");
   });
 
   it("ignores a pending file link's acceptance after navigation to another session", () => {
@@ -8664,6 +8927,7 @@ describe("AppShell desktop Close", () => {
   );
 
   it("keeps a newer selection when a shell opened early fails to create", () => {
+    mockWideDesktop();
     const shell = { id: "terminal_zsh_u-fail2", name: "zsh", session: "u-fail2", running: true };
     let callbacks: TerminalLaunchCallbacks = {};
     vi.mocked(useCreateTerminal).mockReturnValue({
@@ -8690,6 +8954,7 @@ describe("AppShell desktop Close", () => {
     act(() => sendCommand({ command: "new-terminal", browserViewId: null, closingQuits: false }));
     act(() => callbacks.onOpen?.(shell));
     // The user moves on to another file before the create fails.
+    fireEvent.click(screen.getByRole("button", { name: "Files" }));
     fireEvent.click(screen.getByTitle("a.ts"));
     act(() => callbacks.onError?.(new Error("launch failed"), shell));
 

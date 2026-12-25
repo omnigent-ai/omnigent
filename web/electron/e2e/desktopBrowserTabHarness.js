@@ -135,9 +135,15 @@ async function sessionRailDiagnostics(window) {
 async function openSessionRail(window, serverUrl, sessionId) {
   try {
     await window.goto(`${serverUrl}/c/${sessionId}`);
-    await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
+    const rail = window.getByRole("complementary", { name: "Workspace" });
+    const tools = window.getByRole("toolbar", { name: "Session tools" });
     const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
-    if (await expand.isVisible()) await expand.click();
+    await rail.or(expand).or(tools).first().waitFor();
+    if (!(await rail.isVisible())) {
+      if (await expand.isVisible()) await expand.click();
+      else await tools.getByRole("button", { name: "Agents", exact: true }).click();
+    }
+    await rail.waitFor();
   } catch (error) {
     const details = `\nSession rail state: ${JSON.stringify(await sessionRailDiagnostics(window))}`;
     const stack = error.stack;

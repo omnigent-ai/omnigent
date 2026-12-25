@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_right_rail, open_session_tool
 from tests.e2e_ui.files._diffs_review import (
     DESKTOP,
     WIDE,
@@ -27,7 +27,6 @@ from tests.e2e_ui.files._diffs_review import (
     open_diffs,
     open_find,
     start_heartbeat,
-    workspace_tab,
 )
 from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import (
@@ -252,20 +251,15 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
     so does a place inside unchanged lines that find had to expand."""
     base_url, session_id = git_session
     commit_then_edit(_repository(tmp_path), {**_EIGHT_FILES, **_LONG})
-    sidebar, review = open_diffs(page, base_url, session_id)
+    _sidebar, review = open_diffs(page, base_url, session_id)
     expect(review.get_by_test_id("diff-review-file-count")).to_have_text(
         "0 / 9 viewed", timeout=30_000
     )
     _wheel_down_to(page, review, "value_5_10 = 1")
 
-    files_tab = workspace_tab(sidebar, "Files")
-    if not files_tab.count():
-        sidebar.get_by_role("button", name="New tab", exact=True).click()
-        sidebar.get_by_role("option", name=re.compile(r"^Files", re.IGNORECASE)).click()
-    else:
-        files_tab.click()
+    open_session_tool(page, "Files")
     expect(review).to_be_hidden()
-    workspace_tab(sidebar, "Diffs").click()
+    open_session_tool(page, "Diffs")
     _expect_in_review(review, "value_5_10 = 1")
 
     # A line find reveals inside collapsed unchanged lines is the place kept too.
@@ -274,9 +268,9 @@ def test_the_review_keeps_the_readers_place_and_a_line_it_expanded_across_a_visi
     _expect_in_review(review, "line 150 marker")
     page.keyboard.press("Escape")
     _wait_until_still(review.get_by_text("line 150 marker", exact=True))
-    workspace_tab(sidebar, "Files").click()
+    open_session_tool(page, "Files")
     expect(review).to_be_hidden()
-    workspace_tab(sidebar, "Diffs").click()
+    open_session_tool(page, "Diffs")
     _expect_in_review(review, "line 150 marker")
 
 
@@ -602,12 +596,10 @@ def test_the_header_and_toolbar_fit_a_narrowing_rail(
 
     # The review's commands go from ⌘K while the rail is hidden, and come back with it.
     assert _palette_offers(page, "Search changed files")
-    page.locator("header.chat-header").get_by_role(
-        "button", name="Collapse right panel", exact=True
-    ).click()
+    sidebar.get_by_role("button", name="Close right panel", exact=True).click()
     expect(review).to_be_hidden()
     assert not _palette_offers(page, "Search changed files")
-    open_right_rail(page)
+    open_session_tool(page, "Diffs")
     expect(review).to_be_visible()
     assert _palette_offers(page, "Search changed files")
 

@@ -98,7 +98,7 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
 
     # Open session gives the window back to the session, with the space's tab beside it.
-    page.get_by_role("button", name="Open session").click()
+    _strip(page).get_by_role("button", name="Open session").click()
     expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
     expect(_space_tab(page, name)).to_be_visible(timeout=_UI_MS)
 
@@ -162,7 +162,7 @@ def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
 
     page.goto(f"{base}/c/{session_id}")
     expect(_space_tab(page, name)).to_be_visible(timeout=_UI_MS)
-    _strip(page).get_by_role("button", name="New tab").click()
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     page.get_by_role("option", name="Space", exact=True).click()
 
     draft = _space_tab(page, "New space")
@@ -194,8 +194,8 @@ def test_a_space_tab_left_for_another_tab_comes_back_as_it_was(
     first_load = loaded.inner_text()
     space_frame(page).get_by_label("Draft").fill("half written thought")
 
-    # Another tab takes the sidebar: the space's frame leaves the screen, still loaded.
-    _strip(page).get_by_role("button", name="New tab").click()
+    # Send the workspace shortcut from the tab, outside the draft's iframe.
+    tab.press("ControlOrMeta+Alt+Shift+KeyN")
     expect(tab).to_have_attribute("aria-selected", "false", timeout=_UI_MS)
     expect(parked_space_frames(page)).to_have_count(1, timeout=_UI_MS)
 

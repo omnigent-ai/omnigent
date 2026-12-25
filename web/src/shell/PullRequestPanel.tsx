@@ -25,6 +25,7 @@
 // the header + stacked diff.
 
 import { createPortal } from "react-dom";
+import { useWorkspacePanelHeader } from "./WorkspacePanelHeader";
 import { useMobilePanelHeaderTarget } from "./MobilePanelDrawer";
 import { PullRequestCommentComposer } from "./PullRequestCommentComposer";
 import { usePullRequestReviewThreads } from "@/hooks/usePullRequestReviewThreads";
@@ -193,6 +194,7 @@ function PullRequestEmptyState({
  *  list and its controls need the room. The provider stays out of it: it belongs to
  *  each request, so {@link PullRequestProviderIcon} carries it beside the title. */
 function PanelTitle({ showTitle = false }: { showTitle?: boolean }) {
+  if (useWorkspacePanelHeader()) return null;
   return (
     <h2 className={cn("shrink-0 font-medium text-ui", !showTitle && "sr-only")}>Pull Requests</h2>
   );

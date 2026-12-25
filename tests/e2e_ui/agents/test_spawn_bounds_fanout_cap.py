@@ -23,7 +23,6 @@ conftest (strict ``config.yaml`` bundle parser — the one that honors
 from __future__ import annotations
 
 import json
-import re
 import subprocess
 import uuid
 from collections.abc import Iterator
@@ -38,7 +37,7 @@ from tests.e2e_ui.conftest import (
     _ensure_runner_online,
     _server_state,
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     set_fallback_mock_llm,
 )
 
@@ -221,10 +220,8 @@ def test_spawn_bounds_caps_worker_fanout_in_agents_rail(
     # The Agents rail lists the workers that actually spawned. Lookups are
     # scoped to the desktop "Workspace" rail so they don't match the hidden
     # mobile drawer that mirrors the same testids.
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
-    agents_tab = rail.get_by_role("tab", name=re.compile("^Agents"))
-    agents_tab.click()
+    open_session_tool(page, "Agents")
     rows = rail.locator(_SUBAGENT_ROW)
 
     # The allowed dispatch materializes as a worker row.

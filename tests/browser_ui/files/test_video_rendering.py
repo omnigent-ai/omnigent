@@ -14,6 +14,7 @@ from tests.browser_ui.files.test_file_line_navigation import (
     BrowserSession,
     _post_message,
 )
+from tests.e2e_ui.conftest import open_session_tool
 
 seeded_session = session_contract.seeded_session
 
@@ -397,8 +398,7 @@ def test_workspace_recording_playback(
             ).click()
             page.get_by_role("menuitem", name=tab).click()
         else:
-            page.get_by_role("button", name="Expand right panel", exact=True).click()
-            page.get_by_role("tab", name=tab).click()
+            open_session_tool(page, entry.title())
         page.get_by_role("button", name=re.compile(r"^demo.webm\b")).click()
     # Chat and the file viewer each expose the same player with a different title.
     title = "Screen recording" if entry == "chat" else "demo.webm"
@@ -502,13 +502,13 @@ def test_closing_workspace_releases_recording(
             arg={"el": media, "start": start},
         )
         assert len(reads) == 1, "Resizing must not download a second copy of the recording"
-    page.get_by_role("button", name="Collapse right panel", exact=True).click()
+    page.get_by_role("button", name="Close right panel", exact=True).click()
     expect(page.locator('[data-testid="file-viewer"] video')).to_have_count(0)
     page.wait_for_function("el => !el.isConnected && el.paused", arg=media)
     page.wait_for_function(
         "async url => {try {await fetch(url); return false;} catch {return true;}}", arg=source
     )
-    page.get_by_role("button", name="Expand right panel", exact=True).click()
+    open_session_tool(page, "Files")
     expect(viewer.get_by_role("button", name="Play video: demo.webm", exact=True)).to_be_visible()
     expect(viewer.locator("video")).to_have_count(0)
     assert len(reads) == 1, "Reopening must wait for Play before downloading again"

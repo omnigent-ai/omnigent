@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from urllib.parse import quote
 
@@ -14,6 +13,7 @@ from tests.browser_ui.files.test_file_line_navigation import BrowserSession, _mo
 from tests.browser_ui.files.test_file_line_navigation import (
     seeded_session as seeded_session_fixture,
 )
+from tests.e2e_ui.conftest import open_session_tool
 
 seeded_session = seeded_session_fixture
 
@@ -157,7 +157,7 @@ def test_open_folder_and_file_in_app(
       document.head.appendChild(policy);
     }""")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
+    open_session_tool(page, "Files")
     folder_open = rail.get_by_role("button", name="Choose app to open in", exact=True)
     if not available:
         expect(folder_open).to_have_count(0)
