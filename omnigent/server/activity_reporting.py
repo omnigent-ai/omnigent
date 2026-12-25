@@ -5,9 +5,16 @@ An application that embeds the server can pass an observer to
 :class:`ActivityReport` for each operation below as the operation ends. No other
 operation is reported. A report holds the
 objects the server already had in hand, such as the request, its body and the stored
-session, so it can carry message content. Its ``attributes`` hold decisions the server
-made along the way, under the names listed with each operation; one the operation
-didn't reach is absent.
+session, so it can carry message content, and the request's headers and cookies, which
+can hold the caller's credentials, even for a refused operation. Its ``attributes`` hold
+decisions the server made along the way, under the names listed with each operation; one
+the operation didn't reach is absent.
+
+When its request is cancelled, a create still runs to its end and is reported, with two
+exceptions. A create that names a ``parent_session_id`` stops with its request and isn't
+reported. Any other multipart create that uploads its agent isn't reported, though the work
+it started still finishes. A rewind is the same: it isn't reported, but its move into the
+new session still finishes.
 
 ``session.created``
     A ``POST /v1/sessions`` create, or the server's own start of a project role's
@@ -16,7 +23,7 @@ didn't reach is absent.
     that isn't reported; a multipart create that uploads its agent reports every failure
     once its form is read. ``bundled``: ``True`` for that multipart create.
     ``joined``: ``True`` when the create lost a race to start a project identity's
-    session and returns the session that won.
+    session; it then returns the session that won, or raises an error naming it.
 ``session.forked``
     ``POST /v1/sessions/{id}/fork``.
 ``session.continued``

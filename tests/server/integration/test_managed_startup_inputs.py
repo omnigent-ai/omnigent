@@ -1327,7 +1327,7 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
-    # A JSON create reports itself even once its client gave up, as it finishes
+    # A JSON create reports itself even once its request was cancelled, as it finishes
     # unattended; a multipart create with an agent upload reports nothing then. The
     # initial file isn't an upload of its own.
     created = observer.named("session.created")

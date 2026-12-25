@@ -103,6 +103,7 @@ from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
 
@@ -5137,6 +5138,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             "workspace": None,
             "initial_input": _message("From the second"),
         }
+    observer = observe_activity()
     losing = second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     responses = await asyncio.gather(
         first.post(
@@ -5178,6 +5180,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
     assert responses[1].json()["id"] == winner
+    # Each start reports the session it returned; the one that lost reports that it joined.
+    reports = observer.named("session.created")
+    assert [(r.session_id, r.http_status) for r in reports] == [(winner, 201)] * 2
+    assert sorted(r.attributes.get("joined", False) for r in reports) == [False, True]
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)
