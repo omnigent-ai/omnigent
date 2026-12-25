@@ -41,7 +41,6 @@ from omnigent.chrome_browser_desktop_binding import (
     FOREIGN_INPUT_LABEL_KEY,
     PROVENANCE_TRACKED_LABEL_KEY,
 )
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
@@ -53,6 +52,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import Conversation
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import parse_uuid
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 # Stands in for a server's auth provider where only "users sign in" matters.

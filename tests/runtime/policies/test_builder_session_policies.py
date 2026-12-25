@@ -267,7 +267,7 @@ def test_corrupted_session_cache_falls_back_to_db_and_resets(
     corrupted = _CorruptedTTLCache()
     monkeypatch.setattr(_SESSION_POLICY_SPECS_CACHE, "_backing", corrupted)
 
-    with caplog.at_level(logging.WARNING, logger="omnigent.db.workspace_cache"):
+    with caplog.at_level(logging.WARNING, logger="omnigent.workspace_cache"):
         engine = build_policy_engine(
             spec=_make_minimal_spec(),
             conversation_id=conv.id,

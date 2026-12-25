@@ -39,7 +39,6 @@ from pydantic import (
 )
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.runtime import pending_elicitations
@@ -57,6 +56,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange

@@ -22,7 +22,6 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import builtin_agent_id, generate_item_id, now_epoch
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs, debug_event
 from omnigent.entities import CompactionData, Conversation, NewConversationItem, parse_item_data
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
@@ -77,6 +76,7 @@ from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labels
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 

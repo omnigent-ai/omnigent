@@ -807,7 +807,7 @@ def test_native_resolution_evidence_is_bounded_and_eviction_is_unknown(
 ) -> None:
     from cachetools import LRUCache
 
-    from omnigent.db.workspace_cache import WorkspaceScopedCache
+    from omnigent.workspace_cache import WorkspaceScopedCache
 
     monkeypatch.setattr(
         pending_elicitations,

@@ -11,10 +11,10 @@ import click
 import pytest
 
 from omnigent.cli import _parse_native_hook_allow_cache_seconds
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies import builder
 from omnigent.server.routes.sessions.routes_hooks import _no_policy_allow_body
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _SESSION_ID = "4f5c2c3a1b6d4e0f9a8b7c6d5e4f3a2b"
 

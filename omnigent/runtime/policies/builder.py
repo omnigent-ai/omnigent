@@ -28,7 +28,6 @@ from typing import Any, TypeVar
 
 import cachetools
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError, restart_on_stale_cursor
@@ -74,6 +73,7 @@ from omnigent.stores.conversation_store import (
     SpawnTreeUsage,
 )
 from omnigent.stores.policy_store import PolicyStore
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 
