@@ -31,6 +31,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 import omnigent.db.utils as db_utils
 import omnigent.server.routes.sessions as sessions_routes
+import omnigent.server.routes.sessions.routes_core as routes_core
 import omnigent.server.session_pull_requests as server_prs
 from omnigent.db.db_models import SqlUser, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
@@ -548,6 +549,73 @@ def test_no_change_emits_no_changed_frame(app: FastAPI, stores, fast_rescan: Non
             assert frame["type"] == "heartbeat", (
                 f"expected only heartbeats for an unchanged session, got {frame['type']}"
             )
+
+
+def test_rescan_wait_backs_off_but_keeps_the_heartbeat() -> None:
+    """The idle wait doubles up to its cap but never runs past a due heartbeat."""
+    wait = routes_core._session_updates_rescan_wait_s
+    assert wait(4.0, 1, 30.0, 0.0) == 4.0
+    assert wait(4.0, 4, 30.0, 0.0) == 16.0
+    # The heartbeat is due in 2 s: wait one interval, not 32 s.
+    assert wait(4.0, 8, 30.0, 28.0) == 4.0
+    # Just after a heartbeat: wait until the next one, not 32 s.
+    assert wait(4.0, 8, 30.0, 0.0) == 30.0
+    # A longer heartbeat leaves the factor cap in charge.
+    assert wait(4.0, 8, 60.0, 0.0) == 32.0
+
+
+def test_idle_watch_set_backs_off_its_rescans(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unchanged watched rows are re-read less and less often."""
+    # The production heartbeat-to-rescan ratio (30 s / 4 s), so the backoff has room.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 0.375)
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="static")
+    reads: list[float] = []
+    original = conversation_store.get_conversations
+
+    def counted(*args: Any, **kwargs: Any) -> Any:
+        reads.append(time.monotonic())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "get_conversations", counted)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"})
+        reads.clear()
+        window_end = time.monotonic() + 2.0
+        while time.monotonic() < window_end:
+            try:
+                receive_json_before(ws, window_end)
+            except TimeoutError:
+                break
+    # A fixed 0.05 s cadence reads about 40 times in 2 s; the backoff reads about 8 times.
+    # An upper bound only: a sleep never returns early, so load cannot add reads.
+    assert 1 <= len(reads) <= 15, reads
+
+
+def test_idle_watch_set_still_pushes_a_change(
+    app: FastAPI, stores, fast_rescan: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A change after the rescans back off still reaches the client."""
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 0.375)
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"})
+        idle_until = time.monotonic() + 1.0
+        while time.monotonic() < idle_until:
+            frame = receive_json_before(ws, idle_until + 1.0)
+            assert frame["type"] == "heartbeat", frame
+        conversation_store.update_conversation(s1, title="after")
+        changed = _recv_until(ws, {"changed"}, deadline=time.monotonic() + 5.0)
+        assert {item["id"]: item for item in changed["items"]}[s1]["title"] == "after"
 
 
 def test_delete_pushes_removed_frame(app: FastAPI, stores, fast_rescan: None) -> None:

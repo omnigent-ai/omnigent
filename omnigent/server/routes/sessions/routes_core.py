@@ -439,12 +439,33 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+# An updates socket whose watched rows stop changing re-reads them at most this many
+# rescan intervals apart.
+_SESSION_UPDATES_IDLE_RESCAN_MAX_FACTOR = 8
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _session_updates_rescan_wait_s(
+    interval_s: float, factor: int, heartbeat_s: float, since_send_s: float
+) -> float:
+    """
+    Seconds an updates socket waits before its next delta read.
+
+    The wait grows with ``factor`` while the watched rows stay unchanged, but it never
+    runs past a due heartbeat, so the client watchdog sees the same heartbeat cadence.
+
+    :param interval_s: The base rescan interval.
+    :param factor: How many base intervals the backed-off wait spans.
+    :param heartbeat_s: The idle time after which the socket sends a heartbeat.
+    :param since_send_s: Seconds since the socket last sent a frame.
+    :returns: The wait, never less than one base interval.
+    """
+    return min(interval_s * factor, max(interval_s, heartbeat_s - since_send_s))
 
 
 def _project_levels(
@@ -4449,6 +4470,11 @@ def register_core_routes(
         # reader (snapshot on watch) and the ticker (interval deltas) so
         # they never interleave updates to ``last_sent``.
         emit_lock = asyncio.Lock()
+        # Rescan intervals between delta reads: doubles while watched rows stay unchanged.
+        # A hidden tab keeps its socket open, so an idle sidebar otherwise re-reads every row
+        # every interval. A new watch-set restarts the base interval.
+        rescan_factor = 1
+        rescan_reset = asyncio.Event()
 
         async def _send(frame: dict[str, Any]) -> None:
             """
@@ -4514,11 +4540,15 @@ def register_core_routes(
             last_sent.update(dumps)
             await _send({"type": "snapshot", "items": list(dumps.values())})
 
-        async def _emit_deltas() -> None:
+        async def _emit_deltas() -> bool:
             """Diff the watched ids against the last frame and send only the
             changes; emit a heartbeat when nothing changed but the link has
-            been idle."""
+            been idle.
+
+            :returns: Whether a watched row changed or was removed.
+            """
             nonlocal last_send_monotonic
+            moved = False
             if watched:
                 items = await _fetch_watched_items(watched, user_id, websocket)
                 current = {item["id"]: item for item in items}
@@ -4533,14 +4563,16 @@ def register_core_routes(
                     await _send({"type": "changed", "items": changed})
                 if removed:
                     await _send({"type": "removed", "ids": removed})
+                moved = bool(changed or removed)
             from omnigent.server.routes import sessions as _sf
 
             if time.monotonic() - last_send_monotonic >= _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S:
                 await _send({"type": "heartbeat"})
+            return moved
 
         async def _reader() -> None:
             """Apply incoming watch-set updates and snapshot each one."""
-            nonlocal watched, extension
+            nonlocal watched, extension, rescan_factor
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -4595,6 +4627,8 @@ def register_core_routes(
                         for stale in [cid for cid in last_sent if cid not in watched_set]:
                             del last_sent[stale]
                         await _emit_snapshot()
+                        rescan_factor = 1
+                        rescan_reset.set()
                         if extension is None and extension_factory is not None:
                             try:
                                 extension = extension_factory(websocket, user_id, msg)
@@ -4608,14 +4642,35 @@ def register_core_routes(
                             await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
-            """Emit deltas / heartbeats on a fixed interval."""
+            """Emit deltas / heartbeats, backing off while the watched rows stay unchanged."""
+            nonlocal rescan_factor
             while True:
                 from omnigent.server.routes import sessions as _sf
 
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+                try:
+                    await asyncio.wait_for(
+                        rescan_reset.wait(),
+                        timeout=_session_updates_rescan_wait_s(
+                            _sf._SESSION_UPDATES_RESCAN_INTERVAL_S,
+                            rescan_factor,
+                            _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S,
+                            time.monotonic() - last_send_monotonic,
+                        ),
+                    )
+                except TimeoutError:
+                    pass
+                else:
+                    # A new snapshot was just sent: wait one base interval before the next diff.
+                    rescan_reset.clear()
+                    continue
                 async with emit_lock:
                     try:
-                        await _emit_deltas()
+                        moved = await _emit_deltas()
+                        rescan_factor = (
+                            1
+                            if moved
+                            else min(rescan_factor * 2, _SESSION_UPDATES_IDLE_RESCAN_MAX_FACTOR)
+                        )
                     except WebSocketDisconnect:
                         # The client went away mid-send — the normal terminal
                         # condition. Propagate so the stream tears down and the
