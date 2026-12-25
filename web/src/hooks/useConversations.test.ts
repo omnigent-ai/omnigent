@@ -58,6 +58,7 @@ import {
   PROJECTS_REFETCH_INTERVAL_MS,
   type Conversation,
   type PinnedConversationsResult,
+  type SessionSortBy,
 } from "./useConversations";
 import { PINNED_LABEL_KEY, recentlyCreatedSessions } from "@/lib/sessionListCache";
 import { isConversationMuted, MUTE_REINDEX_GRACE_MS, MUTED_LABEL_KEY } from "@/lib/sessionMute";
@@ -1576,8 +1577,12 @@ describe("recently-created keep-alive (project folders)", () => {
   };
 
   // The ids on the first page of a folder's own list once it has fetched.
-  const folderIds = async (project: string, queryClient: QueryClient) => {
-    const { result } = renderHook(() => useProjectSessions(project, true), {
+  const folderIds = async (
+    project: string,
+    queryClient: QueryClient,
+    sortBy: SessionSortBy = "updated_at",
+  ) => {
+    const { result } = renderHook(() => useProjectSessions(project, true, sortBy), {
       wrapper: ({ children }: { children: ReactNode }) =>
         createElement(QueryClientProvider, { client: queryClient }, children),
     });
@@ -1631,6 +1636,41 @@ describe("recently-created keep-alive (project folders)", () => {
     fetchMock.mockResolvedValueOnce(listResponse(["conv_new", "conv_old"]));
 
     expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_new", "conv_old"]);
+  });
+
+  it.each([
+    ["between the rows it sorts between", 20, false, ["conv_30", "conv_new", "conv_10"]],
+    ["last on a page nothing follows", 5, false, ["conv_30", "conv_10", "conv_new"]],
+    ["nowhere when it sorts below a page more follow", 5, true, ["conv_30", "conv_10"]],
+  ])("places a kept-alive member %s", async (_case, updatedAt, hasMore, expected) => {
+    // A session moved into the folder keeps its age, so it goes where the folder sorts it.
+    markRecentlyCreated(created({ updated_at: updatedAt }));
+    const rows = [
+      created({ id: "conv_30", updated_at: 30 }),
+      created({ id: "conv_10", updated_at: 10 }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: rows, first_id: "conv_30", last_id: "conv_10", has_more: hasMore }),
+    );
+
+    expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(expected);
+  });
+
+  it("places a kept-alive member by the folder's own sort order", async () => {
+    markRecentlyCreated(created({ created_at: 20, updated_at: 40 }));
+    const rows = [
+      created({ id: "conv_30", created_at: 30, updated_at: 10 }),
+      created({ id: "conv_10", created_at: 10, updated_at: 30 }),
+    ];
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: rows, first_id: "conv_30", last_id: "conv_10", has_more: false }),
+    );
+
+    expect(await folderIds("Sprint 42", clientWithProjects(), "created_at")).toEqual([
+      "conv_30",
+      "conv_new",
+      "conv_10",
+    ]);
   });
 
   it("does not inject into the Archived view's per-project filter", async () => {

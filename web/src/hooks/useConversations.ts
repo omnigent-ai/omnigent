@@ -36,6 +36,7 @@ import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingState
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
+import { compareSessionRows } from "@/lib/sidebarData";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
 import {
   conversationRowFromSession,
@@ -52,6 +53,7 @@ import {
   PINNED_LABEL_KEY,
   filtersFromProjectQueryKey,
   parseProjectSessionsQueryKey,
+  placeRowsInOrder,
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
@@ -690,7 +692,8 @@ function projectFolderByName(
  * own `?project=` fetch (`project` = the folder name), so a session created in
  * a folder, or a fork that inherits its source's project, stays in that folder
  * while the folder's fetch lags. A folder fetch injects only that folder's
- * members, so a create in one project never shows in another's list.
+ * members, so a create in one project never shows in another's list, and puts
+ * each at its `sortBy` position, since a session moved in keeps its age.
  */
 function withRecentlyCreated(
   page: ConversationsPage,
@@ -700,6 +703,7 @@ function withRecentlyCreated(
   includeArchived: boolean,
   queryClient: QueryClient,
   visibility?: "mine" | "shared" | "archived",
+  sortBy: SessionSortBy = "updated_at",
 ): ConversationsPage {
   // Kept-alive rows are active (never archived): your own creates/forks and
   // sessions newly shared with you. Shared fetches skip injection so a share
@@ -741,6 +745,9 @@ function withRecentlyCreated(
     inject.push(row);
   }
   if (inject.length === 0) return page;
+  if (folder) {
+    return placeRowsInOrder([page], inject, (a, b) => compareSessionRows(a, b, sortBy)).pages[0];
+  }
   return { ...page, data: [...inject, ...page.data], first_id: inject[0].id };
 }
 
@@ -3326,7 +3333,7 @@ export async function fetchProjectSessionsPage(
     const reconciled = applyStreamedListState(fetched, sincePendingOrder, sinceLivenessOrder);
     if (!archived) {
       return applySessionTombstones(
-        withRecentlyCreated(reconciled, after, "", project, false, queryClient),
+        withRecentlyCreated(reconciled, after, "", project, false, queryClient, undefined, sortBy),
         readMarker,
         true,
         reconciled,

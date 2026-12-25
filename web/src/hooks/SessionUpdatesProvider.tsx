@@ -51,6 +51,7 @@ import {
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
 import { sessionBelongsToProject } from "@/shell/sidebarNav";
+import { compareSessionRows } from "@/lib/sidebarData";
 import {
   type ConversationsInfiniteData,
   type MembershipChange,
@@ -63,6 +64,7 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
+  refreshRecentlyCreated,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -145,6 +147,9 @@ function applyItemsToCache(
       ),
     );
   }
+  // A kept-alive row's own copy stands in once no cache holds the row, so it
+  // follows the stream too: a remote move must not restore it where it was.
+  for (const item of itemsById.values()) refreshRecentlyCreated(item);
   // The open session is always in the watch-set, so its row arrives with every
   // snapshot whether or not the server lists it. Another user's open session
   // (e.g. opened by a link shared only through a group) is never inserted: list
@@ -253,9 +258,10 @@ function applyItemsToCache(
     for (const id of found) foundAnywhere.add(id);
     noteChanges(listChanges);
     // Insert sessions newly filed under this folder (a create, a fork, a remote
-    // move) now instead of on its next refetch; the archived slice takes none.
-    // The keep-alive holds each one while the folder's fetch lags the write.
-    const folderName = parseProjectSessionsQueryKey(key).project;
+    // move) at their sort positions now instead of on its next refetch; the
+    // archived slice takes none, and one below the loaded rows waits for its
+    // page. The keep-alive holds each one while the folder's fetch lags the write.
+    const { project: folderName, sortBy } = parseProjectSessionsQueryKey(key);
     const folder = {
       id: projects?.find((p) => p.name === folderName)?.id ?? null,
       name: folderName,
@@ -271,6 +277,7 @@ function applyItemsToCache(
       filters,
       skipInsert,
       viewerId,
+      (a, b) => compareSessionRows(a, b, sortBy),
     );
     for (const row of inserted) {
       foundAnywhere.add(row.id);
