@@ -51,6 +51,7 @@ import {
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
 import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
 import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
@@ -6492,7 +6493,8 @@ describe("Sidebar view options", () => {
       resetDesktopHostIdForTests();
     });
     localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
-    isServerLocalMock.mockReturnValue(true);
+    const serverOrigin = await vi.importActual<typeof ServerOriginModule>("@/lib/serverOrigin");
+    isServerLocalMock.mockImplementation(serverOrigin.isCurrentServerLocal);
     useHostsMock.mockReturnValue({
       data: [{ host_id: "host_remote", name: "dev-box", sandbox_provider: null, status: "online" }],
     });
