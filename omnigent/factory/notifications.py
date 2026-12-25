@@ -1256,6 +1256,9 @@ class FactoryNotifications:
                 return None
         finally:
             _SESSION_CAP_EXEMPT.reset(token)
+        # A lookup backoff must not outlast the local relay window or a live opt-out.
+        if result is None and self._relay_retry_key(event) in self._retry_at:
+            return None
         # A creation handoff can defer this key itself, so keep the entry it just set.
         if not self._unread_backoff_active(key):
             if result is None:
@@ -1533,6 +1536,11 @@ class FactoryNotifications:
         self, event: TicketEvent | PendingNotification
     ) -> tuple[int, str, str]:
         return event.workspace_id, event.project_id, self._singleton_input_id(event)
+
+    @staticmethod
+    def _relay_retry_key(event: TicketEvent) -> tuple[int, str, str]:
+        # Keep per-instance limits separate from lookup backoff and shared receipt capacity.
+        return event.workspace_id, event.project_id, f"relay:{event.id}"
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)
@@ -1812,7 +1820,12 @@ class FactoryNotifications:
     def _defer_batch(self, retry_key: tuple[int, str, str], *, minimum_delay: float = 0) -> None:
         attempts = self._retry_at.get(retry_key, (0, 0.0))[0] + 1
         delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
-        self._retry_at[retry_key] = (attempts, self._clock() + max(delay, minimum_delay))
+        self._schedule_retry(retry_key, self._clock() + max(delay, minimum_delay), attempts)
+
+    def _schedule_retry(
+        self, retry_key: tuple[int, str, str], retry_at: float, attempts: int = 0
+    ) -> None:
+        self._retry_at[retry_key] = (attempts, retry_at)
         self._retry_at.move_to_end(retry_key)
         while len(self._retry_at) > CANDIDATE_CURSORS_MAX:
             expired_id, _ = self._retry_at.popitem(last=False)
@@ -1947,6 +1960,16 @@ class FactoryNotifications:
             else {}
         )
         current = route.get("current")
+        relay_retry_at = None
+        relay_key = self._relay_retry_key(event)
+        if relay_key in self._retry_at:
+            if (
+                unfinished
+                and now < self._retry_at[relay_key][1]
+                and await asyncio.to_thread(self._mentions_enabled)
+            ):
+                return None
+            self._forget_batch(relay_key)
         if (
             current
             and current["relay"]
@@ -1959,10 +1982,13 @@ class FactoryNotifications:
             )
         ):
             # Only the optional turns can proceed while the frozen relay waits for capacity.
-            if AGENT_MENTIONS_KEY in event.payload[BATCH_PAYLOAD_KEY]:
-                return None
-            limited = await asyncio.to_thread(self._plan, project, event, roles)
+            relays = self._relays[(event.workspace_id, event.project_id, event.ticket_id)]
+            relay_retry_at = relays[0][1] + RELAY_WINDOW_SECONDS
+            limited = None
+            if AGENT_MENTIONS_KEY not in event.payload[BATCH_PAYLOAD_KEY]:
+                limited = await asyncio.to_thread(self._plan, project, event, roles)
             if not isinstance(limited, _Plan) or limited.limited_relay_state is None:
+                self._schedule_retry(relay_key, relay_retry_at)
                 return None
             frozen = {item["session"] for item in current["deliveries"]}
             mentions = [item for item in limited.mentions if item.session.id not in frozen]
@@ -2035,6 +2061,9 @@ class FactoryNotifications:
                 if reserved is None:
                     return None
                 event = reserved
+                if relay_retry_at is not None:
+                    # A failed claim must still be eligible for the next pass.
+                    self._schedule_retry(relay_key, relay_retry_at)
             if reserve_primary:
                 route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
                 current = route.get("current")
@@ -2524,7 +2553,7 @@ class FactoryNotifications:
         if ticket is None:
             return NOTIFICATION_SKIPPED
         targets = self._mention_targets(roles, names, event, router_id)
-        sessions = self._role_sessions(project, targets or (), load_roles)
+        sessions = self._role_sessions(project, targets or (), load_roles, optional=True)
         if not sessions:
             return self._mention_fallback(event)
         turn = comment_turn(ticket, f"Session `{event.actor.session_id}`", text, MENTIONED)
@@ -3079,8 +3108,6 @@ class FactoryNotifications:
                         session = self._role_session(project, roles[target])
                     except EnvelopeDecodeError:
                         # A retry cannot repair permanent damage to a specialist's session.
-                        if informational:
-                            raise
                         exhausted = True
                         continue
                 if session is not None:
@@ -3139,16 +3166,28 @@ class FactoryNotifications:
         return _Plan(tiers, relay=True)
 
     def _role_sessions(
-        self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles
+        self,
+        project: Project,
+        identity_ids: Sequence[str],
+        load_roles: _HopRoles,
+        *,
+        optional: bool = False,
     ) -> dict[str, Conversation]:
         """Live role sessions keyed by session id, in the order the roles were named."""
         if not identity_ids:
             return {}
         roles = load_roles()
-        sessions = [
-            self._role_session(project, roles.get(identity_id)) for identity_id in identity_ids
-        ]
-        return {session.id: session for session in sessions if session is not None}
+        sessions = {}
+        for identity_id in identity_ids:
+            try:
+                session = self._role_session(project, roles.get(identity_id))
+            except EnvelopeDecodeError:
+                if not optional:
+                    raise
+                continue
+            if session is not None:
+                sessions[session.id] = session
+        return sessions
 
     def _expire_mentions(self, now: float) -> None:
         # Latest admission orders the windows, so the first live one ends the sweep.
