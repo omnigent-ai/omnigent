@@ -46,6 +46,7 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
+from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel writes a heartbeat with
@@ -278,17 +279,15 @@ def hash_host_launch_token(token: str) -> str:
 
 def _delete_host_row(session: Session, row: SqlHost) -> None:
     session.delete(row)
+    keys = ["recovery:" + row.host_id, "retained_sandbox:" + row.host_id]
+    if managed_resume_single_flight_enabled():
+        # A replica that died mid-resume leaves its expired resume lease behind.
+        keys.append(f"{MANAGED_RESUME_LEASE}:{row.host_id}")
     session.execute(
         sql_delete(SqlPreference).where(
             SqlPreference.workspace_id == current_workspace_id(),
             SqlPreference.user_id == "__host_lifecycle__",
-            SqlPreference.key.in_(
-                [
-                    f"{MANAGED_RECOVERY_LEASE}:{row.host_id}",
-                    f"{MANAGED_RESUME_LEASE}:{row.host_id}",
-                    "retained_sandbox:" + row.host_id,
-                ]
-            ),
+            SqlPreference.key.in_(keys),
         )
     )
 
@@ -1369,7 +1368,11 @@ class HostStore:
         sandbox_id: str | None = None,
         lease: str = MANAGED_RECOVERY_LEASE,
     ) -> bool:
-        """Renew or finish only this lease, retaining the result for waiting siblings."""
+        """Renew or finish only this lease.
+
+        A finished relaunch keeps its result for waiting siblings. Nothing reads a
+        resume's result, so a finished resume deletes its lease row.
+        """
 
         def write(session: Session) -> bool:
             host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
@@ -1383,6 +1386,9 @@ class HostStore:
             # A canceled heartbeat's database write can finish after completion.
             if value.get("token") != token or value.get("expires", 0) == 0:
                 return False
+            if finished and lease == MANAGED_RESUME_LEASE:
+                session.delete(row)
+                return True
             if finished:
                 value.update(expires=0, workspace=workspace, sandbox_id=sandbox_id)
             else:

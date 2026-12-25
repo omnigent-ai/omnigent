@@ -16,18 +16,27 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_authority_scope
-from omnigent.db.db_models import SqlHost, SqlUser, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlHost,
+    SqlPreference,
+    SqlUser,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine, now_epoch, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import (
     HOST_LIVENESS_TTL_S,
+    MANAGED_RESUME_LEASE,
     Host,
     HostNameConflictError,
     HostStore,
     host_is_live,
 )
+from tests._helpers.import_host_harness import serving_features
 
 
 @pytest.mark.asyncio
@@ -2071,6 +2080,71 @@ def test_stale_completion_removes_host_deleted_after_detach(
                 )
                 is None
             )
+
+
+def _lifecycle_leases(db_uri: str, host_id: str) -> set[str]:
+    """The lease kinds still stored for *host_id*."""
+    with Session(get_or_create_engine(db_uri)) as session:
+        return {
+            kind
+            for kind in ("recovery", MANAGED_RESUME_LEASE)
+            if session.get(
+                SqlPreference, (current_workspace_id(), "__host_lifecycle__", f"{kind}:{host_id}")
+            )
+            is not None
+        }
+
+
+def test_finished_resume_lease_leaves_no_row(host_store: HostStore, db_uri: str) -> None:
+    """Nothing reads a resume's result, so finishing it deletes the lease; it stays claimable."""
+    host = host_store.register_managed_host(
+        host_id=uuid.uuid4().hex,
+        name="managed-resume-finish",
+        user_id="alice@example.com",
+        token="resume-finish-token",
+        provider="modal",
+        sandbox_id="resume-finish-sandbox",
+        token_expires_at=now_epoch() + 3600,
+    )
+    assert host_store.claim_managed_recovery(host, "first", lease=MANAGED_RESUME_LEASE)
+    assert host_store.update_managed_recovery(
+        host.host_id, "first", finished=True, lease=MANAGED_RESUME_LEASE
+    )
+
+    assert _lifecycle_leases(db_uri, host.host_id) == set()
+    # A late renewal from the finished resume can't bring its lease back.
+    assert not host_store.update_managed_recovery(
+        host.host_id, "first", lease=MANAGED_RESUME_LEASE
+    )
+    assert host_store.claim_managed_recovery(host, "second", lease=MANAGED_RESUME_LEASE)
+
+
+@pytest.mark.parametrize("single_flight", [False, True], ids=["off-keeps", "on-removes"])
+def test_host_removal_takes_a_dead_replicas_resume_lease_only_with_single_flight(
+    host_store: HostStore, db_uri: str, single_flight: bool
+) -> None:
+    """Off, removing a host deletes the lifecycle keys it always did, so a resume lease a
+    replica died holding stays; on, that lease goes with the host."""
+    host = host_store.register_managed_host(
+        host_id=uuid.uuid4().hex,
+        name="managed-dead-resume",
+        user_id="alice@example.com",
+        token="dead-resume-token",
+        provider="modal",
+        sandbox_id="dead-resume-sandbox",
+        token_expires_at=now_epoch() + 3600,
+    )
+    assert host_store.claim_managed_recovery(host, "relaunch")
+    assert host_store.claim_managed_recovery(host, "dead-replica", lease=MANAGED_RESUME_LEASE)
+
+    with serving_features({Feature.MANAGED_RESUME_SINGLE_FLIGHT} if single_flight else set()):
+        assert host_store.delete_host(host.host_id) is not None
+        assert host_store.mark_sandbox_terminated(host.host_id, sandbox_id="dead-resume-sandbox")
+
+    assert host_store.get_host(host.host_id, include_deleted=True) is None
+    assert _lifecycle_leases(db_uri, host.host_id) == (
+        set() if single_flight else {MANAGED_RESUME_LEASE}
+    )
 
 
 def test_replace_managed_host_sandbox_cannot_recreate_missing_host(db_uri: str) -> None:
