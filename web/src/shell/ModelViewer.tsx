@@ -26,6 +26,7 @@ import {
   type FileContentResponse,
   fileContentToBlob,
 } from "@/hooks/useFileContent";
+import { applyThreeMfColors } from "./threeMfColors";
 import {
   type ModelFormat,
   type ModelViewerTheme,
@@ -188,7 +189,7 @@ export async function parseModel(
     return { object: new THREE.Mesh(geometry, material), stlMaterial: material };
   }
   if (format === "3mf") {
-    return { object: new ThreeMFLoader().parse(buffer), stlMaterial: null };
+    return { object: new ThreeMFLoader().parse(applyThreeMfColors(buffer)), stlMaterial: null };
   }
   if (format === "gltf") {
     const isGlb = isGlbBuffer(buffer);

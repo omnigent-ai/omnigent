@@ -1,3 +1,5 @@
+import type { ProjectIdentity } from "@/lib/factoryApi";
+
 /** Shared links carry identity because names can collide across owners. */
 export const PROJECT_ID_PARAM = "projectId";
 
@@ -47,6 +49,57 @@ export function projectBoardSessionPanelSearch(search: URLSearchParams, sessionI
   next.set(PROJECT_PANEL_SESSION_PARAM, sessionId);
   for (const key of SESSION_PANEL_CLOSES) next.delete(key);
   return next.toString();
+}
+
+function stateRecord(state: unknown): Record<string, unknown> {
+  return typeof state === "object" && state !== null ? (state as Record<string, unknown>) : {};
+}
+
+/** The unretired role in *roster* whose live session is *sessionId*, which a Back can name. */
+export function liveRoleForSession(
+  roster: readonly ProjectIdentity[] | undefined,
+  sessionId: string | null,
+): ProjectIdentity | null {
+  if (sessionId === null) return null;
+  return (
+    roster?.find((identity) => !identity.retired && identity.active_session_id === sessionId) ??
+    null
+  );
+}
+
+const PREVIOUS_PANEL_SESSION_STATE = "previousPanelSession";
+
+/** The session the side panel showed before it moved to this history entry's, if any. */
+export function previousPanelSession(state: unknown): string | null {
+  const previous = stateRecord(state)[PREVIOUS_PANEL_SESSION_STATE];
+  return typeof previous === "string" ? previous : null;
+}
+
+/** *state* noting that the side panel moved to this entry from *sessionId*. */
+export function withPreviousPanelSession(state: unknown, sessionId: string) {
+  return { ...stateRecord(state), [PREVIOUS_PANEL_SESSION_STATE]: sessionId };
+}
+
+const TEAM_EDITOR_RETURN_STATE = "teamEditorReturn";
+
+/** The chat whose team card opened the team editor, kept on the editor's history entry. */
+export interface TeamEditorReturn {
+  /** The chat's session; Back names its role while that role's live session is this one. */
+  sessionId: string;
+  /** History entries back to the chat: one, plus one per Config entry pushed since. */
+  steps: number;
+}
+
+/** Location state for a Config entry *steps* back from the chat with *sessionId*. */
+export function teamEditorReturnState(sessionId: string, steps = 1) {
+  return { [TEAM_EDITOR_RETURN_STATE]: { sessionId, steps } satisfies TeamEditorReturn };
+}
+
+/** The chat a team card opened this Config entry from, or `null` if none did. */
+export function teamEditorReturn(state: unknown): TeamEditorReturn | null {
+  const { sessionId, steps } = stateRecord(stateRecord(state)[TEAM_EDITOR_RETURN_STATE]);
+  if (typeof sessionId !== "string" || typeof steps !== "number") return null;
+  return Number.isInteger(steps) && steps >= 1 ? { sessionId, steps } : null;
 }
 
 /** The project home's query parameter naming the ticket in its side panel. */

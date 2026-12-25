@@ -1478,7 +1478,7 @@ def _checkout_counter(store: SqlAlchemyPermissionStore) -> tuple[list[int], obje
 
 
 def _assert_resolve_cache_index(store: SqlAlchemyPermissionStore) -> None:
-    expected: dict[str, set[tuple[str, str, str | None]]] = {}
+    expected: dict[str, set[tuple[str, int, str, str | None]]] = {}
     for key in store._resolve_cache:
         expected.setdefault(key[0], set()).add(key)
     assert {
@@ -1507,6 +1507,31 @@ def test_resolve_access_caches_positive_result(
     assert first.user_grant_level == 2
     assert second == first
     assert count[0] == 1, f"second resolve must hit cache (no checkout), got {count[0]}"
+
+
+def test_resolve_access_cache_keeps_workspaces_apart(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A session id can repeat across workspaces (two imports of one external session);
+    a decision cached in one isn't served in another."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conv_id = _create_conversation(db_uri)
+    _ensure_user(store, "alice@test.com")
+    store.grant("alice@test.com", conv_id, level=4)
+    with workspace_scope(7):
+        SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=conv_id)
+        _ensure_user(store, "alice@test.com")
+
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level == 4
+    with workspace_scope(7):
+        assert store.resolve_access("alice@test.com", conv_id).user_grant_level is None
+        assert not store.check_access("alice@test.com", conv_id, 1)
+    # Each workspace's own decision is still cached and evicted by a write to the id.
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level == 4
+    _assert_resolve_cache_index(store)
+    store.revoke("alice@test.com", conv_id)
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level is None
 
 
 def test_resolve_access_does_not_cache_no_access(
@@ -1751,8 +1776,8 @@ def test_resolve_cache_index_keeps_other_viewers_after_lru_eviction(
         session_id: bucket.keys
         for session_id, bucket in store._resolve_cache_keys_by_session.items()
     } == {
-        target: {(target, "bob", None)},
-        other: {(other, "alice", None)},
+        target: {(target, 0, "bob", None)},
+        other: {(other, 0, "alice", None)},
     }
     _assert_resolve_cache_index(store)
     store.revoke(RESERVED_USER_PUBLIC, target)
@@ -1780,7 +1805,7 @@ def test_session_cache_index_tracks_replaced_entries_and_account_generations(
     assert {
         session_id: bucket.keys
         for session_id, bucket in store._resolve_cache_keys_by_session.items()
-    } == {conv_id: {(conv_id, "alice", "first"), (conv_id, "alice", "second")}}
+    } == {conv_id: {(conv_id, 0, "alice", "first"), (conv_id, 0, "alice", "second")}}
     _assert_resolve_cache_index(store)
     assert len(store._resolve_cache) == 2
 

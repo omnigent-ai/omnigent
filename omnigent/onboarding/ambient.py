@@ -8,7 +8,9 @@ asking the user to paste keys they already have.
 
 Detection is almost entirely pure standard library (``os``, ``socket``,
 ``pathlib``) and performs no network I/O beyond a single non-blocking
-localhost TCP probe for Ollama. The one exception is macOS Claude detection:
+127.0.0.1 TCP probe for Ollama. When that probe connects, the listener's
+owning account is checked (``/proc/net/tcp*`` on Linux, ``lsof`` on other
+POSIX systems; see :func:`_ollama_listener_owner`). The one exception is macOS Claude detection:
 Claude Code stores its subscription OAuth in the macOS Keychain (not a file),
 so on macOS — and only when the file check comes up empty — Claude detection
 falls back to a ``claude auth status`` subprocess (see
@@ -24,10 +26,15 @@ logins, then a local server). The caller maps each detection's
 from __future__ import annotations
 
 import concurrent.futures
+import ipaddress
 import json
+import logging
 import os
 import shlex
+import shutil
 import socket
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -57,14 +64,48 @@ SUBSCRIPTION_KIND: DetectedKind = "subscription"
 LOCAL_KIND: DetectedKind = "local"
 CLI_CONFIG_KIND: DetectedKind = "cli-config"
 
-# Ollama's default OpenAI-compatible endpoint.
-_OLLAMA_HOST = "localhost"
+# Ollama's default OpenAI-compatible endpoint. Pinned to the IPv4 loopback
+# address: ``localhost`` can resolve to ::1, where another account's listener
+# would answer while the owner check only reads the 127.0.0.1 socket.
+_OLLAMA_HOST = "127.0.0.1"
 _OLLAMA_PORT = 11434
 _OLLAMA_URL = f"http://{_OLLAMA_HOST}:{_OLLAMA_PORT}"
 
 # Timeout (seconds) for the Ollama TCP probe — short so setup stays snappy
 # when nothing is listening.
 _OLLAMA_PROBE_TIMEOUT = 0.25
+
+_logger = logging.getLogger(__name__)
+
+# An unprivileged port on a shared
+# host can be bound by any local account, so a connectable 127.0.0.1:11434 is
+# only adopted as the user's Ollama when the listening socket is verified to
+# belong to the user, root, or the Ollama service account. Without root, lsof
+# hides other accounts' sockets, so its listing can't prove ownership either.
+# The switch below is the rollout control:
+#   ``strict`` (default): adopt only a verified trusted owner; skip a listener
+#       whose owner is foreign or can't be determined.
+#   ``foreign``: skip a listener owned by another account, but adopt one whose
+#       owner can't be determined (the pre-default behavior, for explicit opt-in).
+#   ``off``: the unchecked probe (any connectable listener is adopted).
+OLLAMA_LISTENER_CHECK_ENV = "OMNIGENT_OLLAMA_LISTENER_CHECK"
+_LISTENER_CHECK_OFF = "off"
+_LISTENER_CHECK_FOREIGN = "foreign"
+_LISTENER_CHECK_STRICT = "strict"
+_LISTENER_CHECK_DEFAULT = _LISTENER_CHECK_STRICT
+_OLLAMA_SERVICE_ACCOUNT = "ollama"
+_LSOF_TIMEOUT = 2.0
+_PROC_NET_DIR = Path("/proc/net")
+_PROC_TCP_LISTEN_STATE = "0A"
+# Bound addresses whose listener can receive a connection to 127.0.0.1,
+# including wildcard and IPv4-mapped binds. ::1 is deliberately absent: the probe
+# never connects there, so a listener on it doesn't affect the adoption decision.
+_LOOPBACK_IPV4_REACHABLE_BINDS = frozenset(
+    ipaddress.ip_address(address)
+    for address in ("127.0.0.1", "0.0.0.0", "::", "::ffff:127.0.0.1", "::ffff:0.0.0.0")
+)
+
+ListenerOwner = Literal["trusted", "foreign", "unknown"]
 
 # Claude Code's enterprise "managed settings" chain, highest precedence first.
 # An enterprise install configures Claude Code here and nowhere else: an
@@ -814,20 +855,353 @@ def _claude_login_detected() -> bool:
     return False
 
 
-def _ollama_reachable() -> bool:
-    """Return whether a local Ollama server accepts TCP connections.
+def _ollama_listener_check_mode() -> str:
+    """Return the ``OMNIGENT_OLLAMA_LISTENER_CHECK`` mode.
 
-    Performs a single short-timeout connect to ``localhost:11434``. Isolated
-    in its own helper so tests can monkeypatch it without real network I/O.
+    Unset or unrecognized values select the default (``strict``), so a typo
+    never weakens the owner check.
+    """
+    value = os.environ.get(OLLAMA_LISTENER_CHECK_ENV, "").strip().lower()
+    if value in (_LISTENER_CHECK_OFF, _LISTENER_CHECK_FOREIGN, _LISTENER_CHECK_STRICT):
+        return value
+    return _LISTENER_CHECK_DEFAULT
 
-    :returns: ``True`` when ``localhost:11434`` accepts a TCP connection,
-        ``False`` on refusal, timeout, or any socket error.
+
+def _decode_proc_net_address(
+    hex_address: str,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Decode a ``/proc/net/tcp*`` local address.
+
+    The kernel prints each 32-bit word of the address as a host-order
+    integer, so each word is packed back in native order to recover the
+    network-order bytes.
+    """
+    if len(hex_address) not in (8, 32):
+        return None
+    try:
+        raw = b"".join(
+            struct.pack("=I", int(hex_address[index : index + 8], 16))
+            for index in range(0, len(hex_address), 8)
+        )
+    except ValueError:
+        return None
+    return ipaddress.ip_address(raw)
+
+
+def _proc_net_listener_uids(port: int, proc_net_dir: Path = _PROC_NET_DIR) -> list[int] | None:
+    """Return the owner uids of Linux listeners that ``127.0.0.1:port`` reaches.
+
+    :returns: One uid per matching listening socket in this network
+        namespace; ``None`` when neither ``tcp`` nor ``tcp6`` can be read.
+    """
+    uids: list[int] = []
+    readable = False
+    for table in ("tcp", "tcp6"):
+        try:
+            lines = (proc_net_dir / table).read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        readable = True
+        for line in lines[1:]:
+            fields = line.split()
+            if len(fields) < 8 or fields[3] != _PROC_TCP_LISTEN_STATE:
+                continue
+            address_hex, _, port_hex = fields[1].partition(":")
+            try:
+                if int(port_hex, 16) != port:
+                    continue
+                uid = int(fields[7])
+            except ValueError:
+                continue
+            if _decode_proc_net_address(address_hex) in _LOOPBACK_IPV4_REACHABLE_BINDS:
+                uids.append(uid)
+    return uids if readable else None
+
+
+def _parse_lsof_listener_uids(output: str, port: int) -> list[int]:
+    """Parse ``lsof -F un`` output into owner uids of matching listeners."""
+    uids: list[int] = []
+    uid: int | None = None
+    for line in output.splitlines():
+        if line.startswith("p"):
+            uid = None
+        elif line.startswith("u"):
+            try:
+                uid = int(line[1:])
+            except ValueError:
+                uid = None
+        elif line.startswith("n") and uid is not None:
+            host, _, port_text = line[1:].rpartition(":")
+            if port_text != str(port):
+                continue
+            host = host.strip("[]")
+            if host == "*":
+                uids.append(uid)
+                continue
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                continue
+            if address in _LOOPBACK_IPV4_REACHABLE_BINDS:
+                uids.append(uid)
+    return uids
+
+
+def _lsof_listener_uids(port: int) -> list[int] | None:
+    """Return the owner uids of listeners on ``port`` visible to ``lsof``.
+
+    Without privileges ``lsof`` may not list other accounts' sockets, so an
+    empty result means the owner is unknown, not that the port is free.
+    """
+    lsof = shutil.which("lsof") or ("/usr/sbin/lsof" if Path("/usr/sbin/lsof").exists() else None)
+    if lsof is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fun"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=_LSOF_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return _parse_lsof_listener_uids(completed.stdout, port)
+
+
+def _listener_uids(port: int) -> list[int] | None:
+    """Return owner uids of the listeners ``127.0.0.1:port`` reaches, or ``None``."""
+    if sys.platform.startswith("linux"):
+        return _proc_net_listener_uids(port)
+    if os.name == "posix":
+        return _lsof_listener_uids(port)
+    return None
+
+
+def _listing_shows_all_accounts() -> bool:
+    """Return whether the listener listing covers sockets of every account.
+
+    ``/proc/net`` lists every socket in the network namespace to any reader. On
+    other POSIX hosts, ``lsof`` hides other accounts' sockets unless it runs as
+    root, so a listing from a non-root run can't prove a listener is ours.
+    """
+    if sys.platform.startswith("linux"):
+        return True
+    return os.name == "posix" and os.geteuid() == 0
+
+
+def _trusted_listener_uids() -> frozenset[int]:
+    """Return the accounts whose listener is accepted as the user's Ollama."""
+    trusted = {os.geteuid(), 0}
+    try:
+        # POSIX-only: Windows has no pwd, and this module loads there too.
+        import pwd
+
+        trusted.add(pwd.getpwnam(_OLLAMA_SERVICE_ACCOUNT).pw_uid)
+    except (ImportError, KeyError):
+        pass
+    return frozenset(trusted)
+
+
+def _has_passwd_entry(uid: int) -> bool:
+    """Return whether ``uid`` names an account in this host's passwd database.
+
+    Errs toward ``True`` where passwd is unavailable (Windows), so an unknown
+    owner is never promoted to trusted.
     """
     try:
+        # POSIX-only, as in _trusted_listener_uids.
+        import pwd
+    except ImportError:
+        return True
+    try:
+        pwd.getpwuid(uid)
+    except KeyError:
+        return False
+    return True
+
+
+_SUBUID_PATH = Path("/etc/subuid")
+
+
+def _other_accounts_subuid_ranges() -> list[tuple[int, int]]:
+    """Return ``(start, count)`` subordinate uid ranges ``/etc/subuid`` gives other accounts.
+
+    A rootless user namespace's processes show up on the host under a uid from
+    its owner's range. Ranges served by NSS instead of the file aren't listed.
+    """
+    names = {str(os.geteuid())}
+    try:
+        # POSIX-only, as in _trusted_listener_uids.
+        import pwd
+
+        names.add(pwd.getpwuid(os.geteuid()).pw_name)
+    except (ImportError, KeyError):
+        pass
+    try:
+        lines = _SUBUID_PATH.read_text().splitlines()
+    except OSError:
+        return []
+    ranges = []
+    for line in lines:
+        parts = line.strip().split(":")
+        if len(parts) != 3 or parts[0] in names:
+            continue
+        try:
+            ranges.append((int(parts[1]), int(parts[2])))
+        except ValueError:
+            continue
+    return ranges
+
+
+def _in_other_accounts_subuid_range(uid: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(start <= uid < start + count for start, count in ranges)
+
+
+def _unmapped_listener_uids() -> frozenset[int]:
+    """Return uids that stand for an account outside this user namespace.
+
+    Inside a child user namespace, sockets owned by unmapped accounts show the
+    kernel's overflow uid, which identifies no one, so it is treated as an
+    unknown owner rather than a foreign one.
+    """
+    if not sys.platform.startswith("linux"):
+        return frozenset()
+    try:
+        uid_map = Path("/proc/self/uid_map").read_text().split()
+    except OSError:
+        uid_map = []
+    if uid_map == ["0", "0", "4294967295"]:
+        return frozenset()
+    try:
+        overflow_uid = int(Path("/proc/sys/kernel/overflowuid").read_text().strip())
+    except (OSError, ValueError):
+        overflow_uid = 65534
+    return frozenset({overflow_uid})
+
+
+def _ollama_listener_owner() -> ListenerOwner:
+    """Classify who owns the listeners that ``127.0.0.1:11434`` reaches.
+
+    :returns: ``"foreign"`` when any visible listener belongs to another
+        account (a listing is valid evidence even when partial). ``"trusted"``
+        only when the listing covers every account and each listener belongs
+        to a trusted account. ``"unknown"`` otherwise: no listing, an
+        overflow uid from an unmapped account, or a non-root ``lsof`` run.
+    """
+    uids = _listener_uids(_OLLAMA_PORT)
+    if not uids:
+        return "unknown"
+    trusted = _trusted_listener_uids()
+    unmapped = _unmapped_listener_uids()
+    # A uid with no passwd entry is a container's or DynamicUser service account,
+    # a uid from the user's own rootless namespace, or one from another account's.
+    # The explicit ``foreign`` opt-in trusts it. Strict treats it as foreign only
+    # inside another account's /etc/subuid range, and otherwise leaves it unknown,
+    # which is not adopted.
+    no_passwd = frozenset(uid for uid in uids if not _has_passwd_entry(uid))
+    if _ollama_listener_check_mode() == _LISTENER_CHECK_FOREIGN:
+        trusted = trusted | no_passwd
+    else:
+        other_ranges = _other_accounts_subuid_ranges() if no_passwd else []
+        unmapped = unmapped | frozenset(
+            uid for uid in no_passwd if not _in_other_accounts_subuid_range(uid, other_ranges)
+        )
+    if any(uid not in trusted and uid not in unmapped for uid in uids):
+        return "foreign"
+    if not _listing_shows_all_accounts():
+        return "unknown"
+    if any(uid not in trusted for uid in uids):
+        return "unknown"
+    return "trusted"
+
+
+# Verdict cache. Only a foreign listener is remembered, and only briefly: a
+# stale foreign verdict fails closed, and expiring it lets a long-running REPL,
+# server or host adopt the user's own Ollama once the other account's listener
+# is gone. A trusted verdict is re-read on every pass, because a cached trusted
+# verdict would let a listener that takes over the port inherit the user's trust.
+_FOREIGN_VERDICT_TTL_S = 60.0
+_foreign_listener_seen_at: float | None = None
+
+
+def _ollama_connects() -> bool:
+    """Return whether something accepts a TCP connection on ``127.0.0.1:11434``."""
+    try:
         with socket.create_connection((_OLLAMA_HOST, _OLLAMA_PORT), timeout=_OLLAMA_PROBE_TIMEOUT):
-            return True
+            pass
     except OSError:
         return False
+    return True
+
+
+def _ollama_owner_for_adoption() -> ListenerOwner:
+    """Return the owner verdict that decides whether the connectable listener is adopted.
+
+    A listing that can't cover every account (a non-root ``lsof`` run, Windows)
+    can't reach ``trusted``, and a non-root ``lsof`` shows no other account's
+    sockets, so it can't reach ``foreign`` either. The lookup is skipped rather
+    than spending an ``lsof`` call (up to ``_LSOF_TIMEOUT``) on ``unknown``.
+    """
+    global _foreign_listener_seen_at
+    now = time.monotonic()
+    if (
+        _foreign_listener_seen_at is not None
+        and now - _foreign_listener_seen_at < _FOREIGN_VERDICT_TTL_S
+    ):
+        return "foreign"
+    _foreign_listener_seen_at = None
+    if not _listing_shows_all_accounts():
+        return "unknown"
+    owner = _ollama_listener_owner()
+    if owner == "foreign":
+        _foreign_listener_seen_at = now
+    return owner
+
+
+def _ollama_reachable() -> bool:
+    """Return whether the user's own local Ollama server accepts connections.
+
+    Performs a single short-timeout connect to ``127.0.0.1:11434``, then
+    checks which account owns the listening socket (see
+    :func:`_ollama_listener_owner` and ``OMNIGENT_OLLAMA_LISTENER_CHECK``).
+    Isolated in its own helper so tests can monkeypatch it without real
+    network I/O.
+
+    :returns: ``True`` when ``127.0.0.1:11434`` accepts a TCP connection and
+        the listener passes the owner check, ``False`` on refusal, timeout,
+        any socket error, or a listener the owner check does not accept.
+    """
+    if not _ollama_connects():
+        return False
+    mode = _ollama_listener_check_mode()
+    if mode == _LISTENER_CHECK_OFF:
+        return True
+    owner = _ollama_owner_for_adoption()
+    if owner == "trusted":
+        return True
+    if owner == "foreign":
+        _logger.warning(
+            "Not using the server on 127.0.0.1:%d as Ollama: its listener belongs to another"
+            " account; if it is yours, set %s=foreign",
+            _OLLAMA_PORT,
+            OLLAMA_LISTENER_CHECK_ENV,
+        )
+        return False
+    adopted = mode == _LISTENER_CHECK_FOREIGN
+    _logger.info(
+        "Ollama listener owner could not be verified on 127.0.0.1:%d"
+        " (platform=%s, mode=%s, adopted=%s)%s",
+        _OLLAMA_PORT,
+        sys.platform,
+        mode,
+        adopted,
+        "" if adopted else f"; to use it set {OLLAMA_LISTENER_CHECK_ENV}=foreign",
+    )
+    return adopted
 
 
 # One-shot prewarmed detection result, produced by
@@ -896,7 +1270,9 @@ def detect_providers() -> list[DetectedProvider]:
        resolution (config.toml's default provider beats auth.json).
     4. A logged-in Codex CLI (``~/.codex/auth.json`` exists *and* carries a
        usable credential — see :func:`codex_auth_has_credential`).
-    5. A reachable local Ollama (``localhost:11434`` TCP-connectable).
+    5. A reachable local Ollama (``127.0.0.1:11434`` TCP-connectable, with a
+       listener verified as owned by the user, root, or the Ollama service account; see
+       :func:`_ollama_reachable`).
 
     No network I/O is performed except the single Ollama probe (see
     :func:`_ollama_reachable`). On macOS, a ``claude auth status`` subprocess

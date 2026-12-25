@@ -31,10 +31,11 @@ const droppedAt = new Map<string, number>();
 /** Fields that hold one value, where early text replaces the saved draft instead of joining it. */
 const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set([
   "pullRequestUrl",
+  "kind",
 ] satisfies FactoryDraftField[]);
 
-/** A ticket's comment or PR URL, or a new ticket's title or description. */
-export type FactoryDraftField = "comment" | "title" | "description" | "pullRequestUrl";
+/** A ticket's comment or PR URL, or a new ticket's title, description or kind. */
+export type FactoryDraftField = "comment" | "title" | "description" | "kind" | "pullRequestUrl";
 
 /** Whose draft it is, and for what: a project, a ticket (or the new-ticket form) and a field. */
 type DraftScope = [owner: string, projectId: string, ticket: string, field: string];

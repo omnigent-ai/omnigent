@@ -228,6 +228,53 @@ async def test_snapshot_reads_conversation_once(
     )
 
 
+async def test_snapshot_does_not_trace_a_missing_runner_to_its_host(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An optional runner probe needs no retry address. Resource requests still do."""
+    from uuid import uuid4
+
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+
+    agent = await create_test_agent(client)
+    store = SqlAlchemyConversationStore(db_uri)
+    hosts = HostStore(db_uri)
+    host = hosts.upsert_on_connect(uuid4().hex, "other-host", "owner@example.test")
+    parent = store.create_conversation(
+        agent_id=agent["id"], host_id=host.host_id, workspace="/work"
+    )
+    child = store.create_conversation(
+        agent_id=agent["id"],
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        runner_id=uuid4().hex,
+    )
+    router = RunnerRouter(
+        registry=TunnelRegistry(),
+        conversation_store=store,
+        host_registry=HostRegistry(),
+        host_store=hosts,
+    )
+    monkeypatch.setattr("omnigent.runtime.get_runner_router", lambda: router)
+    path = f"/v1/sessions/{child.id}"
+    with _capture_sql(db_uri) as statements:
+        snapshot = await client.get(
+            f"{path}?include_items=false&include_liveness=false&include_usage=false"
+        )
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["id"] == child.id
+    resources = await client.get(f"{path}/resources")
+    assert resources.status_code == 400, resources.text
+    assert resources.json()["error"]["code"] == "wrong_replica"
+    assert resources.json()["error"]["slice_key"] == host.host_id
+    assert len(_conversation_point_reads(statements)) == 1, statements
+    assert not any("FROM hosts" in sql for sql in statements), statements
+
+
 async def test_usage_report_does_not_reread_listed_conversations(
     client: httpx.AsyncClient,
     db_uri: str,

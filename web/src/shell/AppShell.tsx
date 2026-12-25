@@ -1,3 +1,5 @@
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
+import { useRevealChromeBrowserOnMacChrome } from "./useRevealChromeBrowserOnMacChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -25,7 +27,6 @@ import {
   showWorkspaceTabOrChooser,
   useTabsSidebar,
 } from "@/shell/workspaceTabsRouting";
-import { useWideTabsSidebar } from "@/shell/useTabsSidebar";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -55,12 +56,7 @@ import { useDesktopCommand } from "@/lib/desktopCommands";
 import { CANVAS_CONVERSATION_MIN_WIDTH } from "@/canvas/CanvasWorkspace";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useCanvasSidebar } from "@/canvas/useCanvasSidebar";
-import {
-  PROJECT_LABEL_KEY,
-  type Conversation,
-  useProjects,
-  useSyncMutedProjects,
-} from "@/hooks/useConversations";
+import { type Conversation, useProjects, useSyncMutedProjects } from "@/hooks/useConversations";
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
@@ -70,8 +66,6 @@ import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { useFloatingComposerSupport } from "@/hooks/useFloatingComposerSupport";
 import { useSidebarToggleHotkeys } from "@/hooks/useSidebarToggleHotkeys";
 import { useWorkspaceFullScreenCommand } from "@/shell/workspaceCommands/useWorkspaceFullScreenCommand";
-import { rightPanelCollapsesItself } from "./rightPanelCollapse";
-import { useRailControlsWidth } from "./workspaceTabs/railControlsWidth";
 import { useCommandPaletteHotkey } from "@/hooks/useCommandPaletteHotkey";
 import { useHistoryNavigation } from "@/hooks/useHistoryNavigation";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
@@ -93,7 +87,12 @@ import {
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
-import { derivePermissionLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import {
+  derivePermissionLevel,
+  isEditorLevel,
+  isOwnerLevel,
+  LEVEL_READ,
+} from "@/lib/permissionsApi";
 import {
   closeDesktopWindow,
   confirmDesktopQuit,
@@ -492,11 +491,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       ? { name: sharedProject.data.name, icon: sharedProject.data.config?.icon }
       : undefined;
   const factoryProject = roleProjectId ? (headerProjectSummary ?? sharedFactoryProject) : undefined;
-  const headerProjectName =
-    factoryProject?.name ??
-    headerProjectSummary?.name ??
-    (hasRoleIdentity ? null : breadcrumbConv?.labels?.[PROJECT_LABEL_KEY]) ??
-    null;
+  const headerProjectName = factoryProject?.name ?? headerProjectSummary?.name ?? null;
   const headerProjectIcon = factoryProject?.icon ?? headerProjectSummary?.icon ?? null;
   const headerTitleLinkTo =
     isChildSession && activeSession?.parentSessionId
@@ -699,7 +694,6 @@ function AppShellImpl() {
   const tabsSidebar = useTabsSidebar();
   // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
   const pullRequestsV2 = usePullRequestsV2();
-  const wideTabsSidebar = useWideTabsSidebar();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -808,7 +802,6 @@ function AppShellImpl() {
   const mobileViewport = useIsMobileViewport();
   // The tabs host sits in the Workspace drawer once a narrow window has mounted it.
   const tabsInDrawer = mobileViewport && tabsDrawerTarget !== null;
-  const railControlsWidth = useRailControlsWidth(conversationId);
   const sideBySideSidebar = useIsSideBySideSidebarViewport();
   const atSettingsRoot =
     inSettings && location.pathname.replace(/\/$/, "") === rebasePath("/settings");
@@ -1164,10 +1157,11 @@ function AppShellImpl() {
     () => ({ ...activeConv?.labels, ...activeSession?.labels }),
     [activeConv?.labels, activeSession?.labels],
   );
+  const structurallyReadOnly = readOnlyReasonForSessionLabels(activeSession, activeConv) !== null;
+  // Structurally read-only sessions show their panes read-only, whatever the viewer's level.
+  const contentPermissionLevel = structurallyReadOnly ? LEVEL_READ : permissionLevel;
   // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
-  const approvalsReadOnly =
-    readOnlyReasonForSessionLabels(activeSession, activeConv) !== null ||
-    (activeSession == null && activeConv == null);
+  const approvalsReadOnly = structurallyReadOnly || (activeSession == null && activeConv == null);
   // The hotkey answers the chat store's session; off the chat that this route checks (Inbox,
   // say), the store still holds the last chat's prompt.
   const chatIsRouteSession = useChatStore((s) => s.conversationId === serverConversationId);
@@ -1184,6 +1178,7 @@ function AppShellImpl() {
     agentTerminal,
     openTerminals,
     environmentQuery,
+    pendingWorkspaceRoot,
     showFilesPanel,
     changedCount,
     changedFiles,
@@ -1192,6 +1187,7 @@ function AppShellImpl() {
     sessionId: serverConversationId,
     permissionLevel: activeSession?.permissionLevel ?? activeConv?.permission_level ?? null,
     shareWorkspaceFiles: activeSession?.shareWorkspaceFiles,
+    workspace: activeSession?.workspace,
     terminalFirst,
     terminalPending,
   });
@@ -1545,6 +1541,10 @@ function AppShellImpl() {
         signal(false, "Missing element or prompt.");
         return;
       }
+      if (structurallyReadOnly) {
+        signal(false, "This session is read-only.");
+        return;
+      }
       if (!boundAgentId) {
         signal(false, "No agent bound to this session yet.");
         return;
@@ -1598,7 +1598,7 @@ function AppShellImpl() {
       unsubSubmit?.();
       unsubDismiss?.();
     };
-  }, [boundAgentId]);
+  }, [boundAgentId, structurallyReadOnly]);
 
   // Persist the Chat/TUI toggle position per-conversation so leaving and
   // re-entering a native session restores the view the user chose instead of
@@ -2689,14 +2689,23 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
+      // The relay says where it runs; an embedded run shows through the fallback below.
+      if (routedByRelay(evt)) return;
       // The agent navigates its current tab (browser_tabs).
+      surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
+    });
+    // A routed action the embedded browser runs (a "Don't Allow", say) shows here.
+    const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
+      if (action !== "navigate") return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
     return () => {
       unsubscribeLink();
       unsubscribeAction();
+      unsubscribeFallback();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
+  useRevealChromeBrowserOnMacChrome(conversationId);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.
   useRevealBrowserOnAgentTabs(conversationId, (request) => {
     if (tabsModeRef.current) {
@@ -2934,7 +2943,15 @@ function AppShellImpl() {
     const commandShells = (boundAgent?.terminals ?? []).filter((name) =>
       ["bash", "sh", "zsh", "fish", "shell"].includes(name),
     );
-    if (!isOwnerLevel(permissionLevel) || gridRoute || commandShells.length === 0) return null;
+    // Play opens a new shell, which a structurally read-only session doesn't offer (see
+    // the workspace rail's New shell gate).
+    if (
+      !isOwnerLevel(permissionLevel) ||
+      structurallyReadOnly ||
+      gridRoute ||
+      commandShells.length === 0
+    )
+      return null;
     return {
       disabled: !shellLaunchable,
       open: (command: string, language: string) => {
@@ -2962,6 +2979,7 @@ function AppShellImpl() {
   }, [
     boundAgent?.terminals,
     permissionLevel,
+    structurallyReadOnly,
     gridRoute,
     shellLaunchable,
     conversationId,
@@ -3356,6 +3374,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
       sandboxResumable: activeSession?.hostResumable ?? false,
       sessionHostId: activeSession?.hostId ?? null,
     }),
@@ -3372,6 +3391,7 @@ function AppShellImpl() {
       conversationId,
       workspaceRoot,
       workspaceHome,
+      pendingWorkspaceRoot,
       activeSession?.hostResumable,
       activeSession?.hostId,
     ],
@@ -3815,7 +3835,6 @@ function AppShellImpl() {
                 )}
                 style={
                   {
-                    "--workspace-panel-offset": headerRightOffset,
                     "--omnigent-header-height": headerClearanceHidden ? "0px" : undefined,
                   } as CSSProperties
                 }
@@ -3848,6 +3867,7 @@ function AppShellImpl() {
                     subAgentName={header.activeSession?.subAgentName ?? null}
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
+                    workspacePanelOffset={headerRightOffset}
                     // The switch reads the routed session's view, so it waits for the route.
                     viewToggleHidden={columnPending}
                     workingDirectory={
@@ -3905,15 +3925,6 @@ function AppShellImpl() {
                     hasRailContent={hasRailContent}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
-                    // In a wide window the tabs sidebar collapses from its own corner button, where the toggle sits.
-                    rightPanelCollapsesItself={rightPanelCollapsesItself({
-                      wideTabsSidebar,
-                      tabsSidebar,
-                      tabsInDrawer,
-                      rightPanelOpen,
-                      railWidth: inlinePanelWidth,
-                      controlsWidth: railControlsWidth,
-                    })}
                     pending={isTempConvId(headerConversationId)}
                     mobileMenu={{
                       fileViewerOpen,
@@ -4074,7 +4085,7 @@ function AppShellImpl() {
                         onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                         sidebarOpen={sidebarOpen}
                         onOpenSidebar={handleSidebarOpen}
-                        permissionLevel={permissionLevel}
+                        permissionLevel={contentPermissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}
                         filesPanelShowHidden={filesPanelShowHidden}
@@ -4144,7 +4155,7 @@ function AppShellImpl() {
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
-                    permissionLevel={permissionLevel}
+                    permissionLevel={contentPermissionLevel}
                     filesPanelSort={filesPanelSort}
                     onSortChange={handleFilesSortChange}
                     filesPanelShowHidden={filesPanelShowHidden}
@@ -4214,6 +4225,7 @@ function AppShellImpl() {
                 setContentSearchPanelOpen={setContentSearchPanelOpen}
                 openContentSearchResult={openContentSearchResult}
                 setMobileFileTarget={setMobileFileTarget}
+                structurallyReadOnly={structurallyReadOnly}
               />
             </GridWorkspace>
           </div>

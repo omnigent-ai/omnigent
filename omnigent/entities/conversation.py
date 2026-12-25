@@ -358,9 +358,12 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    #: Server-owned person provenance, excluded from retry identity.
+    user_authored: SkipJsonSchema[bool] = False
     #: Server-only cap retained with a forwarded input, never copied from client options.
     factory_level_cap: SkipJsonSchema[int | None] = None
     factory_source_session_id: SkipJsonSchema[str | None] = None
+    factory_delivery: SkipJsonSchema[bool] = False
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.
@@ -554,11 +557,13 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param cancelled: Whether the tool was interrupted before completing.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    cancelled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorData(BaseModel):

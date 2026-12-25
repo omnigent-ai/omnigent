@@ -1,6 +1,10 @@
 // Guards project-file routing keys for downloads, images, navigation, and pin identity.
 import { expect, it } from "vitest";
-import { projectFileLinkWithoutSliceKey, withProjectSliceKey } from "./projectUrl";
+import {
+  projectFileLinkWithoutSliceKey,
+  projectViewerLinkWithoutSliceKey,
+  withProjectSliceKey,
+} from "./projectUrl";
 import { SLICE_KEY_PARAM } from "./routingKey";
 
 const content = "/v1/projects/project/files/file/content";
@@ -9,6 +13,7 @@ const keyed = `${content}?name=a%20b&${SLICE_KEY_PARAM}=project#section`;
 it("keys downloads and images once and keeps navigation links clean", () => {
   expect(withProjectSliceKey(`${content}?name=a%20b#section`)).toBe(keyed);
   expect(withProjectSliceKey(keyed)).toBe(keyed);
+  expect(projectViewerLinkWithoutSliceKey(keyed)).toBeNull();
   expect(projectFileLinkWithoutSliceKey(content, "navigation")).toBe(content);
   expect(projectFileLinkWithoutSliceKey(keyed, "navigation")).toBe(`${content}?name=a%20b#section`);
 });
@@ -29,6 +34,10 @@ it.each([
   const file = `${window.location.origin}${content}`;
   expect(projectFileLinkWithoutSliceKey(`${file}${query}#section`, "navigation")).toBe(
     `${file}${expected}#section`,
+  );
+  const viewer = "/mount/projects/Example?artifact=file&";
+  expect(projectViewerLinkWithoutSliceKey(`${viewer}${query.slice(1)}#section`)).toBe(
+    `${viewer.slice(0, -1)}${expected.replace("?", "&")}#section`,
   );
 });
 

@@ -44,6 +44,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { focusedBrowserView, supportsDesktopCommands } from "@/lib/nativeBridge";
 import {
   type DefaultWorkspaceTab,
@@ -96,7 +97,7 @@ import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
 import { useSideChats } from "@/hooks/useSideChats";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useQuery } from "@tanstack/react-query";
-import { authenticatedFetch } from "@/lib/identity";
+import { fetchSideChats, sideChatsQueryKey } from "@/lib/sideChatAnchors";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { InlineRenameInput } from "./InlineRenameInput";
 import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
@@ -196,6 +197,33 @@ export function WorkspaceTabTooltip({
         <span>{label}</span>
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+export const CLOSE_RIGHT_PANEL_LABEL = "Close right panel";
+
+/** The panel's top-right X. It may hide when narrow; the header toggle beside Share also closes. */
+export function WorkspacePanelCloseButton({
+  onClose,
+  className,
+}: {
+  onClose: () => void;
+  className?: string;
+}) {
+  return (
+    <WorkspaceTabTooltip label={CLOSE_RIGHT_PANEL_LABEL} shortcut={shortcutKeys("sidebar.right")}>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={CLOSE_RIGHT_PANEL_LABEL}
+        aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
+        onClick={onClose}
+        size="icon-xs"
+        className={cn("flex size-6 text-muted-foreground hover:text-foreground", className)}
+      >
+        <XIcon className="size-4" />
+      </Button>
+    </WorkspaceTabTooltip>
   );
 }
 
@@ -612,6 +640,7 @@ function NewTabMenu({
   onCreateError,
   liveness,
   menuAlign,
+  readOnly = false,
 }: {
   conversationId: string;
   panels: readonly DefaultWorkspaceTab[];
@@ -642,6 +671,8 @@ function NewTabMenu({
   liveness?: SessionLiveness;
   /** Menu edge to line up with the trigger: "end" once "+" sits at the right edge. */
   menuAlign: "start" | "end";
+  /** Hide turn-producing shell creation while retaining read-only tabs. */
+  readOnly?: boolean;
 }) {
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
@@ -658,7 +689,7 @@ function NewTabMenu({
   // Shell access mirrors NewTerminalButton's gate: the agent's spec must
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
-  const canOpenShell = declaredTerminals.length > 0;
+  const canOpenShell = !readOnly && declaredTerminals.length > 0;
   const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
   const chromeBrowserIsDefault =
     onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
@@ -1523,6 +1554,7 @@ function WorkspacePanelImpl({
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
+  const canMutateWorkspace = isEditorLevel(permissionLevel);
   const contentSearchInputRef = useRef<HTMLInputElement>(null);
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
@@ -1675,7 +1707,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (!takesChromeBrowserLinks) return;
     return registerChromeBrowserLinkHandler(conversationId, (url) => {
-      queueChromeBrowserLink(conversationId, url);
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
       openChromeBrowserRef.current();
       return true;
     });
@@ -1863,12 +1895,6 @@ function WorkspacePanelImpl({
   useEffect(() => {
     scrollTabIntoView(activeSideChatRef.current);
   }, [sideChats.selected, rightRailTab]);
-  // Pending tabs awaiting a real child id, in submit order. Only Codex uses this
-  // queue — its child arrives asynchronously via session_created with no id to
-  // pair on, so a signal rekeys the OLDEST awaiting tab (FIFO). A single ref
-  // would cross-assign when two launches overlap; the generic path skips the
-  // queue entirely and rekeys its own tab directly (see startPendingSideChat).
-  const awaitingPendingIdsRef = useRef<string[]>([]);
   // A side chat the server just created (Codex's native fork, or the generic
   // fork) announces itself via `sideChatToOpen`. If a pending tab is awaiting,
   // rekey it in place; otherwise open a fresh tab. AppShell reveals the rail.
@@ -1889,7 +1915,9 @@ function WorkspacePanelImpl({
       // existing session) must not take a slot in the Codex awaiting queue.
       sideChats.open(childId);
     } else {
-      const awaiting = awaitingPendingIdsRef.current.shift();
+      // Codex's fork fills the oldest pending tab waiting on this parent; the
+      // generic path rekeys its own tab directly (see startPendingSideChat).
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       if (awaiting !== undefined) {
         sideChats.rekey(awaiting, childId);
         useChatStore.getState().clearSideChatComposer(awaiting);
@@ -1909,16 +1937,8 @@ function WorkspacePanelImpl({
   const canStartSideChat = useCanStartSideChat(conversationId, permissionLevel);
   const discoverSideChats = !pending && supportsSideChat(sideChatHarness, canStartSideChat);
   const { data: savedSideChats } = useQuery({
-    queryKey: ["conversation", conversationId, "side_chats"],
-    queryFn: async ({ signal }): Promise<{ id: string }[]> => {
-      const response = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(conversationId)}/side_chats?limit=20`,
-        { signal },
-      );
-      if (response.status === 404) return [];
-      if (!response.ok) throw new Error("Could not load side chats");
-      return (await response.json()).data;
-    },
+    queryKey: sideChatsQueryKey(conversationId),
+    queryFn: ({ signal }) => fetchSideChats(conversationId, signal),
     enabled: discoverSideChats,
   });
   const restoreSideChats = sideChats.restore;
@@ -1927,12 +1947,13 @@ function WorkspacePanelImpl({
       restoreSideChats(savedSideChats.map((chat) => chat.id));
     }
   }, [savedSideChats, discoverSideChats, restoreSideChats]);
-  const onNewSideChat = supportsSideChat(sideChatHarness, canStartSideChat)
-    ? () => {
-        useChatStore.getState().requestSideChatFocus(sideChats.openPending());
-        onRightRailTabChange("sidechat");
-      }
-    : undefined;
+  const onNewSideChat =
+    canMutateWorkspace && supportsSideChat(sideChatHarness, canStartSideChat)
+      ? () => {
+          useChatStore.getState().requestSideChatFocus(sideChats.openPending());
+          onRightRailTabChange("sidechat");
+        }
+      : undefined;
   // First message sent in a pending side-chat tab: create the fork now. The
   // pending tab stays put and is rekeyed to the real child once it arrives (via
   // the sideChatToOpen effect above), so there's no disappear/reappear.
@@ -1943,7 +1964,6 @@ function WorkspacePanelImpl({
       parentAgentId,
       draftKey: pendingId,
       text,
-      awaitingDrafts: awaitingPendingIdsRef,
       onCreated: (childId) => sideChats.rekey(pendingId, childId),
     });
   // The selected side chat's pane, shown in the rail or the mobile drawer. A
@@ -2070,6 +2090,8 @@ function WorkspacePanelImpl({
           }
           onStart={(text) => startPendingSideChat(selectedSideChat, text)}
           pendingHarness={sideChatHarness}
+          // Editors leave read-only to the pane (closed chats); others can't send.
+          readOnly={canMutateWorkspace ? undefined : true}
         />
       </SideChatSurface>
     );
@@ -2200,6 +2222,7 @@ function WorkspacePanelImpl({
       onCreateError={onShellCreateFailed}
       liveness={liveness}
       menuAlign={menuAlign}
+      readOnly={!canMutateWorkspace}
     />
   );
   const shortcutFor = (tab: RightRailTab) => {
@@ -2982,6 +3005,7 @@ function WorkspacePanelImpl({
                 </Button>
               </WorkspaceTabTooltip>
             )}
+            {onHide && !spaceFullScreen && <WorkspacePanelCloseButton onClose={onHide} />}
           </div>
         </div>
         {/* Single content slot: an open shell or file tab, else the selected tab's view. */}

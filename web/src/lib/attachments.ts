@@ -218,7 +218,7 @@ function extensionOf(filename: string): string {
 /** Only use the filename to recognize text when the stored type is generic. */
 export function isProjectTextFile(mime: string, filename: string): boolean {
   return (
-    (mime.startsWith("text/") && mime !== "text/html") ||
+    mime.startsWith("text/") ||
     mime === "application/xml" ||
     TEXT_LIKE_APPLICATION_MIMES.has(mime) ||
     (mime === "application/octet-stream" && TEXT_CODE_EXTENSIONS.has(extensionOf(filename)))

@@ -29,6 +29,7 @@ import {
   sessionTypesRealInput,
 } from "./relayGate";
 import { BrowserTabsExpired, loadTabs, type TabsRecord } from "./tabStore";
+import { actionData } from "./actionData";
 
 export interface AgentActionResult {
   ok: boolean;
@@ -131,18 +132,6 @@ const DESKTOP_ACTIONS = new Set([
   "select_option",
   "check",
 ]);
-
-/** Parse main's JSON answer into the result's `data`, dropping its own `ok`. */
-function actionData(result: string | undefined): Record<string, unknown> | undefined {
-  try {
-    const parsed: unknown = JSON.parse(result ?? "");
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
-    const { ok: _ok, ...data } = parsed as Record<string, unknown>;
-    return Object.keys(data).length > 0 ? data : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 async function performDesktopAction(
   desktop: AgentDesktopBridge,
@@ -317,6 +306,32 @@ async function changeTabs(
     default:
       return { ok: false, error: "action must be one of list, new, select, close" };
   }
+}
+
+/**
+ * Why `action` may not run on the desktop's Mac Chrome under this window's
+ * advanced-tools switch and the session's own tools, or null when it may: the
+ * same gates the embedded browser's actions pass.
+ */
+export async function macChromeToolsError(
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<string | null> {
+  const offError = browserAgentToolsOffError(action, args);
+  if (offError) return offError;
+  const notOffered = await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt);
+  // Turned off while the session's tools were read: an advanced action doesn't run.
+  return notOffered ?? browserAgentToolsOffError(action, args);
+}
+
+/** The window's advanced-tools switch alone, read again just before a Mac Chrome action runs. */
+export function macChromeToolsOffError(
+  action: string,
+  args: Record<string, unknown>,
+): string | null {
+  return browserAgentToolsOffError(action, args);
 }
 
 /**

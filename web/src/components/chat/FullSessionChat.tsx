@@ -12,12 +12,24 @@ export function FullSessionChat({
   sessionId,
   evenComposerPadding = false,
   transcriptTopInset,
+  composerOnly = false,
+  emptyStatus,
+  onSent,
+  onSubmission,
 }: {
   sessionId: string;
   /** Space below the composer matches its sides, for a pane that frames it on all edges. */
   evenComposerPadding?: boolean;
   /** Extra room above the transcript, as a CSS length, for a header laid over it. */
   transcriptTopInset?: string;
+  /** Only the session's composer, without its transcript. */
+  composerOnly?: boolean;
+  /** Shown with a spinner in place of "No messages yet", for a send on its way. */
+  emptyStatus?: string;
+  /** Called after the composer sends or queues a message. */
+  onSent?: () => void;
+  /** Told the stable id of each message the composer sends now. */
+  onSubmission?: (stableId: string) => void;
 }) {
   const { session } = useSession(sessionId);
   const factoryEnabled = isFeatureEnabled(useServerInfo(), "factory");
@@ -29,12 +41,16 @@ export function FullSessionChat({
   const readOnlyReason = readOnlyReasonForSessionLabels(session, null);
   return (
     <SessionSharedContext.Provider value={factoryEnabled && isSessionShared}>
-      <div className="min-h-0 flex-1">
+      <div className={composerOnly ? undefined : "min-h-0 flex-1"}>
         <SideChatPane
           childId={sessionId}
           fullSession
           evenComposerPadding={evenComposerPadding}
           transcriptTopInset={transcriptTopInset}
+          composerOnly={composerOnly}
+          emptyStatus={emptyStatus}
+          onSent={onSent}
+          onSubmission={onSubmission}
           readOnly={!canEdit || session === null || readOnlyReason !== null}
         />
       </div>

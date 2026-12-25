@@ -8,7 +8,7 @@ them in separate processes sharing a database
 
 ## Ownership
 
-**The project plane owns all project-keyed writes.** This target includes
+**The target is for the project plane to own all project-keyed writes.** This includes
 notification delivery and retention. See [Current exceptions](#current-exceptions)
 for work the session process still handles.
 
@@ -63,6 +63,18 @@ The supervised pair wires turn delivery over HTTP. Only tests construct
   and session opens a private listener (`planes/listeners.py:75-79`, `:83-85`).
   `deliver` submits a turn and `withdraw_forwards` drops unclaimed inputs
   from a removed Slack link (`planes/api.py:71`, `:75`, `planes/handlers.py:116`, `:162`).
+- **Ticket writes (session to project).** The optional `TicketWrites` boundary
+  serves create, update, comment and cross-project intake through a ticket-only
+  private app, authenticated with the same plane token as turn delivery.
+  Split session installs `HttpTicketWrites`; its HTTP client is lazy. The live deployment gate
+  `ticket_writes_enabled` defaults off; off or without a writer, tools and intake
+  keep their existing local actions. On, each write sends one request without
+  retries. Proven connection or route refusals select the caller's original local
+  action, with no second receiver. During this gated transition, these writes
+  remain local when the gate is off or the remote write was never sent; an
+  ambiguous outcome requires re-reading the ticket before retrying. The project
+  handler pushes collected changes through the existing ticket-write handler
+  (`planes/ticket_writes.py`, `planes/handlers.py`, `planes/http_client.py`).
 - **Role sessions (project to session).** Session exposes `RoleSessions.create`
   and uses it locally. Project has `role_sessions = None`, so a role start
   there fails with `RUNNER_UNAVAILABLE` before calling `create`
@@ -104,14 +116,8 @@ Tools, callbacks and raw SQL have not been checked exhaustively.
 - Factory opt-in, settings, stages, grants and revocations
   (`factory/module.py:283`, `:304`, `:328`, `:359`, `:406`) and session
   defaults for a project (`factory/session_defaults.py:176`).
-- Factory MCP tools on session create tickets, edit them (including labels),
-  add comments and link or unlink sessions (`server/routes/mcp_gateway.py:82-84`,
-  `server/mcp_policy_adapter.py:341`, `server/app.py:3356`,
-  `factory/tools.py:949`, `:684`, `:695`, `:705`, `:404`, `:416`,
-  `factory/tickets.py:951`, `:1123`, `:1195`, `:1251`, `:1272`).
-  Cross-project intake records admission and creates a ticket
-  (`factory/intake_routes.py:54`, `factory/tools.py:927-929`,
-  `factory/intake.py:90`, `:168`). Removing a stage can move its tickets
+- Factory MCP tools still link or unlink sessions
+  (`factory/tools.py`, `factory/tickets.py`). Removing a stage can move its tickets
   (`factory/module.py:328`, `factory/project_settings.py:852`,
   `factory/ticket_store.py:3706`).
 - Identity creation, edits, deletion, retirement, restoration and router

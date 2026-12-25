@@ -67,6 +67,7 @@ function PublishedSpace({
   ticketsProject,
   ticketsViewerId,
   ticketsActive,
+  hostedComposer,
 }: {
   space: Space;
   revision: string;
@@ -78,6 +79,7 @@ function PublishedSpace({
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
   ticketsActive?: SpaceFrameProps["ticketsActive"];
+  hostedComposer?: SpaceFrameProps["hostedComposer"];
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
@@ -257,6 +259,7 @@ function PublishedSpace({
           ticketsProject={ticketsProject}
           ticketsViewerId={ticketsViewerId}
           ticketsActive={ticketsActive}
+          hostedComposer={hostedComposer}
         />
       </div>
     </div>
@@ -282,6 +285,8 @@ export interface SpaceViewProps {
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
   ticketsActive?: SpaceFrameProps["ticketsActive"];
+  /** Reply opens this session composer over the space instead of leaving the page. */
+  hostedComposer?: SpaceFrameProps["hostedComposer"];
 }
 
 export function SpaceView({
@@ -296,6 +301,7 @@ export function SpaceView({
   ticketsProject,
   ticketsViewerId,
   ticketsActive,
+  hostedComposer,
 }: SpaceViewProps) {
   const navigate = useSpaceNavigate();
   const queryClient = useQueryClient();
@@ -376,6 +382,7 @@ export function SpaceView({
               ticketsProject={ticketsProject}
               ticketsViewerId={ticketsViewerId}
               ticketsActive={ticketsActive}
+              hostedComposer={hostedComposer}
             />
           ) : (
             <SpaceBuildingState

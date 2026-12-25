@@ -144,6 +144,10 @@ const CONTENT: SpaceContent = {
   capabilities: ["data.read", "unknown.capability"],
 };
 
+function queriedProject(path: string): string | null {
+  return new URL(path, "https://omnigent.example.com").searchParams.get("project_id");
+}
+
 function renderFrame(info: ServerInfo | "loading" = "loading") {
   const view = render(
     <CapabilitiesProvider info={info}>
@@ -672,6 +676,261 @@ describe("SpaceFrame", () => {
       fireEvent.pointerDown(getByText("Composer"));
 
       expect(await requestAction("r1")).toContain("only right after a click in the space");
+    });
+
+    describe("Home tab routing", () => {
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const homeProject = { id: "project-1", name: "Payments" };
+      const HostedComposer = ({ sessionId }: { sessionId: string }) => (
+        <div data-testid="home-session-composer">{sessionId}</div>
+      );
+      let posted: { path: string; body: string }[];
+      let lookups: string[];
+      let registered: string;
+      let releaseRegistration: () => void;
+      let holdRegistration: Promise<void>;
+      let registrationAnswer: { status: number; body: unknown };
+      let homeAnswer: "router" | "none" | "fails";
+
+      // A stateful stand-in for the server: a successful registration replaces the viewer's session.
+      const json = (body: unknown, status = 200) =>
+        new Response(JSON.stringify(body), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        });
+
+      beforeEach(() => {
+        posted = [];
+        lookups = [];
+        registered = "s_1";
+        registrationAnswer = { status: 200, body: undefined };
+        homeAnswer = "router";
+        holdRegistration = Promise.resolve();
+        releaseRegistration = () => {};
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+            const path = String(url);
+            const method = init?.method ?? "GET";
+            if (path.endsWith("/actions") && method === "POST") {
+              return json({ id: "a1", version: "v1", value: { action: "run_card", params: {} } });
+            }
+            if (path === "/v1/spaces/app-1/session" && method === "PUT") {
+              await holdRegistration;
+              if (registrationAnswer.status !== 200) {
+                return json(registrationAnswer.body, registrationAnswer.status);
+              }
+              registered = JSON.parse(String(init?.body)).session_id;
+              return json({ session_id: registered, version: "v2" });
+            }
+            if (
+              path === "/v1/spaces/app-1/session" ||
+              path.startsWith("/v1/spaces/app-1/session?")
+            ) {
+              const project = queriedProject(path);
+              if (project !== null) lookups.push(project);
+              if (project !== null && homeAnswer === "fails") {
+                return json({ error: { code: "INTERNAL", message: "No" } }, 500);
+              }
+              const routed = project === "project-1" && homeAnswer === "router";
+              return json({
+                session_id: registered,
+                version: "v",
+                ...(routed ? { home_session_id: "s_router" } : {}),
+              });
+            }
+            if (path.endsWith("/events") && method === "POST") {
+              posted.push({ path, body: String(init?.body ?? "") });
+            }
+            return json({ items: [] });
+          }),
+        );
+      });
+      afterEach(() => {
+        vi.unstubAllGlobals();
+        resetSpaceComposerDock();
+      });
+
+      // Requests an action from the frame, and returns the frame's port and view without waiting.
+      function startFrameAction(
+        ticketsProject?: { id: string; name: string },
+        withHostedComposer = false,
+      ) {
+        const view = render(
+          <MemoryRouter>
+            <SpaceFrame
+              app={editor}
+              content={CONTENT}
+              onRevisionChanged={() => {}}
+              ticketsProject={ticketsProject}
+              hostedComposer={withHostedComposer ? HostedComposer : undefined}
+            />
+          </MemoryRouter>,
+        );
+        const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+        const frameWindow = frame.contentWindow as Window;
+        vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+        greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+        const port = FakeMessageChannel.created.at(-1)?.port1 as FakeMessageChannel["port1"];
+        const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+        act(() => frame.focus());
+        act(() => {
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "r1",
+                method: "agent.v1.request",
+                params: { action: "run_card", params: {} },
+                deadlineMs: 5_000,
+              },
+            }),
+          );
+        });
+        return { port, view, frame, onMessage };
+      }
+
+      // The bridge's answer to the action's own request.
+      async function receiptOf(port: FakeMessageChannel["port1"]) {
+        return waitFor(() => {
+          const found = port.postMessage.mock.calls
+            .map(([message]) => message as { kind: string; id: string; result?: unknown })
+            .find((message) => message.kind === "response" && message.id === "r1");
+          expect(found).toBeDefined();
+          return found;
+        });
+      }
+
+      async function sendAction(ticketsProject?: { id: string; name: string }) {
+        const { port, view } = startFrameAction(ticketsProject);
+        const receipt = await receiptOf(port);
+        view.unmount();
+        return receipt;
+      }
+
+      it("routes a Home action to the router, which later ordinary actions also reach", async () => {
+        // Before any Home action, an ordinary action goes to the viewer's own session.
+        expect(await sendAction()).toMatchObject({ result: { actionId: "a1", delivery: "sent" } });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
+        expect(lookups).toEqual([]);
+        posted = [];
+
+        // The Home action registers the router session, then reaches it.
+        expect(await sendAction(homeProject)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(lookups).toEqual(["project-1"]);
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+        // The message is JSON inside a JSON event, so the quotes around the action ID are escaped.
+        expect(posted[0].body).toContain("Space action");
+        expect(posted[0].body).toMatch(/action_id\\?":\\?"a1/);
+        posted = [];
+
+        // The registration persists: a later ordinary action reaches the router session too.
+        expect(await sendAction()).toMatchObject({ result: { actionId: "a1", delivery: "sent" } });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+        // Only the Home action named its project.
+        expect(lookups).toEqual(["project-1"]);
+      });
+
+      it("keeps Home Reply in place after routing an action to the router", async () => {
+        const { port, view, frame, onMessage } = startFrameAction(homeProject, true);
+        expect(await receiptOf(port)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(lookups).toEqual(["project-1"]);
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+
+        act(() => frame.focus());
+        act(() =>
+          onMessage(
+            new MessageEvent("message", {
+              data: {
+                v: 1,
+                kind: "request",
+                id: "selection-1",
+                method: "ui.v1.selection",
+                params: {
+                  selection: {
+                    text: "Signups climbed",
+                    rect: { x: 10, y: 10, width: 40, height: 12 },
+                    occurrence: 1,
+                  },
+                },
+                deadlineMs: 5_000,
+              },
+            }),
+          ),
+        );
+        fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+        await waitFor(() => {
+          expect(useSpaceComposerDock.getState()).toMatchObject({
+            open: true,
+            sessionId: "s_router",
+            spaceId: editor.id,
+          });
+          expect(screen.getByTestId("home-session-composer")).toHaveTextContent("s_router");
+        });
+        view.unmount();
+      });
+
+      it("sends nothing until the router registration completes", async () => {
+        holdRegistration = new Promise<void>((resolve) => {
+          releaseRegistration = resolve;
+        });
+        const { port, view } = startFrameAction(homeProject);
+        await waitFor(() =>
+          expect(
+            vi.mocked(fetch).mock.calls.some(([url, init]) => {
+              return String(url).endsWith("/session") && init?.method === "PUT";
+            }),
+          ).toBe(true),
+        );
+        // The registration is in flight: no message has reached any session yet.
+        expect(posted).toEqual([]);
+        releaseRegistration();
+        expect(await receiptOf(port)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+        view.unmount();
+      });
+
+      it("delivers to the viewer's own session when the server doesn't answer home_session_id", async () => {
+        // An older server answers the lookup without the Home field, so nothing is registered.
+        homeAnswer = "none";
+        expect(await sendAction(homeProject)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
+        expect(vi.mocked(fetch).mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
+      });
+
+      it("delivers to the viewer's own session when the router can't be registered", async () => {
+        registrationAnswer = {
+          status: 403,
+          body: { error: { code: "PERMISSION_DENIED", message: "No" } },
+        };
+        expect(await sendAction(homeProject)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
+      });
+
+      it("delivers to the viewer's own session when the Home lookup fails, then again once it works", async () => {
+        homeAnswer = "fails";
+        expect(await sendAction(homeProject)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_1/events"]);
+        posted = [];
+        homeAnswer = "router";
+        expect(await sendAction(homeProject)).toMatchObject({
+          result: { actionId: "a1", delivery: "sent" },
+        });
+        expect(posted.map(({ path }) => path)).toEqual(["/v1/sessions/s_router/events"]);
+      });
     });
 
     it("takes one action per click inside the space", async () => {
@@ -2367,6 +2626,80 @@ describe("SpaceFrame", () => {
         expect.stringContaining("Signups climbed"),
         expect.stringContaining("702 weekly signups"),
       ]);
+    });
+
+    it("opens nothing over a project's Home once it is hidden while the Reply looks up the session", async () => {
+      let answerLookup: (response: Response) => void = () => {};
+      const lookups = vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            answerLookup = resolve;
+          }),
+      );
+      vi.stubGlobal("fetch", lookups);
+      const editor = { ...APP, permissions: { ...APP.permissions, publish: true } };
+      const HostedComposer = () => <div data-testid="hosted-composer" />;
+      const home = (shown: boolean) => (
+        <MemoryRouter>
+          <SpaceFrame
+            app={editor}
+            content={CONTENT}
+            onRevisionChanged={() => {}}
+            ticketsActive={shown}
+            hostedComposer={HostedComposer}
+          />
+        </MemoryRouter>
+      );
+      const view = render(home(true));
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => frame.focus());
+      act(() =>
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "s1",
+              method: "ui.v1.selection",
+              params: {
+                selection: {
+                  text: "Signups climbed",
+                  rect: { x: 10, y: 10, width: 40, height: 12 },
+                  occurrence: 1,
+                },
+              },
+              deadlineMs: 5_000,
+            },
+          }),
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Reply/ }));
+      await waitFor(() => expect(lookups).toHaveBeenCalled());
+
+      // The viewer goes to Board, and back, before the lookup answers.
+      view.rerender(home(false));
+      view.rerender(home(true));
+      await act(async () => {
+        answerLookup(
+          new Response(JSON.stringify({ session_id: "conv_story", version: "v1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+      expect(screen.queryByTestId("hosted-composer")).toBeNull();
+      const apply = vi.fn((_quote: SpaceComposerQuote) => true);
+      renderHook(() => useSpaceComposerQuotes("conv_story", apply, "session_panel"));
+      expect(apply).not.toHaveBeenCalled();
     });
   });
 });

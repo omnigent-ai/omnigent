@@ -18,6 +18,23 @@ _DEFINITIONS_FILE = Path("server/feature_flags.py")
 _NOT_GATES = {
     # The SPA's route prefixes, so `/canvas` falls back to index.html.
     ("canvas", "server/app.py", '"canvas",'),
+    # The request field the web's metadata client marks its calls with, named like its flag.
+    (
+        "pull_request_metadata_sdk",
+        "host/workspace_pull_request_input.py",
+        'request, "pull_request_metadata_sdk", False',
+    ),
+    (
+        "pull_request_metadata_sdk",
+        "host/workspace_pull_request_input.py",
+        'if getattr(request, "pull_request_metadata_sdk", False) is not True:',
+    ),
+    (
+        "pull_request_metadata_sdk",
+        "runner/pull_request_metadata.py",
+        "return name in STAMPED_METHODS and "
+        'getattr(request, "pull_request_metadata_sdk", False) is True',
+    ),
 }
 
 

@@ -128,6 +128,8 @@ def test_the_capability_is_listed_with_pull_requests_where_logins_can_be_named(
     metadata.reset_for_tests(token_user_flag=True)
 
     assert metadata.CAPABILITY in workspace_service.capabilities(pull_requests=True)
+    assert metadata.REVALIDATE_CAPABILITY in workspace_service.capabilities(pull_requests=True)
+    assert metadata.COLD_FILL_CAPABILITY in workspace_service.capabilities(pull_requests=True)
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=False)
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=True)
@@ -155,3 +157,50 @@ async def test_listing_capabilities_before_the_check_answers_lists_nothing_and_r
     assert metadata.CAPABILITY not in workspace_service.capabilities(pull_requests=True)
     assert gh_calls == []
     assert started == [1]
+
+
+def test_a_marked_list_read_revalidates_or_cold_fills_and_an_unmarked_one_reads_as_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner import github_lookup, pull_request_cold_fill, pull_request_revalidate
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        pull_request_revalidate,
+        "revalidate",
+        lambda root, request: calls.append("revalidate") or {"object": "list", "data": []},
+    )
+    monkeypatch.setattr(
+        pull_request_cold_fill,
+        "cold_fill",
+        lambda root, request: calls.append("cold fill") or {"object": "list", "data": []},
+    )
+    monkeypatch.setattr(
+        github_lookup,
+        "pull_request_list_stats",
+        lambda root, *, pr_urls: calls.append("list") or {"object": "list", "data": []},
+    )
+    reader, call = WorkspaceReader(tmp_path), PullRequestCall(session_id="conv_1")
+
+    run_pull_request_op(
+        "GetPullRequestListStats",
+        reader,
+        call,
+        pb.GetPullRequestListStatsRequest(
+            pr_urls=[PR], pull_request_metadata_sdk=True, revalidate=True
+        ),
+    )
+    run_pull_request_op(
+        "GetPullRequestListStats",
+        reader,
+        call,
+        pb.GetPullRequestListStatsRequest(
+            pr_urls=[PR], pull_request_metadata_sdk=True, fields=[pb.PULL_REQUEST_LIST_FIELD_TITLE]
+        ),
+    )
+    unmarked = run_pull_request_op(
+        "GetPullRequestListStats", reader, call, pb.GetPullRequestListStatsRequest(pr_urls=[PR])
+    )
+
+    assert calls == ["revalidate", "cold fill", "list"]
+    assert unmarked == {"object": "list", "data": []}

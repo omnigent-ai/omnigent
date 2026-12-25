@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
@@ -157,6 +158,39 @@ def account_registrations(store: PermissionStore, user_ids: Sequence[str]) -> di
         for user_id in user_ids
         if isinstance(registration := reads[user_id], str)
     }
+
+
+def account_space_registration(store: PermissionStore | None, user_id: str) -> str | None:
+    """The registration under which *user_id*'s spaces are owned in this workspace.
+
+    A database read, unless an enclosing :func:`one_registration_read` already read one for
+    the user (then only the gone check remains). Spaces belong to the account's registration,
+    which a password change keeps.
+    An account without one (activated from a sharing placeholder, or an SSO identity) is
+    still itself and gets none. Whether the account is gone comes from the same read.
+
+    :raises OmnigentError: ``UNAUTHORIZED`` when the account is gone (deleted, or its name
+        registered again since): its writes would land where no cleanup looks, or under
+        the new account.
+    """
+    if store is None:
+        return workspace_registration(None)
+    reads = _registration_reads.get()
+    if reads is not None and isinstance(known := reads.get(user_id), str):
+        return workspace_registration(known)
+    if reads is not None and reads.get(user_id) is _UNREGISTERED:
+        # The block's batch read found no registration: only whether the account is gone is left.
+        raw = None
+        gone = user_id in store.outlived_accounts([user_id]) or user_id in store.deleted_accounts(
+            [user_id]
+        )
+    else:
+        raw, gone = store.account_registration_state(user_id)
+    if gone:
+        raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
+    if reads is not None:
+        reads[user_id] = raw if raw is not None else _UNREGISTERED
+    return workspace_registration(raw)
 
 
 def workspace_registrations(

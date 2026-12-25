@@ -3,6 +3,7 @@ import { LEAD_IDENTITY_ID, type FactorySettings } from "@/lib/factoryApi";
 import { useEffect, useRef, useState } from "react";
 import { skipToken, useQuery } from "@tanstack/react-query";
 import {
+  ArrowLeftIcon,
   BadgeCheckIcon,
   BotIcon,
   FileTextIcon,
@@ -11,10 +12,19 @@ import {
   TagsIcon,
   UsersIcon,
 } from "lucide-react";
-import { Link, useNavigate, useSearchParams } from "@/lib/routing";
+import { Button } from "@/components/ui/button";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { resolveReviewStageName } from "./FactoryReviewerStatus";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import {
+  type TeamEditorReturn,
+  liveRoleForSession,
+  teamEditorReturn,
+  teamEditorReturnState,
+} from "./projectHomeNavigation";
 
 const sections = [
   { key: "mandate", label: "Mandate", icon: FileTextIcon },
@@ -26,7 +36,12 @@ const sections = [
   { key: "advanced", label: "Advanced", icon: Settings2Icon },
 ] as const;
 
-/** Preserve project and panel state while selecting a member in Rules → Agent teams. */
+/** *back* for the next Config entry, which a push puts one entry further from the chat. */
+function nextChatReturnState(back: TeamEditorReturn | null, replace: boolean) {
+  return back && teamEditorReturnState(back.sessionId, back.steps + (replace ? 0 : 1));
+}
+
+/** Preserve project and panel state while selecting a member in Config → Agent teams. */
 export function agentTeamsSearch(
   search: URLSearchParams,
   selection = LEAD_IDENTITY_ID,
@@ -45,13 +60,13 @@ export function FactoryProjectRules({
   projectName,
   active,
   viewActive,
-  reviewWorkflow,
   onStages,
   onSettings,
   settings,
   owner,
   onMandate,
   onShare,
+  onBackToChat,
 }: {
   settings: FactorySettings;
   owner: boolean;
@@ -59,15 +74,26 @@ export function FactoryProjectRules({
   onShare: () => void;
   projectId: string;
   projectName: string;
-  /** Rules is the selected view, even while a phone panel temporarily covers it. */
+  /** Config is the selected view, even while a phone panel temporarily covers it. */
   viewActive: boolean;
   active: boolean;
-  reviewWorkflow: boolean;
   onStages?: () => void;
   onSettings?: () => void;
+  /** Called as Back leaves the team editor for the chat whose team card opened it. */
+  onBackToChat?: () => void;
 }) {
   const [search] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const chatReturn = teamEditorReturn(location.state);
+  const latestChatReturn = useRef(chatReturn);
+  latestChatReturn.current = chatReturn;
+  // Back names the chat while the project roster has its role live on that session.
+  const roster = useQuery({
+    ...factoryIdentitiesOptions(projectId),
+    enabled: chatReturn !== null,
+  });
+  const chatRole = liveRoleForSession(roster.data?.data, chatReturn?.sessionId ?? null);
   const latestSearch = useRef(search);
   const visible = useRef(viewActive);
   latestSearch.current = search;
@@ -109,26 +135,32 @@ export function FactoryProjectRules({
     )
       return;
     const next = agentTeamsSearch(current, selection);
-    void navigate({ search: `?${next}` }, { replace });
+    // Another role picked here keeps Back to the chat.
+    const state = nextChatReturnState(latestChatReturn.current, replace);
+    void navigate({ search: `?${next}` }, { replace, state });
   };
   return (
     <div className="@container/rules mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col overflow-hidden px-4 pt-6">
       <div className="flex min-h-0 flex-1 flex-col @min-[48rem]/rules:grid @min-[48rem]/rules:grid-cols-[12rem_minmax(0,1fr)] @min-[48rem]/rules:gap-10">
-        <h2 className="sr-only">Rules</h2>
+        <h2 className="sr-only">Config</h2>
         <nav
-          aria-label="Rules sections"
-          className="flex shrink-0 gap-1 overflow-x-auto pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start @min-[48rem]/rules:overflow-visible"
+          aria-label="Config sections"
+          className="flex shrink-0 flex-wrap gap-1 pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start"
         >
           {sections.map(({ key, label, icon: Icon }) => {
             const next = new URLSearchParams(search);
             if (key === "mandate") next.delete("rules_section");
             else next.set("rules_section", key);
+            const same = next.toString() === search.toString();
             return (
               <Link
                 key={key}
                 to={`?${next}`}
+                replace={same}
+                // Another section keeps Back to the chat.
+                state={nextChatReturnState(chatReturn, same)}
                 aria-current={selected === key ? "page" : undefined}
-                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:mt-2 @min-[48rem]/rules:border-t @min-[48rem]/rules:border-border/60 @min-[48rem]/rules:pt-4" : ""}`}
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm leading-5 whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
               >
                 <Icon aria-hidden className="size-4 shrink-0" />
                 {label}
@@ -142,7 +174,31 @@ export function FactoryProjectRules({
           data-testid="factory-rules-content"
           className="min-h-0 min-w-0 flex-1 overflow-y-auto pb-4 [scrollbar-gutter:stable]"
         >
-          <section aria-label="Rules content">
+          <section aria-label="Config content">
+            {opened && chatReturn && chatRole && (
+              <div className="mb-4 flex">
+                {/* A short label for any chat name; the tooltip and accessible name say where. */}
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="-ml-2"
+                      aria-label={`Back to ${chatRole.name}`}
+                      onClick={() => {
+                        onBackToChat?.();
+                        void navigate(-chatReturn.steps);
+                      }}
+                    >
+                      <ArrowLeftIcon aria-hidden className="size-3.5" />
+                      Back
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Back to {chatRole.name}</TooltipContent>
+                </Tooltip>
+              </div>
+            )}
             {opened && selected === "team" && (
               <div className="space-y-4 text-sm">
                 <div className="space-y-1">
@@ -155,26 +211,16 @@ export function FactoryProjectRules({
                   </p>
                 </div>
                 {rulesRefused.data ? (
-                  <p role="status">Rules are unavailable. Reload the page to check access again.</p>
+                  <p role="status">Config is unavailable. Reload the page to check access again.</p>
                 ) : (
                   <FactoryTeamEditor
+                    reviewStageName={resolveReviewStageName(settings)}
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
                     active={viewActive}
-                    betaAvailable={settings.beta_available === true}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
-                    reviewWorkflow={reviewWorkflow}
                     rulesRefusal
-                    routingStatus={
-                      <FactoryReviewerStatus
-                        projectId={projectId}
-                        owner={owner}
-                        repair
-                        reviewWorkflow={reviewWorkflow}
-                        label="Reviewer setup"
-                      />
-                    }
                     onSelectionChange={openTeam}
                   />
                 )}
@@ -188,7 +234,6 @@ export function FactoryProjectRules({
                   owner={owner}
                   active={active && selected !== "team"}
                   onMandate={onMandate}
-                  onTeam={() => openTeam(TEAM_ROUTING)}
                   onStages={onStages}
                   onShare={onShare}
                   onSettings={onSettings}

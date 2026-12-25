@@ -1,3 +1,4 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError } from "@/lib/apiError";
 import {
@@ -5,7 +6,6 @@ import {
   type IdentityPage,
   type IdentitySessionStart,
   LEAD_IDENTITY_ID,
-  listIdentities,
   startIdentitySession,
 } from "@/lib/factoryApi";
 
@@ -13,8 +13,7 @@ import {
 export function useFactoryLead(projectId: string, enabled = true) {
   const identities = useQuery({
     // The header, Team panel and board must agree on the same current roster.
-    queryKey: factoryKeys.identities(projectId),
-    queryFn: () => listIdentities(projectId),
+    ...factoryIdentitiesOptions(projectId),
     enabled,
   });
   return {
@@ -73,8 +72,7 @@ export function useFactoryLeadSession() {
     mutationKey: LEAD_START_KEY,
     mutationFn: async (projectId: string): Promise<IdentitySessionStart> => {
       const roster = await queryClient.fetchQuery({
-        queryKey: factoryKeys.identities(projectId),
-        queryFn: () => listIdentities(projectId),
+        ...factoryIdentitiesOptions(projectId),
         staleTime: 0,
       });
       const live = roster.data.find((identity) => identity.is_lead)?.active_session_id;

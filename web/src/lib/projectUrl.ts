@@ -1,5 +1,6 @@
 import { getApiBasePath, getBasePath } from "./basePath";
 import { SLICE_KEY_PARAM } from "./routingKey";
+import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 
 const PROJECT_FILE_CONTENT = /^\/v1\/projects\/([^/]+)\/files\/[^/]+\/content$/;
 
@@ -46,6 +47,23 @@ export function projectHrefWithoutSliceKey(url: URL, href = url.href): string {
       .filter((part) => !new URLSearchParams(`?${part}`).has(SLICE_KEY_PARAM));
     return remaining.length ? `?${remaining.join("&")}` : "";
   });
+}
+
+/** Clean viewer page links while leaving stored destinations and content URLs intact. */
+export function projectViewerLinkWithoutSliceKey(href: string): string | null {
+  if (!href || href.trimStart().startsWith("#")) return null;
+  try {
+    const url = new URL(href, document.baseURI);
+    if (
+      url.origin !== window.location.origin ||
+      projectNameFromHomePath(url.pathname) === null ||
+      !url.searchParams.has("artifact")
+    )
+      return null;
+    return projectHrefWithoutSliceKey(url, href);
+  } catch {
+    return null;
+  }
 }
 
 /**

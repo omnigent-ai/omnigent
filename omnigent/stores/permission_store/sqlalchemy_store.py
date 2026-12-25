@@ -52,7 +52,7 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.managed_tasks import managed_task_header_message
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
@@ -102,8 +102,10 @@ _RESERVED_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
 # revoke can be up to the TTL late elsewhere; that window is LEVEL_EDIT only —
 # the destructive stop/kill path re-gates LEVEL_OWNER separately, and a deleted
 # session still 404s on its uncached conversation read. Entries are keyed by
-# (conversation_id, user_id):
-# conversation ids are globally unique, so eviction needs no workspace context,
+# (conversation_id, workspace_id, user_id): a session id can repeat across workspaces
+# (two imports of one external session), so a decision in one never serves another.
+# Eviction drops a session id's entries in every workspace, so it needs no workspace
+# context,
 # and the map is an LRU bounded by a hard entry cap so a long-lived replica
 # cannot grow it without limit (resolve_access is on the snapshot path too, not
 # just the hot event path). Set the TTL env to 0 to disable (zero overhead).
@@ -111,7 +113,7 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
-_ResolveAccessCacheKey = tuple[str, str, str | None]
+_ResolveAccessCacheKey = tuple[str, int, str, str | None]
 
 
 @dataclass(slots=True)
@@ -323,7 +325,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
-    manager_marker_policy(row[2], "share")
+    message = managed_task_header_message(row[2], "share")
+    if message is not None:
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -712,10 +716,10 @@ class SqlAlchemyPermissionStore(PermissionStore):
             immediate=True,
         )
         # resolve_access cache (see _RESOLVE_ACCESS_CACHE_TTL_ENV). An LRU keyed
-        # (conversation_id, user_id, account_generation) -> (expiry, access). IDs are
-        # globally unique, so grant/revoke can drop a whole session's entries —
-        # including the shared __public__ grant, which affects every user of
-        # that session — without depending on the ambient workspace context.
+        # (conversation_id, workspace_id, user_id, account_generation) -> (expiry, access).
+        # Grant/revoke drop a session id's entries in every workspace — including the
+        # shared __public__ grant, which affects every user of that session — without
+        # depending on the ambient workspace context.
         # The hard entry cap bounds memory on a long-lived replica. Per store
         # instance, so each replica caches independently and tests get a fresh
         # cache with each store. ``_resolve_cache_clock`` is injectable for
@@ -1171,6 +1175,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
         }
         return {user_id: name for user_id, name in found.items() if name is not None}
 
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One primary-key read for the registration and whether the account is gone.
+
+        Same answers as the three batch reads it replaces: a deleted row is gone with no
+        registration; a live row the request didn't authenticate as (its generation differs
+        from the captured one) names none and is gone; otherwise the row's own registration.
+        """
+        with self._session("read_account_registration_state") as session:
+            row = session.execute(
+                select(SqlUser.created_at, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id == user_id
+                )
+            ).one_or_none()
+        if row is None:
+            return None, False
+        if row.deleted_at is not None:
+            return None, True
+        generation = account_generation(user_id)
+        if generation is not None and row.account_generation != generation:
+            return None, True
+        return account_registration(row.created_at), False
+
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
@@ -1292,7 +1318,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
     def _resolve_cache_lookup(self, conversation_id: str, user_id: str) -> ResolvedAccess | None:
         """Return a live cached resolve_access result, or ``None`` on miss/expiry."""
         now = self._resolve_cache_clock()
-        key = (conversation_id, user_id, account_generation(user_id))
+        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
         with self._resolve_cache_lock:
             entry = self._resolve_cache.get(key)
             if entry is None:
@@ -1336,7 +1362,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         be stored on top of the eviction it already performed. Enforces the LRU
         entry cap so the cache cannot grow without bound on a long-lived replica.
         """
-        key = (conversation_id, user_id, account_generation(user_id))
+        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
         expiry = self._resolve_cache_clock() + self._resolve_cache_ttl_s
         with self._resolve_cache_lock:
             if generation != self._resolve_cache_generation:

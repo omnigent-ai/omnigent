@@ -92,18 +92,22 @@ MCP independent creation.
   modes that skip approval are refused, and on a server that doesn't advertise
   `session_create_permission_modes` the tool refuses the call before creating anything.
   Without one, an independent session that runs its creator's harness, Claude
-  Code or Codex, starts in the mode the creator is in, so a workflow run's
+  Code, Codex or Genie, starts in the mode the creator is in, so a workflow run's
   nested agents work as unattended as the run; a mode that skips approval comes
   only from the creator's launch settings and carries over only onto its own
-  host. An automation that sets a mode gives it to its run's workers first (see
+  host. Genie's Full Access never carries over: a Genie session an agent starts
+  asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
   A child (`parent_session_id`, also one created by `POST /v1/sessions`) of a
-  Claude Code parent starts in the parent's current mode, mapped to its own harness
-  (Claude Code Auto → Codex Approve for me), unless its agent spec or an automation
-  sets a mode. Approval-skipping, plan and default parent modes aren't passed on,
-  and Claude Code flags after `--` are prompt text, not options. A child of a Codex
-  or other parent keeps its agent's default.
+  Claude Code or Codex parent, or of a Genie parent in a mode that asks, starts in
+  the parent's mode, mapped to its own harness (Claude Code Auto ↔ Codex Approve
+  for me), unless its agent spec or an automation sets a mode. Approval-skipping,
+  plan, read-only and default parent modes aren't passed on, and flags after `--`
+  are prompt text, not options. A Codex parent's reported preset counts only while
+  its launch settings agree, but can remain stale after an unrecognized runtime
+  permission change. A child of another parent keeps its agent's default, except
+  a Genie child, which asks for approval.
   A `config_path` child gets the same, except an undeclared Codex or Cursor child
   keeps its headless full-bypass default. A named sub-agent (`sub_agent_name`) keeps
   the launch settings its sub-spec declares.
@@ -160,10 +164,9 @@ MCP independent creation.
   `tests/server/integration/test_session_orchestration.py::test_launches_from_a_run_tree_are_shared_with_the_automation_grantees`
   and `tests/server/scheduled/test_run_sharing.py`.
 - `projects`: `sys_project_list` pages the owner's projects oldest first and
-  their own sessions with each one's project, marking the calling session; a
-  legacy label folder shows only as a session's project. It also forwards the
-  sidebar's search (titles and transcripts), its pinned filter and its
-  include-archived toggle, and marks pinned and archived rows.
+  their own sessions with each one's project, marking the calling session. It
+  also forwards the sidebar's search (titles and transcripts), its pinned
+  filter and its include-archived toggle, and marks pinned and archived rows.
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
   with `""`, through the sidebar's move request; it also renames, pins or
@@ -181,11 +184,9 @@ MCP independent creation.
   that server's memory, so a server restart during it leaves the runner up
   until its idle timeout. An archive cannot also file the session into a project that
   does not exist yet, so a refused archive never leaves a new empty project. `sys_project_update` renames a project or sets or clears
-  its emoji icon, keeping its other stored defaults; like the sidebar's
-  rename it re-files sessions that still belong through the legacy label,
-  promotes a label-only folder to a project row, and reports any session it
-  could not move. Agents cannot delete projects: the sessions list hides side
-  chats, so only the server could tell that a project is empty, and it has no
+  its emoji icon, keeping its other stored defaults. Only projects with a
+  project row can be updated; membership follows `project_id`. Agents cannot
+  delete projects: the sessions list hides side chats, so only the server could tell that a project is empty, and it has no
   check for that yet. Sub-agents follow their parent and a
   family follows its representative for filing; each refusal names the
   session to update instead. `archived: true` is the one change that applies
@@ -216,6 +217,12 @@ MCP independent creation.
   creation, inspect existing sessions before creating another worker.
 
 ## How to get to it (user POV)
+
+- `parent-questions`: with the live default-off `child_questions_to_parent` flag,
+  Claude SDK, Claude native and Codex native children send `child_question` to
+  their direct parent for 60 seconds. The parent uses `sys_session_answer_question`
+  to answer or pass up; expiry, interrupted delivery and unsupported peers keep
+  the original human card available.
 
 - Ask an agent in Chat or its native terminal to save its working state, call
   `sys_session_compact` directly, and finish its turn. The tool takes no arguments

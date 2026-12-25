@@ -997,6 +997,7 @@ async def test_only_an_exact_native_mirror_can_attribute_a_receipt(capped_input,
 
 @pytest.mark.asyncio
 async def test_client_input_options_cannot_introduce_a_cap(capped_input):
+    from omnigent.server.routes._sessions.helpers import _build_new_item
     from omnigent.session_level_cap import reject_level_cap_labels
 
     store, sid = capped_input
@@ -1010,13 +1011,17 @@ async def test_client_input_options_cannot_introduce_a_cap(capped_input):
             "startup_options": {
                 "factory_level_cap": LEVEL_EDIT,
                 "factory_source_session_id": "a" * 32,
+                "factory_delivery": True,
             },
         },
     )
+    parsed = _build_new_item(event, "example-response")
+    assert parsed.data.startup_options.factory_delivery is False
     inputs = ManagedStartupInputs(store, None)
     saved = await inputs.enqueue(sid, event, user_id=None, headers=Headers(), first=False)
     assert saved.data.startup_options.factory_level_cap is None
     assert saved.data.startup_options.factory_source_session_id is None
+    assert saved.data.startup_options.factory_delivery is False
     assert store.get_labels(sid, (FORWARDED_INPUT_CAP_LABEL,)) == {}
 
 

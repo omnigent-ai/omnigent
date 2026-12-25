@@ -410,7 +410,7 @@ def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
     used = set(
         _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
     )
-    assert used <= classes, used - classes
+    assert used and used <= classes, used - classes
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:

@@ -1,6 +1,9 @@
 """Tests for canonical system-instruction composition."""
 
+import asyncio
 import json
+import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -282,6 +285,167 @@ def test_empty_framework_instructions_do_not_change_default() -> None:
 
 def test_framework_only_instructions_use_shared_composer() -> None:
     assert append_framework_instructions(None, ("Rename session",)) == "Rename session"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("previous_boot", "boot", "previous_host", "host", "prior_turns", "corrupt", "expected"),
+    [
+        (None, "boot-now", None, "host-now", False, False, None),
+        (None, "boot-now", None, "host-now", True, False, "unknown"),
+        ("boot-now", "boot-now", "host-now", "host-now", True, False, None),
+        ("boot-before", "boot-now", "host-now", "host-now", True, False, "restarted"),
+        ("boot-before", "boot-now", "host-before", "host-now", True, False, "changed"),
+        ("boot-before", None, "host-now", "host-now", True, False, None),
+        ("boot-now", "boot-now", "host-now", "host-now", True, True, "unknown"),
+    ],
+    ids=[
+        "baseline",
+        "missing-history",
+        "same-boot",
+        "reboot",
+        "host-move",
+        "unknown-current-boot",
+        "corrupt-history",
+    ],
+)
+async def test_runner_host_notice_grid(
+    tmp_path: Path,
+    previous_boot: str | None,
+    boot: str | None,
+    previous_host: str | None,
+    host: str | None,
+    prior_turns: bool,
+    corrupt: bool,
+    expected: str | None,
+) -> None:
+    from omnigent.runtime.host_restart import (
+        HOST_CHANGED_NOTICE,
+        HOST_RESTARTED_NOTICE,
+        HOST_UNKNOWN_NOTICE,
+        HostRestartNotices,
+    )
+
+    if previous_boot is not None or previous_host is not None:
+        previous = HostRestartNotices(tmp_path, host_id=previous_host, boot_id=previous_boot)
+        await previous.initialized(
+            "example-session", harness="open-responses", has_prior_turns=False
+        )
+    if corrupt:
+        next(tmp_path.glob("*.json")).write_text("{broken", encoding="utf-8")
+    notices = HostRestartNotices(tmp_path, host_id=host, boot_id=boot)
+    await notices.initialized(
+        "example-session", harness="open-responses", has_prior_turns=prior_turns
+    )
+    notice = {
+        "restarted": HOST_RESTARTED_NOTICE,
+        "changed": HOST_CHANGED_NOTICE,
+        "unknown": HOST_UNKNOWN_NOTICE,
+    }.get(expected)
+    body = {"instructions": "Agent prompt\n\nRequest prompt", "content": "Continue"}
+    assert (await notices.apply("example-session", "open-responses", body))[0]["instructions"] == (
+        append_framework_instructions(body["instructions"], (notice,) if notice else ())
+    )
+    assert json.loads(next(tmp_path.glob("*.json")).read_text()) == {
+        "boot_id": boot,
+        **({"host_id": host} if host else {}),
+        **({"pending": expected} if expected else {}),
+    }
+
+
+@pytest.mark.asyncio
+async def test_runner_host_notice_survives_restart_until_accepted(tmp_path: Path) -> None:
+    from omnigent.inner.native_attachments import framework_notices
+    from omnigent.runtime.host_restart import HOST_RESTARTED_NOTICE, HostRestartNotices
+
+    previous = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-before")
+    await previous.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    rebooted = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await rebooted.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    body = {"content": [{"type": "message", "role": "user", "content": "Continue"}]}
+    for harness in ("claude-sdk", "claude-native"):
+        delivered, carried_notice = await notices.apply("example-session", harness, body)
+        assert framework_notices(delivered["content"][0]["content"]) == [HOST_RESTARTED_NOTICE]
+    assert body["content"][0]["content"] == "Continue"
+    assert await notices.apply("example-session", "codex-native", body) == (body, None)
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.created"},
+        carried_notice=carried_notice,
+    )
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.failed", "error": {"undelivered": True}},
+        carried_notice=carried_notice,
+    )
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=False)
+    assert notices.instructions("example-session") == (HOST_RESTARTED_NOTICE,)
+    await notices.observe(
+        "example-session",
+        "claude-native",
+        {"type": "response.completed", "response": {"status": "completed"}},
+        carried_notice=carried_notice,
+    )
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+    notices = HostRestartNotices(tmp_path, host_id="host-now", boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    assert notices.instructions("example-session") == ()
+    assert await notices.apply("example-session", "claude-native", body) == (body, None)
+    await notices.forget("example-session")
+    assert len(list(tmp_path.glob("*.json"))) == 1
+    await notices.initialized("example-session", harness="claude-native", has_prior_turns=True)
+    assert notices.instructions("example-session") == ()
+
+
+@pytest.mark.asyncio
+async def test_restart_notice_excludes_copilot(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    notices = HostRestartNotices(tmp_path, host_id=None, boot_id="boot-now")
+    await notices.initialized("example-session", harness="copilot", has_prior_turns=True)
+    body = {"instructions": "Agent prompt", "content": "Continue"}
+    assert notices.instructions("example-session") == ()
+    assert await notices.apply("example-session", "copilot", body) == (body, None)
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo") or not hasattr(os, "O_NOFOLLOW"), reason="POSIX opens"
+)
+@pytest.mark.timeout(5, method="thread")
+async def test_host_markers_refuse_symlinks_and_fifos(tmp_path: Path) -> None:
+    from omnigent.runtime.host_restart import HostRestartNotices
+
+    target = tmp_path / "target.json"
+    original = '{"boot_id":"boot-before"}'
+    target.write_text(original)
+    for kind in ("symlink", "fifo"):
+        directory = tmp_path / kind
+        seed = HostRestartNotices(directory, host_id=None, boot_id="boot-before")
+        await seed.initialized("example-session", harness="claude-sdk", has_prior_turns=False)
+        marker = next(directory.glob("*.json"))
+        marker.unlink()
+        marker.symlink_to(target) if kind == "symlink" else os.mkfifo(marker)
+        notices = HostRestartNotices(directory, host_id=None, boot_id="boot-now")
+        await asyncio.wait_for(
+            notices.initialized("example-session", harness="claude-sdk", has_prior_turns=False), 1
+        )
+        assert notices.instructions("example-session") == ()
+        assert not marker.is_symlink() and marker.is_file()
+        assert target.read_text() == original
+
+
+def test_macos_boot_time_parser() -> None:
+    from omnigent.runtime.host_restart import _parse_macos_boot_id
+
+    assert _parse_macos_boot_id("{ sec = 000123, usec = 45 } date\n") == "123:000045"
+    assert _parse_macos_boot_id("unavailable") is None
+    assert _parse_macos_boot_id("{ sec = 123, usec = 1000000 }") is None
 
 
 def test_build_instructions_nullable_unauthored_never_fabricates_fallback() -> None:

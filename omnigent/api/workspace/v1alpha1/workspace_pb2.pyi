@@ -140,6 +140,14 @@ class PushUnresolved(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     PUSH_UNRESOLVED_PUSH_URL: _ClassVar[PushUnresolved]
     PUSH_UNRESOLVED_PUSH_DEFAULT: _ClassVar[PushUnresolved]
 
+class PullRequestListField(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PULL_REQUEST_LIST_FIELD_UNSPECIFIED: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_TITLE: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_AUTHOR: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_REVIEWERS: _ClassVar[PullRequestListField]
+    PULL_REQUEST_LIST_FIELD_LABELS: _ClassVar[PullRequestListField]
+
 class CompletionKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     COMPLETION_KIND_UNSPECIFIED: _ClassVar[CompletionKind]
@@ -226,6 +234,11 @@ PUSH_UNRESOLVED_UNSPECIFIED: PushUnresolved
 PUSH_UNRESOLVED_REFSPEC: PushUnresolved
 PUSH_UNRESOLVED_PUSH_URL: PushUnresolved
 PUSH_UNRESOLVED_PUSH_DEFAULT: PushUnresolved
+PULL_REQUEST_LIST_FIELD_UNSPECIFIED: PullRequestListField
+PULL_REQUEST_LIST_FIELD_TITLE: PullRequestListField
+PULL_REQUEST_LIST_FIELD_AUTHOR: PullRequestListField
+PULL_REQUEST_LIST_FIELD_REVIEWERS: PullRequestListField
+PULL_REQUEST_LIST_FIELD_LABELS: PullRequestListField
 COMPLETION_KIND_UNSPECIFIED: CompletionKind
 COMPLETION_KIND_MENTION: CompletionKind
 COMPLETION_KIND_REFERENCE: CompletionKind
@@ -1159,12 +1172,37 @@ class DisableAutoMergeResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class GetPullRequestListStatsRequest(_message.Message):
-    __slots__ = ("pr_urls", "pull_request_metadata_sdk")
+    __slots__ = ("pr_urls", "pull_request_metadata_sdk", "revalidate", "validators", "fields")
+    class ValidatorsEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: PullRequestValidators
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[_Union[PullRequestValidators, _Mapping]] = ...) -> None: ...
     PR_URLS_FIELD_NUMBER: _ClassVar[int]
     PULL_REQUEST_METADATA_SDK_FIELD_NUMBER: _ClassVar[int]
+    REVALIDATE_FIELD_NUMBER: _ClassVar[int]
+    VALIDATORS_FIELD_NUMBER: _ClassVar[int]
+    FIELDS_FIELD_NUMBER: _ClassVar[int]
     pr_urls: _containers.RepeatedScalarFieldContainer[str]
     pull_request_metadata_sdk: bool
-    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ...) -> None: ...
+    revalidate: bool
+    validators: _containers.MessageMap[str, PullRequestValidators]
+    fields: _containers.RepeatedScalarFieldContainer[PullRequestListField]
+    def __init__(self, pr_urls: _Optional[_Iterable[str]] = ..., pull_request_metadata_sdk: _Optional[bool] = ..., revalidate: _Optional[bool] = ..., validators: _Optional[_Mapping[str, PullRequestValidators]] = ..., fields: _Optional[_Iterable[_Union[PullRequestListField, str]]] = ...) -> None: ...
+
+class PullRequestValidators(_message.Message):
+    __slots__ = ("pull", "head_sha", "base_ref", "read_ci")
+    PULL_FIELD_NUMBER: _ClassVar[int]
+    HEAD_SHA_FIELD_NUMBER: _ClassVar[int]
+    BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    READ_CI_FIELD_NUMBER: _ClassVar[int]
+    pull: str
+    head_sha: str
+    base_ref: str
+    read_ci: bool
+    def __init__(self, pull: _Optional[str] = ..., head_sha: _Optional[str] = ..., base_ref: _Optional[str] = ..., read_ci: _Optional[bool] = ...) -> None: ...
 
 class GetPullRequestListStatsResponse(_message.Message):
     __slots__ = ("payload",)

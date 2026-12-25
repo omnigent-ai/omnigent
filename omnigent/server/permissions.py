@@ -9,14 +9,14 @@ this single function.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -112,6 +112,33 @@ def project_level(
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
+# Called with (user, session, level) when this request's own authorization lets a caller
+# act on a session at edit level or above. Set around a session write whose provenance
+# turns on that decision (see ForeignSessionWriteMiddleware), so the decision whether to
+# record it is the one the route made, from the same read.
+AuthorizedWriteHook = Callable[[str | None, str, int], None]
+_authorized_write_hook: ContextVar[AuthorizedWriteHook | None] = ContextVar(
+    "authorized_write_hook", default=None
+)
+
+
+@contextlib.contextmanager
+def authorized_write_hook(hook: AuthorizedWriteHook) -> Iterator[None]:
+    """Call *hook* for each edit-level authorization the checks in this scope grant."""
+    token = _authorized_write_hook.set(hook)
+    try:
+        yield
+    finally:
+        _authorized_write_hook.reset(token)
+
+
+def report_authorized(user_id: str | None, conversation_id: str, required_level: int) -> None:
+    """Tell this request's :func:`authorized_write_hook`, if any, of a granted check."""
+    hook = _authorized_write_hook.get()
+    if hook is not None and required_level >= LEVEL_EDIT:
+        hook(user_id, conversation_id, required_level)
+
+
 def check_session_access(
     user_id: str | None,
     conversation_id: str,
@@ -122,6 +149,7 @@ def check_session_access(
     *,
     label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
+    max_ancestors: int | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -147,15 +175,50 @@ def check_session_access(
         authorization.
     :param ancestry: Request-scoped rows to reuse and populate during parent
         delegation. Grants and admin status are still checked live.
+    :param max_ancestors: Optional maximum sessions in a parent walk; cycles and
+        incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
+    allowed = _check_session_access(
+        user_id,
+        conversation_id,
+        required_level,
+        permission_store,
+        conversation_store,
+        conversation,
+        label_keys=label_keys,
+        ancestry=ancestry,
+        max_ancestors=max_ancestors,
+    )
+    if allowed:
+        report_authorized(user_id, conversation_id, required_level)
+    return allowed
+
+
+def _check_session_access(
+    user_id: str | None,
+    conversation_id: str,
+    required_level: int,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    conversation: Conversation | None,
+    *,
+    label_keys: tuple[str, ...] | None,
+    ancestry: dict[str, Conversation | None] | None,
+    max_ancestors: int | None,
+) -> bool:
     if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
 
     if user_id is not None and effective_admin(permission_store.is_admin(user_id)):
         return True
 
+    visited: set[str] = set()
     while True:
+        if max_ancestors is not None:
+            if conversation_id in visited or len(visited) >= max_ancestors:
+                return False
+            visited.add(conversation_id)
         if conversation is not None:
             conv = conversation
         elif ancestry is not None and conversation_id in ancestry:

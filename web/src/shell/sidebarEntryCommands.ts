@@ -78,6 +78,8 @@ export interface ProjectListFacts {
   manualOrder: boolean;
   ordering: ProjectOrderingFacts;
   projectNames: readonly string[];
+  /** The folders Expand all opens; defaults to `projectNames`. */
+  expandableProjectNames?: readonly string[];
   expandedProjects: readonly string[];
   sectionCollapsed: boolean;
 }
@@ -98,6 +100,7 @@ export function projectListControls(facts: ProjectListFacts): ProjectListControl
   if (facts.selectionMode || !facts.sectionShown) return hidden;
   const expansion = projectExpansionCommands({
     projectNames: facts.projectNames,
+    expandableProjectNames: facts.expandableProjectNames,
     expandedProjects: facts.expandedProjects,
     sectionCollapsed: facts.sectionCollapsed,
   });

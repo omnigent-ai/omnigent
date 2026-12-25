@@ -10,8 +10,6 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-DEFAULT_LANDING_KINDS = ("fix", "perf", "ux", "feature")
-DEFAULT_KINDS = ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux")
 _KIND_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 
@@ -34,7 +32,7 @@ def project_kinds(config: Mapping[str, Any]) -> frozenset[str]:
     settings = factory_settings(config)
     if "work_rules" in settings:
         return frozenset(kind.id for kind in project_work_rules(settings).kinds)
-    values = settings.get("kinds", DEFAULT_KINDS)
+    values = settings.get("kinds", ())
     if not isinstance(values, (list, tuple)):
         return frozenset()
     identifiers = (value.get("id") if isinstance(value, Mapping) else value for value in values)

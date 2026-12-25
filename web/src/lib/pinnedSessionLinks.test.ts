@@ -62,6 +62,26 @@ describe("pinned session links", () => {
     expect(result.current).toEqual([]);
   });
 
+  it.each([
+    "/v1/projects/project/files/file/content?download=1",
+    "/projects/Example?artifact=file",
+  ])("matches a stored keyed pin for %s without rewriting its target", (path) => {
+    const cleanLink = url(`${window.location.origin}${path}`);
+    const keyedPin = url(`${cleanLink.target}&${SLICE_KEY_PARAM}=project`);
+    expect(isPinned([keyedPin], cleanLink)).toBe(true);
+
+    const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
+    act(() => {
+      expect(pinSessionLink("session-a", keyedPin)).toBe("pinned");
+      expect(pinSessionLink("session-a", cleanLink)).toBe("pinned");
+    });
+    expect(result.current.map((pin) => pin.target)).toEqual([keyedPin.target]);
+    act(() => {
+      expect(unpinSessionLink("session-a", cleanLink)).toBe("unpinned");
+    });
+    expect(result.current).toEqual([]);
+  });
+
   it("keeps pins per session in pin order and drops an unpinned one", () => {
     const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
     act(() => {

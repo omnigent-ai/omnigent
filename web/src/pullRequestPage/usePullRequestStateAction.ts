@@ -26,7 +26,7 @@ import {
   subscribeStateChains,
   useStateChainState,
 } from "./pullRequestStateChain";
-import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { parseSessionPullRequestUrl } from "@/lib/sessionPullRequestUrl";
 
 import { keepUnconfirmedReport, newChangeAttempt, settleUnconfirmedReport } from "./changeAttempts";
 import { hostLifecycleRoute, hostLifecycleRouteCurrent } from "./hostLifecycleRoute";
@@ -77,7 +77,8 @@ export function captureStateChange<Operation extends LifecycleStoreOperation>(
   conversationId?: string,
 ): StateChangeCapture<Operation> | null {
   const host = hostLifecycleRoute(conversationId, operation);
-  const target = parseCodeHostPullRequestUrl(prUrl);
+  // The session's host knows its GitHub Enterprise hosts, and refuses a host it doesn't.
+  const target = parseSessionPullRequestUrl(prUrl);
   if (!host || target?.provider !== "github") return null;
   return {
     prUrl,

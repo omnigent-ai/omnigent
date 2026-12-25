@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from queue import SimpleQueue
 from typing import Any
 
+import httpx
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
@@ -25,6 +26,12 @@ from omnigent.factory.ticket_store import (
     EventActor,
 )
 from omnigent.factory.tools import FactoryTools
+from omnigent.planes.handlers import (
+    SharedTokenAuth,
+    create_project_plane_app,
+    create_ticket_write_plane_app,
+)
+from omnigent.planes.http_client import HttpTicketWrites
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -73,6 +80,32 @@ def _state(board: Board) -> tuple[list[Any], int]:
 async def _file(
     board: Board, source: Any, headers: dict[str, str], transport: str, person: str | None
 ) -> tuple[bool, Any]:
+    if transport in {"http-remote", "http-gate-off", "http-missing"}:
+        app = board.client._transport.app
+        create_internal = (
+            create_project_plane_app
+            if transport == "http-missing"
+            else create_ticket_write_plane_app
+        )
+        internal = create_internal(app, auth=SharedTokenAuth("intake-plane-token"))
+        attempts = []
+
+        async def network(request: httpx.Request) -> httpx.Response:
+            attempts.append(request)
+            return await httpx.ASGITransport(app=internal).handle_async_request(request)
+
+        async with HttpTicketWrites(
+            token="intake-plane-token",
+            transport=httpx.MockTransport(network),
+        ) as writer:
+            board.factory.ticket_writes = writer
+            board.factory.ticket_writes_enabled = transport != "http-gate-off"
+            try:
+                result = await _file(board, source, headers, "http", person)
+                assert len(attempts) == int(transport != "http-gate-off")
+                return result
+            finally:
+                board.factory.ticket_writes, board.factory.ticket_writes_enabled = None, False
     if transport == "http":
         response = await board.client.post(_url(board), headers=headers, json=BODY)
         return response.status_code != 201, response.json()
@@ -120,6 +153,9 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
     "transport,actor,gate",
     [
         ("http", "owner", "on"),
+        ("http-remote", "owner", "on"),
+        ("http-missing", "owner", "on"),
+        ("http-gate-off", "owner", "on"),
         ("mcp", "delegate", "on"),
         ("provider", "fallback", "on"),
         ("http", "owner", "router"),
@@ -143,19 +179,10 @@ async def test_cross_board_intake_contract(
     SqlAlchemyPermissionStore(db_uri).ensure_user(person)
     if person != ALICE:
         _grant(db_uri, board.source, ALICE, person, LEVEL_EDIT)
-    _grant(
-        db_uri,
-        board.target,
-        BOB,
-        ALICE,
-        LEVEL_READ
-        if gate == "viewer"
-        else None
-        if gate in ("unshared", "unshared-unlinked")
-        else LEVEL_MANAGE
-        if actor == "fallback"
-        else LEVEL_EDIT,
+    level = {"viewer": LEVEL_READ, "unshared": None, "unshared-unlinked": None}.get(
+        gate, LEVEL_MANAGE if actor == "fallback" else LEVEL_EDIT
     )
+    _grant(db_uri, board.target, BOB, ALICE, level)
     conversations = SqlAlchemyConversationStore(db_uri)
     if actor != "fallback":
         conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: person})
@@ -228,43 +255,46 @@ async def test_cross_board_intake_contract(
         assert _state(board) == before
         return
     with _change_stage_after_admission(board):
-        failed, receipt = await _file(
-            board, source, headers, transport, None if actor == "fallback" else person
-        )
+        with recorded_statements(db_uri) as statements:
+            failed, receipt = await _file(
+                board, source, headers, transport, None if actor == "fallback" else person
+            )
+    if transport in {"http-missing", "http", "http-gate-off"}:
+        assert tuple(
+            sum(f"FROM {table}" in sql for sql in statements)
+            for table in ("projects", "conversations")
+        ) == ((7, 7) if transport == "http-missing" else (13, 7))
     assert not failed, receipt
     assert set(receipt) == {"object", "project_id", "id"}
     ticket = board.factory.tickets.get_ticket(board.target, receipt["id"])
     assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
     assert ticket.description.count("FOREIGN_TICKET>>>") == 1
     [event] = board.factory.tickets.list_events(board.target, ticket.id).items
-    # A request's filing is planned by its push before the response returns: the owner's
-    # joins the target's digest, and a delegate with no grant on the target is skipped, as
-    # the outbox would decide. A provider call has no request, so its event waits for the
-    # outbox.
+    # Requests push before returning; a provider's event waits for the outbox.
     planned = {
         "owner": NOTIFICATION_DIGEST_PENDING,
         "delegate": NOTIFICATION_SKIPPED,
         "fallback": NOTIFICATION_PENDING,
     }[actor]
-    assert (event.kind, event.actor, event.notification_state) == (
-        "created",
-        EventActor(user_id=person),
-        planned,
-    )
+    assert event.kind == "created"
+    assert event.actor == EventActor(user_id=person)
+    assert event.notification_state == planned
     assert set(event.payload["source"]) == {"project_id", "request_id"}
     notice = notices.get_nowait()
-    assert (notice.project_id, notice.ticket_id, notice.position) == (
-        board.target,
-        ticket.id,
-        event.position,
-    )
+    assert notice.project_id == board.target
+    assert notice.ticket_id == ticket.id
+    assert notice.position == event.position
     audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
     assert audit.status_code == 200, audit.text
     [entry] = audit.json()["data"]
-    assert (entry["filed_for"], entry["request_id"]) == (
-        person,
-        event.payload["source"]["request_id"],
-    )
+    assert entry["filed_for"] == person
+    assert entry["request_id"] == event.payload["source"]["request_id"]
+    if transport == "http-remote":
+        for _ in range(9):
+            failed, _receipt = await _file(board, source, headers, transport, person)
+            assert not failed
+        failed, problem = await _file(board, source, headers, transport, person)
+        assert failed and "Try again in" in json.dumps(problem), problem
 
 
 @pytest.mark.parametrize("transport", ["http", "provider"])

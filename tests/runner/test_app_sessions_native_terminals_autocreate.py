@@ -10,7 +10,7 @@ import logging
 import os
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -81,7 +81,12 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_skills,
+)
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
 from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
@@ -1098,6 +1103,56 @@ async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
         assert "Authored role" in Path(path).read_text()
         assert "--append-system-prompt" not in spec.args
     assert "--no-context-files" in spec.args
+
+
+async def test_auto_create_pi_sets_conversation_id_env_over_host_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Pi terminal gets the server conversation id, never a host-inherited value."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=[],
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(spec_version=1, name="pi", executor=ExecutorSpec(config={})),
+    )
+    assert captured["spec"].env["OMNIGENT_SESSION_ID"] == _PI_SESSION_ID
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_loads_setup_project_only_while_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Lead's Pi launch loads ``setup-project``; a relaunch after the offer ends doesn't."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    skill_arg = ["--skill", str(FRAMEWORK_SKILLS_DIR / "setup-project")]
+    try:
+        for offered in (["setup-project"], []):
+            remember_session_skills(_PI_SESSION_ID, offered)
+            await _auto_create_pi_terminal(
+                _PI_SESSION_ID,
+                captured["registry"],
+                lambda _sid, _evt: None,
+                server_client=NullServerClient(),
+                agent_spec=AgentSpec(spec_version=1, name="lead", executor=ExecutorSpec()),
+            )
+            args = captured["spec"].args
+            pairs = [args[index : index + 2] for index, arg in enumerate(args) if arg == "--skill"]
+            assert pairs == ([skill_arg] if offered else [])
+    finally:
+        forget_session_instructions(_PI_SESSION_ID)
 
 
 async def _launch_pi_terminal_args(
@@ -4093,6 +4148,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         snapshot["external_session_id"] = snapshot_external_id
     if fork_carry_history:
         snapshot["labels"] = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
+    snapshot.setdefault("labels", {})["omnigent.claude_native.launch_permission_mode"] = "auto"
     recorded_user_texts = [
         initial_prompt if initial_prompt_recorded else "An earlier instruction."
     ]
@@ -8636,13 +8692,12 @@ def _use_real_claude_catalog(
     )
     calls: list[object] = []
 
-    async def _probe(config: object) -> list[dict[str, object]]:
+    async def _probe(config: object) -> list[dict[str, object]] | None:
         calls.append(config)
-        if outcome is None:
-            raise OSError("provider unreachable")
         return outcome
 
-    monkeypatch.setattr("omnigent.harnesses.claude_native.main.claude_model_catalog", _probe)
+    probe_name = "probe_claude_model_options" if outcome is None else "claude_model_catalog"
+    monkeypatch.setattr(f"omnigent.harnesses.claude_native.main.{probe_name}", _probe)
     return calls
 
 
@@ -8755,125 +8810,339 @@ _GLM_1M_DEFAULT_CATALOG = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("catalog", "stale", "pick", "reported_model", "external_session_id", "expected_model"),
+    (
+        "catalog",
+        "stale",
+        "discovery_fails",
+        "pick",
+        "reported_model",
+        "external_session_id",
+        "expected_model",
+        "healthy_catalog",
+        "spec_model",
+    ),
     [
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
-            "my_catalog.my_schema.claude-haiku-5-5",
+            " my_catalog.my_schema.claude-haiku-5-5 \t",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+            None,
             id="listed",
         ),
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             "my_catalog.my_schema.claude-sonnet-5-5",
             _RESUMED_CLAUDE_SESSION,
             "my_catalog.my_schema.claude-sonnet-5-5",
+            False,
+            None,
             id="1m-claude",
         ),
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             _GLM_1M_ROW["model"],
             _RESUMED_CLAUDE_SESSION,
             _GLM_1M_ROW["model"],
+            False,
+            None,
             id="1m-other",
         ),
         pytest.param(
             _ONE_M_DEFAULT_CATALOG,
             False,
+            False,
             None,
             "claude-opus-5",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
+            None,
             id="1m-default",
         ),
         # A Claude report that kept [1m] names its row exactly.
         pytest.param(
             _PLAIN_DEFAULT_CATALOG,
             False,
+            False,
             None,
             "claude-opus-5[1m]",
             _RESUMED_CLAUDE_SESSION,
             "claude-opus-5[1m]",
+            False,
+            None,
             id="1m-claude-plain-default",
         ),
         pytest.param(
             _GLM_PLAIN_DEFAULT_CATALOG,
             False,
+            False,
             None,
             f"{_GLM}[1m]",
             _RESUMED_CLAUDE_SESSION,
             f"{_GLM}[1m]",
+            False,
+            None,
             id="1m-other-plain-default",
         ),
         pytest.param(
             _GLM_1M_DEFAULT_CATALOG,
             False,
+            False,
             None,
             _GLM,
             _RESUMED_CLAUDE_SESSION,
             _GLM,
+            False,
+            None,
             id="plain-other-1m-default",
         ),
         # A stale catalog cannot vouch for the reported model: launch bare.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             True,
+            False,
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             None,
+            False,
+            None,
             id="stale-listed",
+        ),
+        pytest.param(
+            [{"id": "opus", "model": "system.ai.claude-opus-4-8", "isDefault": True}],
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-1m-default",
+        ),
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-folded",
+        ),
+        pytest.param(
+            [],
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-no-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report",
+        ),
+        pytest.param(
+            [],
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-empty-catalog",
+        ),
+        pytest.param(
+            None,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-missing-catalog",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            True,
+            "system.ai.claude-haiku-5-5",
+            "system.ai.claude-opus-5-5",
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+            "system.ai.claude-sonnet-5",
+            id="discovery-failure-explicit-namesake",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-4-8[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            True,
+            None,
+            id="discovery-failure-canonical-healthy-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "--dangerous-option",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-invalid-option",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus 4-8",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-invalid-whitespace",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            " claude-opus-5 ",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-padded",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            "claude-retired-1",
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-unserved-pick",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-unlisted-1",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-sonnet-5[1m]",
+            False,
+            "system.ai.claude-sonnet-5",
+            id="discovery-failure-spec-pin",
         ),
         # An unlisted model falls back, even when the catalog lists its family.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             "claude-opus-4-8",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            False,
+            None,
             id="same-family",
         ),
         # An unavailable explicit pick keeps falling back to the catalog default.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             "other_catalog.other_schema.claude-retired-1",
             "my_catalog.my_schema.claude-haiku-5-5",
             _RESUMED_CLAUDE_SESSION,
             _REAL_SHAPE_OPUS,
+            False,
+            None,
             id="unavailable-pick",
         ),
         # A new session keeps the catalog default even with a reported model.
         pytest.param(
             _REAL_SHAPE_WITH_GLM,
             False,
+            False,
             None,
             "my_catalog.my_schema.claude-haiku-5-5",
             None,
             _REAL_SHAPE_OPUS,
+            False,
+            None,
             id="new-session",
         ),
     ],
 )
-async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_model(
-    catalog: list[dict[str, object]],
+async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_freshness(
+    catalog: list[dict[str, object]] | None,
     stale: bool,
+    discovery_fails: bool,
     pick: str | None,
-    reported_model: str,
+    reported_model: str | None,
     external_session_id: str | None,
     expected_model: str | None,
+    healthy_catalog: bool,
+    spec_model: str | None,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A Default resume runs on the model the session last reported, not the catalog default."""
+    """Discovery failures preserve a resume report; TTL staleness defers to the CLI."""
     from omnigent.runner.session_init_protocol import (
         SESSION_INIT_PROTOCOL_VERSION,
         RunnerSessionInitSnapshot,
@@ -8881,6 +9150,7 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
     monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
     monkeypatch.setattr(
@@ -8892,8 +9162,72 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
         (managed_settings,),
     )
-    _seed_claude_catalog(catalog, None, stale=stale)
-    _use_real_claude_catalog(monkeypatch, outcome=None)
+    launch_config = None
+    if discovery_fails:
+        from omnigent.harnesses.claude_native.main import resolve_native_claude_config
+
+        cached_model = "system.ai.claude-opus-4-8"
+        config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+        (config_home / "config.yaml").write_text(
+            "providers:\n  workspace:\n    kind: databricks\n"
+            "    profile: test-profile\n    default: true\n"
+        )
+        profile_path = tmp_path / "profiles.ini"
+        profile_path.write_text(
+            "[test-profile]\nhost = https://example.com\n"
+            "token = synthetic-token\nauth_type = pat\n"
+        )
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile_path))
+        monkeypatch.setattr(
+            "omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile_path
+        )
+        workspace_cache = json.dumps(
+            {
+                "workspaces": {
+                    "https://example.com": {
+                        "claude_models": {"opus": cached_model},
+                        "agents": {
+                            "claude": {
+                                "model": cached_model,
+                                "base_url": "https://example.com/ai-gateway/anthropic",
+                                "auth_command": "printf synthetic-token",
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        original_exists, original_read_text = Path.exists, Path.read_text
+
+        def _read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path.name == "state.json":
+                return workspace_cache
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            Path, "exists", lambda path: path.name == "state.json" or original_exists(path)
+        )
+        monkeypatch.setattr(Path, "read_text", _read_text)
+        discovery_requests: list[httpx.Request] = []
+
+        def _offline(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> None:
+            assert request.url.host == "example.com"
+            discovery_requests.append(request)
+            raise httpx.ConnectError("discovery unavailable", request=request)
+
+        monkeypatch.setattr(httpx.Client, "send", _offline)
+        launch_config = resolve_native_claude_config(spec=None)
+        assert len(discovery_requests) == 2
+        assert launch_config is not None and launch_config.model == cached_model
+    catalog_config = launch_config
+    if healthy_catalog:
+        assert launch_config is not None
+        catalog_config = replace(
+            launch_config, routable_models=(cached_model,), catalog_stale=False
+        )
+    if catalog is not None:
+        _seed_claude_catalog(catalog, catalog_config, stale=stale)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
     transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
     transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
 
@@ -8917,8 +9251,8 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
     )
 
-    async def _resolve() -> None:
-        return None
+    async def _resolve() -> Any:
+        return launch_config
 
     session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
     await _auto_create_claude_terminal(
@@ -8926,6 +9260,11 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
         _RecordingClaudeRegistry(captured),
         lambda _sid, _evt: None,
         server_client=fake_client,
+        agent_spec=(
+            AgentSpec(spec_version=1, name="pinned-agent", executor=ExecutorSpec(model=spec_model))
+            if spec_model is not None
+            else None
+        ),
         # The init envelope is the snapshot production sends; the session GET omits the field.
         session_init=RunnerSessionInitEnvelope(
             protocol_version=SESSION_INIT_PROTOCOL_VERSION,
@@ -8944,6 +9283,11 @@ async def test_auto_create_claude_terminal_default_resume_keeps_the_reported_mod
     )
     args = captured["spec"].args
     assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if healthy_catalog:
+        assert probes, "the healthy fingerprint must miss under the failure config"
+    if discovery_fails:
+        # A concrete --model takes precedence over the cached tier alias.
+        assert captured["spec"].env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == cached_model
     if pick is None:
         # The resume pins its launch only; the session stays on Default.
         assert [body for body in patches if "model_override" in body] == []
