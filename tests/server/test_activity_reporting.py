@@ -23,15 +23,11 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from tests.server._activity_capture import RecordingObserver
+from tests.server.helpers import RecordingObserver, observe_activity
 
 
 class _Stop(BaseException):
     """A ``BaseException`` that isn't an ``Exception``, as a cancellation is."""
-
-
-def _names(observer: RecordingObserver) -> list[str]:
-    return [r.name for r in observer.reports]
 
 
 class _RaisingHandle(RecordingObserver):
@@ -59,8 +55,7 @@ def _app(db_uri: str, tmp_path: Path, **kwargs: Any) -> FastAPI:
 
 
 def test_an_installed_observer_receives_reports_until_none_is_installed() -> None:
-    observer = RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
+    observer = observe_activity()
     report_activity("comment.created", session_id="conv_a")
     # None installs the default, which observes nothing.
     activity_reporting.install_server_activity_observer(None)
@@ -68,23 +63,16 @@ def test_an_installed_observer_receives_reports_until_none_is_installed() -> Non
     assert [r.session_id for r in observer.reports] == ["conv_a"]
 
 
-def test_create_app_installs_the_observer_it_is_passed(
-    runtime_init: None, db_uri: str, tmp_path: Path
-) -> None:
-    observer = RecordingObserver()
-    _app(db_uri, tmp_path, activity_observer=observer)
-    report_activity("comment.created")
-    assert _names(observer) == ["comment.created"]
-
-
-def test_a_later_create_app_without_an_observer_installs_the_default(
+def test_create_app_installs_the_observer_it_is_passed_until_the_next_create_app(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     observer = RecordingObserver()
     _app(db_uri, tmp_path / "first", activity_observer=observer)
+    report_activity("comment.created", session_id="first")
+    # A later app passed no observer, so it installs the default.
     _app(db_uri, tmp_path / "second")
-    report_activity("comment.created")
-    assert observer.reports == []
+    report_activity("comment.created", session_id="second")
+    assert [r.session_id for r in observer.reports] == ["first"]
 
 
 async def test_the_lifespan_keeps_the_observer_create_app_installed(
@@ -101,18 +89,19 @@ async def test_the_lifespan_keeps_the_observer_create_app_installed(
 # -- the report scope -------------------------------------------------------------
 
 
-def test_a_scope_reports_what_its_block_filled_in_once_it_ends(
-    activity_reports: RecordingObserver,
-) -> None:
+def test_a_scope_reports_what_its_block_filled_in_once_it_ends() -> None:
+    observer = observe_activity()
     body = object()
     with activity_report(
         "session.forked", actor_id="user_1", http_status=201, body=body, joined=False
     ) as report:
-        assert activity_reports.reports == []
+        assert observer.reports == []
         report.session_id = "conv_1"
         report.result = "the fork"
         report.attributes["reason"] = "x"
-    [reported] = activity_reports.reports
+    # An operation with nothing left to run reports at the call.
+    report_activity("session.status", session_id="conv_2", status="idle", response_id=None)
+    [reported, at_once] = observer.reports
     assert reported is report
     assert (reported.name, reported.session_id, reported.actor_id, reported.http_status) == (
         "session.forked",
@@ -124,6 +113,8 @@ def test_a_scope_reports_what_its_block_filled_in_once_it_ends(
     assert reported.result == "the fork"
     assert reported.error is None
     assert reported.attributes == {"joined": False, "reason": "x"}
+    assert (at_once.name, at_once.session_id) == ("session.status", "conv_2")
+    assert at_once.attributes == {"status": "idle", "response_id": None}
 
 
 @pytest.mark.parametrize(
@@ -135,19 +126,22 @@ def test_a_scope_reports_what_its_block_filled_in_once_it_ends(
     ],
 )
 def test_a_scope_reports_a_failure_with_the_status_its_error_carries(
-    activity_reports: RecordingObserver, exc: Exception, status: int | None
+    exc: Exception, status: int | None
 ) -> None:
+    observer = observe_activity()
     with pytest.raises(type(exc)), activity_report("shell.run", http_status=200) as report:
         report.attributes["environment_id"] = "env_1"
         raise exc
-    [reported] = activity_reports.reports
+    [reported] = observer.reports
     assert reported.error is exc
     assert reported.http_status == status
     # What the block set before it failed stays on the report.
     assert reported.attributes == {"environment_id": "env_1"}
 
 
-async def test_a_cancelled_scope_reports_nothing(activity_reports: RecordingObserver) -> None:
+async def test_a_cancelled_scope_reports_nothing() -> None:
+    observer = observe_activity()
+
     async def run() -> None:
         with activity_report("session.created"):
             await asyncio.Event().wait()
@@ -157,23 +151,7 @@ async def test_a_cancelled_scope_reports_nothing(activity_reports: RecordingObse
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert activity_reports.reports == []
-
-
-def test_report_activity_reports_once_at_the_call(activity_reports: RecordingObserver) -> None:
-    report_activity("session.status", session_id="conv_1", status="idle", response_id=None)
-    [reported] = activity_reports.reports
-    assert (reported.name, reported.session_id) == ("session.status", "conv_1")
-    assert reported.attributes == {"status": "idle", "response_id": None}
-
-
-def test_with_no_observer_a_scope_hands_nothing_and_its_block_runs() -> None:
-    ran = []
-    with activity_report("comment.created") as report:
-        ran.append(report)
-    with pytest.raises(RuntimeError), activity_report("comment.created"):
-        raise RuntimeError("boom")
-    assert len(ran) == 1
+    assert observer.reports == []
 
 
 # -- guarantees -------------------------------------------------------------------

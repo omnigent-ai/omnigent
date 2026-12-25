@@ -23,7 +23,6 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileAccessDenied,
     SandboxProfileContext,
 )
-from omnigent.server import activity_reporting
 from omnigent.server.managed_hosts import ManagedLaunch, is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
@@ -47,9 +46,9 @@ from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
-from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     HostStartInvocation,
+    observe_activity,
     register_test_runner,
 )
 from tests.server.integration._sandbox_profile_support import (
@@ -1679,8 +1678,7 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
         raise fault
 
     monkeypatch.setattr(env.catalog, "get_session_snapshot", unavailable_database)
-    observer = RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
+    observer = observe_activity()
     before = env.persisted()
     async with AsyncClient(
         transport=ASGITransport(app=env.app, raise_app_exceptions=False),

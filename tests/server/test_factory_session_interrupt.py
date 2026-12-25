@@ -29,7 +29,6 @@ from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
-from omnigent.server import activity_reporting
 from omnigent.server.auth import LEVEL_READ, SharingMode
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
@@ -45,8 +44,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
-from tests.server._activity_capture import RecordingObserver
-from tests.server.helpers import create_test_agent, register_test_runner
+from tests.server.helpers import create_test_agent, observe_activity, register_test_runner
 from tests.server.integration.test_session_conversation_read_budget import (
     _conversation_point_reads,
 )
@@ -383,8 +381,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         )
                     return interrupted
 
-            observer = RecordingObserver()
-            activity_reporting.install_server_activity_observer(observer)
+            observer = observe_activity()
             for as_tool in (True,) if no_stop else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:

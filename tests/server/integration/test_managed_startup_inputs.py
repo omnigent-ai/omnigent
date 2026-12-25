@@ -32,7 +32,6 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import activity_reporting
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
@@ -60,12 +59,12 @@ from tests._helpers.polling import poll_until_async
 from tests._helpers.saved_inputs import seed_saved_inputs
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
-from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     RecordingRunner,
     build_agent_bundle,
     create_test_agent,
     install_recording_runner,
+    observe_activity,
 )
 from tests.server.integration.test_managed_launch_failure_teardown import (
     _Env,
@@ -880,8 +879,7 @@ async def test_a_delivered_saved_input_reports_no_http_status(
     try:
         session_id = await _create(env)
         entry = _bind(env, session_id)
-        observer = RecordingObserver()
-        activity_reporting.install_server_activity_observer(observer)
+        observer = observe_activity()
 
         await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
 
@@ -1280,8 +1278,7 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
         )
     else:
         metadata["agent_id"] = agent["id"]
-    observer = RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
+    observer = observe_activity()
     create = env.client.post(
         "/v1/sessions",
         data={"metadata": json.dumps(metadata)},

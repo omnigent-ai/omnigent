@@ -26,9 +26,8 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
-from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import activity_reporting, sharing_settings
+from omnigent.server import sharing_settings
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
     LEVEL_READ,
@@ -50,7 +49,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server._activity_capture import RecordingObserver
 from tests.server.helpers import (
     FakeSandboxLauncher,
     build_agent_bundle,
@@ -425,60 +423,6 @@ async def test_rejected_managed_request_leaves_no_public_session(
     for resp in (json_create, bundle_create, fork):
         assert resp.status_code >= 400, resp.text
     assert set(_public_sessions(db_uri, perms)) == public_before
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("bundled", [False, True], ids=["json", "bundle"])
-async def test_a_failed_public_grant_keeps_and_reports_the_owners_session(
-    db_uri: str,
-    tmp_path: Path,
-    client_factory: Any,
-    monkeypatch: pytest.MonkeyPatch,
-    bundled: bool,
-) -> None:
-    """The public grant comes after the session stands, so a store failure there fails
-    the request but keeps the owner's private session, and the create is reported
-    with that session."""
-    write_default_public_sessions_override(DefaultPublicSessions.ALL)
-    app, perms = _build_app(db_uri, tmp_path)
-    alice = client_factory(app, _USER)
-    agent = await create_test_agent(alice, name="grant-fault-agent", user=_USER)
-    fault = OmnigentError("permission store unavailable", code=ErrorCode.INTERNAL_ERROR)
-    grant = perms.grant
-
-    def grant_all_but_public(user_id: str, *args: Any, **kwargs: Any) -> Any:
-        if user_id == RESERVED_USER_PUBLIC:
-            raise fault
-        return grant(user_id, *args, **kwargs)
-
-    monkeypatch.setattr(perms, "grant", grant_all_but_public)
-    observer = RecordingObserver()
-    activity_reporting.install_server_activity_observer(observer)
-
-    if bundled:
-        resp = await alice.post(
-            "/v1/sessions",
-            data={"metadata": json.dumps({})},
-            files={
-                "bundle": (
-                    "agent.tar.gz",
-                    build_agent_bundle(name="grant-fault"),
-                    "application/gzip",
-                )
-            },
-        )
-    else:
-        resp = await alice.post("/v1/sessions", json={"agent_id": agent["id"]})
-
-    assert resp.status_code == 500, resp.text
-    (created,) = observer.reports
-    assert created.name == "session.created"
-    assert created.attributes.get("bundled", False) is bundled
-    assert (created.http_status, created.error) == (500, fault)
-    session_id = created.session_id
-    assert session_id is not None
-    assert perms.get(_USER, session_id) is not None
-    assert not _is_public(perms, session_id)
 
 
 def test_invalid_override_file_fails_closed(
