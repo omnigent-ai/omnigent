@@ -4888,7 +4888,7 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
 class _StatusIsloFake(_IsloFakeLauncher):
     """Islo fake whose provider status is scripted, and whose resume can be held open."""
 
-    def __init__(self, *, running: bool | None, **kwargs: Any) -> None:
+    def __init__(self, *, running: bool | Exception | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.running = running
         self.resume_entered = threading.Event()
@@ -4896,6 +4896,8 @@ class _StatusIsloFake(_IsloFakeLauncher):
 
     def is_running(self, sandbox_id: str) -> bool | None:
         del sandbox_id
+        if isinstance(self.running, Exception):
+            raise self.running
         return self.running
 
     def resume(self, sandbox_id: str) -> None:
@@ -4936,20 +4938,25 @@ def _connect_on_start(host_store: HostStore) -> Callable[[HostStartInvocation], 
 
 
 @pytest.mark.parametrize(
-    ("running", "resumed"),
+    ("running", "row_online", "resumed"),
     [
-        (True, False),
-        # Stands for a failed status lookup too: both resume, as before the check.
-        (None, True),
+        (True, False, False),
+        (None, False, True),
+        (click.ClickException("status lookup failed"), False, True),
+        # An idle-paused host can keep a fresh row after its tunnel drops; the provider decides.
+        (False, True, True),
     ],
-    ids=["running-skips", "unknown-resumes"],
+    ids=["running-skips", "unknown-resumes", "lookup-error-resumes", "fresh-row-stopped-resumes"],
 )
 async def test_requestless_resume_skips_only_a_sandbox_its_provider_reports_running(
-    db_uri: str, running: bool | None, resumed: bool
+    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
 ) -> None:
     """A wake no request started leaves a host alone only while its provider says it runs."""
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c")
+    if row_online:
+        host_store.upsert_on_connect(host_id=host.host_id, name=host.name, user_id=_OWNER)
+        assert host_store.is_online(host.host_id) is True
     fake = _StatusIsloFake(
         running=running, on_host_start=_connect_on_start(host_store), can_resume=True
     )
@@ -4961,7 +4968,9 @@ async def test_requestless_resume_skips_only_a_sandbox_its_provider_reports_runn
     assert fake.resumed == ([host.sandbox_id] if resumed else [])
     assert len(fake.host_starts) == (1 if resumed else 0)
     # The wake finished its lease, so the next wake can claim it.
-    assert host_store.claim_managed_recovery(host, "next", lease=MANAGED_RESUME_LEASE) is True
+    current = host_store.get_host(host.host_id)
+    assert current is not None
+    assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
 
 
 async def test_concurrent_requestless_resumes_on_two_replicas_resume_once(
@@ -4993,6 +5002,36 @@ async def test_concurrent_requestless_resumes_on_two_replicas_resume_once(
     assert fake.resumed == [host.sandbox_id]
     assert len(fake.host_starts) == 1
     assert first_store.is_online(host.host_id) is True
+
+
+async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A generation replaced before the claim is retired; the host's new sandbox is left alone."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "5d4c3b2a1f0e4d9c8b7a6f5e4d3c2b1a")
+    old_sandbox = host.sandbox_id
+    assert old_sandbox is not None
+    original_claim = host_store.claim_managed_recovery
+
+    def _replace_before_claim(read: Host, token: str, *, lease: str) -> bool:
+        assert host_store.detach_stale_managed_sandbox(
+            read.host_id, sandbox_id=old_sandbox, expected_updated_at=read.updated_at
+        )
+        assert host_store.bind_sandbox(read.host_id, provider="islo", sandbox_id="sb-new")
+        return original_claim(read, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", _replace_before_claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(
+        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
+    )
+
+    assert fake.resumed == []
+    assert fake.terminated == [old_sandbox]
+    current = host_store.get_host(host.host_id)
+    assert current is not None and current.sandbox_id == "sb-new"
 
 
 async def test_resume_that_loses_the_claim_does_not_resume(db_uri: str) -> None:

@@ -7202,7 +7202,7 @@ async def _maybe_relaunch_managed_sandbox(
                 app_state=app_state,
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
-                # With no request, nothing proves this replica lacks a live tunnel elsewhere.
+                # A wake no request started skips a sandbox its provider reports running.
                 skip_if_running=not (
                     isinstance(request, Request) if request_driven is None else request_driven
                 ),

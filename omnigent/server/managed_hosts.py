@@ -5369,7 +5369,7 @@ async def resume_managed_host(
     :param skip_if_running: Leave the host alone when its provider reports the
         sandbox running, for a wake no request started: nothing then proves the
         sandbox isn't live on another replica. An unknown status or a failed lookup
-        resumes as before. Such a wake also stops when the host row reads online.
+        resumes as before.
     :param on_stage: Progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
@@ -5400,9 +5400,7 @@ async def resume_managed_host(
     async with resume_lock:
         # Re-check under the lock: a concurrent waker may have brought the host
         # online while we waited.
-        if (not force or skip_if_running) and await asyncio.to_thread(
-            host_store.is_online, host_id
-        ):
+        if not force and await asyncio.to_thread(host_store.is_online, host_id):
             return
         host = await asyncio.to_thread(host_store.get_host, host_id)
         if host is None:
@@ -5437,9 +5435,7 @@ async def resume_managed_host(
             host_store, host_id, lease_token, lease=MANAGED_RESUME_LEASE
         ):
             # Another replica may have woken the host before this claim.
-            if (not force or skip_if_running) and await asyncio.to_thread(
-                host_store.is_online, host_id
-            ):
+            if not force and await asyncio.to_thread(host_store.is_online, host_id):
                 return
             if skip_if_running and await _provider_reports_running(
                 launcher, host_id, host.sandbox_id
