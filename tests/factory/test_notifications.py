@@ -11,7 +11,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
@@ -28,7 +29,7 @@ from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from omnigent.db import envelope
-from omnigent.db.account_authority import current_account_user
+from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
@@ -51,6 +52,8 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.notifications import (
     FactoryNotifications,
+    OwnedProjects,
+    SessionLookupUnavailableError,
     TurnActor,
     delivery_id,
     turn_level,
@@ -74,6 +77,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.stages import REVIEW_STAGE_SETTING, project_stages, review_stage
 from omnigent.factory.ticket_store import (
     ACTOR_LEVEL_CAP_PAYLOAD_KEY,
+    HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_DIGEST,
     NOTIFICATION_DIGEST_PENDING,
@@ -97,6 +101,7 @@ from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
@@ -523,6 +528,844 @@ async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
     await board.worker.run_pass()
     assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED] * 2
     assert not board.worker._retry_at
+
+
+class _UnreadableAnswer(Mapping):
+    """A lookup answer that claims every id and raises when one is read, as a hook's may."""
+
+    def __init__(self, private_detail: str) -> None:
+        self.private_detail = private_detail
+
+    def __contains__(self, key: object) -> bool:
+        return True
+
+    def __getitem__(self, key: str) -> Any:
+        raise ValueError(f"hook answer unreadable: {self.private_detail}")
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(())
+
+    def __len__(self) -> int:
+        return 0
+
+
+class _Lookup:
+    """A deployment's session lookup; *unreadable* sessions are left out of its answer."""
+
+    def __init__(
+        self, board: _Board, unreadable: Iterable[str] = (), *, raw: bool = False
+    ) -> None:
+        self.board = board
+        self.unreadable = set(unreadable)
+        self.raw = (
+            raw  # A raw answer skips the runtime's eligibility check, as a deployment's may.
+        )
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(
+        self, project: Project, session_ids: Sequence[str]
+    ) -> dict[str, Conversation | None]:
+        self.calls.append(tuple(session_ids))
+        read = self.board.factory.session_conversation if self.raw else None
+        return {
+            one: read(one) if read else self.board.factory.project_session(project, one)
+            for one in session_ids
+            if one not in self.unreadable
+        }
+
+    def lookups(self) -> list[tuple[str, ...]]:
+        """The calls that asked for sessions, not the in-use checks that ask for none."""
+        return [call for call in self.calls if call]
+
+
+def _use_lookup(
+    board: _Board, lookup: _Lookup, owned_projects: OwnedProjects | None = None
+) -> None:
+    """Give the board's outbox a session lookup, keeping the same flags and clock source."""
+    board.worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        elect_scanner=lambda: True,
+        batch_writes_enabled=lambda: board.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+        resolve_sessions=lookup,
+        owned_projects=owned_projects,
+    )
+
+
+async def test_a_pass_looks_a_project_up_once_per_unit_and_names_the_roles(board: _Board) -> None:
+    # Each planning unit reads its project's sessions again, and each read names the roles.
+    project = board.project()
+    lead = board.lead(project)
+    builder = board.role(project, "Builder")
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    for _ in range(2):
+        board.comment(project, board.ticket(project), "Status?")
+    await board.worker.run_pass()
+    assert len(lookup.lookups()) == 2
+    for call in lookup.lookups():
+        assert {lead, builder.active_session_id} <= set(call)
+
+
+@pytest.mark.parametrize("kind", ["comment", "digest"])
+async def test_an_unread_session_waits_out_its_backoff_before_the_next_lookup(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # Events stay pending while the router's session is unreadable. Each retry waits out the
+    # delivery backoff: 30 s after the first failure, then 48-60 s of jittered delay.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    project = board.project()
+    lead = board.lead(project)
+    lookup = _Lookup(board, unreadable={lead})
+    _use_lookup(board, lookup)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    tickets = [board.ticket(project) for _ in range(2)]
+    for ticket in tickets:
+        if kind == "comment":
+            board.comment(project, ticket, "Status?")
+        else:
+            board.factory.tickets.append_event(
+                project.id,
+                ticket,
+                kind="updated",
+                actor=ticket_store.EventActor(OWNER),
+                payload={"title": "Renamed"},
+                notification_state=NOTIFICATION_DIGEST_PENDING,
+            )
+    start = clock[0]
+    attempts_at: list[int] = []
+    for elapsed in range(0, 171, 5):
+        clock[0] = start + elapsed
+        before = len(lookup.lookups())
+        await board.worker.run_pass()
+        if len(lookup.lookups()) > before:
+            attempts_at.append(elapsed)
+    # Each event retries on its own jittered schedule once a group fails, so passes can run
+    # more than once per retry; the first retry still waits the full 30 s.
+    assert attempts_at[1] - attempts_at[0] == 30
+    assert 3 <= len(attempts_at) <= 2 * len(tickets)
+    assert board.sent.turns == []
+    still_pending = (
+        {NOTIFICATION_PENDING}
+        if kind == "comment"
+        else {
+            NOTIFICATION_DIGEST_PENDING,
+            ticket_store.NOTIFICATION_BATCH_PENDING,
+            ticket_store.NOTIFICATION_SINGLETON_PENDING,
+        }
+    )
+    assert all(set(board.states(project, ticket, kind)) <= still_pending for ticket in tickets)
+
+
+@pytest.mark.parametrize("path", ["route", "handoff", "expired-digest"])
+async def test_outbox_session_reads_come_from_the_lookup(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # Each formerly-direct read goes through the lookup, so an unreadable session raises or waits.
+    project = board.project()
+    session = board.session(project)
+    ticket = board.ticket(project)
+    lookup = _Lookup(board, unreadable={session})
+    _use_lookup(board, lookup)
+    if path == "route":
+        route = {"deliveries": [{"session": session, "text": "Hi", "worker": False}]}
+        with pytest.raises(SessionLookupUnavailableError):
+            board.worker._route_deliveries(project, route, {})
+    elif path == "handoff":
+        event = board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="comment",
+            actor=ticket_store.EventActor(OWNER),
+            payload={HANDOFF_PAYLOAD_KEY: {"pending": [session]}},
+            notification_state=NOTIFICATION_HANDOFF_PENDING,
+        )
+        monkeypatch.setattr(
+            board.worker,
+            "_clock",
+            lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS * 2,
+        )
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            state = await board.worker._expired_handoff(project, event)
+        # Only the locked recovery read loads the event; the lookup reuses the event it was given.
+        assert len([sql for sql in statements if "FROM project_ticket_events" in sql]) == 1
+        assert state == NOTIFICATION_HANDOFF_PENDING
+        assert board.worker._singleton_retry_key(event) in board.worker._retry_at
+    else:
+        events = [
+            board.factory.tickets.append_event(
+                project.id,
+                ticket,
+                kind="updated",
+                actor=ticket_store.EventActor(OWNER),
+                payload={"title": "Renamed"},
+                notification_state=NOTIFICATION_DIGEST_PENDING,
+            )
+        ]
+        batch = board.factory.tickets.reserve_notification_batch(
+            events, session_id=session, text=ticket_batch_turn(events)
+        )
+        assert batch is not None
+        monkeypatch.setattr(
+            board.worker,
+            "_clock",
+            lambda: events[0].created_at + notifications.PENDING_MAX_AGE_SECONDS * 2,
+        )
+        assert await board.worker._deliver_digest(project, batch, batch.input_id)
+        retry_key = (batch.workspace_id, batch.project_id, batch.input_id)
+        assert retry_key in board.worker._retry_at
+    assert any(session in call for call in lookup.lookups())
+
+
+async def test_a_lookup_running_when_its_pass_ends_keeps_nothing(board: _Board) -> None:
+    project = board.project()
+    session = board.session(project)
+    lookup = _Lookup(board)
+
+    def lookup_outlives_its_pass(project: Project, session_ids: Sequence[str]) -> dict:
+        found = lookup(project, session_ids)
+        if session_ids:
+            board.worker._end_pass_sessions()
+        return found
+
+    board.worker._resolve_sessions = lookup_outlives_its_pass
+    board.worker._prefetch_sessions(project, [session])
+    assert (current_workspace_id(), project.id) not in board.worker._pass_sessions
+
+
+async def test_a_creation_handoff_waits_out_the_router_backoff(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A created event and a router mention in the same window. The unreadable router defers the
+    # handoff, which then waits out 30 s and a jittered 48-60 s before each next lookup.
+    window = notifications.PERSON_UPDATE_SECONDS
+    base = (1_800_000_000 // window) * window + 1
+    clock = [float(base)]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    project = board.project()
+    lead = board.lead(project)
+    lead_name = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID).name
+    lookup = _Lookup(board, unreadable={lead})
+    _use_lookup(board, lookup)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = tickets.create_ticket(board.factory, board.person(project), title="Fix the login")
+    clock[0] = base + 5
+    board.comment(project, ticket["id"], f"@{lead_name} on it")
+    start = clock[0]
+    attempts_at: list[int] = []
+    for elapsed in range(0, 91, 5):
+        clock[0] = start + elapsed
+        before = len(lookup.lookups())
+        await board.worker.run_pass()
+        if len(lookup.lookups()) > before:
+            attempts_at.append(elapsed)
+    assert attempts_at[:2] == [0, 30]
+    assert 50 <= attempts_at[2] - attempts_at[1] <= 60
+    assert board.sent.turns == []
+
+
+async def test_a_hook_answer_gets_the_base_eligibility_check(board: _Board) -> None:
+    # A raw hook answer for a closed session and for another project's session delivers nothing.
+    project = board.project()
+    closed = board.session(project)
+    board.conversations.set_labels(closed, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    foreign = board.session(board.project())
+    _use_lookup(board, _Lookup(board, raw=True))
+    route = {
+        "deliveries": [
+            {"session": closed, "text": "Hi", "worker": False},
+            {"session": foreign, "text": "Hi", "worker": False},
+        ]
+    }
+    deliveries, _ = board.worker._route_deliveries(project, route, {})
+    assert deliveries == []
+
+
+async def test_a_push_does_not_deliver_to_a_session_a_pass_left_open(board: _Board) -> None:
+    # A pass cached the lead as open and is still running; the lead closes; a push on the project
+    # reads the lead fresh and delivers nothing to it.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    _use_lookup(board, _Lookup(board))
+    board.worker._prefetch_sessions(project, [lead])
+    board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    await board.worker.after_write(_written(lambda: board.comment(project, ticket, "Status?")))
+    assert board.sent.to() == []
+
+
+async def test_a_push_reaches_each_events_current_holder(board: _Board) -> None:
+    # A push has two events. The lead moves to a new session while the first delivers, so the
+    # second event must reach the new holder, not the session the push read before.
+    project = board.project()
+    holder = board.lead(project)
+    successor = board.session(project)
+    ticket = board.ticket(project)
+    _use_lookup(board, _Lookup(board, raw=True))
+    board.worker._pass_roles_for(project)()
+    deliver = board.sent
+
+    async def deliver_then_hand_over(session: Any, text: str, **options: Any) -> bool | None:
+        result = await deliver(session, text, **options)
+        if len(deliver.turns) == 1:
+            board.conversations.set_labels(holder, {PROJECT_IDENTITY_LABEL_KEY: ""})
+            board.factory.identities.set_active_session(
+                project.id, LEAD_IDENTITY_UUID, successor, expected=holder
+            )
+            board.conversations.set_labels(
+                successor, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            )
+        return result
+
+    board.worker._deliver = deliver_then_hand_over
+    changes = _written(
+        lambda: (board.comment(project, ticket, "First"), board.comment(project, ticket, "Second"))
+    )
+    await board.worker.after_write(changes)
+    assert board.sent.to() == [holder, successor]
+
+
+async def test_a_lookup_that_answers_no_sessions_defers_its_callers(board: _Board) -> None:
+    # Called with ids, a lookup that answers None has not said the sessions are out of use.
+    project = board.project()
+    session = board.session(project)
+    _use_lookup(board, lambda project, session_ids: {} if not session_ids else None)
+    with pytest.raises(SessionLookupUnavailableError):
+        board.worker._prefetch_sessions(project, [session])
+
+
+@pytest.mark.parametrize("failure", ["raised", "unreadable-answer"])
+async def test_a_failed_lookup_is_called_once_until_its_backoff_is_due(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: str
+) -> None:
+    # A hook's error text, raised or read from its answer, never reaches the logs.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    project = board.project()
+    board.lead(project)
+    ticket = board.ticket(project)
+    calls: list[tuple[str, ...]] = []
+    private_detail = "private-hook-detail-4c9d"
+
+    def lookup(project: Project, session_ids: Sequence[str]) -> Mapping | None:
+        calls.append(tuple(session_ids))
+        if not session_ids:
+            return {}
+        if failure == "raised":
+            raise TimeoutError(f"The session plane timed out: {private_detail}")
+        return _UnreadableAnswer(private_detail)
+
+    _use_lookup(board, lookup)
+    board.comment(project, ticket, "Status?")
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    start = clock[0]
+    for elapsed in range(0, 21, 5):  # Every pass falls before the 24 s earliest retry.
+        clock[0] = start + elapsed
+        await board.worker.run_pass()
+    assert "Session lookup unavailable" in caplog.text
+    assert private_detail not in caplog.text
+    assert len([call for call in calls if call]) == 1
+    assert board.sent.turns == []
+
+
+async def test_an_ambiguous_route_waits_out_its_backoff_before_the_next_lookup(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The lead's delivery outcome is unknown, so its reservation stays pending. Each retry waits
+    # out the backoff rather than looking the lead up again on every pass.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    board.sent.deferred.add(lead)
+    board.comment(project, ticket, "Status?")
+    start = clock[0]
+    attempts_at: list[int] = []
+    for elapsed in range(0, 31, 5):
+        clock[0] = start + elapsed
+        before = len(lookup.lookups())
+        await board.worker.run_pass()
+        if len(lookup.lookups()) > before:
+            attempts_at.append(elapsed)
+    assert attempts_at == [0, 30]
+    assert board.sent.turns == []
+
+
+async def test_a_closed_session_the_hook_labels_gets_no_delivery(board: _Board) -> None:
+    # The hook returns the lead with the closed label, so the pass delivers nothing to it.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    lookup = _Lookup(board, raw=True)
+    _use_lookup(board, lookup)
+    board.comment(project, ticket, "Status?")
+    await board.worker.run_pass()
+    assert lookup.lookups()
+    assert board.sent.to() == []
+
+
+async def test_a_creation_reads_no_router_during_its_backoff(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Within one pass the creation's first look at the unreadable router defers it. A later pass
+    # inside the 30 s backoff makes no read or lookup at all.
+    window = notifications.PERSON_UPDATE_SECONDS
+    base = (1_800_000_000 // window) * window + 1
+    clock = [float(base)]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    project = board.project()
+    lead = board.lead(project)
+    lead_name = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID).name
+    lookup = _Lookup(board, unreadable={lead})
+    _use_lookup(board, lookup)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = tickets.create_ticket(board.factory, board.person(project), title="Fix the login")
+    clock[0] = base + 5
+    board.comment(project, ticket["id"], f"@{lead_name} on it")
+    created = board.factory.tickets.first_event(project.id, ticket["id"], "created")
+    load_roles = board.worker._pass_roles_for(project)
+    remaining, _ = await board.worker._coalesce_creation(project, created, load_roles)
+    assert remaining is None
+    board.worker._end_pass_sessions()
+    calls_before = len(lookup.calls)
+    clock[0] = base + 15
+    remaining, _ = await board.worker._coalesce_creation(project, created, load_roles)
+    assert remaining is None
+    assert len(lookup.calls) == calls_before
+
+
+async def test_k_sessions_cost_one_in_use_check_and_one_lookup_each(board: _Board) -> None:
+    # Three person comments on three tickets, each linked to its own session: the pass makes one
+    # in-use check and one lookup per session, however many events name it.
+    project = board.project()
+    sessions = [board.session(project) for _ in range(3)]
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    for session in sessions:
+        board.comment(project, board.ticket(project, session), "Status?")
+    await board.worker.run_pass()
+    assert len(lookup.calls) == 1 + 3
+
+
+async def test_a_pass_past_its_lookup_cap_waits_for_the_next_pass(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Over the cap an event makes no lookup call and gets no backoff; the next pass delivers it.
+    monkeypatch.setattr(notifications, "MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 2)
+    project = board.project()
+    sessions = [board.session(project) for _ in range(3)]
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    for session in sessions:
+        board.comment(project, board.ticket(project, session), "Status?")
+    await board.worker.run_pass()
+    held = [one for one in sessions if one not in board.sent.to()]
+    assert len(held) == 1
+    assert all(held[0] not in call for call in lookup.calls)
+    assert board.worker._retry_at == {}
+    monkeypatch.undo()
+    await board.worker.run_pass()
+    assert board.sent.to().count(held[0]) == 1
+
+    # Each digest group is its own planning unit: the cap holds eight of nine, and the ninth
+    # waits for the next pass. An expired digest settles without a lookup in the same pass.
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    window = notifications.PERSON_UPDATE_SECONDS
+    stamp = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: stamp[0])
+    for _ in range(9):
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": "Renamed"},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        stamp[0] += window
+    clock = [(stamp[0] // window + 1) * window + 1.0]
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    stamp[0] = clock[0] - notifications.NO_ROUTER_MAX_AGE_SECONDS - 1
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="updated",
+        actor=ticket_store.EventActor(OWNER),
+        payload={"title": "Stale"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    lead_sent_before = board.sent.to().count(lead)
+    await board.worker.run_pass()
+    assert board.sent.to().count(lead) - lead_sent_before == 8
+    states = board.states(project, ticket, "updated")
+    assert states.count(NOTIFICATION_DIGEST_PENDING) == 1
+    assert states.count(NOTIFICATION_SKIPPED) == 1
+    assert board.worker._retry_at == {}
+    await board.worker.run_pass()
+    assert board.sent.to().count(lead) - lead_sent_before == 9
+
+    # Singletons past the cap wait for the next pass. An expired digest behind them settles
+    # without a lookup in the same pass, so the exhausted singletons do not stop it. In owned
+    # mode the pass reports that the held singletons need another pass.
+    _use_lookup(board, lookup, owned_projects=AsyncMock(return_value={project.id}))
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    worker = board.session(project)
+    singles = board.ticket(project)
+    stamp[0] = clock[0] - 1
+    for _ in range(10):
+        board.factory.tickets.append_event(
+            project.id,
+            singles,
+            kind="comment",
+            actor=ticket_store.EventActor(user_id=OWNER, session_id=worker),
+            payload={
+                "text": "Ready for review.",
+                ticket_store.BATCH_PAYLOAD_KEY: {"version": 1, "singleton": lead},
+            },
+            notification_state=ticket_store.NOTIFICATION_SINGLETON_PENDING,
+        )
+    stamp[0] = clock[0] - notifications.NO_ROUTER_MAX_AGE_SECONDS - 1
+    board.factory.tickets.append_event(
+        project.id,
+        singles,
+        kind="comment",
+        actor=ticket_store.EventActor(OWNER),
+        payload={"text": "Stale"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    assert await board.worker.run_pass() is True
+    states = board.states(project, singles)
+    assert states.count(NOTIFICATION_SKIPPED) == 1
+    assert states.count(ticket_store.NOTIFICATION_SINGLETON_PENDING) >= 1
+    assert board.worker._retry_at == {}
+    await board.worker.run_pass()
+    assert board.states(project, singles).count(ticket_store.NOTIFICATION_SINGLETON_PENDING) == 0
+
+    # At a zero cap the project's first unit still goes through, and its second unit waits.
+    monkeypatch.setattr(notifications, "MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 0)
+    stamp[0] = clock[0] + window
+    for _ in range(2):
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": "Again"},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        stamp[0] += window
+    clock[0] = (stamp[0] // window + 1) * window + 1.0
+    lead_sent_before = board.sent.to().count(lead)
+    await board.worker.run_pass()
+    assert board.sent.to().count(lead) - lead_sent_before == 1
+    assert board.states(project, ticket, "updated").count(NOTIFICATION_DIGEST_PENDING) == 1
+    assert board.worker._retry_at == {}
+
+
+async def test_a_hooked_person_comment_lists_the_roles_once(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The unit's one role listing serves both its router and its active-session reads.
+    project = board.project()
+    board.lead(project)
+    session = board.session(project)
+    _use_lookup(board, _Lookup(board))
+    listings: list[str] = []
+    load_roles = board.worker._roles
+
+    def counting_load(project: Project) -> dict[str, ProjectIdentity]:
+        listings.append(project.id)
+        return load_roles(project)
+
+    monkeypatch.setattr(board.worker, "_roles", counting_load)
+    board.comment(project, board.ticket(project, session), "Status?")
+    await board.worker.run_pass()
+    assert session in board.sent.to()
+    assert listings == [project.id]
+
+
+async def test_a_role_reassigned_after_an_earlier_digest_gets_the_next_one(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two digest windows of one actor make two groups. The lead moves to a new session while
+    # the first group delivers, so the second group's router is the new session.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    successor = board.session(project)
+    _use_lookup(board, _Lookup(board, raw=True))
+    deliver = board.sent
+
+    async def deliver_then_move(session: Any, text: str, **options: Any) -> bool | None:
+        result = await deliver(session, text, **options)
+        if len(deliver.turns) == 1:
+            board.conversations.set_labels(lead, {PROJECT_IDENTITY_LABEL_KEY: ""})
+            board.factory.identities.set_active_session(
+                project.id, LEAD_IDENTITY_UUID, successor, expected=lead
+            )
+            board.conversations.set_labels(
+                successor, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            )
+        return result
+
+    board.worker._deliver = deliver_then_move
+    window = notifications.PERSON_UPDATE_SECONDS
+    stamp = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: stamp[0])
+    for title in ("First", "Second"):
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        stamp[0] += window
+    clock = [(stamp[0] // window + 1) * window + 1.0]
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    await board.worker.run_pass()
+    assert deliver.to() == [lead, successor]
+
+
+async def test_a_session_closed_after_an_earlier_delivery_gets_a_fresh_read(board: _Board) -> None:
+    # The lead closes while the page delivers. The next event reads it again, so the lookup
+    # names it twice and nothing reaches it after it closed.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    lookup = _Lookup(board, raw=True)
+    _use_lookup(board, lookup)
+    deliver = board.sent
+
+    async def deliver_then_close(session: Any, text: str, **options: Any) -> bool | None:
+        result = await deliver(session, text, **options)
+        if len(deliver.turns) == 1:
+            board.conversations.set_labels(lead, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        return result
+
+    board.worker._deliver = deliver_then_close
+    board.comment(project, ticket, "Status?")
+    board.comment(project, ticket, "Again?")
+    await board.worker.run_pass()
+    assert deliver.to() == [lead]
+    assert sum(lead in call for call in lookup.lookups()) == 2
+
+
+async def test_a_lookup_under_a_row_lock_answers_only_from_what_it_read(board: _Board) -> None:
+    # Under the row lock a session nobody read yet is not looked up; the caller defers instead.
+    project = board.project()
+    session = board.session(project)
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    with pytest.raises(SessionLookupUnavailableError):
+        board.worker._prefetch_sessions(project, [session], may_call=False)
+    with pytest.raises(SessionLookupUnavailableError):
+        board.worker._input_saved(project, session, "input", may_call=False)
+    assert lookup.calls == []
+
+
+async def test_a_session_the_lookup_answers_under_another_id_gets_no_delivery(
+    board: _Board,
+) -> None:
+    # The lookup answers for the ticket's linked session with another session's conversation.
+    # The event defers, and nothing reaches the other session under the linked session's name.
+    project = board.project()
+    linked = board.session(project)
+    other = board.session(project)
+    ticket = board.ticket(project, linked)
+
+    def answer_with_other(project: Project, session_ids: Sequence[str]) -> dict[str, Any]:
+        if not session_ids:
+            return {}
+        return {one: board.factory.session_conversation(other) for one in session_ids}
+
+    _use_lookup(board, answer_with_other)
+    board.comment(project, ticket, "Status?")
+    await board.worker.run_pass()
+    assert board.worker._retry_at
+    assert board.sent.to() == []
+
+
+async def test_a_route_resume_looks_up_all_its_destinations_in_one_call(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A resume with nine unfinished destinations costs one ids call, not one per destination.
+    # The cap is raised so a per-destination read fails on the count, not on the budget.
+    monkeypatch.setattr(notifications, "MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 100)
+    project = board.project()
+    sessions = [board.session(project) for _ in range(9)]
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    route = {"deliveries": [{"session": one, "text": "Hi", "worker": False} for one in sessions]}
+    deliveries, _ = board.worker._route_deliveries(project, route, {})
+    assert len(deliveries) == 9
+    assert len(lookup.lookups()) == 1
+
+
+async def test_a_single_event_past_the_lookup_cap_is_delivered_in_one_pass(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With the cap at one, this event makes more ids reads than the cap. As the project's first
+    # event of the pass it still finishes in that pass.
+    monkeypatch.setattr(notifications, "MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 1)
+    project = board.project()
+    board.lead(project)
+    session = board.session(project)
+    ticket = board.ticket(project, session)
+    lookup = _Lookup(board)
+    _use_lookup(board, lookup)
+    board.comment(project, ticket, "Status?")
+    await board.worker.run_pass()
+    assert len(lookup.lookups()) > 1
+    assert session in board.sent.to()
+
+
+async def test_a_session_the_hook_reports_missing_reads_as_base_does(board: _Board) -> None:
+    # None means the session doesn't exist. Base reads a missing session as not saved, and so
+    # does the hook path.
+    project = board.project()
+    missing = "0" * 32
+    _use_lookup(
+        board, lambda project, session_ids: {} if not session_ids else dict.fromkeys(session_ids)
+    )
+    saved = board.worker._input_saved(project, missing, "1" * 32)
+    assert saved is False
+    assert saved == board.factory.notification_input_saved(project, missing, "1" * 32)
+
+
+async def test_a_closed_session_holding_the_input_reads_as_saved(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The hook returns a closed session as its Conversation, so the input-saved check decides on
+    # it. Saved receipts are faked: this session holds the input. Base reads it as saved too.
+    project = board.project()
+    closed = board.session(project)
+    board.conversations.set_labels(closed, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    monkeypatch.setattr(
+        board.conversations,
+        "factory_delivery_saved",
+        lambda conversation_id, item_id, **_: conversation_id == closed,
+    )
+    _use_lookup(board, _Lookup(board, raw=True))
+    saved = board.worker._input_saved(project, closed, "1" * 32)
+    assert saved is True
+    assert saved == board.factory.notification_input_saved(project, closed, "1" * 32)
+
+
+def _closed_first_session_event(board: _Board, path: str) -> Project:
+    """Close the session that *path* reads first, then queue one event that reads it."""
+    project = board.project()
+    ticket = board.ticket(project)
+    if path == "digest":
+        board.conversations.set_labels(board.lead(project), {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": "Renamed"},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        return project
+    reviewer = board.role(project, "Reviewer")
+    reviewing = reviewer.active_session_id
+    assert reviewing is not None
+    board.conversations.set_labels(reviewing, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    return project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["digest", "review"])
+async def test_a_closed_first_session_waits_out_its_backoff_before_the_next_read(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # With the hook set, a closed router or first reviewer makes no progress. The event waits
+    # out its backoff, so the next pass reads nothing until the read is due again.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    _closed_first_session_event(board, path)
+    lookup = _Lookup(board, raw=True)
+    _use_lookup(board, lookup)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    window = notifications.PERSON_UPDATE_SECONDS
+    clock[0] = (1_800_000_001 // window + 1) * window + 1
+    await board.worker.run_pass()
+    assert lookup.lookups()
+    reads = len(lookup.calls)
+    await board.worker.run_pass()
+    assert len(lookup.calls) == reads
+    clock[0] += notifications.RETRY_MAX_SECONDS
+    await board.worker.run_pass()
+    assert len(lookup.calls) > reads
+    assert board.sent.turns == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["digest", "review"])
+async def test_a_closed_first_session_without_the_hook_backs_off_only_a_missing_router(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    # Without the hook a closed first reviewer is retried on each pass as before. A digest whose
+    # router is closed waits out its backoff, since the router may stay stopped until a Start.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    _closed_first_session_event(board, path)
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    window = notifications.PERSON_UPDATE_SECONDS
+    clock[0] = (1_800_000_001 // window + 1) * window + 1
+    for _ in range(2):
+        await board.worker.run_pass()
+        assert board.sent.turns == []
+        assert bool(board.worker._retry_at) is (path == "digest")
+
+
+async def test_a_pass_without_the_hook_reads_the_roles_as_before(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With no lookup, two digest groups of one pass read the project's roles as the base code does.
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    window = notifications.PERSON_UPDATE_SECONDS
+    stamp = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: stamp[0])
+    for title in ("First", "Second"):
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        stamp[0] += window
+    clock = [(stamp[0] // window + 1) * window + 1.0]
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    role_loads: list[str] = []
+    load_roles = board.worker._roles
+
+    def counting_load(project: Project) -> dict[str, ProjectIdentity]:
+        role_loads.append(project.id)
+        return load_roles(project)
+
+    monkeypatch.setattr(board.worker, "_roles", counting_load)
+    await board.worker.run_pass()
+    assert board.sent.to() == [lead, lead]
+    assert role_loads == [project.id]
 
 
 @pytest.mark.parametrize("count", [1, 60], ids=["one", "batch-split"])
@@ -1310,6 +2153,39 @@ async def test_inactive_and_deleted_projects_do_not_starve_an_active_project(
 
 
 @pytest.mark.asyncio
+async def test_one_projects_read_error_does_not_stall_other_projects(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A project whose read raises is skipped for that pass and delivered once the error clears."""
+    monkeypatch.setattr(notifications, "PAGES_PER_PASS", 1)
+    broken = board.project("0" * 31 + "1")
+    active = board.project("f" * 32)
+    broken_lead = board.lead(broken)
+    active_lead = board.lead(active)
+    board.comment(broken, board.ticket(broken), "Broken project")
+    board.comment(active, board.ticket(active), "Active project")
+    real_scope = notifications.project_background_scope
+    failing = {"broken": True}
+
+    def flaky_scope(runtime: Any, workspace_id: int, project_id: str, **options: Any) -> Any:
+        if failing["broken"] and project_id == broken.id:
+            raise RuntimeError("no workspace request context is set")
+        return real_scope(runtime, workspace_id, project_id, **options)
+
+    monkeypatch.setattr(notifications, "project_background_scope", flaky_scope)
+    await board.worker.run_pass()
+    assert board.sent.to() == [active_lead]
+    pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    assert {event.project_id for event in pending} == {broken.id}
+    failing["broken"] = False
+    passes = 0
+    while broken_lead not in board.sent.to() and passes < 5:
+        await board.worker.run_pass()
+        passes += 1
+    assert board.sent.to() == [active_lead, broken_lead]
+
+
+@pytest.mark.asyncio
 async def test_delivered_text_is_fenced_and_cant_close_its_block(board: _Board) -> None:
     project = board.project()
     board.lead(project)
@@ -1482,6 +2358,15 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
     assert written == [None]
 
 
+def _identity_row_reads(statements: list[str]) -> list[str]:
+    """The statements that read one whole identity row by id, not the role listing."""
+    return [
+        sql
+        for sql in statements
+        if "FROM project_identities" in sql and "ORDER BY" not in sql and "AS instructions" in sql
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("review", "stage_ids", "chosen", "stage_names", "expected_handoff"),
@@ -1502,6 +2387,11 @@ async def test_a_reply_and_the_handoff_it_settles_are_saved_together(
     ],
     ids=["default-stages", "code-review", "renamed-review-id", "complete-review-name", "setting"],
 )
+@pytest.mark.parametrize(
+    ("hooked", "reviewer_listed"),
+    [(False, True), (True, True), (True, False)],
+    ids=["base", "hooked", "hooked-off-listing-page"],
+)
 async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     board: _Board,
     review: str,
@@ -1509,6 +2399,8 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     chosen: str | None,
     stage_names: dict[str, str],
     expected_handoff: bool,
+    hooked: bool,
+    reviewer_listed: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Review transitions route work between reviewer and workers within the relay cap."""
@@ -1547,6 +2439,11 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     assert project is not None
     reviewing = reviewer.active_session_id
     assert reviewing is not None
+    if hooked:
+        _use_lookup(board, _Lookup(board))
+    if not reviewer_listed:
+        # The listing's first page holds only the Lead, so the reviewer is read by id.
+        monkeypatch.setattr(notifications, "IDENTITY_PAGE_MAX", 1)
     ticket = board.ticket(project, worker, reviewing)
     # The worker's agent runs as an Editor, so what it writes is relayed as the Editor.
     board.share(project, EDITOR, LEVEL_EDIT)
@@ -1559,9 +2456,21 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
         assert board.sent.turns == []
         assert board.states(project, ticket, "updated") == [NOTIFICATION_DIGEST_PENDING]
         return
+    if not reviewer_listed:
+        # Past the listing's first page, the move still reaches the reviewer, read by id. The
+        # worker's relay reads the same listing as base does, so this case stops at the move.
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await board.worker.run_pass()
+        assert len(_identity_row_reads(statements)) == 1
+        assert board.sent.to() == [reviewing]
+        assert board.sent.turns[0].automatic == "ticket_update"
+        return
     tickets.comment_on_ticket(factory, as_editor, ticket, text="Ready: commit abc1234.")
     board.comment(project, ticket, "One blocking finding.", by=reviewing)
-    await board.worker.run_pass()
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        await board.worker.run_pass()
+    # With the lookup, the reviewer's identity comes from the role listing, not a second read.
+    assert len(_identity_row_reads(statements)) == (0 if hooked else 1)
     handoff, to_reviewer, to_worker = board.sent.turns
     assert (handoff.session_id, handoff.automatic) == (reviewing, "ticket_update")
     assert "yours to review" in handoff.text
@@ -1576,9 +2485,9 @@ async def test_a_move_into_the_review_stage_hands_the_ticket_to_the_reviewer(
     assert to_worker.session_id == worker and "One blocking finding." in to_worker.text
     assert [turn.user_id for turn in board.sent.turns] == [EDITOR, EDITOR, OWNER]
 
-    if stage_ids is None:
-        from omnigent.factory import notifications
-
+    # The deferred retry below waits out the lookup's backoff when hooked, so only the base run
+    # checks the relay budget.
+    if stage_ids is None and not hooked:
         monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
         board.sent.deferred.add(reviewing)
         board.comment(project, ticket, "Retry after reconnect at 4f9c2ab", by=worker)
@@ -1726,6 +2635,12 @@ _WORKER = "the ticket's worker"
         ),
         ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
+        ("other_reviewer", "gate-ok set, no reply needed.", None),
+        (
+            "other_reviewer",
+            "@Reviewer the log is attached.",
+            ("reviewer", "another reviewer", _RE_REVIEW),
+        ),
     ],
     ids=[
         "status",
@@ -1735,6 +2650,8 @@ _WORKER = "the ticket's worker"
         "mention-of-worker",
         "co-reviewer",
         "lead",
+        "non-listed-reviewer-info",
+        "non-listed-reviewer-mention",
     ],
 )
 @pytest.mark.asyncio
@@ -1749,6 +2666,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         "reviewer": board.role(project, "Reviewer"),
         "reliability": board.role(project, "Reliability Reviewer"),
         "preview": board.role(project, "Preview Engineer"),
+        "other_reviewer": board.role(project, "Quality Reviewer"),
     }
     for key, role in roles.items():
         assert role.active_session_id is not None
@@ -2434,8 +3352,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                     fault.setattr(
                         board.factory.tickets, "set_notification_state", crash_settlement
                     )
-                    with pytest.raises(SQLAlchemyError):
-                        await writer.run_pass()
+                    # The pass skips the failed project; the handoff must still recover.
+                    await writer.run_pass()
             pending = board.factory.tickets.first_event(project.id, ticket, "comment")
             assert pending is not None
             assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
@@ -2608,8 +3526,13 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("hook, revoke", [(False, False), (True, False), (True, True)])
-async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bool) -> None:
+@pytest.mark.parametrize(
+    "hook, revoke, supplied_scope",
+    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
+)
+async def test_poll_binds_owner_generation(
+    board: _Board, hook: bool, revoke: bool, supplied_scope: bool
+) -> None:
     from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -2623,6 +3546,13 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
     owner = accounts.create_user_with_password(OWNER, "initial")
     assert owner.account_generation is not None
     rejected = []
+    owner_scope_entries: list[str | None] = []
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        owner_scope_entries.append(owner_id)
+        with account_authority_scope(owner_id, owner.account_generation):
+            yield
 
     async def deliver(*args, **kwargs):
         if revoke:
@@ -2637,10 +3567,12 @@ async def test_poll_binds_owner_generation(board: _Board, hook: bool, revoke: bo
     worker = FactoryNotifications(
         board.factory,
         deliver,
+        owner_scope=owner_scope if supplied_scope else None,
         owned_projects=AsyncMock(return_value={project.id}) if hook else None,
         batch_writes_enabled=lambda: True,
     )
     await worker.run_pass()
+    assert set(owner_scope_entries) == ({OWNER} if supplied_scope else set())
     assert rejected == ([ErrorCode.UNAUTHORIZED] if revoke else [])
     assert board.sent.to() == ([] if revoke else [lead])
     assert board.states(project, ticket) == [
@@ -4968,6 +5900,8 @@ _WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (F
     [
         ("agent comment", "never"),
         ("agent move to review", "never"),
+        ("agent move from review to the check stage", "never"),
+        ("agent move from the check stage to the human stage", "window"),
         ("agent move to done", "window"),
         ("person comment", "now"),
         ("needs-human change", "window"),
@@ -4989,6 +5923,20 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     project = board.project()
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [
+                {"id": stage_id, "name": stage_id.title()}
+                for stage_id in ("open", "in_progress", "review", "checks", "human_review", "done")
+            ]
+        },
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
     router = board.lead(project)
     worker = board.session(project)
     ticket = board.ticket(project, worker)
@@ -4999,6 +5947,10 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     acts = {
         "agent comment": lambda: comment(text="Hi."),
         "agent move to review": lambda: update(stage_id="review"),
+        "agent move from review to the check stage": lambda: update(stage_id="checks"),
+        "agent move from the check stage to the human stage": lambda: update(
+            stage_id="human_review"
+        ),
         "agent move to done": lambda: update(stage_id="done"),
         "person comment": lambda: person(text="Check?"),
         "needs-human change": lambda: update(add_labels=[{"key": "needs-human", "value": "Why?"}]),
@@ -5026,6 +5978,10 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     }
     if event == "agent clears needs-human":
         update(add_labels=[{"key": "needs-human", "value": "Which?"}])
+    if event == "agent move from review to the check stage":
+        update(stage_id="review")
+    elif event == "agent move from the check stage to the human stage":
+        update(stage_id="checks")
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
     await board.worker.run_pass()
     board.sent.turns.clear()
@@ -5105,6 +6061,53 @@ async def test_skipped_agent_activity_is_not_carried_into_a_persons_wake(
     await board.worker.run_pass()
     texts = "\n".join(turn.text for turn in board.sent.turns)
     assert "Can you check the login flow?" in texts and "Login." not in texts
+
+
+@pytest.mark.asyncio
+async def test_digest_backs_off_a_stopped_router_without_a_resolve_hook(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stopped router isn't re-resolved every digest pass, and gets the digest once started."""
+
+    def role_reads(statements: list[str]) -> int:
+        # Resolving the router starts by listing the project's roles.
+        return sum(
+            "FROM project_identities" in statement
+            and "ORDER BY project_identities.created_at" in statement
+            for statement in statements
+        )
+
+    project = board.project()
+    lead = board.lead(project)
+    assert board.worker._resolve_sessions is None
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    ticket = board.ticket(project)
+    board.conversations.update_conversation(lead, archived=True)
+    tickets.update_ticket(board.factory, board.person(project), ticket, title="Owner's edit")
+    clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
+    with recorded_statements(board.db_uri, own_work_only=True) as first:
+        await board.worker.run_pass()
+    assert role_reads(first) > 0
+    assert board.sent.turns == []
+
+    # Digest passes before the backoff is due don't look the router up again.
+    with recorded_statements(board.db_uri, own_work_only=True) as backed_off:
+        for _ in range(3):
+            clock[0] += notifications.DIGEST_POLL_SECONDS
+            await board.worker.run_pass()
+    assert backed_off
+    assert role_reads(backed_off) == 0
+
+    # Once started, the router gets the digest at the next due pass.
+    board.conversations.update_conversation(lead, archived=False)
+    clock[0] += notifications.RETRY_SECONDS
+    with recorded_statements(board.db_uri, own_work_only=True) as resumed:
+        await board.worker.run_pass()
+    assert role_reads(resumed) > 0
+    assert board.sent.to() == [lead]
+    assert "Owner's edit" in board.sent.turns[0].text
 
 
 @pytest.mark.asyncio
@@ -5268,6 +6271,9 @@ async def test_digest_waits_for_an_owner_started_session_then_expires_without_on
         clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS + 1
         board.comment(project, first["id"], "@Lead a fresh comment must still arrive")
     lead = board.lead(project)
+    if not mention:
+        # The digest found no router, so it waits out its backoff before reading it again.
+        clock[0] += notifications.RETRY_SECONDS
     board.worker._next_lane = first_lane
     await board.worker.run_pass()
     await board.worker.run_pass()

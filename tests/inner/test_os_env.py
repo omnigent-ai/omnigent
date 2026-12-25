@@ -801,6 +801,10 @@ def test_git_reads_preserve_filters_inside_the_session_sandbox(
     index = (repo / ".git/index").read_bytes()
     monkeypatch.setenv("HOME", str(workspace))
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing-git-dir"))
+    if backend == "none":
+        # Unsandboxed reads run hardened by default and never start the repository's filter;
+        # this case pins the switched-off behavior, the hardened one is tested separately.
+        monkeypatch.setenv("OMNIGENT_UNCONTAINED_GIT_READ_HARDENING", "0")
     os_env = _helper_env(workspace, backend)
     try:
         result = os_env.run_git(["status", "--porcelain", "--", "file"], repo, 5)

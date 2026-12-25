@@ -8,9 +8,11 @@ import itertools
 import json
 import math
 import os
+import re
 import time
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import PurePosixPath
 from typing import Any, NamedTuple
 from urllib.parse import urlsplit
@@ -34,7 +36,7 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.policies.types import EvaluationContext
+from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
@@ -46,8 +48,11 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import (
-    any_policies_apply,
+    ASK_BEFORE_PI_CHANGES_POLICY,
+    PolicyBuild,
+    build_guard_policy_engine,
     build_policy_engine,
+    policy_build_needed,
     policy_specs_cache_age,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
@@ -56,6 +61,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -74,7 +80,10 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
-from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+from omnigent.server.routes._codex_elicitation import (
+    _json_preview,
+    parse_codex_elicitation_request,
+)
 from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
@@ -108,14 +117,18 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
+    _join_parked_harness_elicitation,
+    _native_ask_elicitation_params,
+    _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
-    _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
+    _spawn_routing_backing,
 )
 from omnigent.server.schemas import (
     ElicitationRequestParams,
 )
 from omnigent.spec.types import (
+    DEFAULT_ASK_TIMEOUT,
     Phase,
     PolicyAction,
 )
@@ -134,6 +147,8 @@ _CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
 # A config-edit card waits this long, then resolves to a deny. The usual day-long wait
 # ends in Claude's TUI prompt, which an unattended run never answers.
 _CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S = 600.0
+# The antigravity bridge's ids: "elicit_agy_" + 32 hex chars.
+_ANTIGRAVITY_ELICITATION_ID_RE = re.compile(r"^elicit_agy_[0-9a-f]{32}$")
 _UNANSWERED_CONFIG_EDIT_DENIAL = (
     "Editing Claude Code configuration needs a person's approval, and nobody answered "
     "within 10 minutes. The file was not changed."
@@ -396,6 +411,93 @@ async def _write_policy_state_serialized(
     :param args: Positional arguments for ``write``.
     """
     await _build_policy_engine_serialized(session_id, write, *args)
+
+
+def _pi_ask_ack(phase: Phase, engine: PolicyEngine) -> dict[str, str]:
+    """Tell a Pi ``ask`` session's extension that this server asked before its tool.
+
+    Its extension blocks a tool that isn't a read when an ALLOW lacks this, as from
+    a server that doesn't know the mode.
+
+    :param phase: The evaluated phase.
+    :param engine: The engine that decided it.
+    :returns: ``{"permission_mode": "ask"}`` when the engine holds the Pi guard, else ``{}``.
+    """
+    if phase == Phase.TOOL_CALL and engine.spec_for(ASK_BEFORE_PI_CHANGES_POLICY) is not None:
+        return {"permission_mode": "ask"}
+    return {}
+
+
+_PI_REWRITTEN_CALL_REASON = (
+    "Pi can't run this call in ask mode: a policy changed its arguments, "
+    "but Pi would run the original ones."
+)
+
+
+def _refuse_rewritten_pi_call(
+    phase: Phase, engine: PolicyEngine, result: PolicyResult
+) -> PolicyResult:
+    """Deny a Pi ``ask`` tool call that a policy rewrote, before it asks.
+
+    Pi runs the arguments it sent, so a card would show the rewrite while Approve ran the original.
+    """
+    if result.data is None or result.action == PolicyAction.DENY or not _pi_ask_ack(phase, engine):
+        return result
+    return replace(
+        result,
+        action=PolicyAction.DENY,
+        reason=_PI_REWRITTEN_CALL_REASON,
+        deciding_policies=None,
+        set_labels=None,
+        state_updates=None,
+        data=None,
+    )
+
+
+def _native_ask_verdict_response(
+    phase: Phase,
+    result: PolicyResult,
+    engine: PolicyEngine,
+    *,
+    approved: bool,
+    decline_reason: str | None = None,
+) -> Response:
+    """
+    Return a native hook's ALLOW / DENY for an ASK a human answered.
+
+    :param phase: The gated phase, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, for the reason and the deciding policy.
+    :param engine: The engine that decided it, for Pi's ask-mode ack.
+    :param approved: Whether the human accepted.
+    :param decline_reason: The reason for an explicit decline, e.g.
+        ``"Approve running Bash?"`` (``""`` uses a default); ``None`` when
+        the human didn't decline.
+    :returns: The JSON verdict response.
+    """
+    body: dict[str, Any]
+    if decline_reason is not None:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": decline_reason or "Approval was declined.",
+        }
+        gate = "declined"
+    elif approved:
+        body = {"result": "POLICY_ACTION_ALLOW", **_pi_ask_ack(phase, engine)}
+        gate = "ask"
+    else:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": result.reason or "Approval was not granted.",
+        }
+        gate = "ask"
+    add_audit_attrs(
+        policy_verdict=body["result"],
+        policy_phase=phase.value,
+        policy_reason=body.get("reason"),
+        policy_gate=gate,
+        policy_workspace_id=result.deciding_policy_workspace_id,
+    )
+    return Response(content=json.dumps(body), media_type="application/json")
 
 
 def _no_policy_allow_body(
@@ -777,6 +879,9 @@ def register_hooks_routes(
             # (or None when absent).
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
+            question_source="claude-native"
+            if is_claude and tool_name == "AskUserQuestion"
+            else None,
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)
@@ -1345,19 +1450,46 @@ def register_hooks_routes(
         # expires. The caches expire every 30 s and start empty after a restart,
         # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        if not await asyncio.to_thread(
-            any_policies_apply,
-            spec=loaded.spec,
-            conversation_id=session_id,
-            default_policies=_caps.default_policies,
-            policy_store=policy_store,
-            phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
-            # A sub-agent conversation's own guardrails live on the CHILD
-            # spec inside this bundle; without the row the check would
-            # fast-path skip a bundle whose only policies are child-declared.
-            conversation=conv,
-        ):
+
+        def _automation_factory() -> Any:
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            factory = getattr(request.app.state, "factory", None)
+            return (
+                factory
+                if getattr(request.state, "verified_policy_source_id", None) == session_id
+                and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                and factory is not None
+                and factory.enabled_for(user_id)
+                else None
+            )
+
+        def _classify() -> PolicyBuild:
+            build = policy_build_needed(
+                spec=loaded.spec,
+                conversation_id=session_id,
+                default_policies=_caps.default_policies,
+                policy_store=policy_store,
+                phase=phase,
+                tool_name=data.get("name") if isinstance(data, dict) else None,
+                # A sub-agent conversation's own guardrails live on the CHILD
+                # spec inside this bundle; without the row the check would
+                # fast-path skip a bundle whose only policies are child-declared.
+                conversation=conv,
+                native_tool_hook=True,
+            )
+            if (
+                build is PolicyBuild.NONE
+                and phase == Phase.TOOL_CALL
+                and isinstance(data, dict)
+                and data.get("name") == "sys_scheduled_task_delete"
+                and _automation_factory() is not None
+            ):
+                return PolicyBuild.GUARDS
+            return build
+
+        build_needed = await asyncio.to_thread(_classify)
+        if build_needed is PolicyBuild.NONE:
             return Response(
                 content=json.dumps(
                     _no_policy_allow_body(
@@ -1368,9 +1500,10 @@ def register_hooks_routes(
             )
 
         # A deployment's connection factory may fetch credentials over the network.
+        # The guards call no LLM, so only the full build needs it.
         _host_conn = (
             await asyncio.to_thread(_caps.policy_llm_connection_factory)
-            if _caps.policy_llm_connection_factory
+            if _caps.policy_llm_connection_factory and build_needed is PolicyBuild.FULL
             else None
         )
 
@@ -1390,6 +1523,32 @@ def register_hooks_routes(
             :returns: A :class:`PolicyEngine` seeded with the latest
                 persisted state for ``session_id``.
             """
+            nonlocal build_needed, _host_conn
+            if build_needed is PolicyBuild.GUARDS:
+                # Recheck live activation and policies before any guard-only read.
+                build_needed = _classify()
+                if build_needed is PolicyBuild.FULL and _caps.policy_llm_connection_factory:
+                    _host_conn = _caps.policy_llm_connection_factory()
+            if build_needed is PolicyBuild.NONE:
+                return PolicyEngine(
+                    policies=[],
+                    label_defs={},
+                    ask_timeout=DEFAULT_ASK_TIMEOUT,
+                    conversation_id=session_id,
+                    initial_labels=conv.labels,
+                    conversation_store=conversation_store,
+                )
+            if build_needed is PolicyBuild.GUARDS:
+                # Mandatory guards need one fresh row, without loading its spawn tree.
+                return build_guard_policy_engine(
+                    spec=loaded.spec,
+                    conversation_id=session_id,
+                    conversation_store=conversation_store,
+                    expected_agent_id=agent.id,
+                    native_tool_hook=True,
+                    automation_factory=_automation_factory(),
+                    automation_owner=user_id,
+                )
             return build_policy_engine(
                 spec=loaded.spec,
                 conversation_id=session_id,
@@ -1402,6 +1561,13 @@ def register_hooks_routes(
                 policy_store=get_policy_store(),
                 server_llm=_caps.llm,
                 host_connection=_host_conn,
+                native_tool_hook=True,
+                automation_factory=(
+                    getattr(request.app.state, "factory", None)
+                    if getattr(request.state, "verified_policy_source_id", None) == session_id
+                    else None
+                ),
+                automation_owner=user_id,
             )
 
         # The build makes several synchronous store reads.
@@ -1437,7 +1603,11 @@ def register_hooks_routes(
                 )
                 workspace = host.workspace if host is not None else None
             default_tool_call_cwd(ctx, workspace)
-        result = await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes)
+        result = _refuse_rewritten_pi_call(
+            phase,
+            engine,
+            await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
+        )
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1473,75 +1643,96 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                # Built here only for a retry whose card is up, then reused by the gate.
+                content_preview: str | None = None
+                if (
+                    hook_elicitation_id is not None
+                    and _open_parked_harness_elicitation(session_id, hook_elicitation_id)
+                    is not None
+                ):
+                    # A retry of a call whose card is still up waits on that
+                    # card. Queuing on the lock behind its own first attempt
+                    # would show the card again once the first is answered.
+                    content_preview = _json_preview(data)
+                    joined = await _join_parked_harness_elicitation(
+                        request,
+                        session_id=session_id,
+                        elicitation_id=hook_elicitation_id,
+                        params=_native_ask_elicitation_params(
+                            phase, result, content_preview=content_preview
+                        ),
+                    )
+                    if joined is not None:
+                        # The first attempt applies the side effects and the
+                        # decline's interrupt before this one returns the verdict,
+                        # and its failure raises here too.
+                        verdict = joined.verdict
+                        add_audit_attrs(policy_ask_joined=True)
+                        return _native_ask_verdict_response(
+                            phase,
+                            result,
+                            engine,
+                            approved=verdict is not None and verdict.action == "accept",
+                            decline_reason=(
+                                result.reason or ""
+                                if verdict is not None and verdict.action == "decline"
+                                else None
+                            ),
+                        )
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
-                    result = await engine.evaluate(
-                        ctx, read_only=is_read_only, run_writes=run_writes
+                    result = _refuse_rewritten_pi_call(
+                        phase,
+                        engine,
+                        await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
                     )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        effects = _HarnessElicitationEffects()
+                        decline_reason: str | None = None
                         try:
-                            approved = await _hold_native_ask_gate(
-                                request,
-                                session_id=session_id,
-                                phase=phase,
-                                data=data,
-                                engine=engine,
-                                result=result,
-                                conversation_store=conversation_store,
-                                elicitation_id=hook_elicitation_id,
-                            )
-                        except ElicitationDeclinedError as exc:
-                            # Explicit user decline: interrupt the native
-                            # harness BEFORE returning the hook deny so the
-                            # Escape key reaches Claude Code's tmux pane first.
-                            # By the time the DENY response reaches the hook
-                            # subprocess, the abort signal is already queued.
-                            # Best-effort: forwarding failures are swallowed.
-                            await _forward_session_change_to_runner(
-                                session_id,
-                                get_server_runner_router(),
-                                {"type": "interrupt"},
-                            )
-                            decline_body = {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": exc.args[0] or "Approval was declined.",
-                            }
-                            add_audit_attrs(
-                                policy_verdict="POLICY_ACTION_DENY",
-                                policy_phase=phase.value,
-                                policy_reason=decline_body["reason"],
-                                policy_gate="declined",
-                                policy_workspace_id=result.deciding_policy_workspace_id,
-                            )
-                            return Response(
-                                content=json.dumps(decline_body),
-                                media_type="application/json",
-                            )
-                        approval_body: dict[str, Any] = (
-                            {"result": "POLICY_ACTION_ALLOW"}
-                            if approved
-                            else {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": result.reason or "Approval was not granted.",
-                            }
-                        )
-                        add_audit_attrs(
-                            policy_verdict=approval_body["result"],
-                            policy_phase=phase.value,
-                            policy_gate="ask",
-                            policy_workspace_id=result.deciding_policy_workspace_id,
-                        )
-                        if approval_body.get("reason"):
-                            add_audit_attrs(policy_reason=approval_body["reason"])
-                        return Response(
-                            content=json.dumps(approval_body),
-                            media_type="application/json",
+                            try:
+                                approved = await _hold_native_ask_gate(
+                                    request,
+                                    session_id=session_id,
+                                    phase=phase,
+                                    data=data,
+                                    engine=engine,
+                                    result=result,
+                                    conversation_store=conversation_store,
+                                    elicitation_id=hook_elicitation_id,
+                                    content_preview=content_preview,
+                                    effects=effects,
+                                )
+                            except ElicitationDeclinedError as exc:
+                                approved, decline_reason = False, exc.args[0]
+                                # Explicit user decline: interrupt the native
+                                # harness BEFORE returning the hook deny so the
+                                # Escape key reaches Claude Code's tmux pane first.
+                                # By the time the DENY response reaches the hook
+                                # subprocess, the abort signal is already queued.
+                                # Best-effort: forwarding failures are swallowed.
+                                await _forward_session_change_to_runner(
+                                    session_id,
+                                    get_server_runner_router(),
+                                    {"type": "interrupt"},
+                                )
+                            effects.applied = True
+                        except Exception as exc:
+                            # A joined retry fails the same way, so a failed
+                            # label write can't ALLOW it.
+                            effects.error = exc
+                            raise
+                        finally:
+                            # Retries joined to the card answer only after this.
+                            effects.done.set()
+                        return _native_ask_verdict_response(
+                            phase, result, engine, approved=approved, decline_reason=decline_reason
                         )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
@@ -1554,6 +1745,7 @@ def register_hooks_routes(
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
+            **_pi_ask_ack(phase, engine),
         }
         if result.action == PolicyAction.DENY:
             resp_body["reason"] = result.denial_reason
@@ -1683,12 +1875,24 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         codex_request = parse_codex_elicitation_request(payload)
+        elicitation_params = codex_request.params
+        if (
+            codex_request.method == "item/tool/requestUserInput"
+            and isinstance(codex_request.request_id, str)
+            and codex_request.request_id.startswith("plan_implementation:")
+        ):
+            elicitation_params = elicitation_params.model_copy(
+                update={"_meta": {"codex_approval_kind": "plan_implementation"}}
+            )
         from omnigent.server.routes import sessions as _sf
 
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
-            params=codex_request.params,
+            params=elicitation_params,
+            question_source="codex-native"
+            if codex_request.method == "item/tool/requestUserInput"
+            else None,
             timeout_s=_sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=codex_elicitation_id(
@@ -1780,6 +1984,17 @@ def register_hooks_routes(
                 " 'elicitation_id' string.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # The bridge always mints this shape; anything else is a caller-chosen id.
+        if not _ANTIGRAVITY_ELICITATION_ID_RE.fullmatch(elicitation_id):
+            _logger.warning(
+                "Antigravity elicitation hook for session %s sent a malformed elicitation_id %r",
+                session_id,
+                elicitation_id,
+            )
+            raise OmnigentError(
+                "Antigravity elicitation hook 'elicitation_id' must be 'elicit_agy_' + 32 hex chars.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         raw_params = payload.get("params")
         if not isinstance(raw_params, dict):
             raise OmnigentError(
@@ -1805,14 +2020,6 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
-            # Explicit user decline: interrupt the native harness before
-            # returning the decline so the abort signal arrives first.
-            await _forward_session_change_to_runner(
-                session_id,
-                get_server_runner_router(),
-                {"type": "interrupt"},
-            )
         return Response(
             content=result.model_dump_json(),
             media_type="application/json",
@@ -2281,10 +2488,11 @@ def register_hooks_routes(
         # Which families the spawn may land on decides which router can serve it:
         # off the Unity Gateway the built-in judge answers, from the live catalog
         # alone (the static table's databricks-* ids are unreachable there).
-        gateway_backed = await _spawn_gateway_backed(
-            request,
-            conv,
-            (AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)),
+        _spawn_harnesses = (
+            AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)
+        )
+        gateway_backed, allow_static_fallback = await _spawn_routing_backing(
+            request, conv, _spawn_harnesses
         )
         # Offer the live catalog: the static table lags model generations, and
         # a pick the workspace serves must not look unservable and get
@@ -2297,7 +2505,7 @@ def register_hooks_routes(
             catalog=catalog,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
-            allow_static_fallback=gateway_backed,
+            allow_static_fallback=allow_static_fallback,
             persist=store_persister(session_id, conversation_store),
         )
         return Response(
@@ -2399,10 +2607,10 @@ def register_hooks_routes(
         # This pane's own family decides which router can serve its first turn.
         # A create off the Unity Gateway now succeeds (the built-in judge answers),
         # so this hook must make the same choice the composer path does.
-        turn_gateway_backed = (
-            await _spawn_gateway_backed(request, conv, (route_request.harness,))
+        turn_gateway_backed, turn_static_backed = (
+            await _spawn_routing_backing(request, conv, (route_request.harness,))
             if conv is not None
-            else True
+            else (True, True)
         )
 
         async def _route(
@@ -2415,7 +2623,7 @@ def register_hooks_routes(
                 runner_client=runner_client,
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
-                allow_static_fallback=turn_gateway_backed,
+                allow_static_fallback=turn_static_backed,
             )
 
         async def _pin(model: str) -> bool:
