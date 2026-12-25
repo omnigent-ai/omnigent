@@ -7136,6 +7136,8 @@ async def _maybe_relaunch_managed_sandbox(
     :param request_driven: Whether a client request started this wake, when a
         caller already decided it; ``None`` decides it from *request*. A wake no
         request started leaves a running sandbox alone while its host is live elsewhere.
+        A request that joins such a wake starts its own, which resumes the sandbox, if
+        that wake left it alone and this replica still has no tunnel to it.
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
@@ -7224,6 +7226,40 @@ async def _maybe_relaunch_managed_sandbox(
         await _await_settled_managed_launch(
             launch, conv, conversation_store, timeout_s=launch_wait_s
         )
+    local_host_registry = getattr(app_state, "host_registry", None)
+    if (
+        launch is not None
+        and launch.left_running_host
+        and (isinstance(request, Request) if request_driven is None else request_driven)
+        and local_host_registry is not None
+        and local_host_registry.get(conv.host_id) is None
+    ):
+        # This request joined a wake no request started, which left the running sandbox
+        # alone, and still has no tunnel to it here: start the wake it would have started.
+        with tracker.watch(session_id) as watch:
+            await _raise_if_managed_wake_misses_host_tunnel(
+                conv=conv, host=host, request=request, app_state=app_state
+            )
+            launch = watch.joinable()
+        if launch is None:
+            _kick_managed_wake(
+                session_id=session_id,
+                conv=conv,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                provider=host.sandbox_provider,
+                keyed_wake=(
+                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                ),
+            )
+            launch = tracker.get(session_id)
+        if launch is not None:
+            await _await_settled_managed_launch(
+                launch, conv, conversation_store, timeout_s=launch_wait_s
+            )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -7239,7 +7275,6 @@ async def _maybe_relaunch_managed_sandbox(
     # nothing to re-address — no host binding, no registry wired (single replica,
     # nothing can misroute), the tunnel IS here, or the host is dead everywhere
     # rather than merely elsewhere.
-    local_host_registry = getattr(app_state, "host_registry", None)
     if (
         conv.host_id is not None
         and local_host_registry is not None

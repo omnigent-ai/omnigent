@@ -702,6 +702,8 @@ class ManagedLaunch:
     move_claim: str | None = None
     # A failed tracker wakes waiters before the launch task writes its outcome.
     settlement_pending: bool = False
+    # Set when this wake, which no request started, left a running sandbox alone.
+    left_running_host: bool = False
 
     def owns_startup_failure(self, conv: Conversation) -> bool:
         """Whether the local error still describes an unbound launch without a stored result."""
@@ -5423,7 +5425,8 @@ async def resume_managed_host(
         first launch (see :func:`host_slice_key_enabled`).
     :param launch_state: The session's tracker entry, which holds the
         provider's recovery hint once the sandbox resumes and until its host
-        registers, or ``None`` when no request waits on the wake.
+        registers, and records a running sandbox this wake left alone, or ``None``
+        when no request waits on the wake.
     :raises SandboxGoneError: When the sandbox generation definitively no
         longer exists, allowing the caller to create a fresh one.
     :raises HTTPException: 502 when the resume or host restart otherwise fails, or
@@ -5572,6 +5575,8 @@ async def resume_managed_host(
                     "and the host is live on another replica",
                     host_id,
                 )
+                if launch_state is not None:
+                    launch_state.left_running_host = True
                 return
             # A cancelled wake keeps the lease until its resume, host start and registration
             # wait finish, so another replica can't resume the same sandbox meanwhile.

@@ -5028,13 +5028,15 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
 
 
+@pytest.mark.parametrize("joins", [False, True], ids=["request-starts-wake", "request-joins-wake"])
 @pytest.mark.usefixtures("resume_single_flight")
 async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tunnel(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, joins: bool
 ) -> None:
     """A side chat's request wakes its source's host even while the provider reports it running.
 
-    Recovery passes no request on, so its routing key doesn't guard the source's wake.
+    Recovery passes no request on, so its routing key doesn't guard the source's wake. A request
+    that joins a wake no request started still gets the host resumed once that wake skips it.
     """
     from starlette.requests import Request
 
@@ -5078,9 +5080,36 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
         host_registry=registry,
         tunnel_registry=None,
     )
+    requestless: asyncio.Task[bool] | None = None
+    release = threading.Event()
+    if joins:
+        status_calls = 0
+        held = threading.Event()
+        report_status = fake.is_running
 
-    with pytest.raises(OmnigentError) as exc:
-        await orchestration._recover_side_chat_runner_via_source(
+        def _hold_resume_decision(sandbox_id: str) -> bool | None:
+            nonlocal status_calls
+            status_calls += 1
+            if status_calls == 2:
+                # The requestless wake's skip check waits until the request has joined it.
+                held.set()
+                assert release.wait(10)
+            return report_status(sandbox_id)
+
+        fake.is_running = _hold_resume_decision  # type: ignore[method-assign]
+        requestless = asyncio.create_task(
+            orchestration._maybe_wake_stale_resumable_managed_sandbox(
+                session_id=source.id,
+                conv=source,
+                app_state=app_state,
+                conversation_store=conv_store,
+            )
+        )
+        assert await asyncio.to_thread(held.wait, 10)
+        host_reads = _record_host_reads(monkeypatch, host_store)
+
+    recovery = asyncio.create_task(
+        orchestration._recover_side_chat_runner_via_source(
             side_chat,
             request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
             app_state=app_state,
@@ -5089,6 +5118,15 @@ async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tu
             user_id=None,
             permission_store=None,
         )
+    )
+    if requestless is not None:
+        # The request reads the host to find the stale tunnel, then again as it joins the wake.
+        await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
+        release.set()
+    with pytest.raises(OmnigentError) as exc:
+        await asyncio.wait_for(recovery, 10)
+    if requestless is not None:
+        await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
     # The host restarted on another replica's tunnel, so the client re-addresses there.
