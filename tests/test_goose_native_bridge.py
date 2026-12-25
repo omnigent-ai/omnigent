@@ -7,6 +7,7 @@ readiness polling and paste/submit ordering run instantly without a tmux binary.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -19,6 +20,8 @@ from omnigent.harnesses.goose_native import bridge
 
 _SOCK = "/tmp/goose.sock"
 _TARGET = "omnigent:0"
+# Goose idle at its input prompt; guarded injection pastes only into this.
+_PROMPT = "> "
 
 
 class _Clock:
@@ -81,6 +84,16 @@ def _advertise(bridge_dir: Path) -> None:
     bridge.write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
 
 
+def _echo_paste_as(tmux: _Tmux, pane: str) -> None:
+    """After the paste, the pane shows *pane*, as the terminal echoes the typed text."""
+
+    def paste_buffer(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        tmux.handlers["capture-pane"] = _capture_returns(pane)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    tmux.handlers["paste-buffer"] = paste_buffer
+
+
 def _capture_returns(*panes: str) -> Callable[[list[str]], subprocess.CompletedProcess[str]]:
     """Serve successive pane captures; the last one repeats."""
     remaining = list(panes)
@@ -125,13 +138,20 @@ def test_spawn_env_pins_bridge_dir_theme_and_optional_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.delenv(bridge.APPROVAL_GUARD_ENV_VAR, raising=False)
+    monkeypatch.delenv(bridge.STATUS_HOOK_ENV_VAR, raising=False)
 
     base = bridge.build_goose_native_spawn_env("conv_1")
     pinned = bridge.build_goose_native_spawn_env("conv_1", provider="anthropic", model="m-1")
 
     expected_dir = bridge.bridge_dir_for_session_id("conv_1")
     assert expected_dir.is_dir()
-    assert base == {bridge.BRIDGE_DIR_ENV_VAR: str(expected_dir), "GOOSE_CLI_THEME": "ansi"}
+    assert base == {
+        bridge.BRIDGE_DIR_ENV_VAR: str(expected_dir),
+        "GOOSE_CLI_THEME": "ansi",
+        # The approval guard reads Goose's status from the harness's own hook script.
+        bridge.STATUS_HOOK_ENV_VAR: bridge._status_hook_command(expected_dir),
+    }
     assert pinned == {**base, "GOOSE_PROVIDER": "anthropic", "GOOSE_MODEL": "m-1"}
 
 
@@ -346,7 +366,7 @@ def test_settle_pane_gives_up_quietly_while_the_pane_keeps_changing(
 
 def test_inject_rejects_empty_content(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="requires non-empty content"):
-        bridge.inject_user_message(tmp_path, content="")
+        asyncio.run(bridge.inject_user_message(tmp_path, content=""))
 
 
 def test_inject_fails_fast_when_the_tui_exited(tmp_path: Path, tmux: _Tmux, clock: _Clock) -> None:
@@ -354,7 +374,7 @@ def test_inject_fails_fast_when_the_tui_exited(tmp_path: Path, tmux: _Tmux, cloc
     tmux.handlers["has-session"] = lambda argv: subprocess.CompletedProcess(argv, 1, "", "")
 
     with pytest.raises(RuntimeError, match="goose terminal is no longer running"):
-        bridge.inject_user_message(tmp_path, content="hello")
+        asyncio.run(bridge.inject_user_message(tmp_path, content="hello"))
 
     assert tmux.subcommands() == ["has-session"]  # never settled or pasted
 
@@ -364,9 +384,7 @@ def test_inject_pastes_content_then_submits_with_one_enter(
 ) -> None:
     _advertise(tmp_path)
     pasted: list[bytes] = []
-    tmux.handlers["capture-pane"] = _capture_returns(
-        "idle pane", "idle pane", "idle pane", "idle pane"
-    )
+    tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)
 
     def load_buffer(argv: list[str]) -> subprocess.CompletedProcess[str]:
         pasted.append(Path(argv[-1]).read_bytes())
@@ -383,17 +401,21 @@ def test_inject_pastes_content_then_submits_with_one_enter(
 
     tmux.handlers["paste-buffer"] = paste_buffer
 
-    bridge.inject_user_message(tmp_path, content="multi line\nsecond line")
+    asyncio.run(bridge.inject_user_message(tmp_path, content="multi line\nsecond line"))
 
     assert seen_paste["done"]
-    # Draft cleared, content pasted with a trailing newline (CR-encoded), single Enter last.
+    # Draft cleared, content pasted with CR-encoded interior breaks and no trailing
+    # line break, single Enter last.
     assert tmux.send_keys() == ["C-a", "C-k", "Enter"]
-    assert pasted == [b"multi line\rsecond line\r"]
+    assert pasted == [b"multi line\rsecond line"]
     order = tmux.subcommands()
     assert order.index("load-buffer") < order.index("paste-buffer") < len(order) - 1
     assert order[-1] == "send-keys"
     paste_call = next(argv for argv in tmux.calls if argv[3] == "paste-buffer")
-    assert paste_call[4:] == ["-p", "-d", "-b", bridge._PASTE_BUFFER, "-t", _TARGET]
+    load_call = next(argv for argv in tmux.calls if argv[3] == "load-buffer")
+    # A per-delivery buffer, so overlapping deliveries can't swap text.
+    assert load_call[5].startswith(bridge._PASTE_BUFFER + "-")
+    assert paste_call[4:] == ["-p", "-d", "-b", load_call[5], "-t", _TARGET]
     # The temp paste file is cleaned up even though tmux consumed it.
     assert list(tmp_path.glob("paste_*")) == []
 
@@ -402,25 +424,26 @@ def test_inject_waits_for_the_paste_to_render_before_enter(
     tmp_path: Path, tmux: _Tmux, clock: _Clock
 ) -> None:
     _advertise(tmp_path)
-    captures = iter(["idle"] * 4 + ["not yet", "still not", "finished message here"])
-    tmux.handlers["capture-pane"] = lambda argv: subprocess.CompletedProcess(
-        argv, 0, stdout=next(captures), stderr=""
+    # Four settled prompt captures, then two empty render polls, then the typed text shows.
+    tmux.handlers["capture-pane"] = _capture_returns(
+        *([_PROMPT] * 4 + ["not yet", "still not", "> finished message here"])
     )
 
-    bridge.inject_user_message(tmp_path, content="finished message here")
+    asyncio.run(bridge.inject_user_message(tmp_path, content="finished message here"))
 
     # The Enter waited out two empty polls (plus the settle pause).
     assert tmux.send_keys()[-1] == "Enter"
-    assert clock.slept.count(bridge._POLL_INTERVAL_S) >= 5
+    assert clock.slept.count(bridge._POLL_INTERVAL_S) >= 2
 
 
 def test_inject_submits_blind_when_content_has_no_usable_needle(
     tmp_path: Path, tmux: _Tmux, clock: _Clock
 ) -> None:
     _advertise(tmp_path)
-    tmux.handlers["capture-pane"] = _capture_returns("idle")
+    tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)
+    _echo_paste_as(tmux, "> ok")
 
-    bridge.inject_user_message(tmp_path, content="ok")
+    asyncio.run(bridge.inject_user_message(tmp_path, content="ok"))
 
     assert tmux.send_keys()[-1] == "Enter"
     # After settling, the only further wait is the fixed paste-settle pause.
@@ -431,11 +454,17 @@ def test_inject_gives_up_waiting_for_render_after_the_commit_timeout(
     tmp_path: Path, tmux: _Tmux, clock: _Clock
 ) -> None:
     _advertise(tmp_path)
-    tmux.handlers["capture-pane"] = _capture_returns("idle")  # needle never appears
+    tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)  # needle never appears
 
-    bridge.inject_user_message(tmp_path, content="this never renders")
+    # The render wait ends at its timeout, but Enter still waits for the typed text on screen.
+    with pytest.raises(bridge.GooseApprovalPendingError):
+        asyncio.run(
+            bridge.inject_user_message(
+                tmp_path, content="this never renders", prompt_timeout_s=1.5
+            )
+        )
 
-    assert tmux.send_keys()[-1] == "Enter"
+    assert "Enter" not in tmux.send_keys()
     assert clock.now - 1000.0 >= bridge._PASTE_COMMIT_TIMEOUT_S
 
 
@@ -443,11 +472,11 @@ def test_inject_removes_the_paste_file_when_tmux_fails(
     tmp_path: Path, tmux: _Tmux, clock: _Clock
 ) -> None:
     _advertise(tmp_path)
-    tmux.handlers["capture-pane"] = _capture_returns("idle")
+    tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)
     tmux.handlers["load-buffer"] = lambda argv: subprocess.CompletedProcess(argv, 1, "", "boom")
 
     with pytest.raises(RuntimeError, match="tmux command failed"):
-        bridge.inject_user_message(tmp_path, content="hello world")
+        asyncio.run(bridge.inject_user_message(tmp_path, content="hello world"))
 
     assert list(tmp_path.glob("paste_*")) == []
     assert "Enter" not in tmux.send_keys()

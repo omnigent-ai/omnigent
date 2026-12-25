@@ -6,9 +6,18 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Page, Response, Route, expect
 
+from tests.e2e_ui._quick_pick_palette import enable_quick_pick_palette, run_palette_command
 from tests.e2e_ui.sessions._sidebar_helpers import choose_session_filter
+
+
+def choose_all_owners(page: Page) -> None:
+    """The palette retains the all-owner view on a loopback-only test server."""
+    run_palette_command(page, "sidebar owner", "Sidebar: Owner")
+    page.get_by_role("dialog").get_by_role("option", name="All", exact=True).click()
+    page.keyboard.press("Escape")
+    expect(page.get_by_role("dialog")).to_have_count(0)
 
 
 def test_scope_requests_and_bounded_automatic_pagination(
@@ -46,7 +55,8 @@ def test_scope_requests_and_bounded_automatic_pagination(
                     "created_at": 1,
                     "updated_at": 10000 - after - i,
                     "permission_level": None,
-                    "labels": {"omni_project": "Filed sessions"},
+                    "labels": {},
+                    "project_id": "filed-project",
                 }
                 for i in range(1, int(params.get("limit", ["30"])[0]) + 1)
             ]
@@ -59,11 +69,22 @@ def test_scope_requests_and_bounded_automatic_pagination(
             }
         )
 
-    page.route_web_socket("**/v1/sessions/updates*", lambda _socket: None)
+    # Reject updates explicitly: an accepted silent socket still counts as connected.
+    page.add_init_script("""(() => {
+        const BrowserWebSocket = window.WebSocket;
+        window.WebSocket = class extends BrowserWebSocket {
+            constructor(url, protocols) {
+                if (new URL(url, location.href).pathname === "/v1/sessions/updates") {
+                    throw new DOMException("Disconnected polling", "SecurityError");
+                }
+                super(url, protocols);
+            }
+        };
+    })()""")
     page.route("**/v1/sessions?*", sessions)
     page.route(
         "**/v1/sessions/projects",
-        lambda route: route.fulfill(json=[{"id": None, "name": "Filed sessions"}]),
+        lambda route: route.fulfill(json=[{"id": "filed-project", "name": "Filed sessions"}]),
     )
     page.clock.install()
     page.goto(base_url)
@@ -74,13 +95,23 @@ def test_scope_requests_and_bounded_automatic_pagination(
     def mine():
         return [q for q in requests if q.get("visibility") == ["mine"] and "pinned" not in q]
 
+    def is_mine_sessions_response(response: Response, *, with_after: bool) -> bool:
+        if urlparse(response.url).path != "/v1/sessions":
+            return False
+        params = parse_qs(urlparse(response.url).query)
+        return (
+            params.get("visibility") == ["mine"]
+            and "pinned" not in params
+            and (("after" in params) == with_after)
+        )
+
     assert len(mine()) == 4  # Initial page and three automatic loads.
     assert sum(q.get("visibility") == ["shared"] and "pinned" not in q for q in requests) == 1
     assert sum("pinned" in q for q in requests) == 2
     assert all(q.get("limit") == ["30"] and "visibility" in q for q in requests)
     assert all(q.get("kind") != ["any"] for q in requests)
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert len(mine()) == 5
     expect(load_more).to_be_visible()
 
@@ -88,28 +119,31 @@ def test_scope_requests_and_bounded_automatic_pagination(
     page.clock.pause_at(datetime.now(UTC) + timedelta(seconds=5))
     start_count = len(requests)
     for _ in range(3):
-        page.clock.fast_forward(60_000)
+        with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=False)):
+            page.clock.fast_forward(60_000)
         page.wait_for_load_state("networkidle")
     polls = requests[start_count:]
     assert sum(q.get("visibility") == ["mine"] for q in polls) == 3
     assert sum(q.get("visibility") == ["shared"] for q in polls) == 1
     assert all("after" not in q and "pinned" not in q for q in polls)
     assert all(q["limit"] == ["100"] for q in polls if q["visibility"] == ["mine"])
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert mine()[-1]["after"] == [f"{150:032x}"]
 
     for _ in range(2):
-        load_more.click()
-        page.wait_for_load_state("networkidle")
+        with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+            load_more.click()
+        expect(load_more).to_be_visible()
     page.clock.run_for(100)
     start_count = len(requests)
-    page.clock.fast_forward(60_000)
-    page.wait_for_load_state("networkidle")
+    # An earlier networkidle event does not wait for this intercepted refresh.
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=False)):
+        page.clock.fast_forward(60_000)
     assert len(requests[start_count:]) == 1
     assert requests[-1]["limit"] == ["100"]
-    load_more.click()
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        load_more.click()
     assert mine()[-1]["after"] == [f"{240:032x}"]
 
     # A manual click during refresh queues one page without consuming another click.
@@ -132,8 +166,8 @@ def test_scope_requests_and_bounded_automatic_pagination(
     expect(page.get_by_role("button", name="Loading…", exact=True)).to_be_visible()
     assert len(mine()) == start_count + 1
     hold_refresh = False
-    respond(held_refreshes.pop())
-    page.wait_for_load_state("networkidle")
+    with page.expect_response(lambda r: is_mine_sessions_response(r, with_after=True)):
+        respond(held_refreshes.pop())
     page.clock.run_for(100)
     assert len(mine()) == start_count + 2
     assert mine()[-1]["after"] == [f"{270:032x}"]
@@ -146,6 +180,7 @@ def test_scope_requests_and_bounded_automatic_pagination(
 def test_mine_filters_a_mixed_visibility_response(
     page: Page, request: pytest.FixtureRequest, permission_level: int | None
 ) -> None:
+    enable_quick_pick_palette(page)
     base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
     page.route("**/v1/me", lambda route: route.fulfill(json={"user_id": "alice@example.test"}))
     rows = [
@@ -185,7 +220,7 @@ def test_mine_filters_a_mixed_visibility_response(
     page.goto(base_url)
     expect(page.get_by_text("Owned from mixed response", exact=True)).to_be_visible()
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_have_count(0)
-    choose_session_filter(page, "all")
+    choose_all_owners(page)
     expect(page.get_by_text("Owned from mixed response", exact=True)).to_be_visible()
     expect(page.get_by_text("Shared from mixed response", exact=True)).to_be_visible()
 
@@ -194,6 +229,7 @@ def test_mine_filters_a_mixed_visibility_response(
 def test_shared_loading_keeps_pins_and_projects_mounted(
     page: Page, request: pytest.FixtureRequest, fail_shared: bool
 ) -> None:
+    enable_quick_pick_palette(page)
     base_url = request.config.getoption("--ui-base-url") or request.getfixturevalue("live_server")
     held: list[Route] = []
     hold_shared = True
@@ -212,7 +248,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
         }
 
     pinned = row(1, "Stable pinned session", {"omnigent.pinned": "1"})
-    filed = row(2, "Stable project session", {"omni_project": "Stable project"})
+    filed = {**row(2, "Stable project session", {}), "project_id": "stable-project"}
     shared = row(3, "New shared session", {}, 1)
 
     def respond(route: Route) -> None:
@@ -240,7 +276,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     page.route("**/v1/sessions?*", respond)
     page.route(
         "**/v1/sessions/projects",
-        lambda route: route.fulfill(json=[{"id": None, "name": "Stable project"}]),
+        lambda route: route.fulfill(json=[{"id": "stable-project", "name": "Stable project"}]),
     )
     page.goto(base_url, wait_until="domcontentloaded")
     pin = page.get_by_text("Stable pinned session", exact=True)
@@ -255,7 +291,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     assert pin_element is not None and folder_element is not None
 
     # All needs the pending Shared cache even on a loopback-only test server.
-    choose_session_filter(page, "all")
+    choose_all_owners(page)
     sessions = page.locator("section").filter(
         has=page.get_by_role("button", name="Sessions", exact=True)
     )
@@ -385,7 +421,7 @@ def test_archived_refreshes_on_entry_without_polling(
 
     def select(scope: str) -> None:
         choose_session_filter(page, scope)
-        option = page.get_by_test_id(f"session-filter-{scope}")
+        option = page.get_by_test_id("session-display-menu")
         expect(option).to_have_count(0)
         page.wait_for_load_state("networkidle")
 
@@ -604,7 +640,7 @@ def test_admin_identity_resolves_after_shared_sessions_and_pins(
             list_responses.append(response.url) if "/v1/sessions?" in response.url else None
         ),
     )
-    page.add_init_script("localStorage.setItem('omnigent:session-filter', 'all')")
+    page.add_init_script("localStorage.setItem('omnigent:sidebar-owner:v2', 'all')")
     page.clock.install()
     with page.expect_response(
         lambda response: (

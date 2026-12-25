@@ -17,7 +17,11 @@ import {
   useMutedProjects,
 } from "./sessionMute";
 import { act, renderHook } from "@testing-library/react";
-import { PROJECT_LABEL_KEY } from "./sessionListCache";
+import {
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY,
+  writeHoldNotificationsForBackgroundWork,
+} from "./backgroundWorkNotifications";
+import { markConversationUnread, resetReadStateForTests } from "@/hooks/useUnseenConversations";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -145,6 +149,23 @@ describe("session mute store", () => {
     expect(canFlagUnread(row(false))).toBe(true);
     expect(canFlagUnread(row(true))).toBe(false);
   });
+
+  it("hides automatic unread state while held for background work, but not a flag the viewer set", () => {
+    const busy = { id: "session", status: "idle", background_work_running: true };
+    try {
+      expect(showsUnreadFor(busy, true)).toBe(true);
+      writeHoldNotificationsForBackgroundWork(true);
+      expect(showsUnreadFor(busy, true)).toBe(false);
+      expect(showsUnreadFor({ ...busy, background_work_running: false }, true)).toBe(true);
+      // A failure is never held.
+      expect(showsUnreadFor({ ...busy, status: "failed" }, true)).toBe(true);
+      markConversationUnread("session", 100);
+      expect(showsUnreadFor(busy, true)).toBe(true);
+    } finally {
+      localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
+      resetReadStateForTests();
+    }
+  });
 });
 
 describe("project mute", () => {
@@ -152,14 +173,12 @@ describe("project mute", () => {
   const projects = [
     { id: "p-muted", name: "Factory", muted: true },
     { id: "p-loud", name: "Coordination", muted: false },
-    // A label-only folder can't store a mute, so it never counts.
-    { id: null, name: "Legacy", muted: true },
   ];
 
-  it("mutes the viewer's sessions in a muted project's folder, by id or legacy label", () => {
+  it("mutes the viewer's sessions in a muted project's folder, by project id", () => {
     setMutedProjects(projects, VIEWER);
     const filed = { id: "a", labels: {}, project_id: "p-muted", owner: VIEWER };
-    const labeled = { id: "b", labels: { [PROJECT_LABEL_KEY]: "Factory" }, owner: VIEWER };
+    const labeled = { id: "b", project_id: "p-muted", labels: {}, owner: VIEWER };
     // Single-user rows carry no owner and read as the viewer's own.
     const unowned = { id: "c", labels: {}, project_id: "p-muted" };
     for (const session of [filed, labeled, unowned]) {
@@ -169,15 +188,16 @@ describe("project mute", () => {
       expect(showsUnreadFor(session, true)).toBe(false);
       expect(canFlagUnread(session)).toBe(false);
     }
-    // A collaborator's legacy label can name the viewer's project without filing into it.
+    // A collaborator's session is outside the viewer's project mute scope.
     const shared = {
       id: "d",
-      labels: { [PROJECT_LABEL_KEY]: "Factory" },
+      project_id: "p-muted",
+      labels: {},
       owner: "bob@example.com",
     };
     const elsewhere = { id: "e", labels: {}, project_id: "p-loud", owner: VIEWER };
     const unfiled = { id: "f", labels: {}, owner: VIEWER };
-    const legacy = { id: "g", labels: { [PROJECT_LABEL_KEY]: "Legacy" }, owner: VIEWER };
+    const legacy = { id: "g", project_id: "Legacy", labels: {}, owner: VIEWER };
     for (const session of [shared, elsewhere, unfiled, legacy]) {
       expect(isConversationMuted(session)).toBe(false);
     }

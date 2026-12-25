@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -424,6 +425,120 @@ async def test_write_file(
     assert body["created"] is True
     assert body["bytes_written"] == 11
     assert (workspace / "new.txt").read_text() == "new content"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        (b"{not json", "Request body must be a JSON object: "),
+        (b"[1, 2]", "Request body must be a JSON object."),
+    ],
+    ids=["not_json", "not_an_object"],
+)
+async def test_write_file_refuses_a_body_that_is_not_a_json_object(
+    client: httpx.AsyncClient, workspace: Path, body: bytes, message: str
+) -> None:
+    """A server forwards a large write unparsed, so the runner answers a bad one with a 400."""
+    resp = await client.put(
+        f"/v1/sessions/conv_test/resources/environments"
+        f"/{DEFAULT_ENVIRONMENT_ID}/filesystem/bad.txt",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400, resp.text
+    error = resp.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert error["message"].startswith(message)
+    assert not (workspace / "bad.txt").exists()
+
+
+_HELLO_URL = (
+    f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/filesystem/hello.txt"
+)
+
+
+def _content_etag(text: str) -> str:
+    """The strong ETag a complete read of *text* carries."""
+    return f'"{hashlib.sha256(text.encode("utf-8")).hexdigest()}"'
+
+
+async def _put_hello(
+    client: httpx.AsyncClient, content: str, if_match: str | None = None
+) -> httpx.Response:
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return await client.put(
+        _HELLO_URL, json={"content": content, "encoding": "utf-8"}, headers=headers
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_etag_round_trips_into_a_matching_write(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save that pins the ETag of its read writes while the file is unchanged."""
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    etag = read.headers["etag"]
+    assert etag == _content_etag("hello world")
+
+    resp = await _put_hello(client, "v2\n", if_match=etag)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["object"] == "session.environment.filesystem.write_result"
+    assert (workspace / "hello.txt").read_text() == "v2\n"
+
+
+@pytest.mark.asyncio
+async def test_truncated_read_has_no_etag(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that doesn't cover the whole file issues no validator."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    assert read.json()["truncated"] is True
+    assert "etag" not in read.headers
+
+
+@pytest.mark.asyncio
+async def test_stale_etag_refuses_without_overwriting(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save pinned to content another writer has since replaced gets a 412."""
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("written elsewhere\n"))
+    assert resp.status_code == 412
+    assert resp.json()["error"]["code"] == "precondition_failed"
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_etag_for_a_missing_file_refuses(client: httpx.AsyncClient, workspace: Path) -> None:
+    """A save pinned to a file that was deleted since it was read doesn't recreate it."""
+    (workspace / "hello.txt").unlink()
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert not (workspace / "hello.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_file_too_large_to_hash_refuses(
+    client: httpx.AsyncClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file past the read cap never had an ETag issued, so no pin can match it."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_write_without_if_match_still_overwrites(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save with no precondition replaces the file, as before."""
+    resp = await _put_hello(client, "v2\n")
+    assert resp.status_code == 200, resp.text
+    assert (workspace / "hello.txt").read_text() == "v2\n"
 
 
 @pytest.mark.asyncio
@@ -1798,7 +1913,7 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
         assert response.status_code == 404
         assert response.json()["error"]["code"] == "not_found"
 
-    (workspace / "broken" / ".git").mkdir(parents=True)
+    _corrupt_repository(workspace / "broken")
     response = await client.get(f"{base}/changes")
     assert response.status_code == 500
     assert response.json()["error"]["code"] == "git_status_failed"
@@ -1815,6 +1930,12 @@ def _changed_repository(root: Path) -> None:
     for argv in (["init"], ["add", "."], ["commit", "-m", "initial"]):
         subprocess.run(["git", *argv], cwd=root, env=_git_env(), check=True, capture_output=True)
     (root / "same.txt").write_text("changed\n")
+
+
+def _corrupt_repository(root: Path) -> None:
+    """Create a repository at *root* whose index git can no longer read."""
+    _changed_repository(root)
+    (root / ".git" / "index").write_bytes(b"not an index")
 
 
 def _observe_listing_arrivals(monkeypatch: pytest.MonkeyPatch) -> list[object]:
@@ -1947,7 +2068,7 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     try:
         await poll_until_async(status_started.is_set, timeout_s=budget(5))
         # Breaks the next scan; the running one already chose its repositories.
-        (workspace / "broken" / ".git").mkdir(parents=True)
+        _corrupt_repository(workspace / "broken")
         late = [asyncio.create_task(client.get(path)) for _ in range(3)]
         await poll_until_async(lambda: len(arrivals) == 4, timeout_s=budget(5))
     finally:
@@ -2479,6 +2600,25 @@ def test_split_glob_list_matches_the_web_client(case: dict[str, Any]) -> None:
     from omnigent.runner.environment_filesystem import split_glob_list
 
     assert split_glob_list(case["raw"]) == case["patterns"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    json.loads(
+        (
+            Path(__file__).resolve().parents[2] / "web/src/lib/__fixtures__/globMatches.json"
+        ).read_text(encoding="utf-8")
+    )["cases"],
+    ids=lambda case: f"{case['pattern']} {case['path']}",
+)
+def test_glob_to_regex_matches_the_web_client(case: dict[str, Any]) -> None:
+    """The web Files tree reads a glob alone as this search does with a name."""
+    import re
+
+    from omnigent.runner.environment_filesystem import _glob_to_regex
+
+    regex = re.compile(_glob_to_regex(case["pattern"]), re.IGNORECASE)
+    assert bool(regex.match(case["path"])) is case["matches"]
 
 
 # The web panel's Whole word cases, shared with its unit test, run through real ripgrep.
@@ -4023,3 +4163,61 @@ async def test_runner_listing_matches_the_host_reader(
     assert runner.status_code == 200, runner.text
     assert runner.json()["data"] == host.data
     assert runner.json()["has_more"] is host.has_more
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["src/main.py", "latest.py"])
+async def test_download_resolves_workspace_files(workspace: Path, path: str) -> None:
+    from unittest.mock import AsyncMock
+
+    (workspace / "latest.py").symlink_to("src/main.py")
+    target = (workspace / "src" / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    handle, _, size = await fs.open_download(path)
+    with handle:
+        assert handle.read() == b"print('hi')"
+    assert size == len(b"print('hi')")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_open", [False, True])
+async def test_download_checks_path_components(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path_open: bool
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.runner import environment_filesystem
+
+    if not environment_filesystem._BENEATH_SUPPORTED:
+        pytest.skip("requires directory-relative opens")
+    if path_open:
+        monkeypatch.setenv("OMNIGENT_DOWNLOAD_PATH_OPEN", "1")
+    else:
+        monkeypatch.delenv("OMNIGENT_DOWNLOAD_PATH_OPEN", raising=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "main.py").write_text("external")
+    target = (outside / "main.py").stat()
+    fs = CallerProcessFilesystem(SimpleNamespace(cwd=str(workspace), sandbox=None))  # type: ignore[arg-type]
+    fs._helper_stat = AsyncMock(
+        return_value={"r": True, "dev": target.st_dev, "ino": target.st_ino}
+    )
+    original = fs._resolve
+
+    def resolve_then_replace(path: str, *, need_write: bool = False) -> Path:
+        resolved = original(path, need_write=need_write)
+        (workspace / "src").rename(workspace / "src-original")
+        (workspace / "src").symlink_to(outside, target_is_directory=True)
+        return resolved
+
+    monkeypatch.setattr(fs, "_resolve", resolve_then_replace)
+    if path_open:
+        handle, _, _ = await fs.open_download("src/main.py")
+        with handle:
+            assert handle.read() == b"external"
+    else:
+        with pytest.raises(FilesystemPathNotFound):
+            await fs.open_download("src/main.py")

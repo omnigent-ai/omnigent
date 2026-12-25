@@ -50,15 +50,22 @@ from omnigent.entities import Conversation, ResolvedAccess, SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import _globals, set_runner_client, set_runner_router
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     UnifiedAuthProvider,
+    level_satisfies,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes.sessions import create_sessions_router
+from tests._helpers.connect_stream import connect_frame
+from tests.host.test_workspace_methods import (
+    _PULL_REQUEST_OWNER_METHODS,
+    _PULL_REQUEST_OWNER_STREAMS,
+)
 
 # The server route is mounted under /v1 and proxies to the runner at the
 # same path, so the client URL and the recorded runner path are identical.
@@ -119,10 +126,10 @@ class _StubPermissionStore:
         if user_id is None:
             return False
         grant = self.get(user_id, conversation_id)
-        if grant is not None and grant.level >= required_level:
+        if grant is not None and level_satisfies(grant.level, required_level):
             return True
         public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        if public_grant is not None and public_grant.level >= required_level:
+        if public_grant is not None and level_satisfies(public_grant.level, required_level):
             return True
         return False
 
@@ -292,6 +299,7 @@ def app(runner_globals_reset: None, runner_client: _RecordingRunnerClient) -> Fa
     perm_store = _StubPermissionStore()
     perm_store.add_grant("owner@example.com", "conv_share", LEVEL_EDIT)
     perm_store.add_grant("viewer@example.com", "conv_share", LEVEL_READ)
+    perm_store.add_grant("commenter@example.com", "conv_share", LEVEL_COMMENT)
     perm_store.add_grant("manager@example.com", "conv_share", LEVEL_MANAGE)
     perm_store.add_grant("real-owner@example.com", "conv_share", LEVEL_OWNER)
     perm_store.add_grant("owner@example.com", "conv_open", LEVEL_EDIT)
@@ -482,6 +490,7 @@ async def test_filesystem_allows_the_owner_outside_the_workspace(
         ("real-owner@example.com", _FS_RELATIVE, True),
         ("admin@example.com", _FS_RELATIVE, True),
         ("owner@example.com", _FS_RELATIVE, False),
+        ("commenter@example.com", _FS_RELATIVE, False),
         ("viewer@example.com", _FS_RELATIVE.replace("conv_share", "conv_open"), False),
         ("real-owner@example.com", _FS_ABSOLUTE, False),
         ("real-owner@example.com", _FS_RELATIVE.replace("conv_share", "conv_child"), True),
@@ -494,6 +503,7 @@ async def test_filesystem_allows_the_owner_outside_the_workspace(
         "owner",
         "admin",
         "edit-collaborator",
+        "commenter",
         "shared-viewer",
         "owner-absolute",
         "child-inherited-owner",
@@ -521,6 +531,11 @@ async def test_filesystem_marks_reach_scope_for_the_owner_only(
 
     if scope == "workspace" and url == _FS_ABSOLUTE:
         assert resp.status_code == 400, resp.text
+        assert runner_client.gets == []
+        return
+    if caller == "viewer@example.com" and "conv_child" in url:
+        # The child does not share its workspace with read-only collaborators.
+        assert resp.status_code == 403, resp.text
         assert runner_client.gets == []
         return
     assert resp.status_code == 200, resp.text
@@ -573,9 +588,10 @@ _FS_SEARCH_RELATIVE = "/v1/sessions/conv_share/resources/environments/default/se
         ("real-owner@example.com", 200),
         ("admin@example.com", 200),
         ("owner@example.com", 403),
+        ("commenter@example.com", 403),
         ("viewer@example.com", 403),
     ],
-    ids=["owner-allowed", "admin-allowed", "edit-denied", "read-denied"],
+    ids=["owner-allowed", "admin-allowed", "edit-denied", "comment-denied", "read-denied"],
 )
 async def test_filesystem_absolute_read_is_owner_only(
     client: httpx.AsyncClient,
@@ -791,6 +807,40 @@ async def test_workspace_reads_stay_open_to_edit_collaborators(
 
     assert resp.status_code == 200, resp.text
     assert len(runner_client.gets) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("url_tmpl", _CONTENT_READ_PATHS, ids=_CONTENT_READ_IDS)
+async def test_workspace_reads_stay_open_to_commenters(
+    client: httpx.AsyncClient,
+    runner_client: _RecordingRunnerClient,
+    url_tmpl: str,
+) -> None:
+    """Comments are anchored to workspace files, so a comment grant reads
+    every workspace surface even when the owner hasn't shared files with
+    readers."""
+    resp = await client.get(
+        url_tmpl.format(cid="conv_share"), headers={"X-Forwarded-Email": "commenter@example.com"}
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert len(runner_client.gets) == 1
+
+
+@pytest.mark.asyncio
+async def test_workspace_writes_stay_closed_to_commenters(
+    client: httpx.AsyncClient,
+    runner_client: _RecordingRunnerClient,
+) -> None:
+    """Reading the files to comment on them never extends to changing them."""
+    resp = await client.put(
+        _FS_RELATIVE,
+        json={"content": "changed", "encoding": "utf-8"},
+        headers={"X-Forwarded-Email": "commenter@example.com"},
+    )
+
+    assert resp.status_code == 403, resp.text
+    assert runner_client.puts == []
 
 
 @pytest.mark.asyncio
@@ -1023,8 +1073,9 @@ async def test_review_conversation_reads_follow_file_sharing(
 )
 @pytest.mark.parametrize(
     "caller,expected",
-    [("owner@example.com", 200), ("viewer@example.com", 403)],
-    ids=["edit-allowed", "read-denied"],
+    # owner@example.com holds an edit grant; only the owner grant changes a pull request.
+    [("real-owner@example.com", 200), ("owner@example.com", 403), ("viewer@example.com", 403)],
+    ids=["owner-allowed", "edit-denied", "read-denied"],
 )
 async def test_pr_edit_routes_require_edit(
     client: httpx.AsyncClient,
@@ -1034,7 +1085,7 @@ async def test_pr_edit_routes_require_edit(
     path: str,
     added: object,
 ) -> None:
-    """PR label and reviewer routes act as the host's account, so viewers are refused."""
+    """PR label and reviewer routes act as the host's account, so only the owner reaches it."""
     headers = {"X-Forwarded-Email": caller}
     listed = await client.get(path, params={"pr_url": _LABELS_PR_URL}, headers=headers)
     edited = await client.post(
@@ -1069,8 +1120,9 @@ _ATTACHMENTS_PATH = "/v1/sessions/conv_share/resources/github/attachments"
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "caller,expected",
-    [("owner@example.com", 200), ("viewer@example.com", 403)],
-    ids=["edit-allowed", "read-denied"],
+    # owner@example.com holds an edit grant; only the owner grant changes a pull request.
+    [("real-owner@example.com", 200), ("owner@example.com", 403), ("viewer@example.com", 403)],
+    ids=["owner-allowed", "edit-denied", "read-denied"],
 )
 async def test_pr_merge_routes_require_edit(
     client: httpx.AsyncClient,
@@ -1078,7 +1130,7 @@ async def test_pr_merge_routes_require_edit(
     caller: str,
     expected: int,
 ) -> None:
-    """Merging acts with the host's account, so viewers are refused before the runner."""
+    """Merging acts with the host's account, so only the owner reaches the runner."""
     headers = {"X-Forwarded-Email": caller}
     options = await client.get(
         _MERGE_OPTIONS_PATH, params={"pr_url": _LABELS_PR_URL}, headers=headers
@@ -1109,8 +1161,9 @@ async def test_pr_merge_routes_require_edit(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "caller,expected",
-    [("owner@example.com", 200), ("viewer@example.com", 403)],
-    ids=["edit-allowed", "read-denied"],
+    # owner@example.com holds an edit grant; only the owner grant changes a pull request.
+    [("real-owner@example.com", 200), ("owner@example.com", 403), ("viewer@example.com", 403)],
+    ids=["owner-allowed", "edit-denied", "read-denied"],
 )
 @pytest.mark.parametrize("resource", ["details", "comment", "reply", "thread"])
 async def test_pr_details_route_requires_edit(
@@ -1120,7 +1173,7 @@ async def test_pr_details_route_requires_edit(
     expected: int,
     resource: str,
 ) -> None:
-    """Writing PR text acts as the host's account, so viewers are refused."""
+    """Writing PR text acts as the host's account, so only the owner may."""
     comment = resource != "details"
     path = {
         "details": _DETAILS_PATH,
@@ -1195,7 +1248,7 @@ async def test_pr_edit_requires_a_json_body(
     resp = await client.post(
         path,
         content=json.dumps(body),
-        headers={"X-Forwarded-Email": "owner@example.com", "Content-Type": "text/plain"},
+        headers={"X-Forwarded-Email": "real-owner@example.com", "Content-Type": "text/plain"},
     )
 
     assert resp.status_code == 415, resp.text
@@ -1207,6 +1260,8 @@ async def test_pr_edit_requires_a_json_body(
     ("user", "status"),
     [
         ("viewer@example.com", 403),
+        # Comment is stored as 5, above Owner's 4, but isn't ownership.
+        ("commenter@example.com", 403),
         ("owner@example.com", 403),  # an edit collaborator, despite the name
         ("manager@example.com", 403),
         # The owner passes the gate; this harness has no connected host to offer.
@@ -1240,6 +1295,7 @@ async def test_workspace_direct_access_is_owner_only(
         "ResolveWorkingCopyBase",
         "ListWorkingCopyChanges",
         "ReadBaseFile",
+        "ReadComparisonPatch",
         "ListRepositoryRefs",
         "ListBranchCommits",
         "ResolveRepositoryContext",
@@ -1249,7 +1305,7 @@ async def test_workspace_api_follows_the_file_read_gate(
     client: httpx.AsyncClient, session: str, passes: bool, method: str
 ) -> None:
     """A view-only collaborator reads the workspace API only where files are shared."""
-    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile")
+    streaming = method in ("ReadFile", "SearchText", "ReadBaseFile", "ReadComparisonPatch")
     resp = await client.post(
         f"/v1/sessions/{session}/workspace"
         f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
@@ -1268,3 +1324,218 @@ async def test_workspace_api_follows_the_file_read_gate(
     # stream reports it in its body, a unary call as its status.
     assert resp.status_code == (200 if streaming else 503), resp.text
     assert b"unavailable" in resp.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("session", "passes"), [("conv_share", False), ("conv_open", True)])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "ResolveWorkingCopyBase",
+        "ListWorkingCopyChanges",
+        "ReadBaseFile",
+        "ReadComparisonPatch",
+        "ListRepositoryRefs",
+        "ListBranchCommits",
+    ],
+)
+async def test_workspace_api_gates_a_repository_folder_like_the_workspace(
+    client: httpx.AsyncClient, session: str, passes: bool, method: str
+) -> None:
+    """Naming a folder inside the workspace needs the same file read gate, and no other."""
+    body = b'{"repository": ".worktrees/feature"}'
+    streaming = method in ("ReadBaseFile", "ReadComparisonPatch")
+    resp = await client.post(
+        f"/v1/sessions/{session}/workspace"
+        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+        headers={
+            "X-Forwarded-Email": "viewer@example.com",
+            "Content-Type": "application/connect+json" if streaming else "application/json",
+        },
+        content=connect_frame(body) if streaming else body,
+    )
+
+    if not passes:
+        assert resp.status_code == 403, resp.text
+        return
+    assert resp.status_code == (200 if streaming else 503), resp.text
+    assert b"unavailable" in resp.content
+
+
+_PR_BROWSE_READS = [
+    "ListPullRequestFiles",
+    "GetPullRequestDiff",
+    "ListPullRequestCommits",
+    "GetCommitDiff",
+    "ComparePullRequestRange",
+    "ListReviewThreads",
+]
+
+
+# One owner method per way through the route, each valid for the server so a call past
+# the gate reaches the missing host. The host-side gate table test pins every other one.
+_PR_OWNER_METHOD_CASES = {
+    # A change.
+    "CreateComment": {"body": "Looks good"},
+    # A read that only feeds a change control.
+    "ListLabels": {},
+    # A batch names its pull requests in its list, not in ``prUrl``.
+    "EnableAutoMerge": {
+        "pullRequests": [
+            {
+                "prUrl": "https://github.com/example/app/pull/7",
+                "mergeMethod": "squash",
+                "expectedHeadOid": "a" * 40,
+            }
+        ]
+    },
+    # The owner alone gets the larger read limit; JSON carries the bytes base64-encoded.
+    "UploadAttachment": {"name": "shot.png", "content": "iVBORw0KGgo="},
+    # The owner stream.
+    "ReadPullRequestImage": {
+        "imageUrl": "https://github.com/user-attachments/assets/0f1e2d3c-aaaa"
+    },
+}
+
+
+def test_the_owner_method_cases_are_owner_methods() -> None:
+    assert set(_PR_OWNER_METHOD_CASES) <= _PULL_REQUEST_OWNER_METHODS
+    assert set(_PR_OWNER_METHOD_CASES) >= _PULL_REQUEST_OWNER_STREAMS
+
+
+def _pull_request_call_passes(method: str, caller: str | None, session: str) -> int:
+    """The status a pull request call gets: 503 past the gate (no host here), else a refusal."""
+    if caller is None:
+        return 401
+    if caller == "manager@example.com" and session == "conv_open":
+        return 404  # No grant on this session: it isn't revealed.
+    if method == "GetPullRequest" or method in _PULL_REQUEST_OWNER_METHODS:
+        # Its overview carries the host account's identities: the owner grant only, no admin.
+        return 503 if caller == "real-owner@example.com" else 403
+    if method in _PR_BROWSE_READS and caller == "viewer@example.com" and session == "conv_share":
+        return 403
+    return 503
+
+
+_PR_GATE_CALLERS = (
+    "real-owner@example.com",
+    "owner@example.com",
+    "manager@example.com",
+    "viewer@example.com",
+    "admin@example.com",
+    None,
+)
+
+
+@pytest.mark.asyncio
+async def test_workspace_api_pull_request_reads_keep_their_rest_gates(
+    client: httpx.AsyncClient, subtests: Any
+) -> None:
+    """Each read has its REST route's gate; GetPullRequest is the owner's alone for now."""
+    for method in ["GetPullRequest", *_PR_BROWSE_READS, "ListReviewThreadComments"]:
+        for caller in _PR_GATE_CALLERS:
+            for session in ("conv_share", "conv_open"):
+                with subtests.test(method=method, caller=caller, session=session):
+                    # Give each request its own runner call logs.
+                    set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                    headers = {"Content-Type": "application/json"}
+                    if caller is not None:
+                        headers["X-Forwarded-Email"] = caller
+                    resp = await client.post(
+                        f"/v1/sessions/{session}/workspace"
+                        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                        headers=headers,
+                        content=b'{"prUrl": "https://github.com/example/app/pull/7"}',
+                    )
+
+                    assert resp.status_code == _pull_request_call_passes(
+                        method, caller, session
+                    ), resp.text
+                    if resp.status_code == 503:
+                        assert b"unavailable" in resp.content
+
+
+@pytest.mark.asyncio
+async def test_workspace_api_refuses_every_owner_method_to_anyone_but_the_owner(
+    client: httpx.AsyncClient, subtests: Any
+) -> None:
+    """The route refuses each owner method before reading its body, so a new one is covered too."""
+    callers = (
+        "owner@example.com",  # an edit collaborator, despite the name
+        "manager@example.com",
+        "viewer@example.com",
+        "admin@example.com",
+    )
+    for method in sorted(_PULL_REQUEST_OWNER_METHODS):
+        for caller in callers:
+            with subtests.test(method=method, caller=caller):
+                resp = await client.post(
+                    "/v1/sessions/conv_share/workspace"
+                    f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                    headers={"X-Forwarded-Email": caller, "Content-Type": "application/json"},
+                    content=b"{}",
+                )
+
+                assert resp.status_code == 403, resp.text
+                assert "Only the session's owner can use this" in resp.text
+
+
+@pytest.mark.asyncio
+async def test_workspace_api_pull_request_changes_are_the_session_owners_alone(
+    client: httpx.AsyncClient, subtests: Any
+) -> None:
+    """They act as the host's account, so no editor or admin makes them, as on REST."""
+    for method, fields in _PR_OWNER_METHOD_CASES.items():
+        for caller in _PR_GATE_CALLERS:
+            for session in ("conv_share", "conv_open"):
+                with subtests.test(method=method, caller=caller, session=session):
+                    # Give each request its own runner call logs.
+                    set_runner_router(_FakeRunnerRouter(_RecordingRunnerClient()))
+                    headers = {"Content-Type": "application/json"}
+                    if caller is not None:
+                        headers["X-Forwarded-Email"] = caller
+                    named = "pullRequests" in fields
+                    pr_url = {} if named else {"prUrl": "https://github.com/example/app/pull/7"}
+                    content = json.dumps({**pr_url, **fields}).encode()
+                    expected = _pull_request_call_passes(method, caller, session)
+                    if method in _PULL_REQUEST_OWNER_STREAMS:
+                        content = connect_frame(content)
+                        headers["Content-Type"] = "application/connect+json"
+                        # A stream past the gate ends with its error inside a 200 answer.
+                        expected = 200 if expected == 503 else expected
+                    resp = await client.post(
+                        f"/v1/sessions/{session}/workspace"
+                        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+                        headers=headers,
+                        content=content,
+                    )
+
+                    assert resp.status_code == expected, resp.text
+                    if resp.status_code == 403:
+                        assert "Only the session's owner can use this" in resp.text
+                    if expected in (200, 503):
+                        assert b"unavailable" in resp.content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["Bogus", "ListDirectory"])
+async def test_workspace_api_refuses_a_method_it_has_no_gate_for(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """A method the service serves but the gate table leaves out is refused, not served."""
+    from omnigent.server import workspace_access
+
+    gates = {name: gate for name, gate in workspace_access.METHOD_GATES.items() if name != method}
+    monkeypatch.setattr(workspace_access, "METHOD_GATES", gates)
+    resp = await client.post(
+        "/v1/sessions/conv_open/workspace"
+        f"/omnigent.api.workspace.v1alpha1.WorkspaceService/{method}",
+        headers={
+            "X-Forwarded-Email": "real-owner@example.com",
+            "Content-Type": "application/json",
+        },
+        content=b"{}",
+    )
+
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["detail"] == "Unknown workspace method"

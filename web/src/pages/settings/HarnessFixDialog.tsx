@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/dialog";
 import { showToast } from "@/components/ui/toast";
 import {
-  fetchHosts,
+  fetchHostsNow,
   fetchHarnessLogin,
   isSecureVerificationUrl,
   cancelHarnessLogin,
@@ -34,6 +34,7 @@ import {
   type HarnessLogoutResult,
   type Host,
   type StoreCredentialResult,
+  withoutSandboxHosts,
 } from "@/hooks/useHosts";
 import { useHarnessSetupSteps } from "@/lib/agentLabels";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -408,11 +409,7 @@ export function HarnessFixDialog(props: HarnessFixDialogProps) {
 
   const refetchReadinessFromHosts = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: ["hosts"] });
-    const hosts = await queryClient.fetchQuery({
-      queryKey: ["hosts", { includeSandbox: false }],
-      queryFn: () => fetchHosts(false),
-      staleTime: 0,
-    });
+    const hosts = withoutSandboxHosts(await fetchHostsNow(queryClient));
     const refreshed = hosts.find((candidate) => candidate.host_id === hostId);
     if (!refreshed) throw new Error(`${hostName} is no longer connected.`);
     return {
@@ -1093,7 +1090,7 @@ function ChooseCredential({
       {canUseCredentialForm && (
         <button
           type="button"
-          className="self-start text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+          className="cursor-pointer self-start text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
           {...parts.control("useCredentialForm", { ...SETTINGS_NO_TOOLTIP, outside: {} })}
           onClick={onUseCredentialForm}
         >
@@ -1136,7 +1133,7 @@ function CredentialCard({
       aria-describedby={descriptionId}
       onClick={onClick}
       className={cn(
-        "flex items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors",
+        "flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors",
         selected ? "border-foreground bg-foreground/5" : "border-border hover:bg-muted/50",
       )}
     >

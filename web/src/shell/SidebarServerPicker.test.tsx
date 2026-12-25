@@ -30,6 +30,7 @@ vi.mock("@/lib/nativeBridge", () => ({
   // Shortcut labels: a browser tab, without the desktop menu's Cmd/Ctrl+,.
   isNativeShell: () => false,
   supportsDesktopCommands: () => false,
+  shellRoutesDesktopCommands: () => false,
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({
@@ -52,6 +53,7 @@ function renderPicker(initialEntries = ["/"], serverInfo: ServerInfo | "loading"
 function browserServer(overrides: Partial<ServerInfo>): ServerInfo {
   return {
     accounts_enabled: false,
+    comment_sharing_enabled: false,
     single_user: false,
     login_url: null,
     needs_setup: false,

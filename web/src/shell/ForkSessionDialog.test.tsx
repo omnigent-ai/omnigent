@@ -24,6 +24,7 @@ import {
   recentlyCreatedSessions,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
+import { takeListedForkSources } from "@/lib/forkSources";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   useAvailableAgents,
@@ -71,7 +72,11 @@ vi.mock("@/hooks/useAvailableAgents", () => ({
   prefetchAvailableAgentDetails: vi.fn(),
 }));
 vi.mock("@/hooks/useAgents", () => ({ useSessionAgent: vi.fn() }));
-vi.mock("@/hooks/useSession", () => ({ useSession: vi.fn() }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
+  useSession: vi.fn(),
+}));
 vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
 vi.mock("@/hooks/useDirectorySessions", () => ({ useDirectorySessions: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({ useRunnerHealthRegistration: vi.fn() }));
@@ -522,6 +527,10 @@ describe("ForkSessionDialog", () => {
       agent_id: "ag_source",
     });
     expect(recentlyCreatedSessions.has("conv_fork")).toBe(true);
+    // A Custom-ordered sidebar uses this to list the fork below its source.
+    expect(takeListedForkSources((id) => id === "conv_fork")).toEqual(
+      new Map([["conv_fork", "conv_src"]]),
+    );
   });
 
   it("spins the submit button while the fork is in flight", async () => {
@@ -1193,6 +1202,191 @@ describe("ForkSessionDialog", () => {
       upToResponseId: undefined,
       config: { terminalLaunchArgs: [], codexBypassSandbox: true },
       sandbox: undefined,
+    });
+  });
+
+  describe("Cursor target", () => {
+    // Cursor's model row is host-resolved, so these fork a coding source whose
+    // host answers the catalog query.
+    const CURSOR_SOURCE = {
+      sourceTitle: "My session",
+      sourceWorkspace: "/repo",
+      sourceHostId: "host_1",
+    };
+    const CURSOR_AGENT = testAgent("ag_cursor_native", "cursor-native-ui", {
+      display_name: "Cursor",
+      harness: "cursor-native",
+    });
+    const CURSOR_MODELS = [
+      { id: "auto", displayName: "Auto", isDefault: true },
+      { id: "grok-4.7", displayName: "Grok 4.7" },
+    ];
+
+    beforeEach(() => {
+      forkSessionMock.mockResolvedValue({
+        id: "conv_fork",
+      } as unknown as Awaited<ReturnType<typeof forkSession>>);
+      launchRunnerMock.mockResolvedValue({ runnerId: "r1" });
+      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], "claude-sdk");
+    });
+
+    /** Each host answers its own catalog; a host left out answers a failed lookup. */
+    function catalogs(byHost: Record<string, object>): void {
+      useHostModelOptionsMock.mockImplementation(
+        (hostId) =>
+          ({
+            data: undefined,
+            isLoading: false,
+            failureCount: 0,
+            isError: false,
+            error: null,
+            ...(byHost[hostId ?? ""] ?? {}),
+          }) as unknown as ReturnType<typeof useHostModelOptions>,
+      );
+    }
+
+    function sourceOn(harness: string, modelOverride?: string): void {
+      setAgents([...AVAILABLE_AGENTS, CURSOR_AGENT], harness);
+      useSessionMock.mockReturnValue({
+        session: { hostId: "host_1", modelOverride },
+        isLoading: false,
+        error: null,
+      } as unknown as ReturnType<typeof useSession>);
+    }
+
+    /** Moves the fork to host_2, which needs its own directory, then submits. */
+    async function submitOnHost2(): Promise<void> {
+      const hostTrigger = screen.getByTestId("fork-session-host-select");
+      fireEvent.pointerDown(
+        hostTrigger,
+        new MouseEvent("pointerdown", { bubbles: true, button: 0 }),
+      );
+      fireEvent.click(hostTrigger);
+      fireEvent.click(screen.getByTestId("fork-session-host-option-host_2"));
+      const input = await screen.findByTestId("workspace-path-input");
+      fireEvent.change(input, { target: { value: "~/git/omnigent" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      fireEvent.click(screen.getByTestId("mock-pick-workspace"));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+    }
+
+    it("lists the host's Cursor models next to the mode and sends only an explicit pick", async () => {
+      catalogs({ host_1: { data: CURSOR_MODELS } });
+      renderDialog(CURSOR_SOURCE);
+      openAgentSelect();
+      fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_cursor_native"));
+
+      expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", "cursor-native", true);
+      expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default (Auto)");
+      fireEvent.click(screen.getByTestId("fork-session-config-model"));
+      fireEvent.click(screen.getByRole("option", { name: "Grok 4.7" }));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]).toMatchObject({
+        agentId: "ag_cursor_native",
+        config: { modelOverride: "grok-4.7" },
+      });
+    });
+
+    it("sends no model when the host's Cursor lookup failed and only the mode was touched", async () => {
+      catalogs({ host_1: { error: new Error("cursor-agent models exited with status 1") } });
+      renderDialog(CURSOR_SOURCE);
+      openAgentSelect();
+      fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_cursor_native"));
+      fireEvent.click(screen.getByTestId("fork-session-config-cursor-mode"));
+      fireEvent.click(screen.getByRole("option", { name: "Plan" }));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({
+        terminalLaunchArgs: ["--mode", "plan"],
+      });
+    });
+
+    // A same-agent fork copies the source's model unless the request names one, so a
+    // Cursor fork names Default exactly when the new host lacks the model it would carry.
+    it.each([
+      {
+        name: "a pick the new host lacks",
+        source: ["cursor-native", undefined],
+        pick: "Grok 4.7",
+        host2: [CURSOR_MODELS[0]!],
+        label: "Default (Auto)",
+        config: { modelOverride: "default" },
+      },
+      {
+        name: "a source model the new host lacks",
+        source: ["cursor-native", "grok-4.7"],
+        host2: [CURSOR_MODELS[0]!],
+        label: "Default (Auto)",
+        config: { modelOverride: "default" },
+      },
+      {
+        name: "a source variant whose base the new host lists",
+        source: ["cursor-native", "gpt-5.3-codex-high-fast"],
+        host2: [...CURSOR_MODELS, { id: "gpt-5.3-codex", displayName: "GPT 5.3 Codex" }],
+        label: "GPT 5.3 Codex",
+        config: {},
+      },
+      {
+        // A Claude row's picker id ("opus") differs from the wire id a session persists.
+        name: "another harness's model",
+        source: ["claude-native", "claude-opus-5"],
+        host2: [{ id: "opus", model: "claude-opus-5", displayName: "Opus" }],
+        label: null,
+        config: {},
+      },
+    ])("on a cross-host fork, handles $name", async ({ source, pick, host2, label, config }) => {
+      sourceOn(source[0]!, source[1]);
+      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+      catalogs({ host_1: { data: [...CURSOR_MODELS, ...host2] }, host_2: { data: host2 } });
+      renderDialog(CURSOR_SOURCE);
+      if (pick) {
+        fireEvent.click(screen.getByTestId("fork-session-config-model"));
+        fireEvent.click(screen.getByRole("option", { name: pick }));
+      }
+
+      await submitOnHost2();
+
+      if (label) expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent(label);
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual(config);
+    });
+
+    it("holds a cross-host fork until the host's catalog loads or first fails", async () => {
+      // Submitting mid-load would send nothing, and the server would copy the source's model.
+      sourceOn("cursor-native", "grok-4.7");
+      setHosts([host(), host({ host_id: "host_2", name: "other-laptop" })]);
+      const refetch = vi.fn();
+      const pending = { isLoading: true, refetch };
+      catalogs({ host_1: { data: CURSOR_MODELS, refetch }, host_2: pending });
+      const { refresh } = renderDialog(CURSOR_SOURCE);
+
+      await submitOnHost2();
+      const callsBeforeFailure = useHostModelOptionsMock.mock.calls.length;
+      expect(screen.getByTestId("fork-session-submit")).toBeDisabled();
+      expect(forkSessionMock).not.toHaveBeenCalled();
+
+      // The first failure settles it while the hook's own retries continue.
+      catalogs({
+        host_1: { data: CURSOR_MODELS, refetch },
+        host_2: { ...pending, failureCount: 1 },
+      });
+      refresh();
+      await waitFor(() => expect(screen.getByTestId("fork-session-submit")).toBeEnabled());
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({ modelOverride: "default" });
+      // Waiting reads the existing query: no refetch and no other catalog request.
+      expect(refetch).not.toHaveBeenCalled();
+      const laterKeys = useHostModelOptionsMock.mock.calls
+        .slice(callsBeforeFailure)
+        .map((call) => JSON.stringify(call));
+      expect(new Set(laterKeys)).toEqual(
+        new Set([JSON.stringify(["host_2", "cursor-native", true])]),
+      );
     });
   });
 
@@ -3349,10 +3543,54 @@ describe("ForkSessionDialog", () => {
         expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({});
       });
 
+      it("names Default when a new sandbox's provider doesn't offer the source's model", async () => {
+        // A same-agent fork copies the source's model unless the request names one.
+        setAgents(
+          [
+            ...AVAILABLE_AGENTS,
+            testAgent("ag_cursor_native", "cursor-native-ui", {
+              display_name: "Cursor",
+              harness: "cursor-native",
+            }),
+          ],
+          "cursor-native",
+        );
+        useSessionMock.mockReturnValue({
+          session: { hostId: "host_1", modelOverride: "host-only-model" },
+          isLoading: false,
+          error: null,
+        } as unknown as ReturnType<typeof useSession>);
+        renderDialog({ ...CODING, info: GATEWAY_SANDBOX });
+
+        selectSandbox();
+        openModelSelect();
+        expect(
+          await screen.findByRole("option", { name: "Gateway cursor-native" }),
+        ).toBeInTheDocument();
+        fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+        fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+        await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+        expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({ modelOverride: "default" });
+        // Deciding reads the provider list already fetched; the host's query stays off.
+        expect(useHostModelOptionsMock).toHaveBeenLastCalledWith(
+          expect.anything(),
+          expect.anything(),
+          false,
+        );
+        expect(
+          fetchMock.mock.calls.filter(([input]) => String(input).includes("/model-options")),
+        ).toHaveLength(1);
+      });
+
       it("keeps a source's saved inference settings instead of offering the provider's models", async () => {
         // The server checks a fork's model against the source's saved policy.
         useSessionMock.mockReturnValue({
-          session: { inferenceConfigured: true, modelOverride: "saved-model" },
+          session: {
+            hostId: "sandbox_src",
+            inferenceConfigured: true,
+            modelOverride: "saved-model",
+          },
           isLoading: false,
           error: null,
         } as unknown as ReturnType<typeof useSession>);

@@ -1,12 +1,27 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import {
   canonicalNativeHarness,
+  genieCreatePermissionMode,
   harnessAccountKey,
   nativeDefaultPermissionMode,
   nativePermissionOptions,
   permissionModeConcept,
 } from "./nativeHarnessModes";
+
+describe("genieCreatePermissionMode", () => {
+  it.each([
+    ["ask-for-approval", "ask-for-approval"],
+    ["approve-for-me", "approve-for-me"],
+    ["full-access", undefined],
+    // Codex values share the picker state; they ask rather than run with full access.
+    ["default", "ask-for-approval"],
+    ["read-only", "ask-for-approval"],
+  ])("maps %s to %s", (mode, expected) => {
+    expect(genieCreatePermissionMode(mode)).toBe(expected);
+  });
+});
 
 describe("nativePermissionOptions", () => {
   it.each([
@@ -23,15 +38,29 @@ describe("nativePermissionOptions", () => {
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
     ["antigravity-native", ["default", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
+    [
+      "genie",
+      ["ask-for-approval", "approve-for-me", "full-access"],
+      "full-access",
+      {
+        "ask-for-approval": ["--genie-permission-mode", "ask-for-approval"],
+        "approve-for-me": ["--genie-permission-mode", "approve-for-me"],
+        "full-access": ["--genie-permission-mode", "full-access"],
+      },
+    ],
     ["unknown-harness", [], null],
     [null, [], null],
     [undefined, [], null],
   ] as const)(
     "returns the create-time permission vocabulary and default for %s",
-    (harness, values, defaultMode) => {
+    (harness, values, defaultMode, flags?: Readonly<Record<string, readonly string[]>>) => {
       const options = nativePermissionOptions(harness);
       expect(options.map((option) => option.value).sort()).toEqual([...values].sort());
       expect(nativeDefaultPermissionMode(harness)).toBe(defaultMode);
+      if (flags) {
+        const args = options.map((option) => [option.value, "args" in option ? option.args : null]);
+        expect(Object.fromEntries(args)).toEqual(flags);
+      }
     },
   );
 });

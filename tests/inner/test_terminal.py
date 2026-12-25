@@ -7,8 +7,10 @@ import errno
 import json
 import logging
 import os
+import shlex
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -52,7 +54,6 @@ from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 from omnigent.runner.resource_registry import trim_terminal_output
 from tests._helpers.egress_ca import prepare_isolated_egress_ca
 from tests._helpers.live_server import terminate_process
-from tests._helpers.polling import poll_until
 from tests._helpers.stdio_jsonrpc import read_json_line
 
 
@@ -1127,6 +1128,53 @@ class _ProcessWithStdout:
         return self.stdout, self.stderr
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["_tmux", "_tmux_output"])
+async def test_cancelled_tmux_command_reaps_its_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """Cancelling terminal I/O must not leave a blocked tmux client behind."""
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    spawned: asyncio.Future[asyncio.subprocess.Process] = (
+        asyncio.get_running_loop().create_future()
+    )
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def spawn(*args: str, **kwargs: object) -> asyncio.subprocess.Process:
+        process = await create_subprocess(
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+        )
+        spawned.set_result(process)
+        return process
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(create_subprocess_exec=spawn, subprocess=asyncio.subprocess),
+    )
+    task = asyncio.create_task(getattr(instance, method)("wait-for", "blocked"))
+    process = await asyncio.wait_for(asyncio.shield(spawned), timeout=5)
+    try:
+        assert process.returncode is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+        assert process.returncode is not None
+    finally:
+        if process.returncode is None:
+            process.kill()
+        await process.wait()
+
+
 @pytest.mark.parametrize(
     "error_number",
     [errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOMEM, errno.EMFILE, errno.ENFILE],
@@ -1550,55 +1598,48 @@ def test_threaded_watcher_wakes_promptly_from_backoff(
 def test_threaded_idle_watcher_confirms_exit_at_base_cadence_after_backoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A backed-off watcher drops to the base cadence to confirm an exit.
-
-    Each failure-confirmation retry must run at the base interval, not the
-    grown backoff ceiling, so a lost terminal is reported within the base
-    window instead of several ceiling-length sleeps.
-    """
+    """A backed-off watcher drops to the base cadence to confirm an exit."""
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_AFTER_SECONDS", 0.03)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_BACKOFF_MAX_MULTIPLE", 1000.0)
     monkeypatch.setattr(terminal_mod, "_IDLE_POLL_MAX_INTERVAL_SECONDS", 0.5)
     monkeypatch.setenv(terminal_mod._IDLE_POLL_BACKOFF_ENV_VAR, "1")
+    now = 1000.0
+    monkeypatch.setattr(terminal_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    stop = threading.Event()
+
+    def wait(timeout: float) -> bool:
+        nonlocal now
+        now += timeout
+        return False
+
+    # Measure the requested cadence, independent of OS thread scheduling.
+    monkeypatch.setattr(stop, "wait", wait)
     instance = _idle_watch_instance(tmp_path)
     instance._tmux_session_exists_sync = lambda: False  # type: ignore[method-assign]
     quiet_capture_times: list[float] = []
-    failing = {"on": False}
-    first_fail = {"at": 0.0}
+    failed_capture_times: list[float] = []
 
     def _capture() -> tuple[bool, str] | None:
-        if not failing["on"]:
-            quiet_capture_times.append(time.monotonic())
-            return (False, "steady")
-        if first_fail["at"] == 0.0:
-            first_fail["at"] = time.monotonic()
-        return None
+        assert len(quiet_capture_times) + len(failed_capture_times) < 20
+        if failed_capture_times or (
+            len(quiet_capture_times) >= 2
+            and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
+        ):
+            failed_capture_times.append(now)
+            return None
+        quiet_capture_times.append(now)
+        return (False, "steady")
 
     instance._capture_pane_state_or_none = _capture  # type: ignore[method-assign]
     exited = threading.Event()
-    instance.start_idle_watcher_thread(on_exit=exited.set, poll_interval_s=0.01)
-    try:
-        # Let the quiet pane grow the interval to the 0.5s ceiling, then fail
-        # so the exit is confirmed from a fully backed-off state.
-        poll_until(
-            lambda: (
-                len(quiet_capture_times) >= 2
-                and quiet_capture_times[-1] - quiet_capture_times[-2] >= 0.4
-            ),
-            timeout_s=5.0,
-            interval_s=0.05,
-        )
-        quiet_captures = len(quiet_capture_times)
-        failing["on"] = True
-        assert exited.wait(timeout=2.0)
-        exit_latency = time.monotonic() - first_fail["at"]
-    finally:
-        instance._stop_idle_watcher_thread()
-    # Backoff engaged: far fewer than the ~100 base-cadence ticks the ~1s it
-    # takes to reach the ceiling would otherwise produce.
-    assert quiet_captures <= 15
-    # Exit confirmed within the base window, not three ceiling-length sleeps.
-    assert exit_latency < 0.4
+    instance._idle_watch_loop_threaded(stop, on_exit=exited.set, poll_interval_s=0.01)
+
+    assert quiet_capture_times[-1] - quiet_capture_times[-2] == pytest.approx(0.5)
+    assert len(quiet_capture_times) <= 15
+    assert len(failed_capture_times) == 3
+    assert failed_capture_times[1] - failed_capture_times[0] == pytest.approx(0.01)
+    assert failed_capture_times[2] - failed_capture_times[1] == pytest.approx(0.01)
+    assert exited.is_set()
     assert instance.running is False
 
 
@@ -2034,6 +2075,97 @@ async def test_is_alive_true_when_pane_live(
     assert instance.running is True
 
 
+class _StalledProcess:
+    """A tmux probe that never answers until it's killed."""
+
+    def __init__(self) -> None:
+        self.returncode: int | None = None
+        self.killed = False
+        self.reaped = False
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    def kill(self) -> None:
+        self.killed = True
+
+    async def wait(self) -> int:
+        self.reaped = True
+        self.returncode = -9
+        return -9
+
+
+@pytest.mark.asyncio
+async def test_is_alive_kills_and_reaps_its_probe_when_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that gives up on a stalled liveness probe leaves no tmux child behind."""
+    probe = _StalledProcess()
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+    ) -> _StalledProcess:
+        del cmd, stdout, stderr
+        return probe
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(instance.is_alive(), 0.05)
+    assert probe.killed and probe.reaped
+    # Giving up says nothing about the terminal, so it stays running.
+    assert instance.running is True
+
+
+@pytest.mark.asyncio
+async def test_is_alive_kills_and_reaps_a_dead_panes_capture_when_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that gives up while a dead pane's last screen is captured leaves no tmux child."""
+    capture = _StalledProcess()
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+    ) -> _ProcessWithStdout | _StalledProcess:
+        del stdout, stderr
+        if "list-panes" in cmd:
+            return _ProcessWithStdout(stdout=b"1 2\n", returncode=0)
+        return capture
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(instance.is_alive(), 0.05)
+    assert capture.killed and capture.reaped
+    # The capture didn't finish, so the exit watcher still owns marking it stopped.
+    assert instance.running is True
+
+
 @pytest.mark.asyncio
 async def test_is_alive_preserves_running_state_when_probe_cannot_start(
     tmp_path: Path,
@@ -2205,6 +2337,12 @@ async def test_is_alive_false_when_probe_communication_fails(
         "it's a test",
         "$(printf expanded); $HOME",
         "test",
+        pytest.param(os.fsdecode(b"caf\xe9"), id="undecodable-bytes"),
+        # Each would push the launch past tmux's 16KB client message cap.
+        pytest.param("x" * 20000, id="oversized"),
+        pytest.param('it\'s $(printf expanded) "$HOME";\n' * 600, id="oversized-shell-syntax"),
+        pytest.param("界" * 6000, id="oversized-multibyte"),
+        pytest.param(os.fsdecode(b"caf\xe9") * 5000, id="oversized-undecodable-bytes"),
     ],
 )
 async def test_launch_preserves_prompt_and_following_args_real_tmux(
@@ -2234,6 +2372,9 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
     )
     try:
         await instance.launch(cwd=tmp_path)
+        launch_script_dir = instance._launch_command_tmpdir
+        oversized = len(os.fsencode(prompt)) > terminal_mod._TMUX_INLINE_COMMAND_BYTES
+        assert (launch_script_dir is not None) == oversized
         if start_on_attach:
             await instance._tmux("wait-for", "-S", terminal_mod._TMUX_START_ON_ATTACH_CHANNEL)
         async with asyncio.timeout(5):
@@ -2244,6 +2385,62 @@ async def test_launch_preserves_prompt_and_following_args_real_tmux(
         assert instance.last_exit_status() == 0
     finally:
         await instance.close()
+    assert launch_script_dir is None or not launch_script_dir.exists()
+
+
+@pytest.mark.parametrize("failure", ["exit", "spawn", "cancelled"])
+async def test_oversized_launch_script_is_private_and_removed_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """An oversized launch reaches tmux as a short command naming an owner-only script."""
+    private_dir = tmp_path / "private"
+    private_dir.mkdir()
+    instance = TerminalInstance(
+        name="bash",
+        session_key="s1",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=private_dir,
+        args=["x" * 20000, os.fsdecode(b"caf\xe9")],
+    )
+    scripts: list[Path] = []
+
+    async def fake_create_subprocess_exec(
+        *cmd: str,
+        stdout: object,
+        stderr: object,
+        env: dict[str, str],
+    ) -> _ProcessWithStdout:
+        """Check the launch argv and its script, then fail the launch."""
+        del stdout, stderr, env
+        assert sum(len(os.fsencode(arg)) + 1 for arg in cmd) < 16384
+        shell, script = shlex.split(cmd[-1])
+        assert shell == "/bin/sh"
+        scripts.append(Path(script))
+        assert not scripts[0].is_relative_to(private_dir)
+        assert stat.S_IMODE(scripts[0].parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(scripts[0].stat().st_mode) == 0o600
+        command = shlex.join([instance.command, *instance.args])
+        assert scripts[0].read_bytes() == os.fsencode(f"exec {command}\n")
+        if failure == "spawn":
+            raise OSError(errno.ENOENT, "tmux not found")
+        if failure == "cancelled":
+            raise asyncio.CancelledError
+        return _ProcessWithStdout(returncode=1, stderr=b"command too long")
+
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(
+            **(vars(asyncio) | {"create_subprocess_exec": fake_create_subprocess_exec})
+        ),
+    )
+    expected_error = {"exit": RuntimeError, "spawn": OSError, "cancelled": asyncio.CancelledError}
+    with pytest.raises(expected_error[failure]):
+        await instance.launch(cwd=tmp_path)
+
+    assert len(scripts) == 1
+    assert not scripts[0].parent.exists()
+    assert instance.running is False
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
@@ -2647,6 +2844,95 @@ async def test_launch_failure_names_silent_exit(
     """A silent tmux failure includes its return code and an explicit reason."""
     message = await _failed_launch_error(tmp_path, monkeypatch, _ProcessWithStdout(returncode=2))
     assert message == "tmux launch failed (rc=2): <tmux produced no output>"
+
+
+@pytest.mark.parametrize("failure", ["thread_refused", "other_runtime", "os_error"])
+async def test_clipboard_worker_refusal_preserves_terminal_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    failure: str,
+) -> None:
+    """A refused copy worker must not prevent text work or expose the host clipboard."""
+    bridge = terminal_mod.TerminalClipboardBridge(tmp_path, tmp_path / "tmux.sock")
+    instance = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+    )
+    instance._clipboard_bridge = bridge
+    instance.lifecycle_trace.transfer_session("conv_clipboard_refusal")
+    start = threading.Thread.start
+    find = shutil.which
+
+    def find_tmux(command: str, mode: int = os.F_OK | os.X_OK, path: str | None = None):
+        return "/test/tmux" if command == "tmux" else find(command, mode, path)
+
+    def start_worker(thread: threading.Thread) -> None:
+        if thread is bridge._thread:
+            if failure == "thread_refused":
+                raise RuntimeError("can't start new thread")
+            if failure == "other_runtime":
+                raise RuntimeError("threads can only be started once")
+            raise OSError(errno.EIO, "clipboard initialization failed")
+        start(thread)
+
+    spawn = AsyncMock(return_value=_SuccessfulProcess())
+    monkeypatch.setattr(threading.Thread, "start", start_worker)
+    monkeypatch.setattr(terminal_mod.shutil, "which", find_tmux)
+    monkeypatch.setattr(
+        terminal_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"create_subprocess_exec": spawn})),
+    )
+    try:
+        with caplog.at_level(logging.WARNING, logger=terminal_mod.logger.name):
+            if failure == "thread_refused":
+                await instance.launch(cwd=tmp_path)
+            else:
+                error = RuntimeError if failure == "other_runtime" else OSError
+                with pytest.raises(error):
+                    await instance.launch(cwd=tmp_path)
+        assert bridge._thread is None
+        assert not bridge.socket_path.exists()
+        degraded = [
+            r
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "terminal_clipboard_unavailable"
+        ]
+        if failure != "thread_refused":
+            spawn.assert_not_awaited()
+            assert not degraded
+            return
+        assert instance.running is True
+        spawn.assert_awaited_once()
+        [record] = degraded
+        assert getattr(record, "session_id", None) == "conv_clipboard_refusal"
+        attributes = getattr(record, "attributes", None)
+        assert isinstance(attributes, dict)
+        assert attributes["clipboard_available"] is False
+        assert attributes["reason"] == "thread_start_refused"
+        assert attributes["terminal_launch_id"] == instance.lifecycle_trace.launch_id
+        env = spawn.call_args.kwargs["env"]
+        assert env["PATH"].split(os.pathsep)[0] == str(bridge.bin_dir)
+
+        def copy_with_private_helper() -> subprocess.CompletedProcess[bytes]:
+            return subprocess.run(
+                [str(bridge.bin_dir / "pbcopy")],
+                input=b"private text",
+                capture_output=True,
+                env=env,
+                check=False,
+                timeout=5,
+            )
+
+        copied = await asyncio.to_thread(copy_with_private_helper)
+        assert copied.returncode == 1
+        assert copied.stdout == b""
+        assert b"Could not send text to the terminal clipboard bridge" in copied.stderr
+    finally:
+        await instance.close()
 
 
 @pytest.mark.parametrize("launch_fails", [False, True])
@@ -3585,7 +3871,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
         # Every chunk repeats the full literal-mode flag prefix — a chunk
         # missing ``-l`` would be interpreted as tmux key names instead
         # of literal text.
-        assert contains_subsequence(call, ["send-keys", "-l", "-t", "main"])
+        assert contains_subsequence(call, ["send-keys", "-l", "-t", "main", "--"])
         chunk = call[-1]
         # 1,024 chars pack to at most ~4KB on tmux's wire protocol —
         # the margin under the 16KB cap this chunking exists to respect.
@@ -3597,7 +3883,7 @@ async def test_send_chunks_long_literal_text_under_tmux_command_cap(
     # Character-exact reassembly across chunk boundaries: the pane must
     # receive the same stream a single invocation would have carried.
     assert "".join(chunks) == text
-    assert contains_subsequence(enter_call, ["send-keys", "-t", "main", "Enter"])
+    assert contains_subsequence(enter_call, ["send-keys", "-t", "main", "--", "Enter"])
 
 
 def test_idle_detector_honors_short_threshold_override() -> None:
@@ -4142,6 +4428,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         "main",
         private_dir / "tmux.sock",
         private_dir,
+        args=["x" * 20000],
         sandbox_policy=SandboxPolicy("linux_bwrap", True, [tmp_path], [tmp_path], [], False),
     )
 
@@ -4164,6 +4451,7 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
             "create_subprocess_exec",
             AsyncMock(return_value=_SuccessfulProcess()),
         )
+    relaunched_script_dir: Path | None = None
     try:
         if spawn_fails:
             with pytest.raises(FileNotFoundError, match="tmux"):
@@ -4172,9 +4460,18 @@ async def test_terminal_launcher_is_owned_until_close_or_spawn_failure(
         else:
             await instance.launch(cwd=tmp_path)
             assert launcher_path.exists()
+            first_script_dir = instance._launch_command_tmpdir
+            assert first_script_dir is not None and first_script_dir.exists()
+            instance.running = False  # The pane exited, so the next launch is a relaunch.
+            await instance.launch(cwd=tmp_path)
+            assert launcher_path.exists()
+            assert not first_script_dir.exists()
+            relaunched_script_dir = instance._launch_command_tmpdir
+            assert relaunched_script_dir is not None and relaunched_script_dir.exists()
     finally:
         await instance.close()
     assert not launcher_path.exists()
+    assert relaunched_script_dir is None or not relaunched_script_dir.exists()
 
 
 @pytest.mark.parametrize("broker_kind", ["git_ssh", "tcp_egress"])
@@ -4463,3 +4760,73 @@ async def test_read_join_wrapped_asks_tmux_to_join_wrapped_rows(tmp_path: Path) 
     assert calls[1] == ("capture-pane", "-t", instance.tmux_target, "-p", "-J")
     assert plain["screen"] == joined["screen"]
     assert "https://signin.example.com/device?user_code=ABCDEFGH" in joined["screen"]
+
+
+def _operand_after_marker(call: tuple[str, ...]) -> str:
+    """The operand after ``--``; fails if the call has no ``--`` or more than one operand."""
+    assert call[0] == "send-keys", call
+    marker = call.index("--")
+    assert len(call) == marker + 2, call
+    return call[marker + 1]
+
+
+async def _send_operands(text: str | None, keys: str) -> list[tuple[str, ...]]:
+    """Run ``send`` on a bare instance and return every tmux argv it issued."""
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_tmux(*args: str) -> None:
+        calls.append(args)
+
+    instance = TerminalInstance(
+        name="operands",
+        session_key="main",
+        socket_path=Path("/tmp") / "tmux.sock",
+        private_dir=Path("/tmp") / "private",
+    )
+    instance.running = True
+    instance.wake_idle_watcher = Mock()
+    instance._tmux = fake_tmux  # type: ignore[method-assign]
+    result = await instance.send(text, keys=keys)
+    assert result == {"status": "sent"}, result
+    return calls
+
+
+def test_tmux_literal_arg_escapes_only_a_trailing_semicolon() -> None:
+    """A trailing ``;`` is escaped so tmux does not end the command at it."""
+    from omnigent.inner.terminal import _tmux_literal_arg
+
+    assert _tmux_literal_arg("ls;") == r"ls\;"
+    assert _tmux_literal_arg(";") == r"\;"
+    assert _tmux_literal_arg(r"a\;") == r"a\\;"
+    for value in ("", "echo hi", "a;b", "-N 5", "#(id)", "Enter"):
+        assert _tmux_literal_arg(value) == value, value
+
+
+async def test_send_types_option_like_text_as_a_single_operand() -> None:
+    """Text that looks like tmux options reaches the pane literally after ``--``."""
+    from omnigent.inner.terminal import _tmux_literal_arg
+
+    for text in ("-N 2 -X", "-t other", "x;"):
+        calls = await _send_operands(text, keys="")
+        assert len(calls) == 1, text
+        assert calls[0][:5] == ("send-keys", "-l", "-t", "main", "--"), text
+        assert _operand_after_marker(calls[0]) == _tmux_literal_arg(text), text
+
+
+async def test_send_presses_option_like_key_names_as_operands() -> None:
+    """Key names that look like tmux options are operands after ``--``, not options."""
+    calls = await _send_operands(None, keys="-N ; Enter")
+    assert [_operand_after_marker(call) for call in calls] == ["-N", r"\;", "Enter"]
+
+
+async def test_send_chunks_each_carry_the_end_of_options_marker() -> None:
+    """Every chunk of long literal text, and each key name, follows a ``--``."""
+    from omnigent.inner.terminal import (
+        _SEND_KEYS_LITERAL_CHARS_PER_CALL,
+    )
+
+    text = "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + ";" + "-b"
+    calls = await _send_operands(text, keys="Enter")
+    operands = [_operand_after_marker(call) for call in calls]
+    assert operands[0] == "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + r"\;"
+    assert operands[1:] == ["-b", "Enter"]

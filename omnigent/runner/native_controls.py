@@ -134,11 +134,12 @@ def _claude_waits_on_person(exc: BaseException) -> bool:
     return isinstance(exc, ClaudeSignInPending | ClaudeTerminalDialog | ClaudeUserPromptPending)
 
 
-def _claude_model_change_blocked_detail(exc: BaseException) -> str | None:
+def _claude_pane_blocked_detail(exc: BaseException, *, retry: str) -> str | None:
     """
-    Return a model-switch next step when the terminal is waiting on the person, else ``None``.
+    Return a next step when the terminal is waiting on the person, else ``None``.
 
-    :param exc: The exception the prompt wait or ``/model`` injection raised.
+    :param exc: The exception the prompt wait or command injection raised.
+    :param retry: What the person does once the pane is free, e.g. ``"switch models again"``.
     :returns: Client-facing detail ending with the pane tail the bridge
         captured, or ``None`` for failures with no person-actionable cause.
     """
@@ -153,24 +154,23 @@ def _claude_model_change_blocked_detail(exc: BaseException) -> str | None:
 
     if isinstance(exc, ClaudeSignInPending):
         # The bridge's remediation targets the chat card's live link, which this reply lacks.
-        return f"{exc.title}. Finish the sign-in in the terminal, then switch models again."
+        return f"{exc.title}. Finish the sign-in in the terminal, then {retry}."
     if isinstance(exc, ClaudeUserPromptPending):
         next_step = (
-            "Claude is waiting for an answer to a question or prompt. "
-            "Answer it, then switch models again."
+            f"Claude is waiting for an answer to a question or prompt. Answer it, then {retry}."
         )
     elif isinstance(exc, ClaudeTerminalDialog):
         next_step = (
             "Claude Code's terminal is showing a prompt or dialog. Open the terminal, "
-            "answer or dismiss it, then switch models again."
+            f"answer or dismiss it, then {retry}."
         )
     elif isinstance(exc, ClaudeTerminalExited):
-        next_step = "The Claude Code terminal has exited. Relaunch it, then switch models again."
+        next_step = f"The Claude Code terminal has exited. Relaunch it, then {retry}."
     elif isinstance(exc, ClaudePromptTimeout):
         # Also raised for a slow boot or a startup crash, so hint rather than prescribe.
         next_step = (
             "Claude Code's input box never appeared. It may still be starting, or waiting "
-            "on a prompt such as a password. Check the terminal, then switch models again."
+            f"on a prompt such as a password. Check the terminal, then {retry}."
         )
     else:
         return None
@@ -238,6 +238,7 @@ class _EnsureCommentRelayStartedFn(Protocol):
         explicit_bridge_dir: Path | None = None,
         await_notify: bool = False,
         session_labels: Mapping[str, str] | None = None,
+        memory_suppressed: bool | None = None,
     ) -> None: ...
 
 
@@ -312,6 +313,7 @@ class NativeControls:
     handle_claude_native_permission_mode_change: Callable[
         [str, str | None], Coroutine[Any, Any, Response]
     ]
+    handle_claude_native_run_in_background: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
@@ -1244,6 +1246,37 @@ def build_native_controls(
             return Response(status_code=204)
         return Response(status_code=200)
 
+    async def _handle_claude_native_run_in_background(conv_id: str) -> Response:
+        """
+        Move a claude-native session's running tasks to the background from Chat.
+
+        Sends Claude Code's own Ctrl+B to the pane, as the terminal view does.
+        A pane with nothing running ignores the key, so it needs no guard.
+        """
+        from omnigent.harnesses.claude_native.bridge import (
+            bridge_dir_for_bridge_id,
+            inject_run_in_background,
+        )
+
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        bridge_dir = bridge_dir_for_bridge_id(bridge_id)
+        try:
+            await asyncio.to_thread(inject_run_in_background, bridge_dir, timeout_s=1.0)
+        except (RuntimeError, OSError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "claude_native_run_in_background_failed",
+                    "detail": _client_safe_error_detail(
+                        exc, context="claude-native run in background"
+                    ),
+                },
+            )
+        return Response(status_code=200)
+
     async def _prepare_claude_native_pane_for_injection(
         conv_id: str,
         bridge_dir: Path,
@@ -1513,7 +1546,8 @@ def build_native_controls(
                 status_code=503,
                 content={
                     "error": "claude_native_model_failed",
-                    "detail": _claude_model_change_blocked_detail(exc) or safe_detail,
+                    "detail": _claude_pane_blocked_detail(exc, retry="switch models again")
+                    or safe_detail,
                     **({"waiting_on_person": True} if _claude_waits_on_person(exc) else {}),
                 },
             )
@@ -2029,10 +2063,21 @@ def build_native_controls(
         state = read_bridge_state(bridge_dir_for_bridge_id(conv_id))
         if state is None or not state.server_base_url:
             raise _CodexNativeModelOptionsNotReady("OpenCode-native app-server is not ready yet.")
-        client = opencode_app_server.client_for_state(
-            base_url=state.server_base_url,
-            auth_secret=state.auth_secret,
-            directory=state.workspace,
+        server_pid = getattr(state, "server_pid", None)
+        client = (
+            opencode_app_server.client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+                server_pid=server_pid,
+                server_start_id=getattr(state, "server_start_id", None),
+            )
+            if server_pid is not None
+            else opencode_app_server.client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+            )
         )
         try:
             models = await client.list_models()
@@ -2648,6 +2693,7 @@ def build_native_controls(
         handle_claude_native_effort_change=_handle_claude_native_effort_change,
         handle_claude_native_model_change=_handle_claude_native_model_change,
         handle_claude_native_permission_mode_change=_handle_claude_native_permission_mode_change,
+        handle_claude_native_run_in_background=_handle_claude_native_run_in_background,
         handle_claude_sdk_clear=_handle_claude_sdk_clear,
         handle_claude_sdk_compact=_handle_claude_sdk_compact,
         handle_codex_native_approval_mode_change=_handle_codex_native_approval_mode_change,

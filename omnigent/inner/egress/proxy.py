@@ -26,9 +26,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import contextlib
 import email.policy
 import hmac
+import importlib
 import ipaddress
 import logging
 import socket
@@ -46,13 +46,26 @@ from omnigent.inner.credential_proxy import (
     SYNTHETIC_CREDENTIAL_PREFIX,
     CredentialRewriteRule,
     CredentialSourceUnavailable,
+    MtlsIdentityRule,
 )
 from omnigent.inner.egress.certs import HostCertCache
+from omnigent.inner.egress.http2 import (
+    HostPolicyCheck,
+    forward_http2_tunnel,
+    host_policy_allows,
+    parse_h2_authority,
+)
 from omnigent.inner.egress.rules import (
     EgressRule,
     check_host,
     check_request,
     is_dns_safe_host,
+)
+from omnigent.inner.tcp_egress_policy import (
+    _CLOUD_TRAP_NETWORKS,
+    is_blocked_tcp_address,
+    is_public_tcp_address,
+    parse_allowed_cidrs,
 )
 
 logger = logging.getLogger(__name__)
@@ -76,6 +89,8 @@ class HostScopedRequestBodyTransform:
 _CONNECT_RESPONSE = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _HTTP2_PREFACE_FIRST_LINE = b"PRI * HTTP/2.0\r\n"
 _BUF_SIZE = 65536
+# The extras that bring h2, which inspecting HTTP/2 needs.
+_H2_INSTALL_HINT = "install omnigent[linux-bwrap] or omnigent[darwin-seatbelt]"
 _HEADER_MAX = 65536
 # S6 (security): the smallest printable ASCII byte (SP). Any byte below
 # this is a control byte and is rejected in the inner request line — see
@@ -141,33 +156,6 @@ class _AuthRewriteResult:
     headers: bytes
     error: str | None
     status_code: int = 403
-
-
-# S2 (security): CSP-internal endpoints that present as globally
-# routable IPs but actually reach inside the cloud tenant. These slip
-# past every RFC-based "block private IP" check because the IANA
-# / RFC1918 / RFC6598 / link-local classifications don't cover them
-# — the cloud vendor just picked a public-looking IP and routes it
-# only inside their own network.
-#
-# Stealing creds from these endpoints is the canonical SSRF-to-cloud
-# escalation pattern (see "Capital One AWS metadata breach" for the
-# 169.254.169.254 prior art that's now industry-standard to block).
-# We block them by default alongside the broad ``not is_global``
-# check so agents can't reach them via DNS rebinding even when the
-# rule layer permits a wildcard.
-#
-# Each entry is a ``IPv4Network`` / ``IPv6Network`` so a future
-# range-shaped trap (e.g. a /24) can be added without restructuring
-# the check.
-_CLOUD_TRAP_NETWORKS: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (
-    # Azure WireServer / IaaS guest agent / virtual public IP. A
-    # public-looking IPv4 that Azure routes only inside the Azure
-    # network — used for boot-time guest agent communication, host
-    # DNS, health probes, and as the legacy IaaS metadata anchor.
-    # See: https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16
-    ipaddress.ip_network("168.63.129.16/32"),
-)
 
 
 async def _open_upstream(
@@ -293,6 +281,15 @@ class EgressProxy:
         carries a synthetic placeholder; the proxy swaps that placeholder
         for the real secret and rejects the same placeholder sent to any
         other host with ``403`` (the cross-host leak guard).
+    :param host_policy_check: Optional trusted synchronous predicate
+        ``allows(host: str, port: int) -> bool`` for this sandbox. It runs on the
+        event loop, so it must be fast and nonblocking, with no I/O. It may only
+        narrow configured rules. Called with the destination host and effective
+        port on CONNECT and each request or HTTP/2 stream. The host is passed
+        through; a CONNECT host may have mixed case or a trailing dot. Exceptions
+        and non-True results deny admission. Decisions apply only at admission:
+        work already admitted may finish, including an upstream dial after
+        revocation. None preserves static-policy behavior.
     """
 
     def __init__(
@@ -305,11 +302,29 @@ class EgressProxy:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
+        host_policy_check: HostPolicyCheck | None = None,
     ) -> None:
+        self._alpn_protocols = ["http/1.1"]
+        try:
+            importlib.import_module("h2.connection")
+        except ImportError:
+            logger.warning(
+                "HTTP/2 unavailable because h2 isn't installed; using HTTP/1.1 (%s)",
+                _H2_INSTALL_HINT,
+            )
+        else:
+            self._alpn_protocols = ["h2", "http/1.1"]
         self._rules = rules
+        self._host_policy_check = host_policy_check
         self._request_body_transform = request_body_transform
         self._cert_cache = HostCertCache(ca_cert_path, ca_key_path)
+        self._upstream_ca_cadata: str | None = (
+            upstream_ca_bundle.read_text(encoding="utf-8")
+            if upstream_ca_bundle is not None
+            else None
+        )
         # Build the upstream TLS verification context ONCE, at
         # construction time, from the configured bundle path. The
         # previous implementation re-read ``cafile`` on every
@@ -321,13 +336,14 @@ class EgressProxy:
         # context here — sourced from the host-only bundle the agent
         # cannot write — removes the per-request read of an
         # agent-controlled trust store entirely.
-        if upstream_ca_bundle is not None:
-            self._upstream_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
-            self._upstream_h2_ssl_ctx = ssl.create_default_context(cafile=str(upstream_ca_bundle))
+        if self._upstream_ca_cadata is not None:
+            self._upstream_ssl_ctx = ssl.create_default_context(cadata=self._upstream_ca_cadata)
+            self._upstream_h2_ssl_ctx = ssl.create_default_context(cadata=self._upstream_ca_cadata)
         else:
             self._upstream_ssl_ctx = ssl.create_default_context()
             self._upstream_h2_ssl_ctx = ssl.create_default_context()
-        self._upstream_h2_ssl_ctx.set_alpn_protocols(["h2"])
+        # Offer h2 when available, with http/1.1 for transparent upstream fallback.
+        self._upstream_h2_ssl_ctx.set_alpn_protocols(self._alpn_protocols)
         self._block_private_destinations = block_private_destinations
         self._auth_token = auth_token
         # Two indexes over the rewrite rules:
@@ -347,6 +363,13 @@ class EgressProxy:
             self._cred_by_host[host] = rule
             if rule.synthetic is not None:
                 self._cred_by_synthetic.setdefault(rule.synthetic, {})[host] = rule
+        # Per-(host, port) mTLS client-certificate bindings and scoped private CIDRs.
+        self._mtls_by_target: dict[tuple[str, int], MtlsIdentityRule] = {}
+        self._allowed_cidrs_by_target: dict[
+            tuple[str, int], tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+        ] = {}
+        self._public_only_targets: set[tuple[str, int]] = set()
+        self._register_mtls_identities(mtls_identities)
         # Precompute the expected header bytes ONCE so the per-request
         # comparison is a constant-time memcmp instead of repeating
         # the base64 round-trip on every connection. Stored as bytes
@@ -369,6 +392,32 @@ class EgressProxy:
         # destroyed but it is pending"; holding the handle lets
         # :meth:`stop` cancel and drain every handler before the loop closes.
         self._client_tasks: set[asyncio.Task[None]] = set()
+
+    def _register_mtls_identities(
+        self,
+        mtls_identities: list[MtlsIdentityRule] | None,
+        *,
+        forbidden_host: str | None = None,
+    ) -> None:
+        """Index per-``(host, port)`` mTLS rules and validate any scoped CIDRs."""
+        for mtls_rule in mtls_identities or []:
+            host_key = mtls_rule.host.lower()
+            if forbidden_host is not None and host_key == forbidden_host:
+                raise ValueError("mTLS rules cannot overlap the Claude model host")
+            target_key = (host_key, mtls_rule.port)
+            self._mtls_by_target[target_key] = mtls_rule
+            if mtls_rule.allowed_cidrs:
+                validated_cidrs = parse_allowed_cidrs(
+                    list(mtls_rule.allowed_cidrs),
+                    label=f"mtls({mtls_rule.host}:{mtls_rule.port})",
+                )
+                self._allowed_cidrs_by_target[target_key] = tuple(
+                    ipaddress.ip_network(cidr) for cidr in validated_cidrs
+                )
+            elif mtls_rule.enforce_destination_policy:
+                # Host identity declared no private CIDRs: keep it public-only even
+                # when a bundle enables egress_allow_private_destinations globally.
+                self._public_only_targets.add(target_key)
 
     @property
     def port(self) -> int:
@@ -540,6 +589,9 @@ class EgressProxy:
     ) -> None:
         """Handle CONNECT — TLS MITM, inspect inner HTTP, enforce rules."""
         host, port = self._parse_host_port(target, default_port=443)
+        if not 1 <= port <= 65535:
+            await self._send_forbidden(writer, "invalid CONNECT port")
+            return
         host_rule = self._cred_by_host.get(host.lower())
         if host_rule is not None and host_rule.required_tls_port is not None:
             if port != host_rule.required_tls_port:
@@ -570,7 +622,10 @@ class EgressProxy:
             await self._send_forbidden(writer, "host contains forbidden character")
             return
 
-        if not check_host(self._rules, host):
+        if not check_host(self._rules, host, port=port) or (
+            self._host_policy_check is not None
+            and not host_policy_allows(self._host_policy_check, host, port)
+        ):
             await self._send_forbidden(writer, f"Host {host!r} not allowed")
             return
 
@@ -588,7 +643,7 @@ class EgressProxy:
         #      the meaningful ``403 Forbidden`` the operator needs
         #      to debug a misconfigured agent.
         #
-        # ``_forward_https`` and ``_forward_http`` keep the check as
+        # ``_forward_https`` and ``_handle_http`` keep the check as
         # defense in depth: a future code path that synthesises an
         # upstream connect without going through CONNECT would still
         # be guarded.
@@ -606,8 +661,8 @@ class EgressProxy:
 
         ssl_ctx = self._cert_cache.get_ssl_context(host)
         self._configure_server_ssl_context(host, ssl_ctx)
-        if self._allows_http2_passthrough(host):
-            ssl_ctx.set_alpn_protocols(["h2", "http/1.1"])
+        if self._allows_http2(host):
+            ssl_ctx.set_alpn_protocols(self._alpn_protocols)
         else:
             ssl_ctx.set_alpn_protocols(["http/1.1"])
 
@@ -674,31 +729,18 @@ class EgressProxy:
                     return
 
                 if inner_first == _HTTP2_PREFACE_FIRST_LINE:
-                    if not self._allows_unrestricted_host(host):
-                        logger.warning(
-                            "BLOCKED-H2 https://%s — HTTP/2 requires an unrestricted host rule",
-                            host,
-                        )
-                        await self._send_forbidden(
-                            tls_writer, "HTTP/2 requires an unrestricted host rule"
-                        )
-                        return
-                    if host.lower() in self._cred_by_host:
-                        logger.warning(
-                            "BLOCKED-H2-CREDENTIAL https://%s — opaque HTTP/2 "
-                            "cannot rewrite credentials",
-                            host,
-                        )
-                        await self._send_forbidden(
-                            tls_writer, "HTTP/2 cannot use a credential rewrite rule"
-                        )
-                        return
-                    if not self._allows_http2_passthrough(host):
+                    if not self._allows_http2(host):
                         await self._send_forbidden(
                             tls_writer, "HTTP/2 cannot bypass request inspection"
                         )
                         return
-                    logger.info("ALLOW-H2 https://%s/**", host)
+                    # A client can send the preface without negotiating h2 over ALPN.
+                    if "h2" not in self._alpn_protocols:
+                        logger.warning("BLOCKED-H2 https://%s:%d - h2 isn't installed", host, port)
+                        await self._send_forbidden(
+                            tls_writer, f"HTTP/2 inspection needs h2 ({_H2_INSTALL_HINT})"
+                        )
+                        return
                     await self._forward_http2(tls_reader, tls_writer, host, port, inner_first)
                     return
 
@@ -706,11 +748,21 @@ class EgressProxy:
                     inner_method, inner_path = self._parse_tunnel_request_line(host, inner_first)
                     inner_headers_raw = await self._read_headers(tls_reader)
                     content_length = self._parse_tunnel_content_length(host, inner_headers_raw)
+                    self._validate_tunnel_host_binding(
+                        inner_method=inner_method,
+                        inner_path=inner_path,
+                        headers_raw=inner_headers_raw,
+                        connect_host=host,
+                        connect_port=port,
+                    )
                 except ValueError:
                     await self._send_forbidden(tls_writer, "malformed inner request")
                     return
 
-                if not check_request(self._rules, inner_method, host, inner_path):
+                if not check_request(self._rules, inner_method, host, inner_path, port=port) or (
+                    self._host_policy_check is not None
+                    and not host_policy_allows(self._host_policy_check, host, port)
+                ):
                     logger.warning("BLOCKED %s https://%s%s", inner_method, host, inner_path)
                     msg = f"{inner_method} https://{host}{inner_path} denied by policy"
                     await self._send_forbidden(tls_writer, msg)
@@ -787,9 +839,30 @@ class EgressProxy:
             except Exception:  # noqa: BLE001 — TLS close is best-effort
                 pass
 
-    def _allows_unrestricted_host(self, host: str) -> bool:
-        """Return whether one rule allows every method and path for *host*."""
-        return any(rule.allows_all_requests_to(host) for rule in self._rules)
+    @staticmethod
+    def _validate_tunnel_host_binding(
+        *,
+        inner_method: str,
+        inner_path: str,
+        headers_raw: bytes,
+        connect_host: str,
+        connect_port: int,
+    ) -> None:
+        """Bind inner HTTP/1.1 request-target and Host header to the CONNECT target."""
+        if not inner_path.startswith("/") and not (
+            inner_method == "OPTIONS" and inner_path == "*"
+        ):
+            raise ValueError("inner request target must be origin-form")
+        msg = _parse_http_headers(headers_raw)
+        host_headers = msg.get_all("Host") or []
+        if len(host_headers) > 1:
+            raise ValueError("multiple Host headers in CONNECT tunnel")
+        if host_headers:
+            hdr_host, hdr_port = parse_h2_authority(host_headers[0].strip())
+            if hdr_host != connect_host.lower():
+                raise ValueError("inner Host header does not match CONNECT host")
+            if hdr_port is not None and hdr_port != connect_port:
+                raise ValueError("inner Host header port does not match CONNECT port")
 
     def _configure_server_ssl_context(self, host: str, ssl_ctx: ssl.SSLContext) -> None:
         """Allow a specialized relay to observe its inbound TLS handshake."""
@@ -829,19 +902,59 @@ class EgressProxy:
         headers = EgressProxy._parse_header_dict(headers_raw)
         return int(headers.get("content-length", "0"))
 
-    def _allows_http2_passthrough(self, host: str) -> bool:
-        """Return whether opaque HTTP/2 relay is safe for *host*."""
-        return (
-            (
-                self._request_body_transform is None
-                or (
-                    isinstance(self._request_body_transform, HostScopedRequestBodyTransform)
-                    and host.lower() != self._request_body_transform.host.lower()
-                )
-            )
-            and self._allows_unrestricted_host(host)
-            and host.lower() not in self._cred_by_host
+    def _allows_http2(self, host: str) -> bool:
+        """Return whether L7-inspected HTTP/2 MITM is allowed for *host*."""
+        return self._request_body_transform is None or (
+            isinstance(self._request_body_transform, HostScopedRequestBodyTransform)
+            and host.lower() != self._request_body_transform.host.lower()
         )
+
+    async def _get_upstream_ssl_context(
+        self, host: str, port: int, *, alpn_h2: bool
+    ) -> ssl.SSLContext:
+        """Return the upstream TLS context, attaching bound mTLS cert if configured."""
+        mtls_rule = self._mtls_by_target.get((host.lower(), port))
+        if mtls_rule is None:
+            return self._upstream_h2_ssl_ctx if alpn_h2 else self._upstream_ssl_ctx
+        return await asyncio.get_running_loop().run_in_executor(
+            None,
+            lambda: mtls_rule.get_ssl_context(
+                alpn_h2=alpn_h2,
+                fallback_ca_cadata=self._upstream_ca_cadata,
+            ),
+        )
+
+    async def _rewrite_h2_authorization_async(
+        self,
+        method: str,
+        host: str,
+        regular_headers: tuple[tuple[bytes, bytes], ...],
+    ) -> tuple[list[tuple[bytes, bytes]], str | None, int]:
+        """Apply host-scoped credential rewriting to HTTP/2 request headers.
+
+        Projects only ``Host`` and ``Authorization`` into a minimal HTTP/1
+        header block so HTTP/2 reuses ``_rewrite_authorization_async`` verbatim.
+        """
+        if not self._cred_by_host:
+            return list(regular_headers), None, 200
+        lines = [f"Host: {host}\r\n".encode("latin-1")]
+        for name, value in regular_headers:
+            if name == b"authorization":
+                lines.append(b"Authorization: " + value + b"\r\n")
+        lines.append(b"\r\n")
+        auth_block = b"".join(lines)
+        result = await self._rewrite_authorization_async(
+            method=method, host=host, headers_raw=auth_block
+        )
+        if result.error is not None:
+            return [], result.error, result.status_code
+        if result.headers == auth_block:
+            return list(regular_headers), None, 200
+        msg = _parse_http_headers(result.headers)
+        rewritten = [(name, value) for name, value in regular_headers if name != b"authorization"]
+        for auth_value in msg.get_all("Authorization") or []:
+            rewritten.append((b"authorization", auth_value.encode("latin-1")))
+        return rewritten, None, 200
 
     def _transform_request_body(
         self, method: str, host: str, port: int, path: str, headers: bytes, body: bytes
@@ -866,43 +979,31 @@ class EgressProxy:
         port: int,
         initial_data: bytes,
     ) -> None:
-        """Relay an opaque HTTP/2 connection for an unrestricted host."""
-        try:
-            pinned_ip = await self._assert_destination_allowed(host, port)
-        except PermissionError as exc:
-            logger.warning("BLOCKED-DEST h2://%s:%d - %s", host, port, exc)
-            return
+        """Terminate inbound HTTP/2, inspect every stream, and relay allowed streams."""
 
-        connect_host = pinned_ip or host
-        try:
-            upstream_reader, upstream_writer = await asyncio.wait_for(
-                _open_upstream(host, connect_host, port, self._upstream_h2_ssl_ctx),
+        async def _open_tunnel_upstream(
+            *, alpn_h2: bool
+        ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+            pinned_ip = await self._assert_destination_allowed(host, port)
+            ssl_ctx = await self._get_upstream_ssl_context(host, port, alpn_h2=alpn_h2)
+            connect_host = pinned_ip or host
+            return await asyncio.wait_for(
+                _open_upstream(host, connect_host, port, ssl_ctx),
                 timeout=30,
             )
-        except Exception as exc:  # noqa: BLE001 — closing the h2 stream signals failure
-            logger.warning("Cannot connect HTTP/2 upstream %s:%d - %s", host, port, exc)
-            return
 
-        async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-            while data := await reader.read(_BUF_SIZE):
-                writer.write(data)
-                await writer.drain()
-
-        try:
-            upstream_writer.write(initial_data)
-            await upstream_writer.drain()
-            tasks = {
-                asyncio.create_task(relay(client_reader, upstream_writer)),
-                asyncio.create_task(relay(upstream_reader, client_writer)),
-            }
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*done, *pending, return_exceptions=True)
-        finally:
-            upstream_writer.close()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(upstream_writer.wait_closed(), timeout=2)
+        await forward_http2_tunnel(
+            client_reader=client_reader,
+            client_writer=client_writer,
+            host=host,
+            port=port,
+            initial_data=initial_data,
+            rules=self._rules,
+            open_upstream=lambda: _open_tunnel_upstream(alpn_h2=True),
+            open_http1_upstream=lambda: _open_tunnel_upstream(alpn_h2=False),
+            rewrite_auth=self._rewrite_h2_authorization_async,
+            host_policy_check=self._host_policy_check,
+        )
 
     async def _forward_https(
         self,
@@ -925,10 +1026,13 @@ class EgressProxy:
             logger.warning("BLOCKED-DEST https://%s:%d - %s", host, port, exc)
             await self._send_forbidden(client_writer, str(exc))
             return False
-        # Reuse the context pinned at construction. Do NOT rebuild from
-        # a cafile here — that re-read of a (potentially sandbox-writable)
-        # file on every request was the vulnerability this guards against.
-        ssl_ctx = self._upstream_ssl_ctx
+        # Reuse the pinned upstream context (or per-(host, port) mTLS context).
+        try:
+            ssl_ctx = await self._get_upstream_ssl_context(host, port, alpn_h2=False)
+        except CredentialSourceUnavailable:
+            logger.warning("MTLS-CREDENTIAL-UNAVAILABLE https://%s:%d", host, port)
+            await self._send_bad_gateway(client_writer, "mTLS credential source unavailable")
+            return False
         # Connect to the IP pinned by the destination check (or the
         # hostname when private-destination blocking is disabled and
         # ``pinned_ip`` is None). Connecting to the pinned IP removes
@@ -1065,7 +1169,14 @@ class EgressProxy:
             await self._send_forbidden(writer, "credential-bound hosts require HTTPS")
             return
 
-        if not check_request(self._rules, method, host, path):
+        if (host.lower(), port) in self._mtls_by_target:
+            await self._send_forbidden(writer, "mTLS-bound targets require HTTPS")
+            return
+
+        if not check_request(self._rules, method, host, path, port=port) or (
+            self._host_policy_check is not None
+            and not host_policy_allows(self._host_policy_check, host, port)
+        ):
             logger.warning("BLOCKED %s http://%s%s", method, host, path)
             await self._send_forbidden(writer, f"{method} http://{host}{path} denied by policy")
             return
@@ -1250,7 +1361,10 @@ class EgressProxy:
             host fails to resolve, resolves to no usable address, or
             resolves to a non-public / multicast / cloud-trap address.
         """
-        if not self._block_private_destinations:
+        target_key = (host.lower(), port)
+        allowed_networks = self._allowed_cidrs_by_target.get(target_key)
+        public_only = target_key in self._public_only_targets
+        if not self._block_private_destinations and not allowed_networks and not public_only:
             return None
         try:
             infos = await asyncio.get_event_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -1288,12 +1402,6 @@ class EgressProxy:
                 raise PermissionError(
                     f"unparseable address {ip_str!r} for host {host!r}"
                 ) from None
-            if not addr.is_global or addr.is_multicast:
-                raise PermissionError(
-                    f"host {host!r} resolves to non-public address "
-                    f"{ip_str} — blocked because "
-                    "egress_allow_private_destinations is False"
-                )
             for trap_net in _CLOUD_TRAP_NETWORKS:
                 if addr.version == trap_net.version and addr in trap_net:
                     raise PermissionError(
@@ -1302,6 +1410,25 @@ class EgressProxy:
                         "because egress_allow_private_destinations "
                         "is False"
                     )
+            if is_blocked_tcp_address(addr):
+                raise PermissionError(
+                    f"host {host!r} resolves to blocked address {ip_str} "
+                    "— blocked because egress_allow_private_destinations is False"
+                )
+            if allowed_networks:
+                if not any(
+                    addr.version == net.version and addr in net for net in allowed_networks
+                ):
+                    raise PermissionError(
+                        f"host {host!r} resolves to {ip_str}, outside allowed_cidrs "
+                        f"for {host}:{port}"
+                    )
+            elif not is_public_tcp_address(addr):
+                raise PermissionError(
+                    f"host {host!r} resolves to non-public address "
+                    f"{ip_str} — blocked because "
+                    "egress_allow_private_destinations is False"
+                )
             # First address that passed every check becomes the pinned
             # connect target. We keep validating the rest so a list
             # mixing public and private addresses still fails closed.
@@ -1319,13 +1446,12 @@ class EgressProxy:
 
     @staticmethod
     def _parse_host_port(target: str, default_port: int = 443) -> tuple[str, int]:
-        """Parse 'host:port' from a CONNECT target."""
+        """Parse 'host:port' from a CONNECT target; invalid ports return -1."""
         if ":" in target:
             host, port_str = target.rsplit(":", 1)
-            try:
-                return host, int(port_str)
-            except ValueError:
-                return target, default_port
+            if not port_str or not port_str.isascii() or not port_str.isdigit():
+                return target, -1
+            return host, int(port_str)
         return target, default_port
 
     @staticmethod

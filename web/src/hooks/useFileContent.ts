@@ -1,3 +1,10 @@
+import {
+  useProjectFileScope,
+  projectFileContentUrl,
+  decodeProjectText,
+  type ProjectDocumentSource,
+} from "@/projectHome/projectFileViewerScope";
+import { factoryKeys, readProjectFileContent, type ProjectFile } from "@/lib/factoryApi";
 // TanStack Query wrapper around the resources filesystem file-content endpoint:
 // `GET /v1/sessions/{sessionId}/resources/environments/{environmentId}/filesystem/{path}`.
 //
@@ -7,14 +14,18 @@
 
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { isProjectTextFile } from "@/lib/attachments";
 import { withBasePath } from "@/lib/basePath";
+import { withProjectSliceKey } from "@/lib/projectUrl";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
+import { mimeEssence } from "@/lib/imageSource";
 import { getSessionHost, isHostKeyless } from "@/lib/sessionHost";
 import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -26,8 +37,15 @@ import { useChatStore } from "@/store/chatStore";
 // The primary workspace environment is always "default".  This hook targets
 // the primary workspace; pass a different id if terminal environments are needed.
 const DEFAULT_ENVIRONMENT_ID = "default";
+const MAX_MODEL_PREVIEW_BYTES = 256 * 1024 * 1024;
 
 export interface FileContentResponse {
+  /** Keep the text, format and revision together across independent metadata refreshes. */
+  projectEditSource?: ProjectDocumentSource;
+  /** Original data-file bytes as base64, separate from Source's UTF-8 coordinates. */
+  tableContent?: string;
+  /** Project previews retain fetched bytes without expanding media into base64. */
+  blob?: Blob;
   object: "session.environment.filesystem.file_content";
   path: string;
   content_type: string | null;
@@ -78,6 +96,7 @@ function workspaceFileUrl(
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
+  if (projectFileContentUrl(conversationId)) return null;
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -95,7 +114,8 @@ export async function fetchWorkspaceVideoBlob(
   signal?: AbortSignal,
 ): Promise<Blob> {
   const res = await authenticatedFetch(
-    workspaceFileUrl(conversationId, path, { download: "true" }),
+    projectFileContentUrl(conversationId) ??
+      workspaceFileUrl(conversationId, path, { download: "true" }),
     { signal },
   );
   if (!res.ok) {
@@ -105,11 +125,17 @@ export async function fetchWorkspaceVideoBlob(
   return readVideoResponse(res, path, { signal });
 }
 
+/**
+ * A confined read the server must acknowledge: `workspace` reads only the session's own
+ * workspace; `family` reads a host-absolute path from a same-family session's workspace.
+ */
+export type FileReadScope = "workspace" | "family";
+
 export async function fetchFileContent(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
-  options: { scope?: "workspace"; sshTarget?: string | null } = {},
+  options: { scope?: FileReadScope; sshTarget?: string | null } = {},
 ): Promise<FileContentResponse> {
   const { sshTarget, ...query } = options;
   // The workspace API reads only inside the workspace, so it serves either scope.
@@ -125,10 +151,10 @@ export async function fetchFileContentViaRest(
   conversationId: string,
   path: string,
   signal?: AbortSignal,
-  query: { scope?: "workspace" } = {},
+  query: { scope?: FileReadScope } = {},
 ): Promise<FileContentResponse> {
   const res = await authenticatedFetch(workspaceFileUrl(conversationId, path, query), { signal });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new ApiError(`${res.status} ${res.statusText}`, res.status, null);
   // Older servers ignore scope; automatic previews must fail closed there.
   if (query.scope && res.headers.get("X-Omnigent-File-Scope") !== query.scope) {
     throw new Error("Workspace-constrained file reads are unavailable");
@@ -148,6 +174,7 @@ export async function fetchFileContentViaRest(
  * :returns: A ``Blob`` suitable for a browser download.
  */
 export function fileContentToBlob(data: FileContentResponse): Blob {
+  if (data.blob instanceof Blob) return data.blob;
   if (data.encoding === "base64") {
     const binary = atob(data.content);
     const bytes = new Uint8Array(binary.length);
@@ -182,6 +209,80 @@ function clickDownloadLink(href: string, filename: string): void {
   link.remove();
 }
 
+export class WorkspaceFilePreviewTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    const limit =
+      maxBytes === MAX_MODEL_PREVIEW_BYTES ? "256 MiB" : `${maxBytes.toLocaleString()} bytes`;
+    super(`Workspace file exceeds the ${limit} preview limit.`);
+    this.name = "WorkspaceFilePreviewTooLargeError";
+  }
+}
+
+interface FetchWorkspaceFileBytesOptions {
+  signal?: AbortSignal;
+  maxBytes?: number;
+}
+
+/** Fetch bounded workspace bytes through the otherwise uncapped download route. */
+export async function fetchWorkspaceFileBytes(
+  conversationId: string,
+  path: string,
+  options: FetchWorkspaceFileBytesOptions = {},
+): Promise<ArrayBuffer> {
+  const maxBytes = options.maxBytes ?? MAX_MODEL_PREVIEW_BYTES;
+  const controller = new AbortController();
+  const abort = () => controller.abort(options.signal?.reason);
+  if (options.signal?.aborted) abort();
+  else options.signal?.addEventListener("abort", abort, { once: true });
+
+  try {
+    const res = await authenticatedFetch(
+      workspaceFileUrl(conversationId, path, { download: "true" }),
+      { signal: controller.signal },
+    );
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+
+    const contentLength = Number(res.headers.get("Content-Length"));
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      controller.abort();
+      throw new WorkspaceFilePreviewTooLargeError(maxBytes);
+    }
+
+    if (!res.body) {
+      const buffer = await res.arrayBuffer();
+      if (buffer.byteLength > maxBytes) throw new WorkspaceFilePreviewTooLargeError(maxBytes);
+      return buffer;
+    }
+
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    const readNextChunk = async (): Promise<void> => {
+      const { done, value } = await reader.read();
+      if (done) return;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => undefined);
+        throw new WorkspaceFilePreviewTooLargeError(maxBytes);
+      }
+      chunks.push(value);
+      await readNextChunk();
+    };
+    await readNextChunk();
+
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return bytes.buffer;
+  } finally {
+    options.signal?.removeEventListener("abort", abort);
+  }
+}
+
 /**
  * Download a workspace file's complete bytes.
  *
@@ -210,7 +311,7 @@ export async function downloadWorkspaceFile(conversationId: string, path: string
  * `typeImageName` adds an image extension from the fetched type; the link path
  * gets the server's `Content-Disposition` name instead.
  */
-async function downloadApiFile(
+export async function downloadApiFile(
   url: string,
   filename: string,
   typeImageName = false,
@@ -221,11 +322,11 @@ async function downloadApiFile(
     // stripping proxy (`/proxy/<port>/`) sends it to the origin root and misses
     // the app. The fetch branch below keeps `url` raw: authenticatedFetch
     // prefixes internally, so passing it prefixed would double the base path.
-    clickDownloadLink(withBasePath(url), filename);
+    clickDownloadLink(withProjectSliceKey(withBasePath(url)), filename);
     return;
   }
   const res = await authenticatedFetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const blob = await res.blob();
   triggerBrowserDownload(blob, typeImageName ? withImageExtension(filename, blob.type) : filename);
 }
@@ -367,6 +468,49 @@ export function fileContentQuery(serverId: string, path: string, sshTarget?: str
   };
 }
 
+/** Build the same Source and table previews from downloaded bytes or a successful text save. */
+export async function projectFilePreview(
+  file: ProjectFile,
+  path: string,
+  { signal, savedText }: { signal?: AbortSignal; savedText?: string } = {},
+): Promise<FileContentResponse> {
+  const mime = mimeEssence(file.content_type);
+  const limit = mime.startsWith("video/")
+    ? 50 * 1024 * 1024
+    : mime === "application/pdf"
+      ? 8 * 1024 * 1024
+      : 10 * 1024 * 1024;
+  if (file.bytes > limit) throw new Error("File is too large to preview. Download to open it.");
+  const blob =
+    savedText === undefined
+      ? await readProjectFileContent(file.url, signal)
+      : new Blob([savedText]);
+  if (blob.size > limit) throw new Error("File is too large to preview. Download to open it.");
+  const text = isProjectTextFile(mime, file.filename);
+  if (savedText === undefined && text && blob.size > 2 * 1024 * 1024)
+    throw new Error("File is too large to preview. Download to open it.");
+  const decoded = text ? await decodeProjectText(blob, file.revision) : null;
+  let tableContent: string | undefined;
+  if (["text/csv", "text/tab-separated-values"].includes(mime)) {
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 32768)
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+    tableContent = btoa(binary);
+  }
+  return {
+    object: "session.environment.filesystem.file_content",
+    path,
+    projectEditSource: decoded?.projectEditSource,
+    content_type: file.content_type,
+    encoding: decoded ? "utf-8" : "base64",
+    content: decoded?.content ?? "",
+    tableContent,
+    blob: decoded ? undefined : blob,
+    bytes: blob.size,
+  };
+}
+
 /**
  * Fetch the content of a workspace file for the given conversation.
  *
@@ -392,6 +536,7 @@ export function useFileContent(
   path: string | null,
   options: { retry?: boolean; visible?: boolean; sshTarget?: string | null } = {},
 ) {
+  const project = useProjectFileScope(conversationId);
   const visible = options.visible ?? false;
   // A `temp:*` id (navigate-first new-chat window) has no server session yet,
   // so never request `/v1/sessions/temp:*/resources/*` for it.
@@ -428,12 +573,24 @@ export function useFileContent(
 
   return useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
-    enabled: !!serverId && !!path && serveable !== false,
-    refetchInterval: visible
-      ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
-      : false,
+    ...(project
+      ? {
+          retry: false,
+          queryKey: [...factoryKeys.file(project.projectId, project.file.id), "content", "viewer"],
+          queryFn: async ({ signal }: { signal: AbortSignal }): Promise<FileContentResponse> => {
+            await fileWritesSettled(conversationId!, path!);
+            return projectFilePreview(project.file, path!, { signal });
+          },
+        }
+      : {}),
+    enabled: !!path && (!!project || (!!serverId && serveable !== false)),
+    refetchInterval:
+      visible && !project
+        ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
+        : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible ? "always" : false,
+    refetchOnWindowFocus: visible && !project ? "always" : false,
+    ...(project ? { gcTime: 0 } : {}),
     ...(options.retry === undefined ? {} : { retry: options.retry }),
   });
 }

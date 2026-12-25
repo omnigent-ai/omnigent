@@ -464,6 +464,55 @@ async def test_stream_overflow_closes_without_done_for_reconnect(
     assert all("[DONE]" not in frame for frame in frames)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [True, False])
+async def test_only_the_session_owner_sees_a_browser_actions_bound_device(
+    monkeypatch: pytest.MonkeyPatch, owner: bool
+) -> None:
+    """The owner's desktop id isn't sent to read-only viewers or editors, and the owner
+    check runs once per stream, only once an action names a device."""
+    import json
+
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes.sessions import _stream_live_events
+
+    action = {
+        "type": "browser.action_request",
+        "action_id": "baction_1",
+        "action": "snapshot",
+        "args": {},
+        "mac_chrome_eligible": True,
+        "bound_device": "device-1",
+    }
+
+    async def subscribe(*_args: Any, **_kwargs: Any):
+        yield {"type": "session.heartbeat"}
+        yield action
+        yield {**action, "action_id": "baction_2"}
+
+    checks: list[bool] = []
+
+    async def owns() -> bool:
+        checks.append(owner)
+        return owner
+
+    monkeypatch.setattr(session_stream, "subscribe", subscribe)
+    request: Any = object()
+    frames = [
+        frame
+        async for frame in _stream_live_events(request, "conv_bound", viewer_owns_session=owns)
+    ]
+
+    sent = [
+        json.loads(frame.split("data: ", 1)[1])
+        for frame in frames
+        if frame.startswith("event: browser.action_request")
+    ]
+    assert [event["bound_device"] for event in sent] == ["device-1" if owner else None] * 2
+    assert all(event["mac_chrome_eligible"] for event in sent)
+    assert checks == [owner]
+
+
 def test_publish_session_status_helper_uses_waiting_literal() -> None:
     """``workflow._publish_session_status`` publishes a typed waiting event.
 

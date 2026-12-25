@@ -35,12 +35,14 @@ import shutil
 import socket
 import subprocess
 import threading
+import urllib.parse
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO
 
 import httpx
+import psutil
 from packaging.version import InvalidVersion, Version
 
 from omnigent.git_providers.github import gh_config_dir
@@ -59,6 +61,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
+    xdg_state_home_for_bridge_dir,
 )
 from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MAX_VERSION_EXCLUSIVE,
@@ -67,6 +70,8 @@ from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     opencode_version_check_skipped,
 )
+from omnigent.harnesses.opencode_native.provider import build_opencode_config_gate_content
+from omnigent.inner._proc import process_create_time
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
 
@@ -220,6 +225,150 @@ def resolve_opencode_version(opencode_path: str) -> str:
     return version
 
 
+def _descendant_pids(pid: int) -> list[int]:
+    """Return ``pid`` and its descendants, walking each parent's own children list.
+
+    psutil's recursive ``children()`` scans every process on the host, and the readiness
+    poll repeats that every attempt. ``/proc/<pid>/task/<tid>/children`` lists just one
+    parent's children. Without ``/proc`` (non-Linux), psutil is the fallback.
+    """
+    if not os.path.isdir("/proc"):
+        return _psutil_descendant_pids(pid)
+    pids = [pid]
+    index = 0
+    while index < len(pids):
+        parent = pids[index]
+        index += 1
+        try:
+            tids = os.listdir(f"/proc/{parent}/task")
+        except OSError:
+            continue  # The process exited, so it has no children to walk.
+        for tid in tids:
+            children_path = Path(f"/proc/{parent}/task/{tid}/children")
+            try:
+                pids.extend(int(token) for token in children_path.read_text().split())
+            except FileNotFoundError:
+                if Path(f"/proc/{parent}/task/{tid}").is_dir():
+                    # A kernel without CONFIG_PROC_CHILDREN has no children files, so
+                    # they can't say "none".
+                    return _psutil_descendant_pids(pid)
+            except (OSError, ValueError):
+                continue  # The thread exited.
+    return pids
+
+
+def _psutil_descendant_pids(pid: int) -> list[int]:
+    try:
+        return [pid, *(c.pid for c in psutil.Process(pid).children(recursive=True))]
+    except (psutil.Error, OSError) as exc:
+        _warn_uninspectable(pid, None, exc)
+        return []
+
+
+_UNINSPECTABLE_WARNED: set[int] = set()
+
+
+def _warn_uninspectable(pid: int, port: int | None, exc: BaseException) -> None:
+    """Log once per server pid that its process tree couldn't be inspected, so a readiness
+    timeout that follows isn't silent."""
+    if pid in _UNINSPECTABLE_WARNED:
+        return
+    _UNINSPECTABLE_WARNED.add(pid)
+    _logger.warning(
+        "Can't inspect the opencode serve process tree (pid=%s, port=%s) to confirm it owns its "
+        "listener; readiness waits until it can: %r",
+        pid,
+        port,
+        exc,
+    )
+
+
+def _linux_process_start_id(pid: int) -> str | None:
+    """Return a wall-clock-independent Linux process identity ``linux:<boot_id>:<starttime>``."""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_bytes().decode("ascii").strip()
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except (OSError, UnicodeDecodeError):
+        return None
+    # Field 2 (comm) may contain arbitrary non-UTF-8 bytes, spaces, or parens; parse raw bytes
+    # after the last b')' so field 22 (ASCII starttime ticks since boot) is index 19.
+    rparen = stat.rfind(b")")
+    if rparen < 0 or not boot_id:
+        return None
+    fields = stat[rparen + 1 :].split()
+    if len(fields) <= 19:
+        return None
+    try:
+        starttime = fields[19].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if not starttime.isdigit():
+        return None
+    return f"linux:{boot_id}:{starttime}"
+
+
+def _process_start_id(pid: int) -> str | None:
+    """Return a process-generation identifier for *pid* (wall-clock-independent on Linux)."""
+    if os.path.isdir("/proc"):
+        return _linux_process_start_id(pid)
+    try:
+        stamp = process_create_time(pid)
+    except (psutil.Error, OSError):
+        return None
+    return None if stamp is None else f"psutil:{stamp!r}"
+
+
+def _start_id_matches(actual: str | None, expected: str) -> bool:
+    """Compare two process-generation identifiers from :func:`_process_start_id` exactly."""
+    return actual is not None and actual == expected
+
+
+def _process_tree_listens_on(
+    pid: int,
+    *,
+    hostname: str,
+    port: int,
+    expected_start_id: str | None = None,
+) -> bool:
+    """Whether ``pid`` or a descendant holds a TCP LISTEN socket on ``hostname:port``.
+
+    Fails closed: a process tree that cannot be inspected counts as not listening, and
+    when ``expected_start_id`` is provided a mismatched process identity (PID reuse) is
+    rejected before inspecting sockets.
+    ``AttributeError`` covers psutil 5.9, which has ``connections`` rather than
+    ``net_connections``.
+    """
+    if expected_start_id is not None and not _start_id_matches(
+        _process_start_id(pid), expected_start_id
+    ):
+        return False
+    processes = []
+    for tree_pid in _descendant_pids(pid):
+        try:
+            processes.append(psutil.Process(tree_pid))
+        except (psutil.Error, OSError):
+            continue
+    for process in processes:
+        try:
+            connections = process.net_connections(kind="tcp")
+        except (psutil.Error, OSError, AttributeError):
+            try:
+                connections = process.connections(kind="tcp")
+            except (psutil.Error, OSError, AttributeError) as exc:
+                _warn_uninspectable(pid, port, exc)
+                continue
+        for connection in connections:
+            address = connection.laddr
+            if (
+                connection.status == psutil.CONN_LISTEN
+                and address
+                and address.port == port
+                and getattr(address, "ip", None) == hostname
+            ):
+                return True
+    return False
+
+
 def allocate_loopback_port() -> int:
     """
     Allocate an ephemeral loopback TCP port.
@@ -331,8 +480,13 @@ def filtered_server_env(
     with contextlib.suppress(RuntimeError):
         env["GH_CONFIG_DIR"] = gh_config_dir()
     env.update(extra_env or {})
+    # Pin the session gate after project config while preserving other caller settings.
+    env["OPENCODE_CONFIG_CONTENT"] = build_opencode_config_gate_content(
+        env.get("OPENCODE_CONFIG_CONTENT")
+    )
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
+    env["XDG_STATE_HOME"] = str(xdg_state_home_for_bridge_dir(bridge_dir))
     env[OPENCODE_DB_ENV_VAR] = str(opencode_db_path_for_bridge_dir(bridge_dir))
     env[OPENCODE_PASSWORD_ENV_VAR] = auth_secret
     env[OPENCODE_SERVER_PASSWORD_ENV_VAR] = auth_secret
@@ -344,6 +498,7 @@ def opencode_terminal_env(
     *,
     xdg_data_home: Path | None = None,
     xdg_config_home: Path | None = None,
+    xdg_state_home: Path | None = None,
 ) -> dict[str, str]:
     """
     Build the environment for the OpenCode TUI terminal process.
@@ -353,6 +508,9 @@ def opencode_terminal_env(
         out of the user's global OpenCode data dir; ``None`` leaves it unset.
     :param xdg_config_home: Per-session ``XDG_CONFIG_HOME``; ``None`` leaves it
         unset.
+    :param xdg_state_home: Per-session ``XDG_STATE_HOME`` so the TUI does not
+        reopen tabs from an earlier session of the same workspace; ``None``
+        leaves it unset.
     :returns: Env carrying the password as ``OPENCODE_PASSWORD`` and the legacy
         ``OPENCODE_SERVER_PASSWORD``.
     """
@@ -364,6 +522,8 @@ def opencode_terminal_env(
         env["XDG_DATA_HOME"] = str(xdg_data_home)
     if xdg_config_home is not None:
         env["XDG_CONFIG_HOME"] = str(xdg_config_home)
+    if xdg_state_home is not None:
+        env["XDG_STATE_HOME"] = str(xdg_state_home)
     return env
 
 
@@ -409,8 +569,10 @@ class OpenCodeNativeServer:
         self.auth_secret = ensure_auth_secret(bridge_dir)
         self.xdg_data_home = xdg_data_home_for_bridge_dir(bridge_dir)
         self.xdg_config_home = xdg_config_home_for_bridge_dir(bridge_dir)
+        self.xdg_state_home = xdg_state_home_for_bridge_dir(bridge_dir)
         self.port: int | None = port
         self.process: subprocess.Popen[bytes] | None = None
+        self.process_start_id: str | None = None
         self.version: str | None = None
         # Raw recent stderr lines; only redacted excerpts ever leave the process.
         self.recent_stderr: deque[str] = deque(maxlen=_STDERR_RECENT_LINES)
@@ -501,6 +663,7 @@ class OpenCodeNativeServer:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE if self._stderr_capture else subprocess.DEVNULL,
         )
+        self.process_start_id = _process_start_id(self.process.pid)
         if self._stderr_capture and self.process.stderr is not None:
             self._start_stderr_capture(self.process.stderr, pid=self.process.pid)
         try:
@@ -600,12 +763,27 @@ class OpenCodeNativeServer:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(exporter.close)
 
+    def _owns_listener(self) -> bool:
+        """Whether the spawned server, or a process it started, holds the listening socket."""
+        if self.process is None or self.port is None:
+            return False
+        return _process_tree_listens_on(
+            self.process.pid,
+            hostname=self.hostname,
+            port=self.port,
+            expected_start_id=getattr(self, "process_start_id", None),
+        )
+
     async def _wait_until_ready(self, *, attempts: int = 60, delay: float = 0.5) -> None:
         """
         Poll ``GET /api/info`` until the server reports ready.
 
         The server answers 503 while booting and 200 once its routes are live;
         the ready body's ``version`` is recorded on :attr:`version`.
+
+        The port is released before the child binds it, so another local user can
+        bind it first. No request, and so no password, is sent until the spawned
+        process tree holds the listening socket.
 
         :param attempts: Maximum readiness polls.
         :param delay: Seconds between polls.
@@ -628,6 +806,11 @@ class OpenCodeNativeServer:
                         f"opencode serve exited early with code {self.process.returncode}"
                         f"{self._stderr_excerpt()}"
                     )
+                # psutil walks the process tree synchronously; keep it off the shared event loop.
+                if not await asyncio.to_thread(self._owns_listener):
+                    last_error = f"port {self.port} is not held by opencode serve"
+                    await asyncio.sleep(delay)
+                    continue
                 try:
                     response = await client.get("/api/info")
                 except httpx.HTTPError as exc:
@@ -673,6 +856,7 @@ class OpenCodeNativeServer:
             self.base_url,
             headers=self.auth_headers,
             directory=directory or str(self.workspace),
+            verify_listener=self._owns_listener,
         )
 
     async def close(self) -> None:
@@ -695,7 +879,28 @@ class OpenCodeNativeServer:
                     process.kill()
                     await asyncio.to_thread(process.wait)
         self.process = None
+        self.process_start_id = None
         await self._stop_stderr_capture()
+
+
+def _listener_verifier_for_url(
+    base_url: str,
+    *,
+    server_pid: int,
+    server_start_id: str | None = None,
+) -> Callable[[], bool]:
+    """Build a fail-closed listener-ownership predicate for *base_url* and *server_pid*."""
+    parsed = urllib.parse.urlparse(base_url)
+    hostname = parsed.hostname
+    port = parsed.port
+    if not hostname or port is None:
+        return lambda: False
+    return lambda: _process_tree_listens_on(
+        server_pid,
+        hostname=hostname,
+        port=port,
+        expected_start_id=server_start_id,
+    )
 
 
 def client_for_state(
@@ -703,20 +908,37 @@ def client_for_state(
     base_url: str,
     auth_secret: str | None,
     directory: str | None = None,
+    server_pid: int | None = None,
+    server_start_id: str | None = None,
 ) -> OpenCodeClient:
     """
     Build an :class:`OpenCodeClient` from persisted bridge state.
 
     Used by the harness-side executor, which never owns the server process
-    — it only has the URL + auth secret from bridge state.
+    — it only has the URL + auth secret from bridge state. When ``server_pid``
+    is recorded, every outgoing request verifies that process tree still owns
+    the listening socket before connecting.
 
     :param base_url: Server base URL.
     :param auth_secret: Server password, or ``None``.
     :param directory: Optional workspace routing header.
+    :param server_pid: Optional PID of the spawned ``opencode serve`` process.
+    :param server_start_id: Optional process identity (see ``_process_start_id``) that
+        guards against PID reuse.
     :returns: A new client.
     """
+    verify_listener = (
+        _listener_verifier_for_url(
+            base_url,
+            server_pid=server_pid,
+            server_start_id=server_start_id,
+        )
+        if server_pid is not None
+        else None
+    )
     return OpenCodeClient(
         base_url,
         headers=auth_headers_for_secret(auth_secret),
         directory=directory,
+        verify_listener=verify_listener,
     )

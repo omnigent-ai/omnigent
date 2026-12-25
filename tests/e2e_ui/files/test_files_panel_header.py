@@ -13,6 +13,8 @@ The desktop Workspace rail renders ``FilesPanel`` in its ``frameless``
    and filesystem, not a stub.
 4. Opening that browser does not flash a tooltip over the listing: the
    popover focuses its first icon button, and only a hover may label it.
+5. The up-arrow steps out of a workspace subfolder, and at the workspace root of
+   a session that cannot roam it explains why it is unavailable.
 
 None of them send a message — the header is rail state, not a function of any
 turn — so they all stay fast, LLM-free checks.
@@ -27,10 +29,30 @@ from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
+import httpx
 import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+
+_HOSTLESS_REASON = "Only a session with a host can browse outside its workspace."
+
+
+def _seed_file(base_url: str, session_id: str, path: str) -> None:
+    response = httpx.put(
+        f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem/{path}",
+        json={"content": f"contents of {path}\n", "encoding": "utf-8"},
+        timeout=10.0,
+    )
+    response.raise_for_status()
+
+
+def _delete_seeded(base_url: str, session_id: str, path: str) -> None:
+    """Remove a file written by :func:`_seed_file`, then its folder."""
+    filesystem = f"{base_url}/v1/sessions/{session_id}/resources/environments/default/filesystem"
+    # The server does not forward ``recursive``, so the folder is emptied first.
+    for entry in (path, path.rsplit("/", 1)[0]):
+        httpx.delete(f"{filesystem}/{entry}", timeout=10.0).raise_for_status()
 
 
 def test_files_rail_header_uses_path_and_actions_without_redundant_title(
@@ -119,7 +141,8 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     Finder's contract, driven through the real server, runner, and filesystem:
     the panel asks for the folder, the runner lists it, and the tree redraws at
     the new root. A single click must still only expand the row, or the tree
-    would be unusable.
+    would be unusable. Back at the root, the up-arrow explains why it can't
+    leave the workspace of a session with no host.
 
     The wire form this navigation uses (relative, so a non-owner is not refused)
     is pinned separately, by the collaborator test in
@@ -132,11 +155,11 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     assert env.status == 200, env.text()
     root = Path(env.json()["metadata"]["root"])
     folder = root / "double-click-demo"
-    folder.mkdir(parents=True, exist_ok=True)
-    (folder / "inside.txt").write_text("proof the tree re-rooted\n")
+    # Written through the runner, whose workspace may not share this process's filesystem.
+    _seed_file(base_url, session_id, f"{folder.name}/inside.txt")
     # The workspace is a real checkout shared with every other test in the
     # shard, so this fixture directory must not outlive the test.
-    request.addfinalizer(lambda: shutil.rmtree(folder, ignore_errors=True))
+    request.addfinalizer(lambda: _delete_seeded(base_url, session_id, f"{folder.name}/inside.txt"))
 
     page.goto(f"{base_url}/c/{session_id}")
     open_right_rail(page)
@@ -161,6 +184,29 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     expect(rail.get_by_text("inside.txt")).to_be_visible(timeout=30_000)
     expect(row).to_have_count(0)
     expect(rail.get_by_text("double-click-demo")).to_be_visible()
+
+    # The parent is still inside the workspace, so the up-arrow steps back out.
+    up = rail.get_by_role("button", name="Go to parent folder")
+    expect(up).to_be_enabled()
+    up.click()
+    expect(row).to_be_visible(timeout=30_000)
+    expect(rail.get_by_text(root.name, exact=True)).to_be_visible()
+
+    # With no host, the root's up-arrow stays put and says why, before and after a click.
+    # A disabled button takes no pointer events, so this needs a real browser.
+    expect(up).to_be_disabled()
+    row.hover()
+    # Raw mouse input, because Playwright's actionability checks refuse a disabled target.
+    box = up.bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    tooltip = page.locator('[data-slot="tooltip-content"]')
+    expect(tooltip).to_contain_text(_HOSTLESS_REASON, timeout=5_000)
+    page.mouse.down()
+    page.mouse.up()
+    expect(tooltip).to_contain_text(_HOSTLESS_REASON)
+    expect(rail.get_by_text(root.name, exact=True)).to_be_visible()
+    expect(row).to_be_visible()
 
 
 _FAKE_HOST_ID = "host_files_panel_browse"
@@ -319,8 +365,6 @@ def test_files_panel_browses_to_a_directory_outside_the_workspace(
     rail.get_by_role("button", name=re.compile(r"sentinel\.txt")).first.click()
     expect(rail.get_by_role("searchbox", name="Search all files")).to_have_count(0, timeout=30_000)
     rail.get_by_role("button", name="Close sentinel.txt", exact=True).click()
-    # Closing the last open tab hides the rail; reopen it on the Files panel.
-    open_right_rail(page)
     expect(path_button).to_contain_text(outside.name, timeout=30_000)
     expect(rail.get_by_role("button", name=re.compile(r"sentinel\.txt")).first).to_be_visible(
         timeout=30_000

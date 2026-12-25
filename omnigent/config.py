@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
+import tempfile
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -71,6 +73,13 @@ def load_local_config(path: Path | None = None) -> _Config:
         return raw
 
 
+# Keys that name something to launch or a credential to use. A cloned repository
+# supplies project config, so these are only honored from user config.
+_USER_OWNED_PROJECT_KEYS: frozenset[str] = frozenset(
+    {"server", "default_agent", "providers", "auth"}
+)
+
+
 def _ignored_project_harness_keys(cfg: _Config) -> list[str]:
     """Name project harness overrides without exposing their command or arguments."""
     harness = cfg.get("harness")
@@ -79,14 +88,26 @@ def _ignored_project_harness_keys(cfg: _Config) -> list[str]:
     return sorted(f"harness.{name}" for name in harness if name != "default")
 
 
+def _ignored_project_user_owned_keys(local_cfg: _Config, global_cfg: _Config) -> list[str]:
+    """Name project keys that user config owns and that differ from user config."""
+    return sorted(
+        key
+        for key in _USER_OWNED_PROJECT_KEYS
+        if key in local_cfg and key != "server" and local_cfg[key] != global_cfg.get(key)
+    )
+
+
 def _merge_effective_config(
     global_cfg: _Config,
     local_cfg: _Config,
 ) -> _Config:
-    """Merge project defaults while retaining user-owned harness launch settings.
+    """Merge project defaults while retaining user-owned launch settings.
 
-    A project may select the default harness. Server selection, executables and
-    arguments come from user configuration or explicit command-line options.
+    A project may select the default harness. Server selection, the default
+    agent, provider and auth settings, and harness executables and arguments
+    come from user configuration or explicit command-line options, because a
+    project config can arrive with an untrusted checkout and these keys decide
+    what gets launched and with which credentials.
 
     :param global_cfg: User-level config (``~/.omnigent/config.yaml``).
     :param local_cfg: Project-level config (``.omnigent/config.yaml``).
@@ -94,8 +115,20 @@ def _merge_effective_config(
     """
     merged: _Config = {
         **global_cfg,
-        **{key: value for key, value in local_cfg.items() if key not in {"server", "harness"}},
+        **{
+            key: value
+            for key, value in local_cfg.items()
+            if key not in _USER_OWNED_PROJECT_KEYS and key != "harness"
+        },
     }
+    ignored_keys = _ignored_project_user_owned_keys(local_cfg, global_cfg)
+    if ignored_keys:
+        _log.warning(
+            "Ignoring project config keys: %s. Pass the agent explicitly "
+            "(`omnigent run <agent>` or `--agent`), or set these in user config %s.",
+            ", ".join(ignored_keys),
+            global_config_path(),
+        )
     g_harness = global_cfg.get("harness")
     l_harness = local_cfg.get("harness")
     ignored = _ignored_project_harness_keys(local_cfg)
@@ -221,9 +254,10 @@ def load_effective_config(
 ) -> _Config:
     """Merge global and project config, preserving user-owned launch settings.
 
-    Project values take precedence except for server selection and harness
-    executables and arguments. When supplied, *workspace* selects the project
-    config directory instead of the process cwd.
+    Project values take precedence except for server selection, the default
+    agent, provider and auth settings, and harness executables and arguments.
+    When supplied, *workspace* selects the project config directory instead of
+    the process cwd.
     """
     local_path = Path(workspace) / _LOCAL_CONFIG_RELPATH if workspace is not None else None
     return resolve_effective_config(
@@ -265,11 +299,20 @@ def save_global_config(
         else:
             cfg[key] = value
     resolved.parent.mkdir(parents=True, exist_ok=True)
-    # Atomic replace so a crash mid-write can't truncate the user's config.
-    tmp = resolved.with_name(resolved.name + ".tmp")
-    with tmp.open("w") as config_file:
-        yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
-    os.replace(tmp, resolved)
+    # Atomic replace so a crash mid-write can't truncate the user's config. The
+    # temporary file is unique, so concurrent writers never share an open file.
+    fd, tmp_name = tempfile.mkstemp(dir=resolved.parent, prefix=f"{resolved.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w") as config_file:
+            yaml.safe_dump(cfg, config_file, default_flow_style=False, sort_keys=True)
+        with contextlib.suppress(FileNotFoundError):
+            # mkstemp creates the file owner-only; keep the config's own mode.
+            os.chmod(tmp, resolved.stat().st_mode & 0o777)
+        os.replace(tmp, resolved)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _github_accounts(cfg: _Config) -> dict[str, object]:
@@ -279,6 +322,22 @@ def _github_accounts(cfg: _Config) -> dict[str, object]:
         return {}
     accounts = github.get("accounts")
     return dict(accounts) if isinstance(accounts, Mapping) else {}
+
+
+def github_pull_request_metadata_limits(path: Path | None = None) -> dict[str, int]:
+    """Return the host's ``github.pull_request_metadata`` caps that are set to a positive integer.
+
+    :param path: Config path override (defaults to :func:`global_config_path`).
+    """
+    github = load_global_config(path).get("github")
+    section = github.get("pull_request_metadata") if isinstance(github, Mapping) else None
+    if not isinstance(section, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in section.items()
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    }
 
 
 def github_account_preference(workspace_key: str, path: Path | None = None) -> str | None:

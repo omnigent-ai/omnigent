@@ -21,11 +21,14 @@ from typing import NotRequired, TypedDict
 import httpx
 
 from omnigent.debug_logging import debug_event
+from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS, external_item_id
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_native.bridge import (
+    AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     OBSERVER_HOOK_STDERR_FILE,
+    TRANSCRIPT_TIMESTAMP_RESOLUTION_S,
     ApiRetry,
     BtwOverlay,
     ClaudeHookRecord,
@@ -53,14 +56,29 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_from_offset,
     read_transcript_items_since_with_position,
     read_transcript_path,
+    stop_hook_feedback_cancels,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
     write_active_session_id,
     write_resume_cost_baseline,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import (
+    compaction_snapshot_message,
+    compaction_summary_boundary,
+    preserved_compaction_snapshot,
+    read_transcript_records,
+)
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
+from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
+from omnigent.harnesses.claude_native.rewind import (
+    AbandonedPrompt,
+    RewindMark,
+    RewindPoint,
+    examined_end,
+    find_branched_prompt,
+)
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
 from omnigent.models.model_metadata import concrete_reported_model
@@ -70,6 +88,8 @@ from omnigent.native._native_post_delivery import (
     post_may_have_been_delivered,
 )
 from omnigent.native._native_supersession import (
+    REWIND_LINK_TEXT,
+    REWIND_OUTCOME,
     clear_replacement_create_body,
     unfiled_clear_replacement_body,
 )
@@ -82,6 +102,7 @@ from omnigent.native.failure_telemetry import (
     native_failure_id,
     normalize_failure_context,
 )
+from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
@@ -89,12 +110,16 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
 )
+from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from omnigent.version import VERSION
 
 _FORWARDER_STATE_FILE = "transcript_forwarder.json"
 _HOOK_STATE_FILE = "hook_forwarder.json"
 _SUBAGENT_STATE_FILE = "subagent_forwarder.json"
+# This forwarder process's run. A start given up after its retry budget stays parked for the
+# run only, so the next run, after a restart, tries it again.
+_FORWARDER_RUN_ID = os.urandom(8).hex()
 _DELTA_STATE_FILE = "message_deltas_forwarder.json"
 _COMPACTION_STATE_FILE = "compaction_forwarder.json"
 _HOOKS_FILE = "hooks.jsonl"
@@ -175,6 +200,10 @@ _OBSERVER_HOOK_STDERR_READ_BYTES = 64 * 1024
 # every pane-derived signal; they change on a human action or a retry backoff,
 # so 2s of lag is imperceptible and keeps the subprocess rate low.
 _PANE_POLL_INTERVAL_S = 2.0
+# Pages of 1000 session items read to place a /rewind that landed in rebuilt history.
+_REWIND_ITEM_PAGES = 20
+# Polls spent asking who owns the terminal after a lost transfer response.
+_REWIND_RETRY_POLLS = 60
 # Claude Code names a retried request's status only from attempt 3 (or its last),
 # after its own credential refreshes, so a 401/403 there outlived a refresh.
 _REJECTED_API_RETRY_STATUSES = frozenset({401, 403})
@@ -185,6 +214,8 @@ _UNSUPPORTED_PERMISSION_MODE_STATUSES = frozenset({400, 422})
 # Pause before offering a rejected mode again, so a server upgraded under a
 # live runner picks the observation up without a footer change.
 _REJECTED_PERMISSION_MODE_RETRY_S = 300.0
+# Consecutive unreadable footers before the mode is reported as unknown.
+_UNREADABLE_PERMISSION_MODE_POLLS = 3
 # Bound on the per-session ring of already-relayed /btw exchange keys. The
 # overlay persists (and stacks history) across polls, so a handful of keys
 # covers a session's side chats while keeping the dedupe set small.
@@ -203,6 +234,8 @@ _SUBAGENT_POST_TIMEOUT_S = 30.0
 _EXTERNAL_SESSION_ID_RETRY_BASE_S = 5.0
 _EXTERNAL_SESSION_ID_RETRY_MAX_S = 120.0
 _MAX_SEEN_SOURCE_IDS = 2000
+# A backlog that built up behind a failed post drains no faster than one item per interval.
+_DRAIN_ITEM_INTERVAL_S = 0.25
 _SUBAGENT_FORWARD_CONCURRENCY = 8
 # A batch gets a bounded number of attempts before it is split into
 # source-keyed individual posts. Individual transient failures stay pending
@@ -213,14 +246,14 @@ _FORK_COMMAND_NAMES = frozenset({"/branch", "/fork"})
 _HTTP_POST_MAX_PERMANENT_FAILURES = 3
 _HTTP_POST_RETRY_BASE_DELAY_S = 1.0
 _HTTP_POST_RETRY_MAX_DELAY_S = 30.0
-# Ceiling for the backoff exponent. Transient failures retry with no give-up
-# budget (by design — see _PostRetryTracker), so ``attempts`` is unbounded, and
-# ``min()`` evaluates both operands: without this clamp ``2 ** attempts`` is
-# computed in full before the delay cap can apply, and overflows float once
-# attempts passes ~1025 (OverflowError out of record_failure). Any exponent past
-# the cap is dead weight anyway — with the defaults the cap is already reached at
-# attempt 6 — so 32 leaves the schedule identical while staying far inside float
-# range for any realistic max_delay_s / base_delay_s ratio.
+# How long one event may keep failing transiently before it's given up to the dead-letter
+# file. Only healthy forwarding time counts: between confirmed posts with no failure or rate
+# limit in between. So one stuck event stops looping, and no part of an outage counts.
+_HTTP_POST_RETRY_BUDGET_S = 1800.0
+_HTTP_POST_RETRY_BUDGET_ENV = "OMNIGENT_NATIVE_POST_RETRY_BUDGET_S"
+# Clamp the backoff exponent: during an outage ``attempts`` is unbounded, and ``2 ** attempts``
+# overflows float past ~1025 attempts before the delay cap applies. The cap is reached at
+# attempt 6 with the defaults, so 32 leaves the schedule unchanged.
 _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT = 32
 _HTTP_TRANSIENT_STATUS_CODES = {408, 409, 425, 429}
 _FORWARDER_REJECTION_REASONS = frozenset(
@@ -449,14 +482,19 @@ def _log_new_observer_hook_stderr(
     return new_offset
 
 
+# A longer gap between confirmed posts isn't counted as healthy forwarding: an outage no
+# post noticed could hide in it.
+_HEALTHY_GAP_MAX_S = 10.0
+
+
 @dataclass
 class _ForwardHealth:
     """
     Process-level health of Omnigent transcript/usage forwarding (#1120).
 
     Network trouble (connect timeouts, 503s, resets) makes the forwarder's
-    event posts fail. Transient failures are retried indefinitely and
-    permanent ones are eventually dropped, but either way a sustained
+    event posts fail. Transient failures are retried until they get through
+    and permanent ones are eventually dropped, but either way a sustained
     outage previously surfaced only as scattered per-item warnings. This
     tracks consecutive post failures so a real outage escalates to a
     single loud signal instead of staying effectively silent.
@@ -469,10 +507,16 @@ class _ForwardHealth:
     :param consecutive_failures: Post failures since the last success.
     :param degraded_logged: Whether the degraded-sync edge has already
         been logged for the current outage (so it logs once, not per item).
+    :param healthy_s: Seconds of healthy forwarding: time between confirmed posts with no
+        failed or rate-limited post between them.
+    :param healthy_since: Monotonic time of the last confirmed post with no failure since,
+        or ``None``.
     """
 
     consecutive_failures: int = 0
     degraded_logged: bool = False
+    healthy_s: float = 0.0
+    healthy_since: float | None = None
 
 
 # After this many consecutive post failures, sync is treated as degraded and
@@ -506,6 +550,40 @@ def _note_forward_success() -> None:
         )
     _forward_health.consecutive_failures = 0
     _forward_health.degraded_logged = False
+
+
+def _note_confirmed_delivery() -> None:
+    """Record that the server confirmed a post: forwarding was healthy since the previous one
+    unless a post failed or was rate limited in between, or the gap was too long to tell."""
+    now = time.monotonic()
+    since = _forward_health.healthy_since
+    if since is not None and now - since <= _HEALTHY_GAP_MAX_S:
+        _forward_health.healthy_s += now - since
+    _forward_health.healthy_since = now
+
+
+def _note_forwarding_interrupted() -> None:
+    """Record that a post failed or was rate limited, which ends a healthy stretch."""
+    _forward_health.healthy_since = None
+
+
+def _post_retry_budget_s() -> float:
+    """Return the per-event retry budget, from ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S`` if set."""
+    raw = os.environ.get(_HTTP_POST_RETRY_BUDGET_ENV)
+    try:
+        budget = float(raw) if raw else _HTTP_POST_RETRY_BUDGET_S
+    except ValueError:
+        return _HTTP_POST_RETRY_BUDGET_S
+    return budget if budget > 0 else _HTTP_POST_RETRY_BUDGET_S
+
+
+def _exhausted_cause(decision: _PostRetryDecision) -> str:
+    """Name why a post was given up, for its drop log line."""
+    if decision.permanent:
+        return "permanent HTTP failures"
+    if decision.budget_exhausted:
+        return "transient HTTP failures that outlasted the retry budget"
+    return "repeated failures past the retry limit"
 
 
 def _note_forward_failure(retry_key: str, exc: httpx.HTTPError, *, session_id: str) -> None:
@@ -725,6 +803,9 @@ class SubagentEntry:
     :param posted_model: Last model reported to the child session via
         ``external_model_change``. Left behind ``observed_model`` after a
         failed post so the next poll retries.
+    :param parked_by_run: For a start given up after its retry budget (empty child id), the
+        forwarder run that parked it; a later run tries it again. ``None`` for a rejected
+        start, which stays parked.
     """
 
     subagent_id: str
@@ -738,6 +819,7 @@ class SubagentEntry:
     mid_turn: bool = False
     observed_model: str | None = None
     posted_model: str | None = None
+    parked_by_run: str | None = None
 
 
 @dataclass(frozen=True)
@@ -781,15 +863,16 @@ class _SubagentStatusCapability:
 
     supported: bool = True
 
-    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> None:
+    async def post_idle(self, client: httpx.AsyncClient, *, session_id: str) -> bool:
         """Post an idle observation, or skip it once an old server rejects the type.
 
         :param client: Omnigent HTTP client.
         :param session_id: Child session receiving the observation.
+        :returns: Whether the server accepted the observation.
         :raises httpx.HTTPError: For failures other than an unknown event type.
         """
         if not self.supported:
-            return
+            return False
         resp = await client.post(
             f"/v1/sessions/{session_id}/events",
             json={"type": "subagent.status", "data": {"idle": True}},
@@ -812,8 +895,9 @@ class _SubagentStatusCapability:
                         "skipping idle observations until the forwarder restarts"
                     )
                 self.supported = False
-                return
+                return False
         resp.raise_for_status()
+        return True
 
 
 class _SubagentStateCheckpoint:
@@ -872,10 +956,17 @@ class TranscriptForwardState:
         already advanced past the Stop edge and won't re-read it.
     :param pending_settled_at: Hook timestamp distinguishing later peer input
         from delayed observations of the stopped turn's input.
+    :param settled_at: Stop-edge timestamp of ``settled_response_id``.
+    :param stop_hook_feedback_at: Time of the latest Stop hook feedback prompt;
+        Stop edges recorded before it were blocked and must not settle a turn.
     :param api_error_context: Latest explicit API error, kept while the next turn
         has no output yet. Cleared by subsequent output and persisted for retries.
     :param api_error_response_id: Response that produced the retained API error.
         A queued prompt can clear ``current_response_id`` before its hook posts.
+    :param rewound_parent_uuid: Record the conversation was last rewound to, so
+        the one prompt that continues from there is not a second rewind.
+    :param rewound_resume_offset: Where this session's cursor started after that
+        rewind; only the first prompt from there on is exempt.
     """
 
     transcript_path: Path
@@ -887,8 +978,12 @@ class TranscriptForwardState:
     settled_response_id: str | None = None
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
+    settled_at: float | None = None
+    stop_hook_feedback_at: float | None = None
     api_error_context: FailureContext | None = None
     api_error_response_id: str | None = None
+    rewound_parent_uuid: str | None = None
+    rewound_resume_offset: int | None = None
 
 
 @dataclass(frozen=True)
@@ -966,6 +1061,9 @@ class _ForwardDedupeState:
     recorded_token_usage: dict[str, int] | None = None
     observed_model: str | None = None
     posted_model: str | None = None
+    input_boundaries: ClaudeInputBoundaries = field(
+        default_factory=ClaudeInputBoundaries, compare=False, repr=False
+    )
     observed_title: str | None = None
     posted_title: str | None = None
     # Last DISPLAY cost (USD) POSTed as ``cumulative_cost_usd`` — the
@@ -987,6 +1085,7 @@ class _ForwardDedupeState:
     # survive retries, including a switch back to the last posted mode.
     observed_permission_mode: str | None = None
     permission_mode_change_pending: bool = False
+    unreadable_permission_mode_polls: int = 0
     # Mode the server rejected as unsupported, skipped until the pane shows
     # another mode or the retry deadline passes, so a mixed-version
     # deployment is not re-posted every poll.
@@ -1007,6 +1106,9 @@ class _ForwardDedupeState:
     pending_settled_response_id: str | None = None
     pending_settled_at: float | None = None
     settled_response_id: str | None = None
+    settled_at: float | None = None
+    # Time of the latest Stop hook feedback prompt, i.e. of the latest blocked Stop.
+    stop_hook_feedback_at: float | None = None
     # Failed cost posts are retried by this long-running poll loop. Without a
     # retry gate, an edge 429 turns the poll interval into a request storm and
     # prevents the limiter from recovering.
@@ -1034,6 +1136,18 @@ class _ForwardDedupeState:
     # partial answer.
     btw_pending_key: str | None = None
     posted_btw_keys: dict[str, None] = field(default_factory=dict)
+    # The rewind last acted on, so one whose move failed is not found again by the
+    # prompt that continues it.
+    rewind_mark: RewindMark | None = None
+    # Why forwarding is halted after a rewind that may have moved the terminal, or whose
+    # finishing failed. Nothing is forwarded for the session while this is set, so the
+    # continuation is never posted to the session it branched away from. In memory only: a
+    # runner restart forwards again.
+    rewind_halted: str | None = None
+    # A rewind refused with a rate limit before anything moved, tried again by later polls.
+    rewind_retry: _RewindRetry | None = None
+    # The old session of a finished rewind that still has to be released, retried per poll.
+    old_session_release: _PendingRelease | None = None
     # Hook cursor of the latest parent prompt; it identifies a turn before any output.
     prompt_submit_cursor: int | None = None
     # The visible API retry already reported as failed / interrupted, and its prompt;
@@ -1078,10 +1192,15 @@ class _PostRetryEntry:
     :param attempts: Number of failed post attempts observed.
     :param next_attempt_at: Monotonic timestamp before which the
         forwarder should not retry this event.
+    :param healthy_seen: :attr:`_ForwardHealth.healthy_s` at this event's latest failure, or
+        ``None`` before its first failure and after a 429.
+    :param stuck_s: Seconds this event kept failing while other posts got through.
     """
 
     attempts: int = 0
     next_attempt_at: float = 0.0
+    healthy_seen: float | None = None
+    stuck_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1095,12 +1214,15 @@ class _PostRetryDecision:
     :param exhausted: Whether the applicable retry budget was exhausted.
     :param permanent: Whether the failure is classified as a
         permanent HTTP rejection.
+    :param budget_exhausted: Whether a transient failure was given up because it
+        outlasted its retry budget.
     """
 
     attempts: int
     delay_s: float
     exhausted: bool
     permanent: bool
+    budget_exhausted: bool = False
 
 
 class _PostRetryTracker:
@@ -1111,6 +1233,9 @@ class _PostRetryTracker:
     times before the forwarder marks the item failed and advances the
     cursor. Transient HTTP/network failures keep retrying with
     backoff so Omnigent outages do not silently drop transcript data.
+    One event that keeps failing for the retry budget while other posts get
+    through is given up the same way, so it can't loop at the backoff cap
+    forever.
 
     This is not a :mod:`tenacity` wrapper because retry attempts must
     be interleaved with durable cursor writes and the forwarder's poll
@@ -1125,6 +1250,8 @@ class _PostRetryTracker:
         max_not_confirmed_attempts: int = _SUBAGENT_DELIVERY_NOT_CONFIRMED_MAX_ATTEMPTS,
         base_delay_s: float = _HTTP_POST_RETRY_BASE_DELAY_S,
         max_delay_s: float = _HTTP_POST_RETRY_MAX_DELAY_S,
+        rate_limit_gate: RateLimitGate | None = None,
+        transient_budget_s: float | None = None,
     ) -> None:
         """
         Initialize an empty retry tracker.
@@ -1135,13 +1262,29 @@ class _PostRetryTracker:
             ``subagent_delivery_not_confirmed`` 503 is exhausted.
         :param base_delay_s: Initial retry delay in seconds.
         :param max_delay_s: Maximum retry delay in seconds.
+        :param rate_limit_gate: Gate shared with the session's other trackers: a 429 on
+            any of their posts holds back all of them.
+        :param transient_budget_s: Seconds one event may keep failing transiently while
+            other posts get through, e.g. ``1800.0``. Defaults to
+            :data:`_HTTP_POST_RETRY_BUDGET_S`, or ``OMNIGENT_NATIVE_POST_RETRY_BUDGET_S``.
         :returns: None.
         """
+        self._rate_limit_gate = rate_limit_gate
+        self._transient_budget_s = (
+            _post_retry_budget_s() if transient_budget_s is None else transient_budget_s
+        )
         self._max_permanent_attempts = max(1, max_permanent_attempts)
         self._max_not_confirmed_attempts = max(1, max_not_confirmed_attempts)
         self._base_delay_s = max(0.0, base_delay_s)
         self._max_delay_s = max(0.0, max_delay_s)
         self._entries: dict[str, _PostRetryEntry] = {}
+        # Set by a failed post: the backlog behind it drains gradually instead of in one burst.
+        self.draining = False
+
+    @property
+    def rate_limit_gate(self) -> RateLimitGate | None:
+        """The rate-limit gate this tracker shares with the session's other posts, if any."""
+        return self._rate_limit_gate
 
     def retry_delay_s(self, key: str) -> float | None:
         """
@@ -1151,10 +1294,10 @@ class _PostRetryTracker:
         :returns: Remaining seconds to wait, or ``None`` when the
             caller may attempt the post now.
         """
+        remaining = 0.0 if self._rate_limit_gate is None else self._rate_limit_gate.remaining_s()
         entry = self._entries.get(key)
-        if entry is None:
-            return None
-        remaining = entry.next_attempt_at - time.monotonic()
+        if entry is not None:
+            remaining = max(remaining, entry.next_attempt_at - time.monotonic())
         if remaining <= 0:
             return None
         return remaining
@@ -1171,14 +1314,23 @@ class _PostRetryTracker:
             for key, entry in self._entries.items()
         )
 
-    def clear(self, key: str) -> None:
+    def clear(self, key: str, *, delivered: bool = True) -> None:
         """
         Remove retry state for a successfully handled event.
 
         :param key: Stable retry key, e.g. ``"hook:2:idle"``.
+        :param delivered: ``False`` after an ambiguous failure the caller won't retry; only a
+            confirmed delivery resets the shared rate-limit backoff.
         :returns: None.
         """
         self.discard(key)
+        if delivered and self._rate_limit_gate is not None:
+            self._rate_limit_gate.reset()
+        if delivered:
+            _note_confirmed_delivery()
+        else:
+            # An unconfirmed delivery may mean trouble, so it ends a healthy stretch too.
+            _note_forwarding_interrupted()
         # A cleared key means the post got through (or was ambiguously
         # delivered); reset process-level forward-sync health (#1120).
         _note_forward_success()
@@ -1205,6 +1357,7 @@ class _PostRetryTracker:
         *,
         session_id: str,
         max_transient_attempts: int | None = None,
+        give_up_after_budget: bool = True,
     ) -> _PostRetryDecision:
         """
         Record one failed post and compute the next retry action.
@@ -1213,12 +1366,16 @@ class _PostRetryTracker:
         :param exc: HTTP exception raised while posting the event.
         :param session_id: Session targeted by the failed post.
         :param max_transient_attempts: Optional batch budget before splitting
-            into individual requests. Individual transient failures have no limit.
+            into individual requests. An individual transient failure is given up only
+            once it has failed for the retry budget while other posts got through.
+        :param give_up_after_budget: ``False`` for a caller that retries until the post
+            lands: it keeps its capped backoff past the budget instead of starting over.
         :returns: Retry decision for this failure.
         """
         # Count every failed post (transient or permanent) so a sustained
         # outage escalates once to a degraded-sync signal (#1120).
         _note_forward_failure(key, exc, session_id=session_id)
+        _note_forwarding_interrupted()
         entry = self._entries.get(key)
         if entry is None:
             entry = _PostRetryEntry()
@@ -1226,7 +1383,24 @@ class _PostRetryTracker:
         entry.attempts += 1
         permanent = _is_permanent_http_error(exc)
         not_confirmed = _is_subagent_delivery_not_confirmed(exc)
-        give_up = (
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        if status == 429:
+            # A rate limit isn't specific to this event: neither the stretch up to it nor
+            # the wait after it counts toward the budget.
+            entry.healthy_seen = None
+        else:
+            if entry.healthy_seen is not None and not permanent:
+                # Only healthy forwarding since this event last failed counts toward its
+                # budget, so no part of an outage or a rate limit's wait ever does.
+                entry.stuck_s += _forward_health.healthy_s - entry.healthy_seen
+            entry.healthy_seen = _forward_health.healthy_s
+        stuck = (
+            give_up_after_budget
+            and not permanent
+            and status != 429
+            and entry.stuck_s >= self._transient_budget_s
+        )
+        give_up = stuck or (
             (permanent and entry.attempts >= self._max_permanent_attempts)
             or (not_confirmed and entry.attempts >= self._max_not_confirmed_attempts)
             or (
@@ -1236,6 +1410,12 @@ class _PostRetryTracker:
                 and entry.attempts >= max(1, max_transient_attempts)
             )
         )
+        response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+        # A 429 holds back the session's other posts even when it exhausts this key.
+        rate_limit_wait = 0.0
+        if self._rate_limit_gate is not None and response is not None:
+            if response.status_code == 429:
+                rate_limit_wait = self._rate_limit_gate.record_rate_limit(response)
         if give_up:
             self._entries.pop(key, None)
             return _PostRetryDecision(
@@ -1243,12 +1423,16 @@ class _PostRetryTracker:
                 delay_s=0.0,
                 exhausted=True,
                 permanent=permanent,
+                budget_exhausted=stuck,
             )
         exponent = min(max(0, entry.attempts - 1), _HTTP_POST_RETRY_MAX_BACKOFF_EXPONENT)
-        delay_s = min(
+        backoff_s = min(
             self._base_delay_s * (2**exponent),
             self._max_delay_s,
         )
+        # Honor a rate limit's Retry-After and jitter every wait, so sessions
+        # limited together don't retry together.
+        delay_s = max(retry_wait_seconds(response, backoff=backoff_s), rate_limit_wait)
         entry.next_attempt_at = time.monotonic() + delay_s
         return _PostRetryDecision(
             attempts=entry.attempts,
@@ -1428,12 +1612,14 @@ async def forward_claude_transcript_to_session(
     # prevents re-reads on the normal path.
     delta_state = _read_delta_forward_state(bridge_dir)
     seen_delta_keys: dict[tuple[str, int], None] = {}
-    item_retries = _PostRetryTracker()
-    status_retries = _PostRetryTracker()
+    # One rate limit applies to every post this forwarder makes, whichever tracker sends it.
+    rate_limit_gate = RateLimitGate()
+    item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     compaction_retries = _PostRetryTracker()
-    subagent_start_retries = _PostRetryTracker()
-    subagent_item_retries = _PostRetryTracker()
-    subagent_status_retries = _PostRetryTracker()
+    subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+    subagent_status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
     session_event_batch_capability = _SessionEventBatchCapability()
     delta_batch_capability = _SessionEventBatchCapability()
     subagent_status_capability = _SubagentStatusCapability()
@@ -1489,8 +1675,13 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        forward_task = asyncio.current_task()
         while True:
             try:
+                # A transport cancel scope can consume CancelledError while
+                # leaving the caller's cancellation request pending.
+                if forward_task is not None and forward_task.cancelling():
+                    raise asyncio.CancelledError
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
@@ -1554,12 +1745,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
@@ -1598,12 +1791,14 @@ async def forward_claude_transcript_to_session(
                         # under the rotated session's dir.
                         subagent_state = SubagentForwardState(subagents={})
                         await _write_subagent_forward_state_async(bridge_dir, subagent_state)
-                        item_retries = _PostRetryTracker()
-                        status_retries = _PostRetryTracker()
+                        item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
                         compaction_retries = _PostRetryTracker()
-                        subagent_start_retries = _PostRetryTracker()
-                        subagent_item_retries = _PostRetryTracker()
-                        subagent_status_retries = _PostRetryTracker()
+                        subagent_start_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                        subagent_status_retries = _PostRetryTracker(
+                            rate_limit_gate=rate_limit_gate
+                        )
                         external_session_id_mirrored = False
                         external_session_id_failures = 0
                         external_session_id_retry_at = 0.0
@@ -1656,8 +1851,8 @@ async def forward_claude_transcript_to_session(
                         and _transcript_shape(transcript_path) == _TRANSCRIPT_UNUSABLE
                     ):
                         # Reads of an unusable transcript would raise and restart this
-                        # loop, so the poll forwards hook records only; the saved
-                        # transcript cursor is left untouched for when the file is usable.
+                        # loop, so the poll forwards hook records and the model only; the
+                        # saved transcript cursor is left untouched for when the file is usable.
                         hook_state = await _forward_available_status_events(
                             client=client,
                             session_id=current_session_id,
@@ -1673,6 +1868,13 @@ async def forward_claude_transcript_to_session(
                             diagnostic_health=diagnostic_health,
                             hooks_cutoff_byte_offset=None,
                         )
+                        await _forward_model_from_status(
+                            client=client,
+                            session_id=current_session_id,
+                            bridge_dir=bridge_dir,
+                            dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
+                        )
                     elif transcript_path is not None:
                         state = await _ensure_state_for_transcript(
                             bridge_dir=bridge_dir,
@@ -1682,6 +1884,101 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             start_at_offset=start_at_offset,
                         )
+                        hooks_cutoff_byte_offset, snapshot_end = await asyncio.to_thread(
+                            _poll_snapshot, bridge_dir / _HOOKS_FILE, transcript_path
+                        )
+                        if state.byte_offset is not None:
+                            # Nothing is forwarded past what the rewind checks looked at; a
+                            # larger backlog drains over the next polls.
+                            clipped_end = await asyncio.to_thread(
+                                examined_end,
+                                transcript_path,
+                                cursor=state.byte_offset,
+                                end=snapshot_end,
+                            )
+                            if clipped_end < snapshot_end and hook_state is not None:
+                                # A Stop must not outrun the replies left for the next poll.
+                                hooks_cutoff_byte_offset = hook_state.byte_offset
+                            snapshot_end = clipped_end
+                        if dedupe.old_session_release is not None:
+                            await _retry_old_session_release(client, dedupe)
+                        rotation: str | None = None
+                        rewind_plan: _RewindPlan | None = None
+                        if dedupe.rewind_halted is not None:
+                            # Nothing is acted on or forwarded until the halt is cleared.
+                            pass
+                        elif dedupe.rewind_retry is not None:
+                            # A rate limit stopped this rewind before anything moved.
+                            rewind_plan = dedupe.rewind_retry.plan
+                        else:
+                            rewind_plan = await _plan_session_rewind(
+                                state=state,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                                snapshot_end=snapshot_end,
+                            )
+                        if rewind_plan is not None:
+                            if state.byte_offset is not None and (
+                                state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # What the old branch wrote before the rewind stays with
+                                # the old session.
+                                state = await _forward_available_items(
+                                    client=client,
+                                    session_id=current_session_id,
+                                    bridge_dir=bridge_dir,
+                                    agent_name=agent_name,
+                                    state=state,
+                                    retry_tracker=item_retries,
+                                    compaction_retry_tracker=compaction_retries,
+                                    skip_user_messages=skip_user_messages,
+                                    dedupe=dedupe,
+                                    batch_capability=session_event_batch_capability,
+                                    end_offset=rewind_plan.resume_offset,
+                                )
+                            if (
+                                state.byte_offset is not None
+                                and state.byte_offset < rewind_plan.resume_offset
+                            ):
+                                # Not all of it went up yet; the next poll plans again.
+                                await asyncio.sleep(poll_interval_s)
+                                continue
+                            rotation = await _rotate_session_for_rewind(
+                                client=client,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                plan=rewind_plan,
+                                dedupe=dedupe,
+                                agent_name=agent_name,
+                            )
+                        if rotation is not None:
+                            await _cancel_subagent_forward_task(subagent_task)
+                            subagent_task = None
+                            session_id = rotation
+                            state = None
+                            # The transcript is unchanged, so sub-agent state stays as is.
+                            item_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            status_retries = _PostRetryTracker(rate_limit_gate=rate_limit_gate)
+                            compaction_retries = _PostRetryTracker()
+                            external_session_id_mirrored = False
+                            external_session_id_failures = 0
+                            external_session_id_retry_at = 0.0
+                            task_subjects = {}
+                            task_statuses = {}
+                            task_order = []
+                            # The fork is a fresh dedupe context: its first usage, model
+                            # and cost observations must post against no baseline.
+                            old_release = dedupe.old_session_release
+                            dedupe = _ForwardDedupeState()
+                            dedupe.old_session_release = old_release
+                            cost_cache = {}
+                            await asyncio.sleep(poll_interval_s)
+                            continue
+                        if dedupe.rewind_halted is not None or dedupe.rewind_retry is not None:
+                            # The move is unfinished or unconfirmed, so anything forwarded now
+                            # could be posted to the session the rewind branched away from.
+                            await asyncio.sleep(poll_interval_s)
+                            continue
                         # Read deltas first for the lowest-latency preview. The
                         # runtime reconciler handles either delta/item order.
                         delta_state = await _forward_available_deltas(
@@ -1691,6 +1988,7 @@ async def forward_claude_transcript_to_session(
                             state=delta_state,
                             seen_keys=seen_delta_keys,
                             batch_capability=delta_batch_capability,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Mint a pending token for any PreCompact that first
                         # became visible THIS poll, before the transcript items
@@ -1699,13 +1997,6 @@ async def forward_claude_transcript_to_session(
                         # the same poll would lose the boundary. Cursor-keyed, so
                         # the main hook phase below does not re-mint.
                         await _prescan_precompact_edges(bridge_dir, hook_state)
-                        # Claude writes a turn's reply before firing Stop, so hooks
-                        # visible before this transcript read never outrun the items
-                        # they end; later hooks wait for the next poll.
-                        hooks_file = bridge_dir / _HOOKS_FILE
-                        hooks_cutoff_byte_offset = (
-                            hooks_file.stat().st_size if hooks_file.is_file() else None
-                        )
                         state = await _forward_available_items(
                             client=client,
                             session_id=current_session_id,
@@ -1716,6 +2007,8 @@ async def forward_claude_transcript_to_session(
                             compaction_retry_tracker=compaction_retries,
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
+                            batch_capability=session_event_batch_capability,
+                            end_offset=snapshot_end,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -1802,6 +2095,7 @@ async def forward_claude_transcript_to_session(
                             session_id=current_session_id,
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
+                            rate_limit_gate=rate_limit_gate,
                         )
                         # Pane-only signals share one throttled capture.
                         await _forward_pane_signals(
@@ -1810,6 +2104,7 @@ async def forward_claude_transcript_to_session(
                             bridge_dir=bridge_dir,
                             dedupe=dedupe,
                             response_id=state.current_response_id,
+                            rate_limit_gate=rate_limit_gate,
                         )
             except asyncio.CancelledError:
                 await _cancel_subagent_forward_task(subagent_task)
@@ -1927,6 +2222,12 @@ def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
         # what keeps the parked sub-agent from being retried.
         if not isinstance(child_id, str):
             continue
+        parked_by_run = row.get("parked_by_run")
+        if not isinstance(parked_by_run, str):
+            parked_by_run = None
+        if child_id == "" and parked_by_run not in (None, _FORWARDER_RUN_ID):
+            # Given up after its retry budget by an earlier run, not rejected: try it again.
+            continue
         if parent_subagent_id is not None and not isinstance(parent_subagent_id, str):
             parent_subagent_id = None
         if not isinstance(byte_offset, int) or byte_offset < 0:
@@ -1953,6 +2254,7 @@ def _read_subagent_forward_state(bridge_dir: Path) -> SubagentForwardState:
             mid_turn=row.get("mid_turn") is True,
             observed_model=concrete_reported_model(row.get("observed_model")),
             posted_model=concrete_reported_model(row.get("posted_model")),
+            parked_by_run=parked_by_run,
         )
     return SubagentForwardState(subagents=entries)
 
@@ -1979,6 +2281,7 @@ def _write_subagent_forward_state(bridge_dir: Path, state: SubagentForwardState)
                 "mid_turn": entry.mid_turn,
                 "observed_model": entry.observed_model,
                 "posted_model": entry.posted_model,
+                "parked_by_run": entry.parked_by_run,
             }
             for entry in state.subagents.values()
         },
@@ -2334,10 +2637,12 @@ def _partition_subagent_batches(
 def _leaves_turn_open(item: ClaudeTranscriptItem, *, open_before: bool) -> bool:
     """Whether a child's turn is still open after this item.
 
-    Assistant text, a handback, and an interrupt end it; a tool result keeps
-    the state its call set.
+    Assistant text, a handback, and an interrupt end it; a tool result and a
+    hook-blocked message keep the state set before them.
     """
-    if item.item_type == "function_call_output":
+    if item.item_type == "function_call_output" or (
+        item.item_type == "error" and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+    ):
         return open_before
     if item.item_type == "function_call":
         return item.data.get("name") != _SUBAGENT_HANDBACK_TOOL
@@ -2405,6 +2710,15 @@ async def _post_external_conversation_item_batch(
         for row in acknowledgements
     ):
         raise httpx.HTTPError("session event batch response contained an invalid acknowledgement")
+
+
+def _capped_for_upload(item: ClaudeTranscriptItem) -> ClaudeTranscriptItem:
+    """Return ``item`` as the per-item post uploads it, with a tool result's output capped."""
+    if item.item_type == "function_call_output" and isinstance(
+        output := item.data.get("output"), str
+    ):
+        return replace(item, data={**item.data, "output": cap_tool_output(output)})
+    return item
 
 
 async def _post_external_conversation_items(
@@ -2573,7 +2887,11 @@ async def _forward_one_subagent(
                     session_id=entry.child_conversation_id,
                     max_transient_attempts=_SUBAGENT_BATCH_MAX_TRANSIENT_ATTEMPTS,
                 )
-                if not decision.exhausted:
+                # A rate-limited batch is retried whole: splitting it sends one post per item.
+                rate_limited = (
+                    isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+                )
+                if not decision.exhausted or rate_limited:
                     _logger.warning(
                         "Failed to forward claude-native sub-agent item batch; "
                         "child=%s items=%s attempt=%s permanent=%s "
@@ -2670,7 +2988,7 @@ async def _forward_one_subagent(
                             "response_id": item.response_id,
                         },
                         reason=dead_letter_reason,
-                        delivered_ambiguous=False,
+                        delivered_ambiguous=post_may_have_been_delivered(item_exc),
                         http_status=_http_status_for_log(item_exc),
                     )
                     new_entry = replace(
@@ -2737,8 +3055,11 @@ async def _forward_one_subagent(
     if status_retry_tracker.retry_delay_s(retry_key) is not None:
         return
     try:
+        delivered = True
         if desired_status == "idle":
-            await status_capability.post_idle(client, session_id=entry.child_conversation_id)
+            delivered = await status_capability.post_idle(
+                client, session_id=entry.child_conversation_id
+            )
         else:
             await post_external_session_status(
                 client,
@@ -2748,7 +3069,7 @@ async def _forward_one_subagent(
             )
     except httpx.HTTPError as exc:
         decision = status_retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id
+            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
         )
         _logger.warning(
             "Failed to forward claude-native sub-agent status; child=%s status=%s "
@@ -2765,7 +3086,8 @@ async def _forward_one_subagent(
         if decision.exhausted and _is_subagent_delivery_not_confirmed(exc):
             await checkpoint.put(replace(new_entry, last_status=desired_status))
         return
-    status_retry_tracker.clear(retry_key)
+    # An idle observation an old server skipped isn't a delivery, so it keeps the backoff.
+    status_retry_tracker.clear(retry_key, delivered=delivered)
     await checkpoint.put(replace(new_entry, last_status=desired_status))
 
 
@@ -2801,8 +3123,10 @@ async def _post_subagent_model_if_new(
             client, session_id=entry.child_conversation_id, model=model
         )
     except httpx.HTTPError as exc:
+        # A transient failure is retried until the report lands: giving up would mark the
+        # model posted without delivering it.
         decision = retry_tracker.record_failure(
-            retry_key, exc, session_id=entry.child_conversation_id
+            retry_key, exc, session_id=entry.child_conversation_id, give_up_after_budget=False
         )
         _logger.warning(
             "Failed to report claude-native sub-agent model; child=%s model=%s "
@@ -3146,6 +3470,7 @@ async def _forward_available_subagents(
                                     subagent_id=subagent_id,
                                     child_conversation_id="",
                                     parent_subagent_id=parent_subagent_id,
+                                    parked_by_run=parent_entry.parked_by_run,
                                 ),
                             }
                         )
@@ -3153,6 +3478,9 @@ async def _forward_available_subagents(
                         made_progress = True
                     continue
                 immediate_parent_session_id = parent_entry.child_conversation_id
+            if start_retry_tracker.retry_delay_s(retry_key) is not None:
+                # Rate limited since this poll began: it registers on a later poll.
+                continue
             try:
                 child_id = await _post_external_subagent_start(
                     client,
@@ -3168,12 +3496,27 @@ async def _forward_available_subagents(
                 )
                 if decision.exhausted:
                     _logger.error(
-                        "Dropping claude-native sub-agent after permanent HTTP failures; "
+                        "Dropping claude-native sub-agent after %s; "
                         "parent_session=%s subagent_id=%s attempts=%s http_status=%s",
+                        _exhausted_cause(decision),
                         immediate_parent_session_id,
                         subagent_id,
                         decision.attempts,
                         _http_status_for_log(exc),
+                        extra={
+                            "session_id": immediate_parent_session_id,
+                            "event_name": "claude_subagent_start_dropped",
+                            "attributes": {
+                                "subagent_id": subagent_id,
+                                "drop_reason": (
+                                    "permanent_http_failure"
+                                    if decision.permanent
+                                    else "transient_retries_exhausted"
+                                ),
+                                "attempts": decision.attempts,
+                                "http_status": _http_status_for_log(exc),
+                            },
+                        },
                     )
                     append_dead_letter(
                         bridge_dir,
@@ -3186,8 +3529,12 @@ async def _forward_available_subagents(
                             **({"tool_use_id": meta["toolUseId"]} if "toolUseId" in meta else {}),
                             "parent_subagent_id": parent_subagent_id,
                         },
-                        reason="permanent HTTP failure after retries",
-                        delivered_ambiguous=False,
+                        reason=(
+                            "permanent HTTP failure after retries"
+                            if decision.permanent
+                            else "transient HTTP failure after retries"
+                        ),
+                        delivered_ambiguous=post_may_have_been_delivered(exc),
                         http_status=_http_status_for_log(exc),
                     )
                     updated = SubagentForwardState(
@@ -3197,6 +3544,11 @@ async def _forward_available_subagents(
                                 subagent_id=subagent_id,
                                 child_conversation_id="",
                                 parent_subagent_id=parent_subagent_id,
+                                # A start given up after its budget is tried again
+                                # by the next run; a rejected one stays parked.
+                                parked_by_run=(
+                                    _FORWARDER_RUN_ID if decision.budget_exhausted else None
+                                ),
                             ),
                         }
                     )
@@ -3661,6 +4013,7 @@ async def _forward_session_cost(
             usage=payload,
         )
     except httpx.HTTPError as exc:
+        _note_forwarding_interrupted()
         dedupe.cost_retry_failures += 1
         delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
@@ -3677,6 +4030,7 @@ async def _forward_session_cost(
             extra={"session_id": session_id},
         )
         return
+    _note_confirmed_delivery()
     dedupe.cost_retry_failures = 0
     dedupe.cost_retry_not_before = 0.0
     if "cumulative_cost_usd" in payload:
@@ -3685,6 +4039,11 @@ async def _forward_session_cost(
         dedupe.posted_policy_cost = policy_cost
     if "subagent_costs_usd" in payload:
         dedupe.posted_subagent_costs = subagent_costs
+
+
+async def _drain_pause(seconds: float) -> None:
+    """Pause between a draining backlog's item posts; a helper so tests can stub it."""
+    await asyncio.sleep(seconds)
 
 
 async def _supervisor_sleep(seconds: float) -> None:
@@ -4096,26 +4455,55 @@ async def _create_fork_replacement_session(
     client: httpx.AsyncClient,
     old_session_id: str,
     bridge_dir: Path,
+    up_to_response_id: str | None = None,
+    empty: bool = False,
+    hand_over: bool = True,
 ) -> str:
     """
-    Create the forked Omnigent session for a Claude ``/fork``/``/branch``.
+    Create the forked Omnigent session for a Claude ``/fork``/``/branch``/``/rewind``.
 
     :param client: Omnigent HTTP client.
     :param old_session_id: Session being forked away from, e.g.
         ``"conv_old"``.
     :param bridge_dir: Native Claude bridge directory.
+    :param up_to_response_id: Last response the fork keeps, e.g.
+        ``"resp_claude_ab12"``, for a ``/rewind``; the fork then also keeps the
+        source's title and sharing. ``None`` forks the whole history as before.
+    :param empty: A ``/rewind`` to before the first prompt: the fork keeps no history,
+        but is the same source-preserving continuation, shared as the source is.
+    :param hand_over: Whether to point the bridge at the fork and release the old session
+        once the terminal moved. A rewind passes ``False`` and does both as retryable
+        steps of its own, so nothing after the transfer can lose a fork that owns the terminal.
     :returns: New Omnigent session id, e.g. ``"conv_fork"``.
     :raises httpx.HTTPError: If Omnigent rejects session fetch, fork,
         new-session binding, or terminal transfer. Clearing the old
         runner binding is best-effort after the bridge has rotated.
     :raises RuntimeError: If the Omnigent fork response is malformed.
+    :raises _AmbiguousTerminalTransfer: If the terminal transfer may have happened; the
+        fork is kept, for the poll loop to reconcile.
     """
     old = await _fetch_session_snapshot(client, old_session_id)
     runner_id = old.get("runner_id")
 
-    fork_resp = await client.post(
-        f"/v1/sessions/{url_component(old_session_id)}/fork",
-        json={},
+    rewind = up_to_response_id is not None or empty
+    bridge_id = read_bridge_id(bridge_dir) or old_session_id
+    fork_body: dict[str, object] = {}
+    if rewind:
+        if up_to_response_id is not None:
+            fork_body["up_to_response_id"] = up_to_response_id
+        else:
+            fork_body["empty"] = True
+        # A rewind carries the conversation on, so it is shared as the source is.
+        fork_body["continuation"] = True
+        title = old.get("title")
+        if isinstance(title, str) and title:
+            fork_body["title"] = title[:USER_SESSION_TITLE_MAX_CHARS]
+    # Only a 429 is sent again: it was refused before it was acted on, so a fork is not doubled.
+    fork_resp = await wait_out_rate_limits(
+        lambda: client.post(
+            f"/v1/sessions/{url_component(old_session_id)}/fork",
+            json=fork_body,
+        )
     )
     fork_resp.raise_for_status()
     forked = _parse_json_response(fork_resp, context=f"fork of session {old_session_id!r}")
@@ -4123,28 +4511,128 @@ async def _create_fork_replacement_session(
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
 
-    if isinstance(runner_id, str) and runner_id:
-        bind_resp = await client.patch(
-            f"/v1/sessions/{url_component(new_session_id)}",
-            json={"runner_id": runner_id},
+    try:
+        # The fork may carry no bridge id of its own. Without the live terminal's,
+        # binding the runner would launch a second Claude beside it and the
+        # transfer below would be refused.
+        label_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(new_session_id)}",
+                json={"labels": {BRIDGE_ID_LABEL_KEY: bridge_id}},
+            )
         )
-        bind_resp.raise_for_status()
+        label_resp.raise_for_status()
+
+        if isinstance(runner_id, str) and runner_id:
+            bind_resp = await wait_out_rate_limits(
+                lambda: client.patch(
+                    f"/v1/sessions/{url_component(new_session_id)}",
+                    json={"runner_id": runner_id},
+                )
+            )
+            bind_resp.raise_for_status()
+    except BaseException:
+        # Nothing has moved to the fork yet, so removing it loses nothing.
+        await _discard_unplaced_fork(client, new_session_id)
+        raise
 
     terminal_id = terminal_resource_id("claude", "main")
-    transfer_resp = await client.post(
-        (
-            f"/v1/sessions/{url_component(old_session_id)}"
-            f"/resources/terminals/{url_component(terminal_id)}/transfer"
-        ),
-        json={"target_session_id": new_session_id},
-    )
-    transfer_resp.raise_for_status()
+    try:
+        # A 429 was refused before it was acted on, so it is safe to send again.
+        transfer_resp = await wait_out_rate_limits(
+            lambda: client.post(
+                (
+                    f"/v1/sessions/{url_component(old_session_id)}"
+                    f"/resources/terminals/{url_component(terminal_id)}/transfer"
+                ),
+                json={"target_session_id": new_session_id},
+            )
+        )
+        transfer_resp.raise_for_status()
+    except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+        # Only a refusal is definitive. A timeout, dropped response or server error
+        # may follow a transfer that happened, and deleting the fork would then
+        # close the live terminal it now owns.
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code < 500:
+            await _discard_unplaced_fork(client, new_session_id)
+            if rewind and exc.response.status_code == 404:
+                # The source no longer has the terminal: an earlier transfer, whose result
+                # was lost, probably gave it to another fork. Do not carry on as if it had not.
+                raise _TerminalAlreadyMoved(old_session_id) from exc
+            raise
+        if isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout):
+            # Never delivered, so nothing moved and the fork can go.
+            await _discard_unplaced_fork(client, new_session_id)
+            raise
+        if rewind:
+            raise _AmbiguousTerminalTransfer(new_session_id) from exc
+        raise
 
-    write_active_session_id(bridge_dir, new_session_id)
-    clear_resp = await client.patch(
-        f"/v1/sessions/{url_component(old_session_id)}",
-        json={"runner_id": ""},
-    )
+    if hand_over:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _release_old_session(
+            client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=rewind
+        )
+    return new_session_id
+
+
+class _TerminalAlreadyMoved(Exception):
+    """The source session no longer has the terminal a rewind meant to move."""
+
+    def __init__(self, old_session_id: str) -> None:
+        super().__init__(f"{old_session_id} no longer owns the terminal")
+
+
+class _AmbiguousTerminalTransfer(Exception):
+    """A rewind's terminal transfer got no definitive answer; the fork is kept to reconcile."""
+
+    def __init__(self, new_session_id: str) -> None:
+        super().__init__(f"terminal transfer to {new_session_id} has an unknown result")
+        self.new_session_id = new_session_id
+
+
+async def _release_old_session(
+    client: httpx.AsyncClient,
+    *,
+    old_session_id: str,
+    new_session_id: str,
+    rekey_old: bool,
+) -> bool:
+    """
+    Release the old session from the live terminal once a fork owns it.
+
+    :param client: Omnigent HTTP client.
+    :param old_session_id: The session the terminal came from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork that owns it, e.g. ``"conv_fork"``.
+    :param rekey_old: Whether the old session gets its own bridge id, as a rewind's does.
+    :returns: ``False`` only when the attempt may succeed later (a dropped connection or
+        server error); a refusal is logged and not retried.
+    """
+    # Re-key the old session as /clear does, so resuming it never shares the
+    # live terminal's bridge directory.
+    try:
+        clear_resp = await wait_out_rate_limits(
+            lambda: client.patch(
+                f"/v1/sessions/{url_component(old_session_id)}",
+                json={
+                    "runner_id": "",
+                    **(
+                        {"labels": {BRIDGE_ID_LABEL_KEY: f"{old_session_id}-cleared"}}
+                        if rekey_old
+                        else {}
+                    ),
+                },
+            )
+        )
+    except httpx.TransportError:
+        _logger.warning(
+            "Could not release the old claude-native session; old_session=%s new_session=%s",
+            old_session_id,
+            new_session_id,
+            exc_info=True,
+            extra={"session_id": old_session_id},
+        )
+        return False
     if clear_resp.status_code >= 400:
         _logger.warning(
             "Failed to clear old claude-native runner binding after /fork; "
@@ -4155,7 +4643,464 @@ async def _create_fork_replacement_session(
             clear_resp.text,
             extra={"session_id": old_session_id},
         )
-    return new_session_id
+        # A rate limit that outlasted the wait is unfinished too, not a refusal.
+        return clear_resp.status_code < 500 and clear_resp.status_code != 429
+    return True
+
+
+async def _discard_unplaced_fork(client: httpx.AsyncClient, session_id: str) -> None:
+    """
+    Delete a fork whose terminal never moved to it, so it is not left in the sidebar.
+
+    Best effort and not retried: the rotation has already failed and is only
+    being reported.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The fork to remove, e.g. ``"conv_fork"``.
+    """
+    try:
+        resp = await wait_out_rate_limits(
+            lambda: client.delete(f"/v1/sessions/{url_component(session_id)}")
+        )
+        resp.raise_for_status()
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        _logger.warning(
+            "Failed to remove the unplaced fork %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
+@dataclass
+class _RewindRetry:
+    """A rewind a rate limit stopped before the fork moved anything, and its tries so far."""
+
+    plan: _RewindPlan
+    tries: int = 0
+
+
+@dataclass
+class _PendingRelease:
+    """The old session of a finished rewind that is still bound to the runner."""
+
+    old_session_id: str
+    new_session_id: str
+    attempts: int = 0
+
+
+@dataclass(frozen=True)
+class _RewindPlan:
+    """
+    A rewind to act on this poll.
+
+    :param transcript_path: The transcript the rewind was found in.
+    :param point: Where the conversation was cut.
+    :param resume_offset: Where the new session's transcript cursor starts: the
+        prompt that continues the rewind when it is already written, otherwise
+        the snapshot end. Records before it still belong to the old session.
+    """
+
+    transcript_path: Path
+    point: RewindPoint
+    resume_offset: int
+
+
+async def _plan_session_rewind(
+    *,
+    state: TranscriptForwardState,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+    snapshot_end: int,
+) -> _RewindPlan | None:
+    """
+    Decide from one transcript snapshot whether Claude's own ``/rewind`` rewound it.
+
+    Claude rewinds in memory, so neither hooks nor the transcript say so until
+    the next prompt: one that continues from an older record is the exact
+    signal. It reads only up to *snapshot_end*, which the caller also forwards up to.
+
+    :param state: Current transcript cursor.
+    :param dedupe: Per-session state holding the last rewind acted on.
+    :param agent_name: Agent/model name the transcript parser stamps on items.
+    :param snapshot_end: Byte offset after the last complete record this poll uses.
+    :returns: The plan, or ``None`` when nothing rewound.
+    """
+    if state.byte_offset is None:
+        return None
+    path = state.transcript_path
+    mark = dedupe.rewind_mark
+    if mark is None and state.rewound_resume_offset is not None:
+        mark = RewindMark(state.rewound_parent_uuid, state.rewound_resume_offset)
+    branched = await asyncio.to_thread(
+        find_branched_prompt,
+        path,
+        cursor=state.byte_offset,
+        end=snapshot_end,
+        agent_name=agent_name,
+        mark=mark,
+    )
+    if branched is None:
+        return None
+    return _RewindPlan(path, branched.point, branched.offset)
+
+
+async def _rewind_cutoff_response_id(
+    client: httpx.AsyncClient, *, session_id: str, point: RewindPoint
+) -> tuple[bool, str | None]:
+    """
+    Name the last response the rewound session keeps, as the server stored it.
+
+    The transcript can only say which response a record would be posted under;
+    after a cold resume the earlier items were rebuilt under other ids. The
+    server's own items are the ground truth, so the cut is the item just before
+    the first prompt that was rewound away.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: The session being rewound, e.g. ``"conv_old"``.
+    :param point: Where the transcript says the conversation was cut.
+    :returns: ``(found, response_id)``. ``found`` is whether the server placed
+        the cut; ``response_id`` is ``None`` when nothing is kept. When the
+        server cannot place it, the transcript's own answer comes back unplaced.
+    """
+    abandoned = point.abandoned
+    if abandoned is None:
+        return False, point.kept_response_id
+    base = f"/v1/sessions/{url_component(session_id)}/items"
+    try:
+        for source_id in abandoned.source_ids:
+            # Newest first, ``after`` names the items older than the rewound-away prompt.
+            found, response_id = await _response_before_item(
+                client, base, external_item_id(session_id, source_id)
+            )
+            if found:
+                return True, response_id
+        previous: str | None = None
+        after: str | None = None
+        text_matches: list[str | None] = []
+        for _ in range(_REWIND_ITEM_PAGES):
+            params: dict[str, str | int] = {"order": "asc", "limit": 1000}
+            if after is not None:
+                params["after"] = after
+            resp = await client.get(base, params=params)
+            if resp.status_code != 200:
+                break
+            page = resp.json()
+            for item in page.get("data", []):
+                if _rebuilt_record_uuid(session_id, abandoned, item) == abandoned.uuid:
+                    return True, previous
+                if abandoned.text and _is_user_message_with_text(item, abandoned.text):
+                    text_matches.append(previous)
+                response_id = item.get("response_id")
+                if isinstance(response_id, str) and response_id.startswith("resp_"):
+                    previous = response_id
+            if not page.get("has_more") or not page.get("last_id"):
+                # A continuation's copied items have new ids, so a prompt that is the
+                # only one with this text is still placed; an ambiguous one is not.
+                if len(text_matches) == 1:
+                    return True, text_matches[0]
+                break
+            after = page["last_id"]
+    except (httpx.HTTPError, ValueError):
+        _logger.warning(
+            "Could not read session items to place a /rewind; using the transcript's cut",
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    return False, point.kept_response_id
+
+
+async def _response_before_item(
+    client: httpx.AsyncClient, base: str, item_id: str
+) -> tuple[bool, str | None]:
+    """
+    Find the response of the nearest item before *item_id*, reading as far back as needed.
+
+    Journal and sub-agent markers have no response of their own, so a page of them says
+    nothing; it keeps reading older pages within a budget. Only a history that ends
+    without one is empty, and a budget that runs out is not.
+
+    :param client: Omnigent HTTP client.
+    :param base: The session's items path.
+    :param item_id: The item the prompt was posted as.
+    :returns: ``(found, response_id)``: whether *item_id* exists, and the response before
+        it, ``None`` only when nothing precedes it.
+    :raises _RewindCutUnknown: When the budget ends before a response or the start.
+    """
+    after = item_id
+    for _ in range(_REWIND_ITEM_PAGES):
+        resp = await client.get(base, params={"after": after, "order": "desc", "limit": 100})
+        if resp.status_code != 200:
+            return False, None
+        page = resp.json()
+        if (response_id := _last_response_id(page.get("data"))) is not None:
+            return True, response_id
+        if not page.get("has_more") or not page.get("last_id"):
+            return True, None
+        after = page["last_id"]
+    raise _RewindCutUnknown(item_id)
+
+
+class _RewindCutUnknown(Exception):
+    """Too many items follow the retained reply to say where a rewind cut, so nothing is forked."""
+
+
+def _is_user_message_with_text(item: dict[str, object], text: str) -> bool:
+    """Whether *item* is a user message whose text is exactly *text*."""
+    if item.get("type") != "message" or item.get("role") != "user":
+        return False
+    content = item.get("content")
+    parts = content if isinstance(content, list) else []
+    joined = "\n".join(
+        part["text"]
+        for part in parts
+        if isinstance(part, dict) and isinstance(part.get("text"), str)
+    )
+    return joined == text
+
+
+def _last_response_id(items: object) -> str | None:
+    """Return the response id of the nearest item (newest first) that has a real one."""
+    for item in items if isinstance(items, list) else []:
+        response_id = item.get("response_id") if isinstance(item, dict) else None
+        if isinstance(response_id, str) and response_id.startswith("resp_"):
+            return response_id
+    return None
+
+
+def _rebuilt_record_uuid(
+    session_id: str, abandoned: AbandonedPrompt, item: dict[str, object]
+) -> str:
+    """Return the uuid a cold resume gave the transcript record it rebuilt *item* as."""
+    from omnigent.harnesses.claude_native.main import _synthetic_claude_transcript_uuid
+
+    return _synthetic_claude_transcript_uuid(
+        session_id=session_id,
+        external_session_id=abandoned.claude_session_id or "",
+        item=item,
+        index=0,
+    )
+
+
+async def _server_forks_continuations(client: httpx.AsyncClient) -> bool:
+    """
+    Ask the server, once per rewind, whether it takes a continuation fork.
+
+    :param client: Omnigent HTTP client.
+    :returns: ``True`` only when ``GET /v1/info`` says so; a server that predates it,
+        has the feature off, or cannot be read leaves the rewind unhandled.
+    """
+    try:
+        resp = await wait_out_rate_limits(lambda: client.get("/v1/info"))
+        resp.raise_for_status()
+        enabled = resp.json().get("session_fork_continuation") is True
+    except (httpx.HTTPError, ValueError):
+        _logger.warning("Could not read /v1/info before a /rewind", exc_info=True)
+        return False
+    if not enabled:
+        _logger.info("This server does not take continuation forks; leaving a /rewind as it is")
+    return enabled
+
+
+async def _rotate_session_for_rewind(
+    *,
+    client: httpx.AsyncClient,
+    session_id: str,
+    bridge_dir: Path,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> str | None:
+    """
+    Move the terminal to a fork cut at *plan*, leaving the old session its history.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Currently active Omnigent session id, e.g. ``"conv_old"``.
+    :param bridge_dir: Native Claude bridge directory.
+    :param plan: The rewind to carry out.
+    :param dedupe: Per-session state; records that this rewind was acted on.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: New active session id when the rotation succeeded, otherwise
+        ``None`` (the rotation failed and was consumed to avoid a loop).
+    """
+    point = plan.point
+    # Consume this rewind EXACTLY ONCE, as _maybe_rotate_session_on_fork does:
+    # a failed rotation must not be found again by the next poll.
+    dedupe.rewind_mark = RewindMark(point.parent_uuid, plan.resume_offset)
+    if not await _server_forks_continuations(client):
+        # Off, or an older server: the rewind is left as it always was, with the chat
+        # on the old session.
+        dedupe.rewind_retry = None
+        return None
+    new_session_id: str | None = None
+    try:
+        _, cutoff = await _rewind_cutoff_response_id(client, session_id=session_id, point=point)
+        # A rewind to before the first prompt is the same continuation with nothing kept,
+        # not a new session, so it is shared as the source is.
+        new_session_id = await _create_fork_replacement_session(
+            client=client,
+            old_session_id=session_id,
+            bridge_dir=bridge_dir,
+            up_to_response_id=cutoff,
+            empty=cutoff is None,
+            hand_over=False,
+        )
+    except asyncio.CancelledError:
+        raise
+    except httpx.HTTPStatusError as exc:
+        retry = dedupe.rewind_retry or _RewindRetry(plan)
+        if exc.response.status_code == 429 and retry.tries < _REWIND_RETRY_POLLS:
+            # Refused before anything moved: keep the plan, and the poll waits and asks again.
+            retry.tries += 1
+            dedupe.rewind_retry = retry
+            _logger.warning(
+                "Claude /rewind was rate limited before it moved; trying again next poll. "
+                "old_session=%s",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return None
+        dedupe.rewind_retry = None
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _AmbiguousTerminalTransfer as exc:
+        # The terminal may have moved to the fork. Nothing here can tell which session owns
+        # it, so the fork is kept and the session stops forwarding rather than posting the
+        # continuation to the wrong one. A restart forwards again.
+        dedupe.rewind_halted = (
+            f"the terminal transfer to {exc.new_session_id} has an unknown result"
+        )
+        _logger.error(
+            "Claude /rewind halted forwarding: %s. Fork %s was kept and may own the "
+            "terminal; check it, or rewind again. old_session=%s",
+            dedupe.rewind_halted,
+            exc.new_session_id,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except _TerminalAlreadyMoved:
+        dedupe.rewind_halted = f"{session_id} no longer owns the terminal"
+        _logger.error(
+            "Claude /rewind halted forwarding: %s, so an earlier transfer probably moved it "
+            "to another fork. Check the newest fork of this session. old_session=%s",
+            dedupe.rewind_halted,
+            session_id,
+            extra={"session_id": session_id},
+        )
+    except Exception:
+        _logger.exception(
+            "Claude /rewind rotation failed; consuming the rewind to avoid a "
+            "re-rotation loop. old_session=%s",
+            session_id,
+            extra={"session_id": session_id},
+        )
+    if new_session_id is None:
+        return None
+    dedupe.rewind_retry = None
+    # The fork owns the terminal, so nothing from here is undone.
+    if await _finalize_rewind(
+        client,
+        bridge_dir=bridge_dir,
+        old_session_id=session_id,
+        new_session_id=new_session_id,
+        plan=plan,
+        dedupe=dedupe,
+        agent_name=agent_name,
+    ):
+        return new_session_id
+    return None
+
+
+async def _finalize_rewind(
+    client: httpx.AsyncClient,
+    *,
+    bridge_dir: Path,
+    old_session_id: str,
+    new_session_id: str,
+    plan: _RewindPlan,
+    dedupe: _ForwardDedupeState,
+    agent_name: str,
+) -> bool:
+    """
+    Finish a rewind whose fork owns the terminal: bridge, cursor, notice, release.
+
+    :param client: Omnigent HTTP client.
+    :param bridge_dir: Native Claude bridge directory.
+    :param old_session_id: The session the rewind started from, e.g. ``"conv_old"``.
+    :param new_session_id: The fork, e.g. ``"conv_fork"``.
+    :param plan: The rewind carried out.
+    :param dedupe: Per-session state; takes the release to retry, or the halt.
+    :param agent_name: Agent/model name for the old session's notice.
+    :returns: ``True`` when the bridge and the cursor name the fork. On ``False`` the
+        session is halted, since the terminal moved but the bridge may not say so.
+    """
+    try:
+        write_active_session_id(bridge_dir, new_session_id)
+        await _write_forward_state_async(
+            bridge_dir,
+            TranscriptForwardState(
+                transcript_path=plan.transcript_path,
+                line_cursor=0,
+                byte_offset=plan.resume_offset,
+                cursor_fingerprint=_jsonl_cursor_fingerprint(
+                    plan.transcript_path, plan.resume_offset
+                ),
+                rewound_parent_uuid=plan.point.parent_uuid,
+                rewound_resume_offset=plan.resume_offset,
+            ),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        dedupe.rewind_halted = (
+            f"the terminal moved to {new_session_id} but the bridge was not updated"
+        )
+        _logger.exception(
+            "Claude /rewind halted forwarding: %s. old_session=%s",
+            dedupe.rewind_halted,
+            old_session_id,
+            extra={"session_id": old_session_id},
+        )
+        return False
+    # Best effort by design: it logs and swallows its own failures.
+    await _post_clear_supersession(
+        client,
+        old_session_id=old_session_id,
+        new_session_id=new_session_id,
+        agent_name=agent_name,
+        outcome=REWIND_OUTCOME,
+        link_text=REWIND_LINK_TEXT,
+        reason="rewind",
+    )
+    if not await _release_old_session(
+        client, old_session_id=old_session_id, new_session_id=new_session_id, rekey_old=True
+    ):
+        dedupe.old_session_release = _PendingRelease(old_session_id, new_session_id)
+    return True
+
+
+async def _retry_old_session_release(
+    client: httpx.AsyncClient, dedupe: _ForwardDedupeState
+) -> None:
+    """Retry releasing the old session of a finished rewind, a bounded number of polls."""
+    release = dedupe.old_session_release
+    if release is None:
+        return
+    release.attempts += 1
+    done = await _release_old_session(
+        client,
+        old_session_id=release.old_session_id,
+        new_session_id=release.new_session_id,
+        rekey_old=True,
+    )
+    if done or release.attempts >= _REWIND_RETRY_POLLS:
+        dedupe.old_session_release = None
 
 
 def _stop_failure_detail(
@@ -4359,10 +5304,23 @@ def _stop_failure_context(
 
 
 def _log_transcript_failure(session_id: str, item: ClaudeTranscriptItem) -> None:
-    """Observe explicit API errors without manufacturing a failed status edge."""
-    if item.failure_context is None:
-        return
+    """Observe transcript failures without manufacturing a failed status edge."""
     try:
+        if (
+            item.item_type == "error"
+            and item.data.get("code") == AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE
+        ):
+            _logger.info(
+                "Claude UserPromptSubmit hook blocked an agent delivery",
+                extra=debug_event(
+                    "claude_hook_blocked_agent_message",
+                    session_id=session_id,
+                    response_id=item.response_id,
+                    item_code=AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
+                ),
+            )
+        if item.failure_context is None:
+            return
         context = {
             **item.failure_context,
             "failure_id": native_failure_id("claude_transcript", session_id, item.source_id),
@@ -4435,7 +5393,9 @@ async def _fetch_session_snapshot(
     :raises httpx.HTTPError: If Omnigent returns a non-2xx status.
     :raises RuntimeError: If the response body is not a JSON object.
     """
-    resp = await client.get(f"/v1/sessions/{url_component(session_id)}")
+    resp = await wait_out_rate_limits(
+        lambda: client.get(f"/v1/sessions/{url_component(session_id)}")
+    )
     resp.raise_for_status()
     return _parse_json_response(resp, context=f"session {session_id!r} snapshot")
 
@@ -4793,6 +5753,24 @@ async def _forward_available_status_events(
                             hook_recorded_at=record.recorded_at,
                         ),
                     )
+            if (
+                record.event_name == "SessionStart"
+                and record.source == "startup"
+                and record.model is not None
+                and dedupe.observed_model is None
+                and not _is_subagent_hook_record(
+                    record, parent_claude_session_ids=parent_claude_session_ids
+                )
+            ):
+                # Launch report for panes whose statusLine never runs; later
+                # statusLine or transcript observations still win.
+                await _post_model_change_if_new(
+                    client,
+                    session_id=session_id,
+                    dedupe=dedupe,
+                    model=record.model,
+                    rate_limit_gate=retry_tracker.rate_limit_gate,
+                )
             # Compaction boundary (PreCompact / SessionStart source=compact)
             # → forward as a compaction-status event so the web UI brackets
             # Claude's real terminal compaction with its spinner. Best-effort:
@@ -4935,7 +5913,7 @@ async def _forward_available_status_events(
                                     seq,
                                     exc_info=True,
                                 )
-                                retry_tracker.clear(retry_key)
+                                retry_tracker.clear(retry_key, delivered=False)
                                 compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
                                 await _mark_compaction_persisted(bridge_dir, seq)
                             else:
@@ -4945,9 +5923,10 @@ async def _forward_available_status_events(
                                 if decision.exhausted:
                                     _logger.error(
                                         "Dropping compaction boundary (hook path) after "
-                                        "permanent HTTP failures; session=%s seq=%s "
+                                        "%s; session=%s seq=%s "
                                         "attempts=%s http_status=%s; leaving pending "
                                         "token for a possible transcript-path retry",
+                                        _exhausted_cause(decision),
                                         session_id,
                                         seq,
                                         decision.attempts,
@@ -5112,6 +6091,19 @@ async def _forward_available_status_events(
                     }
                 )
                 _logger.debug("Claude hook failure telemetry failed: %s", type(exc).__name__)
+        boundary = None
+        if (
+            armed(session_id)
+            and record.event_name == "Stop"
+            and record.completion_anchor is not None
+            and record.transcript_path == read_transcript_path(bridge_dir)
+        ):
+            boundary = await asyncio.to_thread(
+                dedupe.input_boundaries.candidate,
+                str(record.transcript_path),
+                record.completion_anchor,
+            )
+            observe(session_id, "claude_boundary", boundary)
         try:
             await post_external_session_status(
                 client,
@@ -5145,12 +6137,16 @@ async def _forward_available_status_events(
                 output=record.completion_output if status == "idle" else None,
             )
         except httpx.HTTPError as exc:
-            decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            # A hook status is retried until it lands: it has no dead letter to keep it in.
+            decision = retry_tracker.record_failure(
+                retry_key, exc, session_id=session_id, give_up_after_budget=False
+            )
             if decision.exhausted:
                 _logger.error(
-                    "Dropping Claude hook status after permanent HTTP failures; "
+                    "Dropping Claude hook status after %s; "
                     "session=%s event_cursor=%s status=%s "
                     "attempts=%s http_status=%s",
+                    _exhausted_cause(decision),
                     session_id,
                     record.event_cursor,
                     status,
@@ -5186,8 +6182,18 @@ async def _forward_available_status_events(
                 extra={"session_id": session_id},
             )
             return durable
+        with contextlib.suppress(Exception):
+            _logger.info(
+                "Claude native hook status forwarded: session=%s status=%s "
+                "source=%s background_tasks=%s",
+                session_id,
+                status,
+                record.event_name,
+                record.background_task_summary,
+                extra={"session_id": session_id},
+            )
         retry_tracker.clear(retry_key)
-        if status_response_id is not None:
+        if status_response_id is not None and not _is_blocked_stop_edge(record, dedupe):
             # The turn ended — record its id as a pending settle so a later
             # assistant entry still inheriting it is marked as a scheduled
             # wake (see _promote_pending_settle and the bridge parser).
@@ -5315,6 +6321,26 @@ async def _cancel_subagent_forward_task(
         _logger.exception("Claude child-history worker failed during cleanup")
 
 
+def _is_blocked_stop_edge(record: ClaudeHookRecord, dedupe: _ForwardDedupeState) -> bool:
+    """
+    Whether a Stop edge belongs to a stop that a Stop hook blocked.
+
+    Claude writes the feedback prompt only after every Stop hook, including
+    Omnigent's, has exited, so a blocked Stop's edge is recorded before it.
+
+    :param record: Hook record being forwarded.
+    :param dedupe: Per-session state holding the latest feedback time.
+    :returns: ``True`` when the edge must not settle its turn.
+    """
+    feedback_at = dedupe.stop_hook_feedback_at
+    return (
+        record.event_name == "Stop"
+        and record.recorded_at is not None
+        and feedback_at is not None
+        and record.recorded_at < feedback_at + TRANSCRIPT_TIMESTAMP_RESOLUTION_S
+    )
+
+
 def _promote_pending_settle(
     dedupe: _ForwardDedupeState,
     items: list[ClaudeTranscriptItem],
@@ -5349,6 +6375,7 @@ def _promote_pending_settle(
     except FileNotFoundError:
         return False
     dedupe.settled_response_id = pending
+    dedupe.settled_at = dedupe.pending_settled_at
     dedupe.pending_settled_response_id = None
     dedupe.pending_settled_at = None
     return True
@@ -5369,6 +6396,8 @@ def _with_settle_latch(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
 
 
@@ -5505,7 +6534,9 @@ async def _handle_compact_summary_item(
         return False
     except _CompactionItemsReadError as exc:
         http_exc = exc.cause
-        decision = retry_tracker.record_failure(retry_key, http_exc, session_id=session_id)
+        decision = retry_tracker.record_failure(
+            retry_key, http_exc, session_id=session_id, give_up_after_budget=False
+        )
         _logger.warning(
             "Failed to read latest compaction boundary item; "
             "session=%s seq=%s attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
@@ -5531,11 +6562,13 @@ async def _handle_compact_summary_item(
                 seq,
                 exc_info=True,
             )
-            retry_tracker.clear(retry_key)
+            retry_tracker.clear(retry_key, delivered=False)
             compaction_retry_tracker.clear_snapshot_failure(snapshot_retry_key)
             await _mark_compaction_persisted(bridge_dir, seq, expect_completion_ack=True)
             return True
-        decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+        decision = retry_tracker.record_failure(
+            retry_key, exc, session_id=session_id, give_up_after_budget=False
+        )
         _logger.warning(
             "Failed to persist compaction boundary (transcript path); "
             "session=%s seq=%s attempt=%s permanent=%s next_retry_s=%.3f http_status=%s",
@@ -5579,6 +6612,8 @@ async def _forward_available_items(
     dedupe: _ForwardDedupeState,
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
+    batch_capability: _SessionEventBatchCapability | None = None,
+    end_offset: int | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -5594,6 +6629,10 @@ async def _forward_available_items(
         compaction snapshot reads; ``retry_tracker`` when omitted.
     :param dedupe: Last usage / context-window / model values POSTed;
         mutated in place to suppress duplicate ``external_*`` events.
+    :param batch_capability: Whether the server accepts event arrays. With it, a backlog left
+        by a failed post goes up in arrays rather than one request per item.
+    :param end_offset: Forward only records before this byte offset, the snapshot the
+        poll's rewind check looked at; ``None`` forwards to the end.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -5604,6 +6643,9 @@ async def _forward_available_items(
         # Restart recovery: adopt the persisted settle so a forwarder
         # restart inside a scheduled-wake gap still marks the wake.
         dedupe.settled_response_id = state.settled_response_id
+        dedupe.settled_at = state.settled_at
+    if dedupe.stop_hook_feedback_at is None:
+        dedupe.stop_hook_feedback_at = state.stop_hook_feedback_at
     if (
         dedupe.pending_settled_response_id is None
         and state.pending_settled_response_id is not None
@@ -5612,17 +6654,20 @@ async def _forward_available_items(
         dedupe.pending_settled_at = state.pending_settled_at
     result = await asyncio.to_thread(
         _read_transcript_items_for_state,
-        state,
+        replace(state, settled_at=dedupe.settled_at),
         agent_name,
         dedupe.settled_response_id,
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
+        end_offset,
     )
     items = result.items
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0
         ):
+            # Nothing new to post, so a backlog behind a failed post is drained.
+            retry_tracker.draining = False
             # A quiet poll can activate a pending settle once the file is
             # present and its last complete record reaches EOF.
             promoted = _promote_pending_settle(
@@ -5662,6 +6707,79 @@ async def _forward_available_items(
     )
     if updated != state:
         await _write_forward_state_async(bridge_dir, updated)
+    posted_this_pass = 0
+    # A backlog left by a failed post (``retry_tracker.draining``) goes up in arrays. Live items,
+    # user messages and compaction boundaries keep the one-request-per-item path below.
+    batch: list[ClaudeTranscriptItem] = []
+    batch_bytes = 2  # JSON array brackets.
+
+    async def flush_batch() -> bool:
+        """Post the queued backlog in one request; False ends this pass with the cursor kept."""
+        nonlocal updated, posted_this_pass, batch_bytes
+        queued = list(batch)
+        batch.clear()
+        batch_bytes = 2
+        assert batch_capability is not None
+        if posted_this_pass:
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
+        try:
+            await _post_external_conversation_item_batch(
+                client,
+                session_id=session_id,
+                items=[_PendingSubagentItem(item=_capped_for_upload(entry)) for entry in queued],
+            )
+        except httpx.HTTPError as exc:
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 422:
+                # Servers predating event arrays reject them; the backlog goes one item at a time.
+                batch_capability.supported = False
+                _logger.info(
+                    "Omnigent server does not accept session event arrays; "
+                    "forwarding the transcript backlog one item at a time"
+                )
+                return False
+            # The first queued item retries on its own next, under the per-item rules.
+            # The batch never gives up an item; its own per-item post does.
+            decision = retry_tracker.record_failure(
+                f"item:{queued[0].source_id}",
+                exc,
+                session_id=session_id,
+                give_up_after_budget=False,
+            )
+            _logger.warning(
+                "Failed to forward a backlog of Claude transcript items; session=%s items=%s "
+                "attempt=%s next_retry_s=%.3f http_status=%s",
+                session_id,
+                len(queued),
+                decision.attempts,
+                decision.delay_s,
+                _http_status_for_log(exc),
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+            return False
+        if batch_capability.supported is None:
+            batch_capability.supported = True
+        posted_this_pass += 1
+        for entry in queued:
+            retry_tracker.clear(f"item:{entry.source_id}")
+            await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=entry)
+            seen.add(entry.source_id)
+            seen_source_ids.append(entry.source_id)
+        updated = replace(
+            updated,
+            transcript_path=state.transcript_path,
+            line_cursor=state.line_cursor,
+            byte_offset=state.byte_offset,
+            current_response_id=current_response_id,
+            seen_source_ids=_bounded_seen_source_ids(seen_source_ids),
+            cursor_fingerprint=state.cursor_fingerprint,
+            settled_response_id=dedupe.settled_response_id,
+            pending_settled_response_id=dedupe.pending_settled_response_id,
+            pending_settled_at=dedupe.pending_settled_at,
+        )
+        await _write_forward_state_async(bridge_dir, updated)
+        return True
+
     for item in items:
         if item.source_id in seen:
             continue
@@ -5707,6 +6825,8 @@ async def _forward_available_items(
         # silently skipped, or resume would reload the full pre-compaction
         # history.
         if item.is_compact_summary:
+            if batch and not await flush_batch():
+                return updated
             handled = await _handle_compact_summary_item(
                 client,
                 session_id=session_id,
@@ -5763,20 +6883,52 @@ async def _forward_available_items(
             continue
         retry_key = f"item:{item.source_id}"
         if retry_tracker.retry_delay_s(retry_key) is not None:
+            if batch and not await flush_batch():
+                return updated
+            retry_tracker.draining = True
             return updated
+        if (
+            retry_tracker.draining
+            and batch_capability is not None
+            and batch_capability.supported is not False
+            # An item retrying after a failed batch goes on its own, then batching resumes.
+            and not retry_tracker.has_retry_state(retry_key)
+            and not (item.item_type == "message" and item.data.get("role") == "user")
+        ):
+            item_bytes = (
+                len(_encoded_subagent_batch([_PendingSubagentItem(_capped_for_upload(item))])) - 2
+            )
+            if item_bytes + 2 <= MAX_SUBAGENT_EVENT_BATCH_BYTES:
+                if batch and (
+                    len(batch) >= MAX_SESSION_EVENT_BATCH_EVENTS
+                    or batch_bytes + 1 + item_bytes > MAX_SUBAGENT_EVENT_BATCH_BYTES
+                ):
+                    if not await flush_batch():
+                        return updated
+                batch_bytes += (1 if batch else 0) + item_bytes
+                batch.append(item)
+                continue
+        if batch and not await flush_batch():
+            return updated
+        if retry_tracker.draining and posted_this_pass:
+            # Pace the backlog in this same pass, so cursor, turn and hook order stay as is.
+            await _drain_pause(_DRAIN_ITEM_INTERVAL_S)
         try:
             await _post_external_conversation_item(
                 client,
                 session_id=session_id,
                 item=item,
+                input_boundaries=dedupe.input_boundaries,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
+            retry_tracker.draining = True
             if decision.exhausted:
                 _logger.error(
-                    "Dropping Claude transcript item after permanent HTTP failures; "
+                    "Dropping Claude transcript item after %s; "
                     "session=%s source_id=%s item_type=%s "
                     "attempts=%s http_status=%s",
+                    _exhausted_cause(decision),
                     session_id,
                     item.source_id,
                     item.item_type,
@@ -5794,11 +6946,14 @@ async def _forward_available_items(
                         "item_data": item.data,
                         "response_id": item.response_id,
                     },
-                    reason="permanent HTTP failure after retries",
-                    # Claude only dead-letters permanent 4xx (it retries
-                    # transient failures forever), so the server proved it
-                    # rejected the item: never ambiguous, never replayable (#1579).
-                    delivered_ambiguous=False,
+                    reason=(
+                        "permanent HTTP failure after retries"
+                        if decision.permanent
+                        else "transient HTTP failure after retries"
+                    ),
+                    # Ambiguous only if the request may have reached the server, as after
+                    # a read timeout; an error status or an unsent request isn't.
+                    delivered_ambiguous=post_may_have_been_delivered(exc),
                     http_status=_http_status_for_log(exc),
                 )
                 if _is_session_not_bound(exc):
@@ -5811,7 +6966,11 @@ async def _forward_available_items(
                     await _post_forwarder_failed_status(
                         client,
                         session_id=session_id,
-                        reason=f"transcript item {item.source_id} rejected",
+                        reason=(
+                            f"transcript item {item.source_id} rejected"
+                            if decision.permanent
+                            else f"transcript item {item.source_id} not delivered after retries"
+                        ),
                         source_id=retry_key,
                         http_error=exc,
                         response_id=current_response_id,
@@ -5855,6 +7014,7 @@ async def _forward_available_items(
             )
             return updated
         retry_tracker.clear(retry_key)
+        posted_this_pass += 1
         await _maybe_sync_effort_from_slash_command(client, session_id=session_id, item=item)
         seen.add(item.source_id)
         seen_source_ids.append(item.source_id)
@@ -5871,6 +7031,47 @@ async def _forward_available_items(
             pending_settled_at=dedupe.pending_settled_at,
         )
         await _write_forward_state_async(bridge_dir, updated)
+    if batch and not await flush_batch():
+        return updated
+    # Everything read was posted. Pacing continues while the session wrote more meanwhile.
+    if retry_tracker.draining and (
+        _transcript_end_offset(state.transcript_path) <= result.byte_offset
+    ):
+        retry_tracker.draining = False
+    feedback_at = result.stop_hook_feedback_at
+    if feedback_at is not None:
+        # Omnigent's Stop hook runs beside the blocking one, so its edge did not end
+        # the turn. The hook phase runs after this one and, if that edge is not
+        # forwarded yet, still posts its idle but arms no settle (_is_blocked_stop_edge).
+        dedupe.stop_hook_feedback_at = max(
+            feedback_at, dedupe.stop_hook_feedback_at or feedback_at
+        )
+        # Each settle answers its own Stop edge; a later pending one can coexist.
+        cancel_pending = (
+            dedupe.pending_settled_response_id is not None
+            and stop_hook_feedback_cancels(feedback_at, dedupe.pending_settled_at)
+        )
+        cancel_active = dedupe.settled_response_id is not None and stop_hook_feedback_cancels(
+            feedback_at, dedupe.settled_at
+        )
+        if cancel_pending or cancel_active:
+            with contextlib.suppress(Exception):
+                _logger.info(
+                    "Claude native Stop hook feedback kept the turn open: session=%s "
+                    "feedback_at=%s pending=%s pending_stop_at=%s active=%s active_stop_at=%s",
+                    session_id,
+                    feedback_at,
+                    dedupe.pending_settled_response_id if cancel_pending else None,
+                    dedupe.pending_settled_at if cancel_pending else None,
+                    dedupe.settled_response_id if cancel_active else None,
+                    dedupe.settled_at if cancel_active else None,
+                    extra={"session_id": session_id},
+                )
+        if cancel_pending:
+            dedupe.pending_settled_response_id = None
+            dedupe.pending_settled_at = None
+        if cancel_active:
+            dedupe.settled_response_id = None
     # Fully-consumed batch: a pending settle may activate now, provided
     # this batch carried no assistant output for the settling turn.
     _promote_pending_settle(
@@ -5903,6 +7104,8 @@ async def _forward_available_items(
         settled_response_id=dedupe.settled_response_id,
         pending_settled_response_id=dedupe.pending_settled_response_id,
         pending_settled_at=dedupe.pending_settled_at,
+        settled_at=dedupe.settled_at,
+        stop_hook_feedback_at=dedupe.stop_hook_feedback_at,
     )
     await _write_forward_state_async(bridge_dir, updated)
     # POST usage AFTER items so the ring never leads the transcript.
@@ -5980,6 +7183,7 @@ async def _forward_available_items(
         session_id=session_id,
         dedupe=dedupe,
         model=status_model or result.latest_model,
+        rate_limit_gate=retry_tracker.rate_limit_gate,
     )
     # Mirror a TUI-side `/rename` to the web session list. Claude writes the
     # operator's title as a `custom-title` metadata record, which renders no
@@ -6122,6 +7326,7 @@ def _read_transcript_items_for_state(
     settled_response_id: str | None = None,
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
+    end_offset: int | None = None,
 ) -> TranscriptReadResult:
     """
     Read transcript items using the best cursor available in ``state``.
@@ -6133,6 +7338,8 @@ def _read_transcript_items_for_state(
     :param pending_settled_response_id: Stopped turn awaiting transcript
         quiescence; peer inputs can already establish a new turn.
     :param pending_settled_at: Timestamp of the pending Stop edge.
+    :param end_offset: Byte offset the read stops at, so the items match the
+        snapshot a caller already inspected. ``None`` reads to the end.
     :returns: Transcript items and updated cursors. States without a
         byte offset are migrated by one line-cursor compatibility scan.
     """
@@ -6145,6 +7352,7 @@ def _read_transcript_items_for_state(
             settled_response_id=settled_response_id,
             pending_settled_response_id=pending_settled_response_id,
             pending_settled_at=pending_settled_at,
+            settled_at=state.settled_at,
         )
     return read_transcript_items_from_offset(
         state.transcript_path,
@@ -6155,6 +7363,8 @@ def _read_transcript_items_for_state(
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=state.settled_at,
+        byte_limit=None if end_offset is None else max(0, end_offset - state.byte_offset),
     )
 
 
@@ -6231,6 +7441,7 @@ async def _post_external_conversation_item(
     *,
     session_id: str,
     item: ClaudeTranscriptItem,
+    input_boundaries: ClaudeInputBoundaries | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6245,6 +7456,19 @@ async def _post_external_conversation_item(
 
     _log_transcript_failure(session_id, item)
     item_data = item.data
+    receipt = None
+    if (
+        armed(session_id)
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+        and item.item_type == "message"
+        and item.data.get("role") == "user"
+    ):
+        receipt = await asyncio.to_thread(
+            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+        )
+        observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
     # so a large tool result can reach that handler. The native transcript stays full.
     if item.item_type == "function_call_output" and isinstance(
@@ -6287,6 +7511,16 @@ async def _post_external_conversation_item(
             },
         )
         resp.raise_for_status()
+
+    if (
+        receipt is not None
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+    ):
+        await asyncio.to_thread(
+            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+        )
 
 
 async def _post_external_output_text_delta(
@@ -6335,12 +7569,18 @@ async def _post_delta_batch(
     session_id: str,
     deltas: list[ClaudeMessageDelta],
     batch_capability: _SessionEventBatchCapability,
-) -> None:
-    async def post_individually() -> None:
+) -> bool:
+    """Post *deltas*; return whether the server accepted any of them."""
+
+    async def post_individually() -> bool:
+        delivered = False
         for delta in deltas:
             try:
                 await _post_external_output_text_delta(client, session_id=session_id, delta=delta)
+                delivered = True
             except httpx.HTTPError as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+                    raise  # rate limited: the caller drops the rest and holds back later posts
                 _logger.debug(
                     "Dropping Claude streamed delta after HTTP failure; session=%s "
                     "message_id=%s index=%s http_status=%s",
@@ -6350,10 +7590,10 @@ async def _post_delta_batch(
                     _http_status_for_log(exc),
                     extra={"session_id": session_id},
                 )
+        return delivered
 
     if len(deltas) == 1 or batch_capability.supported is False:
-        await post_individually()
-        return
+        return await post_individually()
     events = [_delta_event(delta) for delta in deltas]
     try:
         response = await client.post(f"/v1/sessions/{session_id}/events", json=events)
@@ -6363,9 +7603,9 @@ async def _post_delta_batch(
             raise
         # Servers predating event arrays reject a list before applying entries.
         batch_capability.supported = False
-        await post_individually()
-    else:
-        batch_capability.supported = True
+        return await post_individually()
+    batch_capability.supported = True
+    return True
 
 
 async def _forward_available_deltas(
@@ -6376,6 +7616,7 @@ async def _forward_available_deltas(
     state: DeltaForwardState,
     seen_keys: dict[tuple[str, int], None],
     batch_capability: _SessionEventBatchCapability | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> DeltaForwardState:
     """
     Forward newly appended assistant-text deltas to the active session.
@@ -6396,6 +7637,8 @@ async def _forward_available_deltas(
     :param seen_keys: In-memory ``(message_id, index)`` dedupe ring,
         mutated in place. Guards the rare file-truncation rewind where
         the reader restarts from offset ``0``.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is
+        closed, previews are dropped instead of posted.
     :returns: The updated delta cursor state (offset advanced past the
         records just read).
     """
@@ -6420,14 +7663,29 @@ async def _forward_available_deltas(
         nonlocal pending, pending_bytes
         if not pending:
             return
+        if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
+            # Previews are transient and the final items carry the text, so a
+            # rate-limited session drops them instead of posting them.
+            pending = []
+            pending_bytes = 2
+            return
         try:
-            await _post_delta_batch(
+            delivered = await _post_delta_batch(
                 client,
                 session_id=session_id,
                 deltas=pending,
                 batch_capability=batch_capability,
             )
+            # Only a delta the server took ends a rate limit; a swallowed 503 doesn't.
+            if delivered:
+                _note_confirmed_delivery()
+                if rate_limit_gate is not None:
+                    rate_limit_gate.reset()
+            else:
+                _note_forwarding_interrupted()
         except httpx.HTTPError as exc:
+            _note_forwarding_interrupted()
+            _record_rate_limit(rate_limit_gate, exc)
             _logger.debug(
                 "Dropping %d Claude streamed deltas after HTTP failure; session=%s http_status=%s",
                 len(pending),
@@ -6606,6 +7864,7 @@ async def _forward_pane_signals(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     response_id: str | None = None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Share one throttled Claude pane capture across the pane-signal relays.
@@ -6623,6 +7882,8 @@ async def _forward_pane_signals(
     :param bridge_dir: Native Claude bridge directory.
     :param dedupe: Shared per-session dedupe state; mutated in place.
     :param response_id: Active turn's response id, or ``None`` when unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate, passed to the
+        permission-mode relay.
     """
     now = time.monotonic()
     if now < dedupe.pane_next_read:
@@ -6632,7 +7893,12 @@ async def _forward_pane_signals(
         _read_pane_observation, bridge_dir, session_id=session_id
     )
     await _relay_permission_mode(
-        client, session_id=session_id, mode=signals.permission_mode, dedupe=dedupe
+        client,
+        session_id=session_id,
+        mode=signals.permission_mode,
+        dedupe=dedupe,
+        decision_dialog=signals.decision_dialog,
+        rate_limit_gate=rate_limit_gate,
     )
     await _relay_btw_overlay(
         client, session_id=session_id, overlay=signals.btw_overlay, dedupe=dedupe
@@ -6794,6 +8060,8 @@ async def _relay_permission_mode(
     session_id: str,
     mode: str | None,
     dedupe: _ForwardDedupeState,
+    decision_dialog: bool = False,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Mirror the pane's permission-mode footer to the session label.
@@ -6803,10 +8071,10 @@ async def _relay_permission_mode(
     switch. The launch mode is posted too, not just later switches: a session
     started in manual mode carries no ``--permission-mode`` arg and no mode
     label, so with nothing posted the web picker has no mode to render and
-    hides itself. Best-effort and idempotent — an unchanged or unreadable
-    (``None``) mode is a no-op, and a failed POST is retried next poll. A mode
-    the server rejects as unsupported is retried only after a pause, or as
-    soon as the footer changes.
+    hides itself. Best-effort and idempotent. An unreadable footer is reported
+    as ``unknown`` once it stays unreadable for several polls, and a failed POST
+    is retried next poll. A mode the server rejects as unsupported is retried
+    only after a pause, or as soon as the footer changes.
 
     Only a change between readable observations establishes a selection.
     A switch before the first readable footer is indistinguishable from a
@@ -6816,27 +8084,46 @@ async def _relay_permission_mode(
     :param session_id: Omnigent session/conversation id.
     :param mode: The permission-mode footer parsed from the pane, or ``None``.
     :param dedupe: Shared per-session dedupe state; mutated in place.
+    :param decision_dialog: Whether a decision dialog hides the footer. The
+        footer returns when the dialog closes, so a wait for the user's answer
+        does not count toward unknown.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the report waits for a later poll.
     """
-    if mode is None:
+    unreadable = mode is None
+    if unreadable and decision_dialog:
         return
-    if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
-        dedupe.permission_mode_change_pending = True
-        dedupe.rejected_permission_mode = None
-    dedupe.observed_permission_mode = mode
+    if unreadable:
+        dedupe.unreadable_permission_mode_polls += 1
+        if dedupe.unreadable_permission_mode_polls < _UNREADABLE_PERMISSION_MODE_POLLS:
+            return
+        mode = "unknown"
+    else:
+        dedupe.unreadable_permission_mode_polls = 0
+        if dedupe.observed_permission_mode is not None and mode != dedupe.observed_permission_mode:
+            dedupe.permission_mode_change_pending = True
+        dedupe.observed_permission_mode = mode
+        if dedupe.rejected_permission_mode != mode:
+            dedupe.rejected_permission_mode = None
     if mode == dedupe.rejected_permission_mode:
         if time.monotonic() < dedupe.rejected_permission_mode_retry_at:
             return
         dedupe.rejected_permission_mode = None
-    if mode == dedupe.posted_permission_mode and not dedupe.permission_mode_change_pending:
+    if mode == dedupe.posted_permission_mode and (
+        unreadable or not dedupe.permission_mode_change_pending
+    ):
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_permission_mode_change(
             client,
             session_id=session_id,
-            mode=mode,
-            initial_observation=not dedupe.permission_mode_change_pending,
+            mode=mode or "unknown",
+            initial_observation=unreadable or not dedupe.permission_mode_change_pending,
         )
     except httpx.HTTPError as exc:
+        _record_rate_limit(rate_limit_gate, exc)
         if (
             isinstance(exc, httpx.HTTPStatusError)
             and exc.response.status_code in _UNSUPPORTED_PERMISSION_MODE_STATUSES
@@ -6865,7 +8152,10 @@ async def _relay_permission_mode(
         )
         return
     dedupe.posted_permission_mode = mode
-    dedupe.permission_mode_change_pending = False
+    if rate_limit_gate is not None:
+        rate_limit_gate.reset()
+    if not unreadable:
+        dedupe.permission_mode_change_pending = False
 
 
 async def _relay_btw_overlay(
@@ -7074,12 +8364,23 @@ async def _post_title_change_if_new(
         )
 
 
+def _record_rate_limit(gate: RateLimitGate | None, exc: httpx.HTTPError) -> None:
+    """Close *gate* for a 429 that a post outside the retry trackers received."""
+    if (
+        gate is not None
+        and isinstance(exc, httpx.HTTPStatusError)
+        and exc.response.status_code == 429
+    ):
+        gate.record_rate_limit(exc.response)
+
+
 async def _post_model_change_if_new(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     dedupe: _ForwardDedupeState,
     model: str | None,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the observed model to ``reported_model``, verbatim and deduped.
@@ -7104,11 +8405,15 @@ async def _post_model_change_if_new(
         polls, so passing ``None`` does NOT clear it — it just means "no
         fresh observation," and a previously-observed-but-unposted model
         is still reconciled (retried) here.
+    :param rate_limit_gate: The session's shared rate-limit gate; while it is closed
+        the change waits for a later poll.
     """
     model = concrete_reported_model(model)
     if model is not None:
         dedupe.observed_model = model
     if dedupe.observed_model is None or dedupe.observed_model == dedupe.posted_model:
+        return
+    if rate_limit_gate is not None and rate_limit_gate.remaining_s() > 0:
         return
     try:
         await _post_external_model_change(
@@ -7117,7 +8422,12 @@ async def _post_model_change_if_new(
             model=dedupe.observed_model,
         )
         dedupe.posted_model = dedupe.observed_model
-    except httpx.HTTPError:
+        _note_confirmed_delivery()
+        if rate_limit_gate is not None:
+            rate_limit_gate.reset()
+    except httpx.HTTPError as exc:
+        _note_forwarding_interrupted()
+        _record_rate_limit(rate_limit_gate, exc)
         # Leave posted_model behind observed_model so the next poll retries.
         _logger.warning(
             "Failed to mirror model change to Omnigent session=%s; model pill / "
@@ -7134,6 +8444,7 @@ async def _forward_model_from_status(
     session_id: str,
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
+    rate_limit_gate: RateLimitGate | None = None,
 ) -> None:
     """
     Report the statusLine's active model to ``reported_model`` each poll.
@@ -7158,14 +8469,14 @@ async def _forward_model_from_status(
     :param dedupe: Shared per-session model dedupe state.
     """
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    if status_state is None:
-        return
-    model = status_state.get("model")
+    # Without a statusLine, still retry a model a hook observed but failed to post.
+    model = status_state.get("model") if status_state is not None else None
     await _post_model_change_if_new(
         client,
         session_id=session_id,
         dedupe=dedupe,
         model=model.strip() if isinstance(model, str) and model.strip() else None,
+        rate_limit_gate=rate_limit_gate,
     )
 
 
@@ -7203,42 +8514,6 @@ async def _post_external_compaction_status(
         },
     )
     resp.raise_for_status()
-
-
-def _compaction_snapshot_message(
-    role: object, message: dict[object, object], content: object
-) -> dict[str, object]:
-    """
-    Build one snapshot entry from a Claude transcript record.
-
-    Claude Code writes one record per content block and rejoins records that
-    share ``message.id`` into one API message on resume, so that id travels
-    with the snapshot as ``message_id``.
-    """
-    snapshot: dict[str, object] = {"type": "message", "role": role, "content": content}
-    message_id = message.get("id")
-    if isinstance(message_id, str) and message_id:
-        snapshot["message_id"] = message_id
-    return snapshot
-
-
-def _compaction_summary_boundary(
-    records: Mapping[str, dict[str, object]], summary: Mapping[str, object]
-) -> dict[str, object] | None:
-    """Find the summary's boundary through optional Claude attachment records."""
-    parent_uuid = summary.get("parentUuid")
-    seen: set[str] = set()
-    while isinstance(parent_uuid, str) and parent_uuid not in seen:
-        seen.add(parent_uuid)
-        parent = records.get(parent_uuid)
-        if parent is None:
-            return None
-        if parent.get("type") == "system" and parent.get("subtype") == "compact_boundary":
-            return parent
-        if parent.get("type") != "attachment":
-            return None
-        parent_uuid = parent.get("parentUuid")
-    return None
 
 
 def _latest_compact_summary_uuid(
@@ -7280,7 +8555,7 @@ def _latest_compact_summary_uuid(
         (
             summary["uuid"]
             for summary in reversed(summaries)
-            if _compaction_summary_boundary(records, summary) == boundary
+            if compaction_summary_boundary(records, summary) == boundary
         ),
         None,
     )
@@ -7304,110 +8579,13 @@ def _restore_preserved_compaction_messages(
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
     """
-    records: dict[str, dict[str, object]] = {}
-    with transcript_path.open(encoding="utf-8") as transcript:
-        for line in transcript:
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("uuid"), str):
-                continue
-            records[record["uuid"]] = record
-    summary = records.get(expected_summary_uuid)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or not isinstance(summary.get("parentUuid"), str)
-    ):
-        raise ValueError("Claude compaction summary identity is not available")
-    boundary = _compaction_summary_boundary(records, summary)
-    if boundary is None:
-        raise ValueError("Claude compaction summary boundary is not available")
-    metadata = boundary.get("compactMetadata")
-    if not isinstance(metadata, dict):
-        return messages
-    if "preservedMessages" not in metadata and "preservedSegment" not in metadata:
-        return messages
-    preserved = metadata.get("preservedMessages")
-    segment = metadata.get("preservedSegment")
-    primary_is_valid = (
-        isinstance(preserved, dict)
-        and isinstance(preserved.get("anchorUuid"), str)
-        and isinstance(preserved.get("uuids"), list)
-        and all(isinstance(uid, str) for uid in preserved["uuids"])
+    preserved = preserved_compaction_snapshot(
+        read_transcript_records(transcript_path), expected_summary_uuid
     )
-    segment_is_valid = (
-        isinstance(segment, dict)
-        and isinstance(segment.get("anchorUuid"), str)
-        and isinstance(segment.get("headUuid"), str)
-        and isinstance(segment.get("tailUuid"), str)
-    )
-    if not primary_is_valid and not segment_is_valid:
-        raise ValueError("Invalid Claude preserved compaction metadata")
-
-    if primary_is_valid:
-        assert isinstance(preserved, dict)
-        anchor = preserved.get("anchorUuid")
-        retained_ids_value = preserved.get("uuids")
-        if not isinstance(retained_ids_value, list) or not all(
-            isinstance(uid, str) for uid in retained_ids_value
-        ):
-            raise ValueError("Invalid Claude preserved-message references")
-        retained_ids = retained_ids_value
-    else:
-        assert isinstance(segment, dict)
-        anchor = segment.get("anchorUuid")
-        head, cursor = segment.get("headUuid"), segment.get("tailUuid")
-        retained_ids = []
-        seen: set[str] = set()
-        while isinstance(cursor, str) and cursor not in seen:
-            seen.add(cursor)
-            retained_ids.append(cursor)
-            if cursor == head:
-                break
-            retained = records.get(cursor)
-            cursor = retained.get("parentUuid") if retained else None
-        else:
-            raise ValueError("Incomplete Claude preserved segment")
-        retained_ids.reverse()
-
-    if not isinstance(anchor, str):
-        raise ValueError("Invalid Claude compaction summary reference")
-    summary = records.get(anchor)
-    if (
-        summary is None
-        or summary.get("type") != "user"
-        or summary.get("isCompactSummary") is not True
-        or _compaction_summary_boundary(records, summary) != boundary
-    ):
-        raise ValueError("Claude compaction summary is not available yet")
-    if anchor != expected_summary_uuid:
-        raise ValueError("Claude compaction summary does not match the active item")
-    snapshot: list[tuple[str, dict[str, object]]] = []
-    included: set[str] = set()
-    for uid in [anchor, *retained_ids]:
-        if uid in included:
-            continue
-        record = records.get(uid)
-        if record is None:
-            raise ValueError("Claude retained message is not available yet")
-        included.add(uid)
-        role, message = record.get("type"), record.get("message")
-        if record.get("isMeta") or record.get("isSidechain") or record.get("teamName"):
-            continue
-        if role not in ("user", "assistant"):
-            continue
-        if not isinstance(message, dict):
-            raise ValueError("Claude retained message has no content")
-        content = message.get("content")
-        if not isinstance(content, (str, list)):
-            raise ValueError("Claude retained message has no content")
-        if not content:
-            _logger.warning("Skipping empty Claude retained message")
-            continue
-        snapshot.append((uid, _compaction_snapshot_message(role, message, content)))
+    if preserved is None:
+        return messages
+    snapshot = list(preserved.entries)
+    included = preserved.covered
 
     # The SDK may have followed either the summary or the retained tail.
     # Replace that prefix while preserving turns that followed compaction.
@@ -7521,7 +8699,7 @@ async def _persist_native_compaction_item(
             if not isinstance(record_uuid, str) or not record_uuid:
                 record_uuid = f"native-message-{index}"
             native_messages.append(
-                (record_uuid, _compaction_snapshot_message(role, raw_message, content))
+                (record_uuid, compaction_snapshot_message(role, raw_message, content))
             )
         if not native_messages:
             raise ValueError("Claude session reader returned no usable messages")
@@ -8586,7 +9764,11 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
     settled_response_id = raw.get("settled_response_id")
     pending_settled_response_id = raw.get("pending_settled_response_id")
     pending_settled_at = raw.get("pending_settled_at")
+    settled_at = raw.get("settled_at")
+    stop_hook_feedback_at = raw.get("stop_hook_feedback_at")
     cursor_fingerprint = raw.get("cursor_fingerprint")
+    rewound_parent_uuid = raw.get("rewound_parent_uuid")
+    rewound_resume_offset = raw.get("rewound_resume_offset")
     seen_source_ids = raw.get("seen_source_ids", [])
     if not isinstance(transcript_path, str) or not isinstance(line_cursor, int):
         return None
@@ -8606,6 +9788,10 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         pending_settled_response_id = None
     if pending_settled_response_id is None or type(pending_settled_at) not in (int, float):
         pending_settled_at = None
+    if settled_response_id is None or type(settled_at) not in (int, float):
+        settled_at = None
+    if type(stop_hook_feedback_at) not in (int, float):
+        stop_hook_feedback_at = None
     if cursor_fingerprint is not None and not isinstance(cursor_fingerprint, str):
         return None
     if not isinstance(seen_source_ids, list) or not all(
@@ -8622,8 +9808,14 @@ def _read_forward_state(bridge_dir: Path) -> TranscriptForwardState | None:
         settled_response_id=settled_response_id,
         pending_settled_response_id=pending_settled_response_id,
         pending_settled_at=pending_settled_at,
+        settled_at=settled_at,
+        stop_hook_feedback_at=stop_hook_feedback_at,
         api_error_context=normalize_failure_context(raw.get("api_error_context")) or None,
         api_error_response_id=api_error_response_id,
+        rewound_parent_uuid=rewound_parent_uuid if isinstance(rewound_parent_uuid, str) else None,
+        rewound_resume_offset=rewound_resume_offset
+        if isinstance(rewound_resume_offset, int) and not isinstance(rewound_resume_offset, bool)
+        else None,
     )
 
 
@@ -8643,6 +9835,8 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         "settled_response_id": state.settled_response_id,
         "pending_settled_response_id": state.pending_settled_response_id,
         "pending_settled_at": state.pending_settled_at,
+        "settled_at": state.settled_at,
+        "stop_hook_feedback_at": state.stop_hook_feedback_at,
         "seen_source_ids": list(state.seen_source_ids),
         "updated_at": time.time(),
     }
@@ -8650,6 +9844,10 @@ def _write_forward_state(bridge_dir: Path, state: TranscriptForwardState) -> Non
         payload["byte_offset"] = state.byte_offset
     if state.cursor_fingerprint is not None:
         payload["cursor_fingerprint"] = state.cursor_fingerprint
+    if state.rewound_parent_uuid is not None:
+        payload["rewound_parent_uuid"] = state.rewound_parent_uuid
+    if state.rewound_resume_offset is not None:
+        payload["rewound_resume_offset"] = state.rewound_resume_offset
     if state.api_error_context is not None:
         payload["api_error_context"] = normalize_failure_context(state.api_error_context)
         if state.api_error_response_id is not None:
@@ -8743,6 +9941,22 @@ def _hook_end_offset(bridge_dir: Path) -> int:
         ``0`` when no complete hook record exists yet.
     """
     return _complete_jsonl_end_offset(bridge_dir / _HOOKS_FILE)
+
+
+def _poll_snapshot(hooks_file: Path, transcript_path: Path) -> tuple[int | None, int]:
+    """
+    Fix what one poll treats as already written: the hooks file, then the transcript.
+
+    Claude writes a turn's reply before firing Stop, so hooks are sampled first:
+    capture hooks first so Stop cannot outrun its reply.
+
+    :param hooks_file: The bridge's ``hooks.jsonl``.
+    :param transcript_path: Claude transcript path.
+    :returns: ``(hooks cutoff, transcript snapshot end)`` byte offsets; the
+        cutoff is ``None`` when there is no hooks file yet.
+    """
+    hooks_cutoff = hooks_file.stat().st_size if hooks_file.is_file() else None
+    return hooks_cutoff, _transcript_end_offset(transcript_path)
 
 
 def _complete_jsonl_end_offset(path: Path) -> int:

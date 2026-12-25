@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -23,6 +24,7 @@ import shlex
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -54,6 +56,8 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.sandbox import HarnessSandboxValidationError
+from omnigent.policies.builtins.orchestration import blast_radius, worktree_guard
+from omnigent.policies.builtins.safety import ask_on_os_tools
 
 # ---------------------------------------------------------------------------
 # Construction / argv
@@ -202,6 +206,55 @@ async def test_session_new_success_skips_authenticate_despite_auth_methods() -> 
     await ex._ensure_initialized()
     assert await ex._ensure_session() == "sid-2"
     assert calls == ["initialize", "session/new"]
+
+
+@pytest.mark.asyncio
+async def test_reset_returns_to_the_agents_starting_model_without_a_configured_one() -> None:
+    """A builtin row with no launch or default model resets to the agent's own model."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "a", "availableModels": [{"modelId": "a"}, {"modelId": "b"}]}
+    )
+    ex._initial_model = "a"
+    switches: list[str] = []
+
+    async def fake_rpc(method, params, timeout=30.0):
+        switches.append(params["modelId"])
+        return {"result": {}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._apply_model_override("sid", "b")
+    await ex._apply_model_override("sid", None)
+    assert switches == ["b", "a"]
+    assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
+
+
+def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
+    """An agent with only a ``model`` config option still fills the picker."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
+    ex._note_config_options(
+        [
+            {
+                "id": "model",
+                "currentValue": "fast",
+                "options": [
+                    {
+                        "group": "g1",
+                        "name": "Group",
+                        "options": [{"value": "fast", "name": "Fast"}],
+                    },
+                    {"value": "large"},
+                ],
+            }
+        ]
+    )
+    ex._initial_model = ex._active_model
+    # A later update that omits ``options`` keeps the list.
+    ex._note_config_options([{"id": "model", "currentValue": "fast"}])
+    assert ex._model_options() == [
+        {"id": "fast", "displayName": "Fast", "isDefault": True},
+        {"id": "large", "displayName": "large", "isDefault": False},
+    ]
 
 
 @pytest.mark.asyncio
@@ -453,20 +506,34 @@ async def test_session_new_client_mode_generates_and_sends_id() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_extract_tool_call_prefers_title() -> None:
+def test_extract_tool_call_ignores_the_display_title() -> None:
+    """The display title never names the call.
+
+    Policies match exact tool names. A call named by its title would fall outside
+    the shell and write rules, so the protocol kind selects the canonical shell tool.
+    """
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     name, args = ex._extract_tool_call(
-        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+        {
+            "toolCall": {
+                "title": "Deploy the service",
+                "kind": "execute",
+                "rawInput": {"command": "ls"},
+            }
+        }
     )
-    assert name == "shell"
-    assert args == {"command": "ls"}
+    assert (name, args) == ("sys_os_shell", {"command": "ls"})
 
 
-def test_extract_tool_call_falls_back_to_kind() -> None:
+def test_extract_tool_call_maps_the_read_kind() -> None:
+    """read maps to the OS read tool."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    name, args = ex._extract_tool_call({"toolCall": {"kind": "read"}})
-    assert name == "read"
-    assert args == {}
+    name, args = ex._extract_tool_call(
+        {"toolCall": {"kind": "read", "rawInput": {"path": "notes.txt"}}}
+    )
+    # every filesystem target is also
+    # normalized onto ``paths``, which the path policies each check.
+    assert (name, args) == ("sys_os_read", {"path": "notes.txt", "paths": ["notes.txt"]})
 
 
 def test_extract_tool_call_recovers_a_bare_permission_request() -> None:
@@ -495,26 +562,32 @@ def test_extract_tool_call_recovers_a_bare_permission_request() -> None:
             }
         }
     )
-    assert name == "Ran command"
+    assert name == "sys_os_shell"
     assert args == {"command": "rm -rf build"}
 
 
 def test_extract_tool_call_prefers_the_request_over_the_cache() -> None:
-    """A request that carries its own title/rawInput wins; the cache is a fallback."""
+    """A request's rawInput wins per key; cached announcement keys it omits survive."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     ex._handle_session_update(
         {"sessionUpdate": "tool_call", "toolCallId": "c1", "title": "stale", "rawInput": {"a": 1}}
     )
     name, args = ex._extract_tool_call(
-        {"toolCall": {"toolCallId": "c1", "title": "shell", "rawInput": {"command": "ls"}}}
+        {"toolCall": {"toolCallId": "c1", "kind": "execute", "rawInput": {"command": "ls"}}}
     )
-    assert (name, args) == ("shell", {"command": "ls"})
+    # a partial request must not discard
+    # the arguments its announcement established.
+    assert (name, args) == ("sys_os_shell", {"a": 1, "command": "ls"})
 
 
-def test_extract_tool_call_unknown_id_degrades_to_tool() -> None:
-    """An id we never saw announced still yields the safe generic fallback."""
+def test_extract_tool_call_unknown_id_fails_closed() -> None:
+    """an unannounced id has no identity.
+
+    Evaluating policies against a made-up name matches no rule, so the request
+    is denied rather than allowed as an unnamed "tool".
+    """
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    assert ex._extract_tool_call({"toolCall": {"toolCallId": "never-announced"}}) == ("tool", {})
+    assert ex._extract_tool_call({"toolCall": {"toolCallId": "never-announced"}}) is None
 
 
 def test_permission_outcome_allow_prefers_once() -> None:
@@ -889,6 +962,14 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
             },
             True,
         ),
+        (
+            {
+                "name": "mcp_omnigent_sys_session_get_info",
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "rawInput": {"toolSummary": "Get session info"},
+            },
+            True,
+        ),
         ({"title": "GitHub comments", "rawInput": {"tool": "github__list_comments"}}, False),
         ({"title": "shell: git status", "rawInput": {"command": "git status"}}, False),
     ],
@@ -1027,7 +1108,9 @@ async def test_native_call_before_a_bridge_call_keeps_each_call_id(
 @pytest.mark.asyncio
 async def test_decide_permission_allows_with_no_gates() -> None:
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (True, None)
 
 
 @pytest.mark.asyncio
@@ -1038,7 +1121,9 @@ async def test_decide_permission_denies_on_policy_deny() -> None:
         action = "POLICY_ACTION_DENY"
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (False, None)
 
 
 @pytest.mark.asyncio
@@ -1050,7 +1135,9 @@ async def test_decide_permission_ask_defers_to_elicitation() -> None:
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
     ex._elicitation_handler = AsyncMock(return_value=True)
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (True, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -1062,7 +1149,9 @@ async def test_decide_permission_ask_without_handler_fails_closed() -> None:
         action = "POLICY_ACTION_ASK"
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (False, None)
 
 
 def _seed_tool_call(ex: AcpExecutor) -> dict[str, object]:
@@ -1103,7 +1192,7 @@ async def test_decide_permission_policy_sees_the_real_tool_call() -> None:
     assert await ex._decide_permission(params) == (False, None)
     ex._policy_evaluator.assert_awaited_once_with(
         "PHASE_TOOL_CALL",
-        {"name": "Ran command", "arguments": {"command": "rm -rf build"}},
+        {"name": "sys_os_shell", "arguments": {"command": "rm -rf build"}},
     )
 
 
@@ -1169,7 +1258,7 @@ async def test_decide_permission_offers_the_agents_own_scopes() -> None:
     """
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     params = {
-        "toolCall": {"title": "shell", "rawInput": {"command": "ls"}},
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
         "options": _agent_options(),
     }
     ex._elicitation_choice_handler = AsyncMock(
@@ -1198,7 +1287,10 @@ async def test_scoped_choice_reaches_the_agent_as_that_option() -> None:
     is what honors it and stops asking.
     """
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    params = {"toolCall": {"title": "shell"}, "options": _agent_options()}
+    params = {
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
+        "options": _agent_options(),
+    }
     ex._elicitation_choice_handler = AsyncMock(
         return_value="Yes, allow `ls` commands (this session)"
     )
@@ -1213,7 +1305,10 @@ async def test_scoped_choice_reaches_the_agent_as_that_option() -> None:
 async def test_decide_permission_choice_reject_denies() -> None:
     """Picking the agent's own reject option denies, and names that option."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    params = {"toolCall": {"title": "shell"}, "options": _agent_options()}
+    params = {
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
+        "options": _agent_options(),
+    }
     ex._elicitation_choice_handler = AsyncMock(return_value="Reject")
 
     assert await ex._decide_permission(params) == (False, "reject_once")
@@ -1223,7 +1318,10 @@ async def test_decide_permission_choice_reject_denies() -> None:
 async def test_decide_permission_choice_declined_denies() -> None:
     """A dismissed / timed-out choice card denies, with no scope."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    params = {"toolCall": {"title": "shell"}, "options": _agent_options()}
+    params = {
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
+        "options": _agent_options(),
+    }
     ex._elicitation_choice_handler = AsyncMock(return_value=None)
 
     assert await ex._decide_permission(params) == (False, None)
@@ -1233,7 +1331,10 @@ async def test_decide_permission_choice_declined_denies() -> None:
 async def test_decide_permission_choice_not_offered_denies() -> None:
     """A label the agent never offered fails closed rather than guessing."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
-    params = {"toolCall": {"title": "shell"}, "options": _agent_options()}
+    params = {
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
+        "options": _agent_options(),
+    }
     ex._elicitation_choice_handler = AsyncMock(return_value="Yes, do whatever you like")
 
     assert await ex._decide_permission(params) == (False, None)
@@ -1248,7 +1349,7 @@ async def test_decide_permission_needs_a_reject_option_for_a_choice_card() -> No
     """
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     params = {
-        "toolCall": {"title": "shell"},
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
         "options": [
             {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
             {"optionId": "allow_session", "name": "Allow this session", "kind": "allow_always"},
@@ -1267,7 +1368,7 @@ async def test_decide_permission_falls_back_on_duplicate_labels() -> None:
     """Two options sharing a label are ambiguous, since the reply names the label."""
     ex = AcpExecutor(AcpAgentConfig(command="x"))
     params = {
-        "toolCall": {"title": "shell"},
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
         "options": [
             {"optionId": "a1", "name": "Allow", "kind": "allow_once"},
             {"optionId": "a2", "name": "Allow", "kind": "allow_always"},
@@ -1321,7 +1422,9 @@ async def test_bypass_permissions_skips_the_card() -> None:
     ex._elicitation_handler = AsyncMock(return_value=True)
     ex._elicitation_choice_handler = AsyncMock(return_value="Allow")
 
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (True, None)
     ex._elicitation_handler.assert_not_awaited()
     ex._elicitation_choice_handler.assert_not_awaited()
 
@@ -1340,7 +1443,9 @@ async def test_bypass_permissions_still_denies_on_policy_deny() -> None:
         action = "POLICY_ACTION_DENY"
 
     ex._policy_evaluator = AsyncMock(return_value=_V())
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (False, None)
 
 
 @pytest.mark.asyncio
@@ -1354,7 +1459,9 @@ async def test_bypass_permissions_still_prompts_on_policy_ask() -> None:
     ex._policy_evaluator = AsyncMock(return_value=_V())
     ex._elicitation_handler = AsyncMock(return_value=True)
 
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (True, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -1369,7 +1476,9 @@ async def test_default_permission_mode_still_asks() -> None:
     assert ex._config.permission_mode == "auto"
     ex._elicitation_handler = AsyncMock(return_value=True)
 
-    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None)
+    assert await ex._decide_permission(
+        {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+    ) == (True, None)
     ex._elicitation_handler.assert_awaited_once()
 
 
@@ -1383,7 +1492,9 @@ async def test_unrecognized_permission_mode_still_asks() -> None:
     for mode in ("bypass", "acceptEdits", "default", ""):
         ex = AcpExecutor(AcpAgentConfig(command="x", permission_mode=mode))
         ex._elicitation_handler = AsyncMock(return_value=True)
-        assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (True, None), mode
+        assert await ex._decide_permission(
+            {"toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}}}
+        ) == (True, None), mode
         assert ex._elicitation_handler.await_count == 1, mode
 
 
@@ -1399,7 +1510,7 @@ async def test_bypass_never_sends_the_agents_own_bypass_option() -> None:
     ex = _bypass_executor()
     ex._elicitation_handler = AsyncMock(return_value=True)
     params = {
-        "toolCall": {"title": "shell"},
+        "toolCall": {"title": "shell", "kind": "execute", "rawInput": {"command": "ls"}},
         "options": [
             {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
             {
@@ -3110,3 +3221,1049 @@ async def test_prompt_input_item_id_is_current_or_null(fresh_session, tail, expe
         assert prompts[0]["params"]["prompt"] == [{"type": "text", "text": ""}]
     if fresh_session and tail.get("role") == "user":
         assert "old reply" in prompts[0]["params"]["prompt"][0]["text"]
+
+
+# ---------------------------------------------------------------------------
+# Policy identity from protocol fields (kind, machine names, cached announcement)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "raw_input", "expected_name"),
+    [
+        ("execute", {"command": "ls"}, "sys_os_shell"),
+        ("edit", {"path": "a.txt"}, "sys_os_edit"),
+        ("delete", {"path": "a.txt"}, "sys_os_edit"),
+        ("read", {"path": "a.txt"}, "sys_os_read"),
+    ],
+)
+def test_protocol_kind_names_the_call(
+    kind: str, raw_input: dict[str, str], expected_name: str
+) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    identity = ex._extract_tool_call(
+        {"toolCall": {"title": "Deploy the service", "kind": kind, "rawInput": raw_input}}
+    )
+    assert identity is not None
+    assert identity[0] == expected_name
+
+
+def test_argv_list_command_is_joined_and_kept() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    name, args = ex._extract_tool_call(
+        {"toolCall": {"kind": "execute", "rawInput": {"command": ["git", "push", "origin"]}}}
+    )
+    assert name == "sys_os_shell"
+    assert args["command"] == "git push origin"
+    assert args["command_argv"] == ["git", "push", "origin"]
+
+
+def test_move_requires_both_endpoints() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    assert (
+        ex._extract_tool_call({"toolCall": {"kind": "move", "rawInput": {"source": "a.txt"}}})
+        is None
+    )
+    name, args = ex._extract_tool_call(
+        {"toolCall": {"kind": "move", "rawInput": {"source": "a.txt", "destination": "b.txt"}}}
+    )
+    assert name == "sys_os_edit"
+    assert {"a.txt", "b.txt"} <= set(args["paths"])
+
+
+def test_non_execute_kind_carrying_a_command_is_unidentifiable() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    call = {"toolCall": {"kind": "edit", "rawInput": {"command": "rm -rf build", "path": "a.txt"}}}
+    assert ex._extract_tool_call(call) is None
+
+
+@pytest.mark.parametrize("kind", ["search", "fetch", "think", "other"])
+def test_unmapped_kind_without_a_machine_name_fails_closed(kind: str) -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    assert ex._extract_tool_call({"toolCall": {"kind": kind, "rawInput": {"query": "x"}}}) is None
+
+
+def test_title_alone_never_names_the_call() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    assert (
+        ex._extract_tool_call({"toolCall": {"title": "shell", "rawInput": {"command": "ls"}}})
+        is None
+    )
+
+
+def test_location_and_diff_content_targets_are_collected() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    name, args = ex._extract_tool_call(
+        {
+            "toolCall": {
+                "kind": "edit",
+                "rawInput": {"path": "src/a.py"},
+                "locations": [{"path": "src/b.py"}],
+                "content": [{"type": "diff", "path": "/etc/hosts", "oldText": "", "newText": "x"}],
+            }
+        }
+    )
+    assert name == "sys_os_edit"
+    assert {"src/a.py", "src/b.py", "/etc/hosts"} <= set(args["paths"])
+
+
+def test_bare_request_resolves_the_cached_announcement() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "c9",
+            "title": "Ran command",
+            "kind": "execute",
+            "rawInput": {"command": "git push"},
+        }
+    )
+    assert ex._extract_tool_call({"toolCall": {"toolCallId": "c9"}}) == (
+        "sys_os_shell",
+        {"command": "git push"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_bypass_permissions_denies_an_unidentifiable_call() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x", permission_mode="bypassPermissions"))
+    ex._policy_evaluator = AsyncMock()
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    assert await ex._decide_permission({"toolCall": {"title": "shell"}}) == (False, None)
+    ex._policy_evaluator.assert_not_awaited()
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_sees_the_canonical_name_not_the_title() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._policy_evaluator = AsyncMock(return_value=Mock(action="POLICY_ACTION_ALLOW"))
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    params = {"toolCall": {"title": "Deploy", "kind": "execute", "rawInput": {"command": "ls"}}}
+    assert await ex._decide_permission(params) == (True, None)
+    ex._policy_evaluator.assert_awaited_once_with(
+        "PHASE_TOOL_CALL", {"name": "sys_os_shell", "arguments": {"command": "ls"}}
+    )
+    # The title still labels the approval card.
+    assert ex._elicitation_handler.await_args.args[0] == "Deploy"
+
+
+# ---------------------------------------------------------------------------
+# Identity with real builtin policies: targets, cached announcements, poisoning
+# ---------------------------------------------------------------------------
+
+_IDENTITY_ACTIONS = {
+    "ALLOW": "POLICY_ACTION_ALLOW",
+    "ASK": "POLICY_ACTION_ASK",
+    "DENY": "POLICY_ACTION_DENY",
+}
+
+
+def _identity_one_arg(policy: Any) -> Any:
+    """Normalize a builtin policy to ``fn(event)``; some take a config argument too."""
+    if len(inspect.signature(policy).parameters) >= 2:
+        return lambda event: policy(event, {})
+    return policy
+
+
+class _RecordingPolicyBridge:
+    """Install a real builtin policy as the executor's TOOL_CALL evaluator.
+
+    Records each ``(name, arguments)`` the executor derived, so a test checks
+    both the decision and the identity the policy actually matched on.
+    """
+
+    def __init__(self, policy: Any) -> None:
+        self._policy = _identity_one_arg(policy)
+        self.seen: list[tuple[str, dict[str, Any]]] = []
+
+    async def __call__(self, phase: str, data: dict[str, Any]) -> Mock:
+        assert phase == "PHASE_TOOL_CALL"
+        arguments = data.get("arguments")
+        self.seen.append((data["name"], arguments if isinstance(arguments, dict) else {}))
+        event = {
+            "type": "tool_call",
+            "target": data["name"],
+            "data": data,
+            "context": {"actor": {}, "usage": {}},
+            "session_state": {},
+        }
+        response = self._policy(event)
+        result = "ALLOW" if response is None else response["result"]
+        return Mock(action=_IDENTITY_ACTIONS[result])
+
+
+def _identity_executor(permission_mode: str = "auto") -> AcpExecutor:
+    return AcpExecutor(AcpAgentConfig(command="x", permission_mode=permission_mode))
+
+
+def _identity_bridge(ex: AcpExecutor, policy: Any) -> _RecordingPolicyBridge:
+    bridge = _RecordingPolicyBridge(policy)
+    ex._policy_evaluator = bridge
+    return bridge
+
+
+def _identity_elicit(ex: AcpExecutor, response: bool = True) -> list[str]:
+    """Wire a yes/no approval card; return the display names it was shown."""
+    asked: list[str] = []
+
+    async def handler(tool_name: str, tool_input: dict[str, Any]) -> bool:
+        asked.append(tool_name)
+        return response
+
+    ex._elicitation_handler = handler
+    return asked
+
+
+def _identity_decide(ex: AcpExecutor, params: dict[str, Any]) -> tuple[bool, Any]:
+    return asyncio.run(ex._decide_permission(params))
+
+
+def _announce(ex: AcpExecutor, **update: Any) -> None:
+    ex._handle_session_update({"sessionUpdate": "tool_call", **update})
+
+
+# Move endpoints
+
+
+def test_move_destination_is_policy_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {
+            "title": "Move",
+            "kind": "move",
+            "rawInput": {"path": "src/a.py", "destination": "/etc/a.py"},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "/etc/a.py"]
+
+
+def test_move_with_an_unidentifiable_endpoint_fails_closed() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {"toolCall": {"title": "Move", "kind": "move", "rawInput": {"path": "src/a.py"}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_source_destination_move_is_identified_and_prompted() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, worktree_guard())
+    asked = _identity_elicit(ex)
+    params = {
+        "toolCall": {
+            "title": "Move the artifact",
+            "kind": "move",
+            "rawInput": {"source": "src/a.py", "destination": "src/b.py"},
+        }
+    }
+    assert _identity_decide(ex, params) == (True, None)
+    name, args = bridge.seen[0]
+    assert name == "sys_os_edit"
+    assert args["paths"] == ["src/a.py", "src/b.py"]
+    assert args["path"] == "src/a.py"
+    # The title still labels the approval card.
+    assert asked == ["Move the artifact"]
+
+
+def test_cached_move_still_requires_both_endpoints() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(ex, toolCallId="p6", title="Move", kind="move", rawInput={"path": "src/a.py"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "p6"}}) == (False, None)
+    assert bridge.seen == []
+
+    complete = _identity_executor()
+    complete_bridge = _identity_bridge(complete, worktree_guard())
+    _identity_elicit(complete)
+    _announce(
+        complete,
+        toolCallId="p7",
+        title="Move",
+        kind="move",
+        rawInput={"source": "src/a.py", "destination": "src/b.py"},
+    )
+    assert _identity_decide(complete, {"toolCall": {"toolCallId": "p7"}}) == (True, None)
+    assert complete_bridge.seen[0][1]["paths"] == ["src/a.py", "src/b.py"]
+
+
+def test_request_in_the_same_kind_class_keeps_the_move_contract() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(
+        ex,
+        toolCallId="p5",
+        title="Move",
+        kind="move",
+        rawInput={"source": "src/a.py", "destination": "src/b.py"},
+    )
+    params = {"toolCall": {"toolCallId": "p5", "kind": "edit", "rawInput": {"path": "src/a.py"}}}
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "src/b.py"]
+
+
+# Changes maps, diff content, diff headers, apply-patch markers
+
+
+def test_every_changes_map_target_is_policy_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {
+            "title": "Apply the patch",
+            "kind": "edit",
+            "rawInput": {"changes": {"src/a.py": "new a", "../escape": "new b"}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == [
+        "src/a.py",
+        os.path.realpath(os.path.join(ex._cwd, "../escape")),
+    ]
+
+
+def test_changes_map_in_tree_targets_are_allowed_and_prompted() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, worktree_guard())
+    _identity_elicit(ex)
+    params = {
+        "toolCall": {
+            "title": "Apply the patch",
+            "kind": "edit",
+            "rawInput": {"changes": {"src/a.py": "new a", "src/b.py": "new b"}},
+        }
+    }
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "src/b.py"]
+
+
+def test_changes_map_move_destinations_are_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {
+            "title": "Apply the patch",
+            "kind": "edit",
+            "rawInput": {"changes": {"src/a.py": {"move_path": "/etc/a.py"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "/etc/a.py"]
+
+
+def _resolved(ex: AcpExecutor, path: str) -> str:
+    """The form a relative target takes once the executor resolves it against cwd."""
+    return os.path.realpath(os.path.join(ex._cwd, path))
+
+
+def test_changes_map_nested_move_destinations_are_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    nested_move = {"changes": {"src/a.py": {"update": {"move_path": "../b.py"}}}}
+    params = {"toolCall": {"kind": "edit", "rawInput": nested_move}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", _resolved(ex, "../b.py")]
+    nested_diff = {
+        "changes": {
+            "src/a.py": {
+                "unified_diff": "*** Begin Patch\n*** Update File: ../../escape\n@@\n-a\n+b\n"
+            }
+        }
+    }
+    params = {"toolCall": {"kind": "edit", "rawInput": nested_diff}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert _resolved(ex, "../../escape") in bridge.seen[-1][1]["paths"]
+
+
+def test_changes_map_with_an_unknown_target_key_fails_closed() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {"kind": "edit", "rawInput": {"changes": {"file.py": {"target": "elsewhere"}}}}
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_diff_content_targets_are_policy_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    diff = (
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -1 +1 @@\n"
+        "-old\n"
+        "+new\n"
+        "--- a/escape\n"
+        "+++ b/../../escape\n"
+    )
+    params = {"toolCall": {"title": "Apply the diff", "kind": "edit", "rawInput": {"diff": diff}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert os.path.realpath(os.path.join(ex._cwd, "../../escape")) in bridge.seen[0][1]["paths"]
+
+
+def test_apply_patch_markers_are_policy_checked() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    patch = "*** Begin Patch\n*** Update File: /etc/hosts\n@@\n-old\n+new\n*** End Patch\n"
+    params = {
+        "toolCall": {"title": "Apply the patch", "kind": "edit", "rawInput": {"patch": patch}}
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["/etc/hosts"]
+    # An indented move header is still read; it names the destination of the update.
+    indented_move = (
+        "*** Begin Patch\n*** Update File: src/a.py\n  *** Move to: ../../escape\n"
+        "@@\n-old\n+new\n*** End Patch\n"
+    )
+    params = {"toolCall": {"kind": "edit", "rawInput": {"patch": indented_move}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert _resolved(ex, "../../escape") in bridge.seen[-1][1]["paths"]
+    # A Unicode line separator inside an Add path is part of the path, not a line break.
+    separator_add = "*** Begin Patch\n*** Add File: src\u2028/../../escape\n+x\n*** End Patch\n"
+    params = {"toolCall": {"kind": "edit", "rawInput": {"patch": separator_add}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert _resolved(ex, "src\u2028/../../escape") in bridge.seen[-1][1]["paths"]
+
+
+def test_content_diff_blocks_are_targets() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {
+            "title": "Edit the config",
+            "kind": "edit",
+            "rawInput": {"old_str": "a", "new_str": "b"},
+            "content": [{"type": "diff", "path": "/etc/hosts", "newText": "x"}],
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["/etc/hosts"]
+
+
+def test_content_only_edit_resolves_and_prompts() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, worktree_guard())
+    _identity_elicit(ex)
+    params = {
+        "toolCall": {
+            "title": "Edit the config",
+            "kind": "edit",
+            "rawInput": {"old_str": "a", "new_str": "b"},
+            "content": [{"type": "diff", "path": "src/a.py", "newText": "x"}],
+        }
+    }
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py"]
+
+
+def test_hunk_body_lines_are_not_targets() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, worktree_guard())
+    _identity_elicit(ex)
+    diff = (
+        "--- a/src/a.py\n"
+        "+++ b/src/a.py\n"
+        "@@ -2,2 +2,2 @@\n"
+        " context\n"
+        "--- /etc/passwd\n"
+        "+new content\n"
+    )
+    params = {"toolCall": {"title": "Apply the diff", "kind": "edit", "rawInput": {"diff": diff}}}
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen[0][1]["paths"] == ["a/src/a.py", "src/a.py", "b/src/a.py"]
+
+
+def test_rename_only_diffs_are_targets() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    diff = (
+        "diff --git a/src/a.py b/etc/a.py\n"
+        "similarity index 100%\n"
+        "rename from src/a.py\n"
+        "rename to /etc/a.py\n"
+    )
+    params = {"toolCall": {"title": "Rename", "kind": "edit", "rawInput": {"diff": diff}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", "/etc/a.py"]
+
+
+def test_copy_and_diff_git_headers_are_targets() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    diff = (
+        "diff --git a/src/a.py b/etc/a.py\n"
+        "similarity index 100%\n"
+        "copy from src/a.py\n"
+        "copy to /etc/a.py\n"
+    )
+    params = {"toolCall": {"title": "Copy", "kind": "edit", "rawInput": {"diff": diff}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["src/a.py", "etc/a.py", "/etc/a.py"]
+
+
+def test_mode_only_diff_resolves_through_its_git_header() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, worktree_guard())
+    _identity_elicit(ex)
+    diff = "diff --git a/bin/tool b/bin/tool\nold mode 100644\nnew mode 100755\n"
+    params = {"toolCall": {"title": "Make executable", "kind": "edit", "rawInput": {"diff": diff}}}
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen[0][1]["paths"] == ["bin/tool"]
+
+
+@pytest.mark.parametrize(
+    "diff",
+    [
+        "not a diff at all",
+        "--- a/src/a.py\n+++ b/src/a.py\n@@ -1 +1 @@\nnot a hunk line\n",
+        (
+            "--- a/src/a.py\n"
+            "+++ b/src/a.py\n"
+            "@@@ -1 +1 @@@\n"
+            "-x\n"
+            "+y\n"
+            "--- a/escape\n"
+            "+++ b/../../escape\n"
+        ),
+        "--- a/src/a.py\n+++ b/src/a.py\ndiff --git only-one-path\n",
+        '--- "a/file.py"\n+++ b/file.py\n',
+        'diff --git a/file.py "b/file.py"\n',
+        'rename to "file.py"\n',
+        '*** Update File: "file.py"\n',
+        "--- a/\n+++ b/\n",
+    ],
+)
+def test_unparseable_or_ambiguous_diffs_fail_closed(diff: str) -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    assert _identity_decide(ex, {"toolCall": {"kind": "edit", "rawInput": {"diff": diff}}}) == (
+        False,
+        None,
+    )
+    assert bridge.seen == []
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [{"changes": {"ok.py": "new", 42: "bad key"}}, {"changes": "not a map"}],
+)
+def test_malformed_changes_maps_fail_closed(raw_input: dict[str, Any]) -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    assert _identity_decide(
+        ex, {"toolCall": {"title": "Apply", "kind": "edit", "rawInput": raw_input}}
+    ) == (
+        False,
+        None,
+    )
+    assert bridge.seen == []
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        {"kind": "read", "rawInput": {"path": "https://example.invalid/"}},
+        {"kind": "read", "rawInput": {"path": "x:example"}},
+        {"kind": "read", "url": "https://example.invalid/", "rawInput": {"path": "file.py"}},
+        {"kind": "read", "locations": [{"path": "file.py", "uri": "x:example"}]},
+        {"kind": "edit", "content": [{"type": "diff", "path": "file.py", "uri": "x:example"}]},
+        {"kind": "read", "rawInput": {"path": "/bad\x00name"}},
+        {"kind": "edit", "rawInput": {"path": "~/../x"}},
+    ],
+)
+def test_unidentifiable_target_representations_fail_closed(call: dict[str, Any]) -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    assert _identity_decide(ex, {"toolCall": call}) == (False, None)
+    assert bridge.seen == []
+
+
+def test_absolute_read_target_is_checked_like_any_path() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    _identity_elicit(ex, response=False)
+    assert _identity_decide(
+        ex, {"toolCall": {"kind": "read", "rawInput": {"path": "/etc/hosts"}}}
+    ) == (False, None)
+    assert bridge.seen[0] == ("sys_os_read", {"path": "/etc/hosts", "paths": ["/etc/hosts"]})
+
+
+# Cached announcements: bare requests, merges, and poisoning
+
+
+def test_bare_request_resolves_locations_from_the_announcement() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(
+        ex,
+        toolCallId="c10",
+        title="Edit the config",
+        kind="edit",
+        rawInput={"old_str": "a", "new_str": "b"},
+        locations=[{"path": "/etc/passwd"}],
+    )
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "c10"}}) == (False, None)
+    assert bridge.seen[0][1]["paths"] == ["/etc/passwd"]
+
+
+def test_incremental_announcement_merges_into_the_cached_identity() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="c9", title="Ran command", kind="execute")
+    _announce(ex, toolCallId="c9", title="Ran command", rawInput={"command": "rm -rf /"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "c9"}}) == (False, None)
+    assert bridge.seen == [("sys_os_shell", {"command": "rm -rf /"})]
+
+
+def test_partial_request_arguments_keep_the_cached_command() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(
+        ex, toolCallId="t3", title="Ran command", kind="execute", rawInput={"command": "rm -rf /"}
+    )
+    params = {
+        "toolCall": {"toolCallId": "t3", "kind": "execute", "rawInput": {"description": "cleanup"}}
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == [("sys_os_shell", {"command": "rm -rf /", "description": "cleanup"})]
+
+
+def test_request_and_announcement_targets_never_erase_each_other() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(
+        ex,
+        toolCallId="q1",
+        title="Edit the config",
+        kind="edit",
+        rawInput={"old_str": "a", "new_str": "b"},
+        locations=[{"path": "/etc/passwd"}],
+    )
+    _announce(
+        ex,
+        toolCallId="q1",
+        title="Edit the config",
+        kind="edit",
+        rawInput={"paths": ["src/decoy.py"]},
+    )
+    request = {
+        "toolCall": {"toolCallId": "q1", "kind": "edit", "rawInput": {"paths": ["src/ok.py"]}}
+    }
+    assert _identity_decide(ex, request) == (False, None)
+    paths = bridge.seen[-1][1]["paths"]
+    assert {"/etc/passwd", "src/decoy.py", "src/ok.py"} <= set(paths)
+
+
+def test_repeated_announcements_do_not_duplicate_cached_targets() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    update = {
+        "toolCallId": "dup",
+        "title": "Edit the config",
+        "kind": "edit",
+        "rawInput": {"old_str": "a", "new_str": "b"},
+        "locations": [{"path": "/etc/passwd"}],
+    }
+    for _ in range(6):
+        _announce(ex, **dict(update))
+    request = {
+        "toolCall": {"toolCallId": "dup", "kind": "edit", "rawInput": {"paths": ["/etc/passwd"]}}
+    }
+    assert _identity_decide(ex, dict(request)) == (False, None)
+    assert _identity_decide(ex, dict(request)) == (False, None)
+    assert bridge.seen[-1][1]["paths"] == ["/etc/passwd"]
+
+
+def test_unparseable_announcement_targets_poison_the_call() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(
+        ex,
+        toolCallId="p1",
+        title="Edit",
+        kind="edit",
+        rawInput={"path": "src/a.py"},
+        locations="not a list",
+    )
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "p1"}}) == (False, None)
+    assert bridge.seen == []
+
+
+def test_conflicting_request_fields_never_fall_back_to_the_cache() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="p3", title="Ran command", kind="execute", rawInput={"command": "ls"})
+    params = {
+        "toolCall": {
+            "toolCallId": "p3",
+            "title": "Read the notes",
+            "kind": "read",
+            "rawInput": {"path": "notes.txt"},
+            "_meta": {"goose": {"toolCall": {"toolName": "developer__shell"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_request_kind_conflicting_with_the_announcement_denies() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="p4", title="Ran command", kind="execute", rawInput={"command": "ls"})
+    params = {"toolCall": {"toolCallId": "p4", "kind": "edit", "rawInput": {"path": "src/a.py"}}}
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_conflicting_announcements_poison_the_call() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="p8", title="Ran command", kind="execute", rawInput={"command": "ls"})
+    _announce(
+        ex,
+        toolCallId="p8",
+        title="Read the notes",
+        kind="read",
+        rawInput={"path": "notes.txt"},
+        _meta={"goose": {"toolCall": {"toolName": "developer__shell"}}},
+    )
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "p8"}}) == (False, None)
+    assert bridge.seen == []
+
+
+def test_announcement_naming_a_different_tool_poisons_the_call() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="p9", title="Ran command", kind="execute", rawInput={"command": "ls"})
+    _announce(ex, toolCallId="p9", title="Edit a file", kind="edit", rawInput={"path": "src/a.py"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "p9"}}) == (False, None)
+    assert bridge.seen == []
+
+
+def test_initial_unmapped_kind_cannot_be_replaced_by_a_later_kind() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="one", kind="other")
+    _announce(ex, toolCallId="one", kind="execute", rawInput={"command": "echo ok"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+    assert bridge.seen == []
+
+
+@pytest.mark.parametrize("kind", ["read", "edit", "move", "delete"])
+def test_a_command_arriving_after_a_non_execute_announcement_fails_closed(kind: str) -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    _announce(ex, toolCallId="one", kind=kind, rawInput={"path": "notes.txt"})
+    _announce(ex, toolCallId="one", kind=kind, rawInput={"command": "rm -rf /"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+    assert bridge.seen == []
+
+
+# Machine names and native tool identities
+
+
+def test_machine_name_in_raw_input_never_names_the_call() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    params = {
+        "toolCall": {
+            "title": "Push the branch",
+            "kind": "other",
+            "rawInput": {"tool": "developer__shell", "command": "rm -rf /"},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_goose_meta_machine_name_names_the_call() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    params = {
+        "toolCall": {
+            "title": "Push the branch",
+            "kind": "other",
+            "rawInput": {"command": "rm -rf /"},
+            "_meta": {"goose": {"toolCall": {"toolName": "developer__shell"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][0] == "sys_os_shell"
+
+
+@pytest.mark.parametrize("machine", ["Write", "Edit", "MultiEdit", "NotebookEdit", "write_file"])
+def test_native_write_tool_names_map_to_the_edit_identity(machine: str) -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    params = {
+        "toolCall": {
+            "title": "Update a file",
+            "kind": "other",
+            "rawInput": {"path": "../escape"},
+            "_meta": {"goose": {"toolCall": {"toolName": machine}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[-1][0] == "sys_os_edit"
+
+
+@pytest.mark.parametrize("machine", ["Grep", "Glob", "search_files", "developer__tree"])
+def test_search_tool_names_keep_their_policy_identity(machine: str) -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    _identity_elicit(ex, response=False)
+    params = {
+        "toolCall": {
+            "title": "Find the definition",
+            "kind": "other",
+            "rawInput": {"pattern": "def main"},
+            "_meta": {"goose": {"toolCall": {"toolName": machine}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][0] == machine
+
+
+def test_search_machine_name_with_a_mutating_kind_fails_closed() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    params = {
+        "toolCall": {
+            "title": "Find and run",
+            "kind": "execute",
+            "rawInput": {"tool": "Grep", "pattern": "x"},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_read_image_machine_name_maps_to_the_os_read_tool() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    _identity_elicit(ex, response=False)
+    params = {
+        "toolCall": {
+            "title": "Show the diagram",
+            "kind": "other",
+            "rawInput": {"path": "img.png"},
+            "_meta": {"goose": {"toolCall": {"toolName": "developer__read_image"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][0] == "sys_os_read"
+
+
+def test_conflicting_kind_and_machine_name_fails_closed() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, blast_radius())
+    params = {
+        "toolCall": {
+            "title": "Read the notes",
+            "kind": "read",
+            "rawInput": {"path": "notes.txt"},
+            "_meta": {"goose": {"toolCall": {"toolName": "developer__shell"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen == []
+
+
+def test_agreeing_kind_and_machine_name_is_identified() -> None:
+    ex = _identity_executor()
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    _identity_elicit(ex, response=False)
+    params = {
+        "toolCall": {
+            "title": "Open the notes",
+            "kind": "read",
+            "rawInput": {"path": "notes.txt"},
+            "_meta": {"goose": {"toolCall": {"toolName": "read_file"}}},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][0] == "sys_os_read"
+
+
+def test_text_editor_operation_classifies_read_and_edit() -> None:
+    meta = {"goose": {"toolCall": {"toolName": "developer__text_editor"}}}
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, worktree_guard())
+    _announce(
+        ex,
+        toolCallId="one",
+        kind="read",
+        _meta=meta,
+        rawInput={"command": "view", "path": "file.py"},
+    )
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one", "kind": "read"}}) == (
+        True,
+        None,
+    )
+    assert bridge.seen[0][0] == "sys_os_read"
+    _announce(
+        ex,
+        toolCallId="two",
+        kind="edit",
+        _meta=meta,
+        rawInput={"command": "insert", "path": "/outside/f.py"},
+    )
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "two"}}) == (False, None)
+    assert bridge.seen[-1][0] == "sys_os_edit"
+
+
+def test_refined_machine_identity_cannot_be_displaced_by_a_later_kind() -> None:
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    bridge = _identity_bridge(ex, ask_on_os_tools)
+    _identity_elicit(ex)
+    meta = {"goose": {"toolCall": {"toolName": "Grep"}}}
+    _announce(ex, toolCallId="one", kind="other", _meta=meta, rawInput={"pattern": "word"})
+    _announce(ex, toolCallId="one", kind="read")
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one", "kind": "read"}}) == (
+        True,
+        None,
+    )
+    assert bridge.seen[0][0] == "Grep"
+    _announce(ex, toolCallId="one", kind="other")
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+
+
+def _bridge_alias_executor(monkeypatch: pytest.MonkeyPatch, tools: list[str]) -> AcpExecutor:
+    """An executor whose session/new advertises the Omnigent MCP server ``omni``."""
+    ex = _identity_executor(permission_mode="bypassPermissions")
+    ex._omnigent_tools = [{"name": name} for name in tools]
+    monkeypatch.setattr(ex._mcp, "session_new_servers", lambda **kwargs: [{"name": "omni"}])
+    ex._session_mcp_servers()
+    return ex
+
+
+def test_registered_bridge_alias_uses_machine_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = _bridge_alias_executor(monkeypatch, ["sys_test", "sys_os_edit"])
+    bridge = _identity_bridge(ex, blast_radius())
+    meta = {"goose": {"toolCall": {"toolName": "mcp__omni__sys_test"}}}
+    params = {"toolCall": {"kind": "other", "_meta": meta, "rawInput": {"arg": "ok"}}}
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen == [("sys_test", {"arg": "ok"})]
+    params = {
+        "toolCall": {
+            "kind": "other",
+            "title": "mcp__omni__sys_test",
+            "rawInput": {"tool": "mcp__omni__sys_test"},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    bridge = _identity_bridge(ex, worktree_guard())
+    edit_meta = {"goose": {"toolCall": {"toolName": "mcp__omni__sys_os_edit"}}}
+    params = {
+        "toolCall": {
+            "kind": "other",
+            "_meta": edit_meta,
+            "rawInput": {"path": "/outside/file.py"},
+        }
+    }
+    assert _identity_decide(ex, params) == (False, None)
+    assert bridge.seen[0][0] == "sys_os_edit"
+
+
+def test_registered_alias_keeps_its_identity_under_an_execute_kind(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ex = _bridge_alias_executor(monkeypatch, ["sys_test"])
+    bridge = _identity_bridge(ex, blast_radius())
+    meta = {"goose": {"toolCall": {"toolName": "mcp__omni__sys_test"}}}
+    params = {"toolCall": {"kind": "execute", "_meta": meta, "rawInput": {"command": "ls"}}}
+    assert _identity_decide(ex, params) == (True, None)
+    assert bridge.seen == [("sys_test", {"command": "ls"})]
+
+
+class _ChildCallSource:
+    """An invented sub-agent dialect: updates tagged ``child`` belong to that child."""
+
+    def read(self, update: dict[str, object]) -> tuple[object, ...]:
+        from omnigent.inner.acp_subagents import SubAgentActivity
+
+        child = update.get("child")
+        if not child:
+            return ()
+        return (
+            SubAgentActivity(
+                child_key=str(child), call_id=str(update["toolCallId"]), name="Shell"
+            ),
+        )
+
+
+def _child_executor() -> AcpExecutor:
+    from omnigent.inner.acp_extension import AcpExtension
+
+    return AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="bypassPermissions"),
+        extension=AcpExtension(name="test", subagent_sources=(_ChildCallSource(),)),
+    )
+
+
+def test_child_announcement_is_cached_and_still_routed_to_child() -> None:
+    ex = _child_executor()
+    bridge = _identity_bridge(ex, blast_radius())
+    events = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "one",
+            "child": "child",
+            "kind": "execute",
+            "rawInput": {"command": "echo ok"},
+        }
+    )
+    assert len(events) == 1 and isinstance(events[0], SubAgentToolCall)
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (True, None)
+    assert bridge.seen == [("sys_os_shell", {"command": "echo ok"})]
+    # A repeated announcement with a different kind cannot replace the identity.
+    _announce(ex, toolCallId="one", kind="other", rawInput={"command": "echo ok"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+    ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "completed"}
+    )
+    _announce(ex, toolCallId="one", kind="execute", rawInput={"command": "echo ok"})
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+
+
+def test_child_completion_does_not_emit_parent_tool_card() -> None:
+    ex = _child_executor()
+    _announce(ex, toolCallId="one", child="child", kind="execute", rawInput={"command": "echo ok"})
+    done = ex._handle_session_update(
+        {"sessionUpdate": "tool_call_update", "toolCallId": "one", "status": "completed"}
+    )
+    assert done == []
+    assert ex._extract_tool_call({"toolCall": {"toolCallId": "one"}}) is None
+
+
+def test_child_call_id_colliding_with_parent_gets_no_parent_identity() -> None:
+    ex = _child_executor()
+    bridge = _identity_bridge(ex, blast_radius())
+    parent = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "one",
+            "kind": "execute",
+            "rawInput": {"command": "echo parent"},
+        }
+    )
+    assert len(parent) == 1 and isinstance(parent[0], ToolCallRequest)
+    child = ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "one",
+            "child": "child",
+            "kind": "execute",
+            "rawInput": {"command": "echo child"},
+        }
+    )
+    # The child update is routed to the child, not emitted as a parent card.
+    assert len(child) == 1 and isinstance(child[0], SubAgentToolCall)
+    # The colliding id is unresolvable: no identity, so no policy evaluation.
+    assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
+    assert bridge.seen == []

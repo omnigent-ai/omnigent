@@ -1,4 +1,4 @@
-import type { AssistantMessagePhase } from "./conversationItems";
+import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -153,6 +153,7 @@ export interface ToolResult {
   type: "tool_result";
   callId: string;
   output: string;
+  cancelled?: boolean;
   itemId: string;
   responseId: string;
 }
@@ -247,6 +248,8 @@ export interface ElicitationRequest {
    * structured command details that let the UI render the approval
    * without dumping the full Codex JSON-RPC payload.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;
@@ -387,6 +390,12 @@ export interface SlashCommand {
   /** Human author email when the server attributed one; carried onto
    * the synthesized user-echo bubble for shared-session labels. */
   createdBy?: string;
+  /**
+   * The pending entry this command settles: its id, or `null` when correlation
+   * is absent or expired. Absent when the receipt names no owner
+   * (a skill invoked from the composer, an older server).
+   */
+  clearedPendingId?: string | null;
   itemId: string;
   responseId: string;
 }
@@ -422,6 +431,7 @@ export interface RoutingDecision {
  */
 export interface TerminalCommandEvent {
   type: "terminal_command";
+  submission?: TerminalCommandSubmission;
   /** `"input"` for the command line; `"output"` for stdout/stderr. */
   kind: "input" | "output";
   input: string | null;
@@ -834,7 +844,10 @@ export interface SessionInterruptedEvent {
   type: "session_interrupted";
   /** Unix epoch seconds when the interrupt request reached the server. */
   requestedAt: number;
-  /** Response id interrupted by a terminal-backed integration, when known. */
+  /**
+   * Turn the Stop targeted, when the server knew it. A different, known active
+   * response means this is a late ack for an older turn; see `isStaleInterrupt`.
+   */
   responseId?: string;
 }
 
@@ -997,7 +1010,7 @@ export interface SessionSupersededEvent {
   /** The conversation id to redirect to. */
   targetConversationId: string;
   /** Why the session was superseded. */
-  reason: "clear" | "rewind";
+  reason: "clear" | "rewind" | "role_restart";
 }
 
 /**
@@ -1033,6 +1046,10 @@ export interface BrowserActionRequestEvent {
   action: string;
   /** Action-specific args (url, ref, selector, text, …); shape validated per-action. */
   args: Record<string, unknown>;
+  /** The session's own runner lets the bound desktop's Mac Chrome run it. */
+  macChromeEligible?: boolean;
+  /** The desktop device the session's Chrome browser is bound to, if any. */
+  boundDevice?: string | null;
 }
 
 export interface UiOpenFileEvent {

@@ -2,7 +2,7 @@
 // right-click, offers its file actions, including rooting the Files tree at a folder.
 
 import { Fragment, useLayoutEffect, useRef, useState } from "react";
-import { XIcon } from "lucide-react";
+import { FolderDotIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
@@ -34,7 +34,11 @@ interface FileBreadcrumbsProps {
   onOpenFile?: (path: string) => void;
   /** Whether this viewer may root the Files tree outside the workspace. */
   canBrowseOutside?: boolean;
+  /** Leaves the file for the list of every file; a workspace file's path then starts with `/`. */
+  onShowAllFiles?: () => void;
 }
+
+export const SHOW_ALL_FILES_LABEL = "Show all files";
 
 const SEGMENT_CLASS =
   "shrink-0 whitespace-nowrap rounded-[var(--radius-sm)] px-1 py-0.5 text-sm text-muted-foreground outline-none hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=open]:bg-muted data-[state=open]:text-foreground";
@@ -45,8 +49,11 @@ export function FileBreadcrumbs({
   workspaceName,
   onOpenFile,
   canBrowseOutside = false,
+  onShowAllFiles,
 }: FileBreadcrumbsProps) {
   const segments = breadcrumbSegments(path);
+  const showsRoot =
+    onShowAllFiles !== undefined && !path.startsWith("/") && canBrowseBreadcrumbs(path);
   const browsable = onOpenFile !== undefined && canBrowseBreadcrumbs(path);
   // The segment whose tree is open; another file or conversation closes it for good.
   const viewedFile = `${conversationId}\0${path}`;
@@ -138,9 +145,22 @@ export function FileBreadcrumbs({
       {/* The whole path scrolls sideways; the file's own segment stays in view. */}
       <TabStripScroller fadeEdges>
         <ol className="flex items-center">
+          {showsRoot && (
+            <li className="flex shrink-0 items-center">
+              <button
+                type="button"
+                className={cn(SEGMENT_CLASS, "flex items-center")}
+                aria-label={SHOW_ALL_FILES_LABEL}
+                title={SHOW_ALL_FILES_LABEL}
+                onClick={onShowAllFiles}
+              >
+                <FolderDotIcon aria-hidden className="size-3.5" />
+              </button>
+            </li>
+          )}
           {segments.map((segment, index) => (
             <Fragment key={segment.path}>
-              {index > 0 && (
+              {(index > 0 || showsRoot) && (
                 <li aria-hidden className="shrink-0 px-0.5 text-sm text-muted-foreground/70">
                   ›
                 </li>

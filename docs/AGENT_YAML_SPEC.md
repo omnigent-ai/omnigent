@@ -49,7 +49,7 @@ of the agent YAML.
 | `terminals` | Optional | Named interactive terminal environments the agent can launch. |
 | `async` | Optional | Whether async work tools are exposed. Defaults to `true`. |
 | `cancellable` | Optional | Whether the session can be cancelled. Defaults to `true`. |
-| `timers` | Optional | Whether timer tools are exposed. Defaults to `false`. |
+| `timers` | Optional | Whether timer tools are exposed. Defaults to `true`; set `false` to turn them off. |
 | `tool_groups` | Optional | Opt out of framework-owned tool groups the agent cannot use. Every group defaults to `true`. |
 
 ## Executor
@@ -293,9 +293,8 @@ apply on the next terminal launch; explicit native CLI arguments remain availabl
 `harness: copilot` runs the agent through the
 [GitHub Copilot SDK](https://pypi.org/project/github-copilot-sdk/)
 (`pip install "omnigent[copilot]"`). The SDK bundles the Copilot CLI it drives
-as a backing server, so no separate CLI install is needed. Like cursor and
-antigravity it talks only to GitHub's Copilot backend — there is no Databricks
-gateway / `auth.type: databricks` path. Authenticate with a **GitHub token** that
+as a backing server, so no separate CLI install is needed. By default it talks
+to GitHub's Copilot backend. Authenticate with a **GitHub token** that
 carries Copilot access: a fine-grained PAT with the "Copilot Requests"
 permission, or an OAuth token from the GitHub CLI (`gh auth token`) / Copilot
 CLI. Resolution: spec `auth.api_key` → a token registered via `omnigent setup`
@@ -313,10 +312,15 @@ executor:
     api_key: ${GH_TOKEN}       # a GitHub token with Copilot access
 ```
 
-To route through OpenRouter / a gateway, declare a key/gateway provider in
+To route through a LiteLLM proxy, OpenRouter or another Anthropic- or
+OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
 `~/.omnigent/config.yaml` and reference it (`auth: {type: provider, name: …}`),
-or set `auth.base_url` to the OpenAI-compatible endpoint alongside the key.
-For Databricks, use `auth: {type: databricks, profile: …}`.
+or set `copilot: {backend: provider, provider: <name>}` to make it Copilot's
+default. Copilot then uses the SDK's bring-your-own-key mode: no GitHub token is
+used, the model id is the provider's own (a Claude model uses the provider's
+`anthropic` family and others `openai`; a provider with only one of the two
+serves every model through it), and the provider's `wire_api` selects Chat
+Completions or Responses. For Databricks, use `auth: {type: databricks, profile: …}`.
 
 ### Kimi Code
 
@@ -338,6 +342,22 @@ declares no `executor.auth` block. To route through a gateway, either set
 shell, declare a key/gateway provider in `~/.omnigent/config.yaml`, or use
 `executor.auth: {type: databricks, profile: …}` and let Omnigent resolve
 the workspace.
+
+Tool-call policies on Kimi turns need Kimi Code 2.6.0 or newer. With that version,
+a turn that has policies to apply runs through `kimi acp` instead of
+`kimi -p`, so each native tool call (shell, file read and edit, web fetch) goes
+through the TOOL_CALL policy and approval cards before it runs. On those turns:
+
+- Sub-agent tools (`Agent`, `AgentSwarm`) are not available.
+- User-level MCP servers and Kimi hooks are not loaded; the turn starts from a
+  private Kimi home that keeps only the model and provider settings.
+- Skills come from `HARNESS_KIMI_SKILLS_DIRS`, not from the user's Kimi home.
+- `HARNESS_KIMI_CONTINUE_LAST` is ignored.
+
+On Kimi older than 2.6.0, or when the installed version cannot be read, a turn with
+policies to apply runs `kimi -p` without them and logs one warning per session. Setting
+`KIMI_UNSUPPORTED_POLICY_MODE` to `"refuse"` in `omnigent/inner/kimi_executor.py`
+fails those turns instead.
 
 CLI flags such as `--harness` and `--model` can override or supply missing
 executor values for a run. Databricks credentials come from the spec's
@@ -750,6 +770,13 @@ to share one policy across `sys_os_*` and terminals, and how to set up network
 egress rules, see the `sandbox:` examples below and the sandbox source under
 `omnigent/inner/`.
 
+`sandbox.docker_build` is an experimental boolean request for Linux bwrap
+build support, and defaults to `false`. This release has no build engine:
+setting it to `true` logs read-only prerequisite diagnostics and leaves the
+existing sandbox restrictions intact. Unverified storage, launcher permissions
+and shared resource accounting are reported as unavailable. It never connects
+to a host Docker daemon. With the option absent or `false`, no build checks run.
+
 Runner-local `sys_os_read`, `sys_os_write` and `sys_os_edit` calls reuse a helper
 within a session when the environment spec, sandbox mounts and inherited
 environment values remain unchanged.
@@ -1013,10 +1040,29 @@ that support a stdin/stdout proxy can run
 sandboxed terminal. For example, OpenSSH can use
 `ssh -o 'ProxyCommand=omnigent-egress-connect git_host' git@github.com`
 with the `git_host` route above, a separately available SSH credential, and
-its own pinned host key. A
-plain `psql -h db.internal.example` cannot use this connector directly;
-PostgreSQL client wiring and secretless credentials require the separate
-PostgreSQL capability. Native Codex workers and sandbox backends other than
+its own pinned host key.
+
+On `linux_bwrap`, hostname routes on unprivileged ports (`>= 1024`) also work
+for clients that connect directly to `host:port` without `HTTP(S)_PROXY` or
+`omnigent-egress-connect`:
+
+- Each distinct hostname gets its own loopback IPv4 address from
+  `127.254.0.0/16` in a read-only `/etc/hosts` overlay (a launch-time snapshot
+  preserving the host's original `/etc/hosts` entries, or `127.0.0.1 localhost`
+  if `/etc/hosts` is unreadable), with an in-namespace TCP relay bound on each
+  granted port.
+- Multiple hostnames can share the same port, multiple ports on one hostname
+  share its loopback IP, and TLS SNI / server certificate verification stay
+  intact end-to-end (no MITM).
+- Redirected hostnames resolve to loopback for all ports inside the sandbox;
+  the broker's existing concurrency, idle, session, and transfer limits still
+  apply.
+- Raw IP routes, privileged ports (`< 1024`), ambiguous duplicate `(host, port)`
+  routes (logged as a warning), and `darwin_seatbelt` (macOS) continue using
+  `omnigent-egress-connect`.
+
+Secretless PostgreSQL credentials still require the separate PostgreSQL
+capability. Native Codex workers and sandbox backends other than
 `linux_bwrap` and `darwin_seatbelt` reject `tcp_egress` rather than silently
 discarding the route. Native launchers that have not started a TCP broker
 also fail at spawn rather than retaining direct network access. Git SSH
@@ -1362,6 +1408,7 @@ tool_groups:
   user_inbox: false       # sys_user_inbox_post / sys_user_inbox_list
   memory: false           # memory_search / _get / _list / _write / _delete
   files: true             # sys_files_upload / sys_files_list / sys_files_download (off by default)
+  spaces: false          # sys_space_* (spaces: describe, create, records, actions, comments, revisions)
 ```
 
 Every group except `files` defaults to `true`, so omitting the block changes
@@ -1369,14 +1416,18 @@ nothing; `files` defaults to `false`, so an agent that shares files with the
 user sets `files: true`. Values
 must be booleans and group names must match exactly; a typo fails the load
 rather than silently leaving the group registered. The `journal` group also
-requires the server's `workflows` feature flag, which defaults off; enable it
-with `OMNIGENT_FEATURES=workflows` on the server. The `user_inbox` group, which
+requires the server's `workflows` feature flag, which defaults on. To disable
+workflows for all agents, append `-workflows` to the server's
+`OMNIGENT_FEATURES`. The `user_inbox` group, which
 posts to and reads the session owner's Inbox, requires the server's `user_inbox`
 feature flag, which defaults on; turn it off with `OMNIGENT_FEATURES=-user_inbox`.
+The `spaces` group requires the server's `spaces` feature flag, which
+defaults off; enable it with `OMNIGENT_FEATURES=spaces` on the server.
 Disabling `browser` also
 drops the embedded-browser guidance from the composed system prompt, and
 disabling `journal` also drops the `/workflow` and `/save-workflow` skills (see
-[Session journal](session-journal.md)). The block is read the same way from a
+[Session journal](session-journal.md)), and disabling `spaces` drops the
+agent-facing `space` skill. The block is read the same way from a
 `config.yaml` bundle and a single-file agent YAML.
 
 The `memory` group is the long-term memory tools. It applies only when the server
@@ -1411,10 +1462,17 @@ entries and rename such policy selectors to the `sys_` names.
 `sys_agent_list` / `sys_agent_get`.
 
 The session read tools (`sys_session_list` / `sys_session_get_history` /
-`sys_session_get_info`), `sys_session_rename`, `ui_open_file`, and `sys_cancel_task`
+`sys_session_get_info`), `sys_session_rename`, `sys_session_compact`, `ui_open_file`, and `sys_cancel_task`
 have no key: any agent in a multi-agent session needs the reads, and async work
 handles point at the cancel tool. [`ui_open_file`](agent-ui-api.md) asks current
 session viewers to open a workspace-relative file without switching sessions.
+`sys_session_compact()` queues compaction of the calling session after its turn
+ends. Save essential working state first, call it directly, then finish the turn.
+Pending requests coalesce; a queued result confirms acceptance, not completion.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
+It uses the existing compaction support in Claude SDK and native Claude, Codex,
+OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
 ## Complete example
 

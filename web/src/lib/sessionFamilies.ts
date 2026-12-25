@@ -1,11 +1,25 @@
 import type { Conversation } from "@/hooks/useConversations";
 import { PINNED_LABEL_KEY } from "./sessionListCache";
 
+/** Families that list only their head row, keyed by family id. */
+export type CollapsedSessionFamilies = Pick<ReadonlySet<string>, "has">;
+
+/**
+ * Persisted family members switch from the session title; local drafts keep their
+ * sidebar navigation and discard action. The head stands in for an open nested agent.
+ */
+export const EVERY_SESSION_FAMILY_COLLAPSED: CollapsedSessionFamilies = { has: () => true };
+
 /** Legacy personal pins do not detach members from their family. */
 export function isSessionPinned(row: Conversation, pinnedIds?: ReadonlySet<string>): boolean {
   if (row.family?.pinned) return true;
   if (isIndentedSibling(row)) return pinnedIds?.has(row.family!.representative_id!) === true;
   return row.labels?.[PINNED_LABEL_KEY] !== undefined || pinnedIds?.has(row.id) === true;
+}
+
+/** Whether consecutive rows belong to the same session family. */
+export function continuesSessionFamily(row: Conversation, previous: Conversation): boolean {
+  return row.family != null && row.family.id === previous.family?.id;
 }
 
 /** Display groups retain a surviving representative while deletion metadata refreshes. */
@@ -33,12 +47,26 @@ export function sessionFamilyGroups(rows: readonly Conversation[]): Map<string, 
   return families;
 }
 
-/** Retain each family's position, with its representative before any visible peers. */
+function isLocalDraft(row: Conversation): boolean {
+  return row.provisional === true || row.nested_draft_source_id !== undefined;
+}
+
+/** Keep each family's slot in `rows`: head, then local drafts, then members in `memberOrder`. */
 export function orderSessionFamilies(
   rows: readonly Conversation[],
-  collapsedFamilies?: ReadonlySet<string>,
+  collapsedFamilies?: CollapsedSessionFamilies,
+  memberOrder: readonly Conversation[] = rows,
 ): Conversation[] {
   const families = sessionFamilyGroups(rows);
+  const position = new Map(memberOrder.map((row, index) => [row.id, index]));
+  const rank = (row: Conversation) => position.get(row.id) ?? position.size;
+  for (const members of families.values()) {
+    const nested = members.splice(1);
+    members.push(
+      ...nested.filter(isLocalDraft),
+      ...nested.filter((row) => !isLocalDraft(row)).sort((a, b) => rank(a) - rank(b)),
+    );
+  }
   const emitted = new Set<string>();
   const result: Conversation[] = [];
   for (const row of rows) {
@@ -46,7 +74,10 @@ export function orderSessionFamilies(
     const members = row.family ? families.get(row.family.id)! : [row];
     const collapsed = row.family && collapsedFamilies?.has(row.family.id);
     for (const member of members) {
-      if (!emitted.has(member.id) && (!collapsed || member === members[0])) result.push(member);
+      const retainDraft =
+        collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED && isLocalDraft(member);
+      if (!emitted.has(member.id) && (!collapsed || member === members[0] || retainDraft))
+        result.push(member);
       emitted.add(member.id);
     }
   }
@@ -56,21 +87,22 @@ export function orderSessionFamilies(
 /**
  * The rows a collapsed project folder keeps listing for the open session: its family,
  * so nested sessions stay reachable. A collapsed family shows only its head, so an
- * open nested member of one is held alone.
+ * open nested member of one is held alone, or by its head when every family collapses.
  */
 export function heldFolderRows(
   rows: readonly Conversation[],
   openId: string | null | undefined,
-  collapsedFamilies: ReadonlySet<string>,
+  collapsedFamilies: CollapsedSessionFamilies,
 ): Conversation[] {
   const open = rows.find((row) => row.id === openId);
   if (!open) return [];
   const familyId = open.family?.id;
   if (familyId === undefined) return [open];
-  const members = sessionFamilyGroups(rows.filter((row) => row.family?.id === familyId)).get(
-    familyId,
-  )!;
-  return collapsedFamilies.has(familyId) && members[0] !== open ? [open] : members;
+  const members = orderSessionFamilies(rows.filter((row) => row.family?.id === familyId));
+  if (!collapsedFamilies.has(familyId) || members[0] === open) return members;
+  return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED
+    ? orderSessionFamilies(members, collapsedFamilies)
+    : [open];
 }
 
 export function isIndentedSibling(row: Conversation): boolean {

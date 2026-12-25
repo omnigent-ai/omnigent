@@ -21,14 +21,24 @@ import type { ActiveSelection, SaveStatus } from "./codeViewerHelpers";
 // need the props, not a real DOM editor).
 const h = vi.hoisted(() => ({
   editorProps: null as {
-    options?: { readOnly?: boolean; fontWeight?: string; wordWrap?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   } | null,
 }));
 vi.mock("@monaco-editor/react", () => ({
   Editor: (props: {
-    options?: { readOnly?: boolean; fontWeight?: string; wordWrap?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   }) => {
@@ -48,7 +58,7 @@ vi.mock("./monacoSetup", () => ({
 }));
 
 vi.mock("next-themes", () => ({ useTheme: () => ({ resolvedTheme: "light" }) }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn(), useCanComment: vi.fn() }));
 vi.mock("./useMarkdownEditorSync", () => ({ useMarkdownEditorSync: vi.fn() }));
 vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -106,6 +116,8 @@ const CONTENT = "abc\ndefgh\nij";
 function setupHooks(
   overrides: {
     canEdit?: boolean;
+    // Defaults to canEdit: a read-only viewer can't comment either.
+    canComment?: boolean;
     isDirty?: boolean;
     // Write-mutation state — the save-status chip is derived from these.
     isPending?: boolean;
@@ -118,6 +130,9 @@ function setupHooks(
   } = {},
 ) {
   vi.mocked(permissions.useCanEdit).mockReturnValue(overrides.canEdit ?? true);
+  vi.mocked(permissions.useCanComment).mockReturnValue(
+    overrides.canComment ?? overrides.canEdit ?? true,
+  );
   vi.mocked(syncHook.useMarkdownEditorSync).mockReturnValue({
     editorKey: 1,
     isDirty: overrides.isDirty ?? false,
@@ -141,6 +156,7 @@ function setupHooks(
 
 function renderEditor(
   props: {
+    path?: string;
     truncated?: boolean;
     onSaveStatusChange?: (s: SaveStatus) => void;
   } = {},
@@ -299,6 +315,22 @@ describe("MonacoCodeEditor read-only / truncated gating", () => {
     await waitFor(() => expect(h.editorProps).not.toBeNull());
     expect(h.editorProps?.options?.fontWeight).toBe("500");
   });
+});
+
+describe("MonacoCodeEditor word suggestions", () => {
+  it.each(["notes.md", "notes.markdown", "src/a.ts", "notes.txt"])(
+    "disables word suggestions only when %s is Markdown",
+    async (path) => {
+      renderEditor({ path });
+      await waitFor(() => expect(h.editorProps).not.toBeNull());
+
+      if (path === "notes.md" || path === "notes.markdown") {
+        expect(h.editorProps?.options?.wordBasedSuggestions).toBe("off");
+      } else {
+        expect(h.editorProps?.options).not.toHaveProperty("wordBasedSuggestions");
+      }
+    },
+  );
 });
 
 describe("MonacoCodeEditor word wrap", () => {

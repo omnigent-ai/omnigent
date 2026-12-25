@@ -15,6 +15,7 @@ Layout (per bridge id):
         auth.secret         # OPENCODE_PASSWORD for this server
         xdg-data/           # XDG_DATA_HOME for the per-session opencode
         xdg-config/         # XDG_CONFIG_HOME for the per-session opencode
+        xdg-state/          # XDG_STATE_HOME for the per-session opencode (TUI tabs)
 
 State (server URL, opencode session id, active message) is written by the
 runner-owned server manager / forwarder and read by the harness executor;
@@ -31,7 +32,6 @@ import json
 import logging
 import os
 import secrets
-import sqlite3
 import tempfile
 import urllib.parse
 from collections.abc import Iterable, Mapping
@@ -68,6 +68,7 @@ _STATE_FILE = "state.json"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
+_XDG_STATE_DIR = "xdg-state"
 # Token file the shared ``omnigent.harnesses.claude_native.bridge serve-mcp`` reads to
 # boot (filename MUST match ``claude_native_bridge._CONFIG_FILE``). opencode
 # launches that serve-mcp as a ``{type:"local"}`` MCP server which relays the
@@ -94,12 +95,24 @@ import fs from "node:fs"
 const BASE = (process.env.OMNIGENT_POLICY_URL || "").replace(/\/+$/, "")
 const SESSION = process.env.OMNIGENT_SESSION_ID || ""
 const RELAY_FILE = process.env.OMNIGENT_RELAY_FILE || ""
-let POLICY_HEADERS = {}
-try {
-  POLICY_HEADERS = JSON.parse(process.env.OMNIGENT_POLICY_HEADERS || "{}") || {}
-} catch (_e) {
-  POLICY_HEADERS = {}
+// The fallback headers carry a bearer, so they live in a 0600 file rather than in
+// the environment the agent's shell inherits. They are read once, at load: the
+// agent can rewrite the file later, but not the copy this process already holds.
+// null means a headers file was provisioned but is unreadable or has no bearer:
+// an empty file must not become an unauthenticated request whose 401 reads as ALLOW.
+function loadPolicyHeaders() {
+  const file = process.env.OMNIGENT_POLICY_HEADERS_FILE || ""
+  if (!file) return {}
+  try {
+    const d = JSON.parse(fs.readFileSync(file, "utf8"))
+    if (d && typeof d === "object" && !Array.isArray(d) &&
+        typeof d.Authorization === "string" && d.Authorization) return d
+  } catch (_e) {}
+  return null
 }
+const POLICY_HEADERS = loadPolicyHeaders()
+// Set when the runner provisioned no fallback bearer: every call must go through the relay.
+const REQUIRE_RELAY = process.env.OMNIGENT_POLICY_REQUIRE_RELAY === "1"
 const TIMEOUT_MS = 600000
 const DENY = "POLICY_ACTION_DENY"
 
@@ -119,6 +132,16 @@ async function evaluate(type, target, data) {
   // Unwired (no server/session) or any transport failure allows: fail open.
   if (!BASE || !SESSION) return { result: "ALLOW" }
   const relay = relayCredentials()
+  // An unauthenticated request's 401 would be read as ALLOW, so with no fallback
+  // bearer a missing relay denies.
+  if (!relay && REQUIRE_RELAY) {
+    return { result: DENY, reason: "policy relay unavailable" }
+  }
+  // Without the relay, a provisioned but unreadable fallback credential must not
+  // send an unauthenticated request: its 401 would be read as ALLOW.
+  if (!relay && POLICY_HEADERS === null) {
+    return { result: DENY, reason: "policy fallback credentials unavailable" }
+  }
   const url = relay
     ? relay.url.replace(/\/+$/, "") + "/policies/evaluate"
     : BASE + "/v1/sessions/" + encodeURIComponent(SESSION) + "/policies/evaluate"
@@ -230,7 +253,7 @@ def write_opencode_policy_plugin(bridge_dir: Path) -> Path:
     Write the Omnigent policy-bridge plugin package and return its directory.
 
     The runner registers the directory in ``opencode.json`` ``plugins`` and stamps
-    ``OMNIGENT_POLICY_URL`` / ``OMNIGENT_SESSION_ID`` / ``OMNIGENT_POLICY_HEADERS``
+    ``OMNIGENT_POLICY_URL`` / ``OMNIGENT_SESSION_ID`` / ``OMNIGENT_POLICY_HEADERS_FILE``
     / ``OMNIGENT_RELAY_FILE`` on ``opencode serve``. Overwritten each launch.
 
     :param bridge_dir: OpenCode-native bridge directory.
@@ -240,6 +263,40 @@ def write_opencode_policy_plugin(bridge_dir: Path) -> Path:
     return write_plugin_package(
         bridge_dir, OPENCODE_POLICY_PLUGIN_ID, source=_OPENCODE_POLICY_PLUGIN_JS
     )
+
+
+# The plugin's fallback headers hold the runner's bearer, so they are written to
+# this 0600 file instead of an environment variable the agent's shell inherits.
+POLICY_HEADERS_FILE = "policy_headers.json"
+
+
+def write_opencode_policy_headers(bridge_dir: Path, headers: dict[str, str] | None) -> Path:
+    """
+    Write the policy plugin's fallback request headers and return the file path.
+
+    The plugin reads the file once when ``opencode serve`` loads it, and uses the
+    headers only until ``tool_relay.json`` exists. ``None`` or an empty dict
+    removes any file an earlier launch left.
+
+    :param bridge_dir: OpenCode-native bridge directory.
+    :param headers: Request headers for ``/v1/sessions/{id}/policies/evaluate``.
+    :returns: ``<bridge_dir>/policy_headers.json``.
+    """
+    bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = bridge_dir / POLICY_HEADERS_FILE
+    if not headers:
+        path.unlink(missing_ok=True)
+        return path
+    fd, tmp_name = tempfile.mkstemp(prefix=f"{POLICY_HEADERS_FILE}.", dir=str(bridge_dir))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(headers, handle, sort_keys=True)
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    return path
 
 
 _STATE_VERSION = 1
@@ -298,6 +355,8 @@ class OpenCodeNativeBridgeState:
     workspace: str | None = None
     last_event_id: str | None = None
     last_applied_model: str | None = None
+    server_pid: int | None = None
+    server_start_id: str | None = None
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -367,6 +426,7 @@ def prepare_bridge_dir(bridge_id: str) -> Path:
         os.chmod(bridge_dir, 0o700)
         xdg_data_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         xdg_config_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        xdg_state_home_for_bridge_dir(bridge_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
         # Owner-pid marker for the periodic dead-owner prune; refreshed every
         # turn so it always names the current runner. See native_bridge_common.
         native_bridge_common.write_owner_pid_marker(bridge_dir)
@@ -474,6 +534,18 @@ def xdg_config_home_for_bridge_dir(bridge_dir: Path) -> Path:
     return bridge_dir / _XDG_CONFIG_DIR
 
 
+def xdg_state_home_for_bridge_dir(bridge_dir: Path) -> Path:
+    """
+    Return the per-session ``XDG_STATE_HOME`` for *bridge_dir*.
+
+    The OpenCode TUI keeps its open session tabs there, keyed by directory.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: Absolute ``XDG_STATE_HOME`` directory.
+    """
+    return bridge_dir / _XDG_STATE_DIR
+
+
 def opencode_db_path_for_bridge_dir(bridge_dir: Path) -> Path:
     """
     Return the per-session OpenCode SQLite path for *bridge_dir*.
@@ -506,6 +578,11 @@ def snapshot_opencode_database(source: Path, dest_bridge_dir: Path) -> bool:
         behind) when the source DB is missing or its schema is unrecognized.
     """
     if not source.is_file():
+        return False
+    try:
+        # Lazy import: some Python builds lack ``_sqlite3``.
+        import sqlite3
+    except ImportError:
         return False
     dest = opencode_db_path_for_bridge_dir(dest_bridge_dir)
     try:
@@ -730,14 +807,8 @@ def state_path(bridge_dir: Path) -> Path:
     return bridge_dir / _STATE_FILE
 
 
-def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
-    """
-    Persist shared native OpenCode state atomically.
-
-    :param bridge_dir: Native OpenCode bridge directory.
-    :param state: State payload to persist.
-    :returns: None.
-    """
+def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
+    """Persist ``state.json`` atomically while caller holds ``bridge_dir_preparation_lock``."""
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = state_path(bridge_dir)
     fd, tmp_name = tempfile.mkstemp(prefix=f"{_STATE_FILE}.", dir=str(bridge_dir))
@@ -758,6 +829,8 @@ def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> No
                     "workspace": state.workspace,
                     "last_event_id": state.last_event_id,
                     "last_applied_model": state.last_applied_model,
+                    "server_pid": state.server_pid,
+                    "server_start_id": state.server_start_id,
                 },
                 handle,
                 sort_keys=True,
@@ -769,23 +842,38 @@ def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> No
             os.unlink(tmp_name)
 
 
+def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
+    """
+    Persist shared native OpenCode state atomically under the cross-process bridge lock.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param state: State payload to persist.
+    :returns: None.
+    """
+    bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        _write_bridge_state_unlocked(bridge_dir, state)
+
+
 def clear_bridge_state(bridge_dir: Path) -> None:
     """
     Remove stale native OpenCode runtime state for a bridge directory.
 
     New server launches reuse the same bridge directory for a conversation
     id, but the old ``state.json`` may point at a server URL from a
-    previous process. Clear it before starting the new server so web
-    message forwarding waits for the new launch to publish its current URL
-    and session instead of injecting into stale state.
+    previous process. Clear it under the cross-process bridge lock so an
+    in-flight state update cannot recreate ``state.json`` after a clear.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: None.
     """
-    try:
-        state_path(bridge_dir).unlink()
-    except FileNotFoundError:
+    if not bridge_dir.is_dir():
         return
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        try:
+            state_path(bridge_dir).unlink()
+        except FileNotFoundError:
+            return
 
 
 def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
@@ -821,6 +909,12 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         value = raw.get(key)
         return value if isinstance(value, str) and value else None
 
+    raw_pid = raw.get("server_pid")
+    server_pid = (
+        raw_pid
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+        else None
+    )
     status = raw.get("status")
     return OpenCodeNativeBridgeState(
         session_id=session_id,
@@ -835,6 +929,8 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         workspace=_opt_str("workspace"),
         last_event_id=_opt_str("last_event_id"),
         last_applied_model=_opt_str("last_applied_model"),
+        server_pid=server_pid,
+        server_start_id=_opt_str("server_start_id"),
     )
 
 
@@ -853,19 +949,22 @@ def update_active_message_id(
         leaves the existing status untouched.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return
     import dataclasses
 
-    write_bridge_state(
-        bridge_dir,
-        dataclasses.replace(
-            state,
-            active_message_id=active_message_id,
-            status=status if status is not None else state.status,
-        ),
-    )
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir,
+            dataclasses.replace(
+                state,
+                active_message_id=active_message_id,
+                status=status if status is not None else state.status,
+            ),
+        )
 
 
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
@@ -876,12 +975,17 @@ def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     :param last_event_id: Last SSE event id, e.g. ``"evt_..."``.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return
     import dataclasses
 
-    write_bridge_state(bridge_dir, dataclasses.replace(state, last_event_id=last_event_id))
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, last_event_id=last_event_id)
+        )
 
 
 def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
@@ -900,14 +1004,19 @@ def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present (server not launched yet).
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return False
     import dataclasses
 
-    normalized = model_override.strip() if isinstance(model_override, str) else None
-    write_bridge_state(bridge_dir, dataclasses.replace(state, model_override=normalized or None))
-    return True
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        normalized = model_override.strip() if isinstance(model_override, str) else None
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, model_override=normalized or None)
+        )
+        return True
 
 
 def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
@@ -920,16 +1029,19 @@ def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return False
     import dataclasses
 
-    normalized = model.strip() if isinstance(model, str) else None
-    write_bridge_state(
-        bridge_dir, dataclasses.replace(state, last_applied_model=normalized or None)
-    )
-    return True
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        normalized = model.strip() if isinstance(model, str) else None
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, last_applied_model=normalized or None)
+        )
+        return True
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

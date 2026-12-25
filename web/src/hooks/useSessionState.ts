@@ -11,7 +11,7 @@
 // and the failed lifecycle status.
 
 import type { Conversation } from "@/hooks/useConversations";
-import type { LatestSessionError } from "@/lib/sessionError";
+import { latestErrorFromLabels, type LatestSessionError } from "@/lib/sessionError";
 
 export type SessionState =
   // `terminalReason`: no web card; the agent is parked on a prompt in its terminal.
@@ -48,6 +48,10 @@ export function getSessionState(
   if (failed && latestError !== "recovered_disconnect") return { kind: "error" };
   if (conversation?.background_work_running) return { kind: "running", background: true };
   return null;
+}
+
+export function rowSessionState(row: Conversation): SessionState | null {
+  return getSessionState(row, latestErrorFromLabels(row.labels, row.host_online));
 }
 
 /**

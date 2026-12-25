@@ -2,7 +2,8 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session, while session-linked failures keep their existing session Inbox entry.
+session. A failure that started a session shows on that session's sidebar row
+and Kanban card instead.
 
 ## Sub-features
 
@@ -12,7 +13,7 @@ session, while session-linked failures keep their existing session Inbox entry.
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
-- `inbox-failure`: Inbox All and Unread show the automation name, time and failure reason.
+- `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
   even when the session is already read or outside the loaded session pages.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
@@ -25,10 +26,19 @@ session, while session-linked failures keep their existing session Inbox entry.
 - **Automations:** open Automations from the sidebar. Failed active and paused
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
-  failed item, then choose Open automation or Mark as read. These items appear in
-  All and Unread, and do not appear in Awaiting response or, where the server
+  failed item, then choose Open automation or Mark as read. Agent-posted
+  suggestion items offer a split Dismiss control: **Dismiss** closes the item
+  right away, and **More dismiss options** opens a menu of dismissal reasons.
+  These automation-failure suggestions appear in
+  All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
+- **Inbox header:** Mark all as read sits on the All tab and, on the Omni
+  Advisor tab, works on that agent's suggestions only. On All it dismisses
+  every listed failure along with the tab's other unread items. Agent-posted
+  suggestions the server can dismiss in batches are closed too — unread and
+  read-but-open alike, and they leave the list; on older servers the unread
+  ones are marked read and stay listed.
 - **Command palette:** open Search or press Cmd+K (Mac) / Ctrl+K (Linux/Windows),
   then choose Go to Inbox or Go to Automations.
 - **Narrow screens / embedded UI:** the same Automations and Inbox pages are
@@ -52,6 +62,9 @@ no connected host so Run now fails naturally without touching a real host.
 - **Legacy detail-disabled cards and navigation:** component checks in
   `web/src/components/scheduled/ScheduledTaskRow.test.tsx` and
   `web/src/pages/InboxPage.test.tsx` verify the warning and Open automation fallback.
+- **Inbox header:** `web/src/pages/InboxPage.test.tsx` checks that Mark all as
+  read dismisses a listed failure with the other unread kinds and is hidden on
+  Awaiting response.
 - **Embedded layouts:** on an isolated embedding, verify Open automation stays
   within its mount path; report separately when no managed deployment is available.
 - **Ownership and duplicate suppression:**
@@ -81,5 +94,12 @@ no connected host so Run now fails naturally without touching a real host.
   the latest 1,000 dismissed run IDs; older dismissed failures may reappear after
   eviction. Embeddings without a stable backend identity use memory only.
 - Mark as read acknowledges the notification; it does not rerun the task or
-  change run history. No automatic retry, host restart, or OS/email alert is added.
+  change run history. No host restart or OS/email alert is added.
+- An automation with [Retries](./automation-templates.md) on starts a failed
+  startup again by itself. While a retry waits it is the latest run, so the
+  warning and Inbox item appear once the retries run out, or when a waiting
+  retry is dropped because the automation was paused or its retries turned off.
+- An occurrence skipped because the previous run was still going is the latest
+  run. If that previous run fails afterwards, the list shows the skip, with no
+  warning or Inbox item; the failure is in the run history.
 - Older servers without the failure-feed capability retain the existing Inbox.

@@ -8,7 +8,11 @@ the SDK sends for the launcher and how it maps responses and errors.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
+import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -33,6 +37,8 @@ class _FakeApi:
         self._cfg = SimpleNamespace(workspace_id=None)
         self.calls: list[dict[str, Any]] = []
         self.states: dict[str, list[str]] = {}
+        self.current_state: dict[str, str] = {}
+        self.files: dict[tuple[str, str], bytes] = {}
         self.exec_results: list[dict[str, Any]] = []
         self.errors: dict[tuple[str, str], Exception] = {}
 
@@ -48,8 +54,19 @@ class _FakeApi:
         query: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        data: Any = None,
     ) -> dict[str, Any]:
-        self.calls.append({"method": method, "path": path, "query": query, "body": body})
+        contents = data.read() if data is not None else None
+        self.calls.append(
+            {
+                "method": method,
+                "path": path,
+                "query": query,
+                "body": body,
+                "data": contents,
+                "stream": data,
+            }
+        )
         error = self.errors.get((method, path))
         if error is not None:
             raise error
@@ -64,7 +81,17 @@ class _FakeApi:
                 raise NotFound(f"Sandbox '{sid}' not found")
             queue = self.states[sid]
             state = queue.pop(0) if len(queue) > 1 else queue[0]
+            self.current_state[sid] = state
             return {"name": f"sandboxes/{sid}", "status": {"state": state}}
+        if method == "POST" and path.endswith("/start"):
+            sid = path.split("/")[-2]
+            assert self.current_state[sid] == "SANDBOX_STATE_STOPPED"
+            self.set_states(sid, "SANDBOX_STATE_PENDING", "SANDBOX_STATE_RUNNING")
+        if method == "PUT" and path.endswith("/content"):
+            sid = path.split("/")[-2]
+            assert self.current_state[sid] == "SANDBOX_STATE_RUNNING"
+            assert query is not None and contents is not None
+            self.files[sid, query["path"]] = contents
         if method == "POST" and path.startswith(_EXEC_PREFIX):
             if self.exec_results:
                 return self.exec_results.pop(0)
@@ -80,8 +107,13 @@ def _fast_polling(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mod, "_STATE_POLL_S", 0.0)
 
 
-def _launcher(api: _FakeApi, **kwargs: Any) -> DatabricksSandboxLauncher:
-    launcher = DatabricksSandboxLauncher(**kwargs)
+def _launcher(
+    api: _FakeApi,
+    *,
+    launcher_class: type[DatabricksSandboxLauncher] = DatabricksSandboxLauncher,
+    **kwargs: Any,
+) -> DatabricksSandboxLauncher:
+    launcher = launcher_class(**kwargs)
     launcher._client = SimpleNamespace(
         api_client=api,
         sandbox=SandboxAPI(api),
@@ -98,9 +130,52 @@ def test_capabilities_declare_managed_resumable_terminable() -> None:
     assert DatabricksSandboxLauncher.provider == "databricks"
 
 
-def test_provision_creates_with_prefix_label_and_idle_timeout_then_waits() -> None:
+@pytest.mark.parametrize("source", ["environment", "profile"])
+def test_cli_uses_local_sdk_workspace_and_rejects_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+) -> None:
+    """Use real SDK config and isolate its external workspace discovery request."""
+    from databricks.sdk.oauth import HostMetadata
+
+    for name in list(os.environ):
+        if name.startswith("DATABRICKS_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        "databricks.sdk.config.get_host_metadata",
+        lambda host, **kwargs: HostMetadata(oidc_endpoint=""),
+    )
+    host = "https://workspace.example.com"
+    if source == "profile":
+        (tmp_path / ".databrickscfg").write_text(f"[local]\nhost = {host}\ntoken = test-token\n")
+        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "local")
+    else:
+        monkeypatch.setenv("DATABRICKS_HOST", host)
+        monkeypatch.setenv("DATABRICKS_TOKEN", "test-token")
+
+    for discovered in (None, host.upper() + "/"):
+        config = mod.DatabricksSandboxCliLauncher(workspace_host=discovered)._workspace_config()
+        assert config.host == host
+        assert config.authenticate() == {"Authorization": "Bearer test-token"}
+    launcher = mod.DatabricksSandboxCliLauncher(workspace_host="https://other.example.com")
+    with pytest.raises(click.ClickException, match="does not match"):
+        launcher._workspace_config()
+
+
+@pytest.mark.parametrize(
+    "image_uri", [None, "containers.example_catalog.example_schema.host_image:7"]
+)
+@pytest.mark.parametrize("inactivity_timeout_s", [None, 900])
+def test_provision_creates_with_prefix_label_and_optional_spec_then_waits(
+    image_uri: str | None, inactivity_timeout_s: int | None
+) -> None:
     api = _FakeApi()
-    launcher = _launcher(api, sandbox_id_prefix="team", inactivity_timeout_s=900)
+    launcher = _launcher(
+        api,
+        sandbox_id_prefix="team",
+        inactivity_timeout_s=inactivity_timeout_s,
+        image_uri=image_uri,
+    )
 
     sandbox_id = launcher.provision("managed-abc")
 
@@ -108,17 +183,130 @@ def test_provision_creates_with_prefix_label_and_idle_timeout_then_waits() -> No
     assert create["method"] == "POST" and create["path"] == "/api/2.0/sandboxes"
     assert create["query"] == {"sandbox_id": sandbox_id}
     assert sandbox_id.startswith("team-")
-    assert create["body"] == {
-        "display_name": "managed-abc",
-        "spec": {"compute": {"inactivity_timeout": "900s"}},
-    }
+    spec = {}
+    if inactivity_timeout_s is not None:
+        spec["compute"] = {"inactivity_timeout": "900s"}
+    if image_uri is not None:
+        spec["environment"] = {"image_uri": image_uri}
+    expected: dict[str, Any] = {"display_name": "managed-abc"}
+    if spec:
+        expected["spec"] = spec
+    assert create["body"] == expected
     assert [c["method"] for c in api.calls[1:]] == ["GET", "GET"]
 
 
-def test_provision_without_idle_timeout_omits_spec() -> None:
+@pytest.mark.parametrize("contents", [b"", b"\x00\xff\nfile contents"])
+def test_put_uploads_binary_file_and_closes_stream(tmp_path: Path, contents: bytes) -> None:
+    local_file = tmp_path / "wheels.tgz"
+    local_file.write_bytes(contents)
     api = _FakeApi()
-    _launcher(api).provision("managed-abc")
-    assert api.calls[0]["body"] == {"display_name": "managed-abc"}
+    api.current_state["sb-1"] = "SANDBOX_STATE_RUNNING"
+
+    launcher = _launcher(api)
+    assert launcher.capabilities.file_copy
+    launcher.put("sb-1", local_file, "/tmp/files/wheels.tgz")
+
+    (upload,) = api.calls
+    assert upload["method"] == "PUT"
+    assert upload["path"] == "/api/2.0/sandbox-files/sandboxes/sb-1/content"
+    assert upload["query"] == {"path": "/tmp/files/wheels.tgz"}
+    assert upload["data"] == contents
+    assert upload["stream"].closed
+    assert not api.exec_calls()
+
+
+@pytest.mark.parametrize(
+    ("destination", "message"),
+    [("relative/path", "must be absolute"), ("/tmp/target", "could not upload")],
+)
+def test_put_rejects_invalid_paths_before_upload(
+    tmp_path: Path, destination: str, message: str
+) -> None:
+    api = _FakeApi()
+    with pytest.raises(click.ClickException, match=message):
+        _launcher(api).put("sb-1", tmp_path / "missing", destination)
+    assert not api.calls
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_error", "message"),
+    [
+        (NotFound("gone"), SandboxGoneError, "no longer exists"),
+        (RuntimeError("permission denied"), click.ClickException, "permission denied"),
+    ],
+)
+def test_put_maps_api_failures_and_closes_stream(
+    tmp_path: Path, error: Exception, expected_error: type[Exception], message: str
+) -> None:
+    local_file = tmp_path / "wheels.tgz"
+    local_file.write_bytes(b"payload")
+    api = _FakeApi()
+    api.errors[("PUT", "/api/2.0/sandbox-files/sandboxes/sb-1/content")] = error
+
+    with pytest.raises(expected_error, match=message):
+        _launcher(api).put("sb-1", local_file, "/tmp/target")
+
+    assert api.calls[0]["stream"].closed
+
+
+@pytest.mark.parametrize("state", ["SANDBOX_STATE_RUNNING", "SANDBOX_STATE_STOPPED"])
+def test_cli_attach_makes_existing_sandbox_ready_for_upload(tmp_path: Path, state: str) -> None:
+    api = _FakeApi()
+    api.set_states("sb-1", state)
+    launcher = _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher)
+    local_file = tmp_path / "wheels.tgz"
+    local_file.write_bytes(b"payload")
+
+    launcher.attach("sb-1")
+    launcher.put("sb-1", local_file, "/tmp/wheels.tgz")
+
+    assert api.files == {("sb-1", "/tmp/wheels.tgz"): b"payload"}
+    starts = [call for call in api.calls if call["path"] == "/api/2.0/sandboxes/sb-1/start"]
+    assert len(starts) == int(state == "SANDBOX_STATE_STOPPED")
+    assert not any(call["path"] == "/api/2.0/sandboxes" for call in api.calls)
+
+
+def test_cli_wheel_install_uses_local_wheels_and_user_owned_tool_environment(
+    tmp_path: Path,
+) -> None:
+    """Stand in for uv to inspect staged wheels without installing packages."""
+    bundle = tmp_path / "my wheels.tgz"
+    with tarfile.open(bundle, "w:gz") as archive:
+        for package in ("omnigent_client", "omnigent_ui_sdk", "omnigent"):
+            wheel = tmp_path / f"{package}-1.0-py3-none-any.whl"
+            wheel.write_text(package + "\n")
+            archive.add(wheel, arcname=wheel.name)
+            wheel.unlink()
+
+    stage_root = tmp_path / "temp space"
+    stage_root.mkdir()
+    command = mod.DatabricksSandboxCliLauncher().wheel_install_command(str(bundle))
+    fake_uv = r"""
+    uv() {
+        for arg in "$@"; do
+            case "$arg" in
+                *.whl) cat "$arg" || return 1 ;;
+                *) printf '%s\n' "$arg" ;;
+            esac
+        done > "$HOME/inputs"
+    }
+    """
+    subprocess.run(
+        ["sh", "-c", fake_uv + command],
+        env={"HOME": str(tmp_path), "TMPDIR": str(stage_root), "PATH": os.defpath},
+        check=True,
+    )
+    assert (tmp_path / "inputs").read_text().splitlines() == [
+        "tool",
+        "install",
+        "--force",
+        "--with",
+        "omnigent_client",
+        "--with",
+        "omnigent_ui_sdk",
+        "omnigent",
+    ]
+    assert not list(stage_root.iterdir())
 
 
 def test_provision_terminates_when_sandbox_never_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -240,7 +428,6 @@ def test_resume_stopping_waits_for_stopped_then_starts() -> None:
         "SANDBOX_STATE_STOPPING",
         "SANDBOX_STATE_STOPPING",
         "SANDBOX_STATE_STOPPED",
-        "SANDBOX_STATE_RUNNING",
     )
     _launcher(api).resume("sb-1")
     starts = [c for c in api.calls if c["path"] == "/api/2.0/sandboxes/sb-1/start"]
@@ -256,9 +443,14 @@ def test_resume_tolerates_concurrent_start() -> None:
     _launcher(api).resume("sb-1")
 
 
-def test_resume_missing_sandbox_raises_gone() -> None:
-    with pytest.raises(SandboxGoneError):
-        _launcher(_FakeApi()).resume("sb-missing")
+@pytest.mark.parametrize("cli", [False, True], ids=["resume", "attach"])
+def test_missing_sandbox_raises_gone(cli: bool) -> None:
+    api = _FakeApi()
+    with pytest.raises(SandboxGoneError, match="no longer exists"):
+        if cli:
+            _launcher(api, launcher_class=mod.DatabricksSandboxCliLauncher).attach("sb-missing")
+        else:
+            _launcher(api).resume("sb-missing")
 
 
 @pytest.mark.parametrize(
@@ -353,8 +545,7 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
         _stdout(""),  # pkill any previous host
         _stdout("/home/u/.omnigent/proxy-bearer"),  # proxy bearer write
         _stdout(""),  # bootstrap command
-        _stdout("/home/u"),  # $HOME probe
-        _stdout(""),  # mkdir workspace
+        _stdout("/home/u"),  # $HOME probe + mkdir workspace
         _stdout(""),  # host config write
         _stdout("launched\n"),  # detached host launch
     ]
@@ -373,8 +564,10 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
 
     assert workspace == "/home/u/workspace"
     calls = api.exec_calls()
-    assert "pkill" in calls[0]["body"]["args"][1]
+    # A fresh sandbox has no host to stop, so the settle pause follows a kill only.
+    assert "pkill -f '[o]mnigent host' >/dev/null 2>&1 && sleep 1" in calls[0]["body"]["args"][1]
     assert calls[2]["body"]["args"][1].endswith("echo bootstrap")
+    assert len(calls) == 6
     launch = calls[-1]["body"]
     assert "setsid nohup" in launch["args"][1] and "omnigent host --server" in launch["args"][1]
     assert launch["envs"] == {
@@ -424,25 +617,28 @@ def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
 
 
 @pytest.mark.parametrize(
-    "call",
+    ("missing", "operation", "args"),
     [
-        lambda launcher: launcher.prepare(),
-        lambda launcher: launcher.is_running("sb-1"),
-        lambda launcher: launcher.resume("sb-1"),
-        lambda launcher: launcher.run("sb-1", "true"),
+        ("service", "prepare", ()),
+        ("service", "is_running", ("sb-1",)),
+        ("service", "resume", ("sb-1",)),
+        ("service", "run", ("sb-1", "true")),
+        ("upload_file", "prepare", ()),
+        ("upload_file", "is_running", ("sb-1",)),
     ],
-    ids=["prepare", "is_running", "resume", "run"],
 )
-def test_sdk_without_the_sandbox_service_asks_for_an_upgrade(
-    monkeypatch: pytest.MonkeyPatch, call: Any
+def test_incompatible_sandbox_sdk_asks_for_an_upgrade(
+    monkeypatch: pytest.MonkeyPatch, missing: str, operation: str, args: tuple[str, ...]
 ) -> None:
     import databricks.sdk.service
 
-    # Hide the module both ways `from databricks.sdk.service import sandbox` finds it.
-    monkeypatch.delattr(databricks.sdk.service, "sandbox")
-    monkeypatch.setitem(sys.modules, "databricks.sdk.service.sandbox", None)
-    with pytest.raises(click.ClickException, match=r"databricks-sdk\[sandbox\]>=0\.153"):
-        call(DatabricksSandboxLauncher())
+    if missing == "service":
+        monkeypatch.delattr(databricks.sdk.service, "sandbox")
+        monkeypatch.setitem(sys.modules, "databricks.sdk.service.sandbox", None)
+    else:
+        monkeypatch.delattr(SandboxAPI, "upload_file")
+    with pytest.raises(click.ClickException, match=r"databricks-sdk\[sandbox\]>=0\.159"):
+        getattr(DatabricksSandboxLauncher(), operation)(*args)
 
 
 # ── Streaming exec ──────────────────────────────────────────────────────────

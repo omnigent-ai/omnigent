@@ -15,17 +15,20 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import type * as IdentityApi from "@/lib/identity";
-import { PANE_CORNERS_STORAGE_KEY, paneCornersPreference } from "@/lib/paneCornersPreference";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import { OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY } from "@/lib/subagentPanelPreferences";
-import { PROJECT_KANBAN_BOARD_STORAGE_KEY } from "@/lib/projectKanbanPreferences";
+import { HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY } from "@/lib/backgroundWorkNotifications";
+import {
+  PROJECT_KANBAN_BOARD_STORAGE_KEY,
+  PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY,
+} from "@/lib/projectKanbanPreferences";
 import { fetchDatabricksStatus } from "@/lib/databricksIntegration";
 import { fetchGithubStatus } from "@/lib/githubIntegration";
 import {
@@ -75,6 +78,8 @@ const mocks = vi.hoisted(() => ({
   projectKanban: false,
   floatingComposer: false,
   workspaceSidebarV2: false,
+  chromeBrowser: false,
+  githubReadBudget: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -92,6 +97,15 @@ const mocks = vi.hoisted(() => ({
   projectNames: [] as string[],
   hasNextPage: false,
   fetchNextPage: vi.fn(),
+  // The search text each list fetch was keyed by, kept apart from conversationQuery.
+  conversationSearch: vi.fn(),
+  listError: false,
+  listLoading: false,
+  nextPageError: false,
+  refetch: vi.fn(),
+  archiveFails: false,
+  // When set, unarchive requests settle only once this resolves.
+  archiveGate: null as Promise<void> | null,
 }));
 
 vi.mock("next-themes", () => ({
@@ -120,6 +134,8 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
             project_kanban: mocks.projectKanban,
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
+            chrome_browser: mocks.chromeBrowser,
+            github_read_budget: mocks.githubReadBudget,
           },
         },
 }));
@@ -168,28 +184,35 @@ vi.mock("@/hooks/useConversations", async () => {
   // on "Load more" re-renders with more rows (as the real hook would).
   const { useState } = await import("react");
   return {
-    PROJECT_LABEL_KEY: "omni_project",
     // The Archived view drives the visible list from this hook; filter on the
     // fourth (`project`) arg so the mock mirrors the server-side ?project=
     // scoping.
     useConversations: (
-      _searchQuery?: string,
+      searchQuery?: string,
       includeArchived?: boolean,
       _options?: unknown,
       project?: string,
       visibility?: "mine" | "shared" | "archived",
     ) => {
       mocks.conversationQuery({ includeArchived, project, visibility });
+      mocks.conversationSearch(searchQuery);
       // `mocks.pages` (array of per-page row arrays) drives multi-page tests;
       // otherwise serve a single page of `mocks.conversations`.
       const source = mocks.pages ?? [mocks.conversations];
       const [shown, setShown] = useState(1);
+      // Approximates the server's case-insensitive ?search_query= match using titles only.
+      const matches = (c: Conversation) =>
+        !searchQuery || (c.title ?? "").toLowerCase().includes(searchQuery.toLowerCase());
+      // A failed fetch keeps the pages already loaded, as useInfiniteQuery does.
       const pages = source.slice(0, shown).map((rows) => ({
-        data: project ? rows.filter((c) => c.labels?.["omni_project"] === project) : rows,
+        data: rows.filter((c) => (!project || c.project_id === `project-${project}`) && matches(c)),
       }));
       return {
-        data: { pages },
-        isLoading: false,
+        data: mocks.listLoading ? undefined : { pages },
+        isLoading: mocks.listLoading,
+        isError: mocks.listError || mocks.nextPageError,
+        isFetchNextPageError: mocks.nextPageError,
+        refetch: mocks.refetch,
         hasNextPage: shown < source.length || mocks.hasNextPage,
         isFetchingNextPage: false,
         fetchNextPage: () => {
@@ -202,12 +225,14 @@ vi.mock("@/hooks/useConversations", async () => {
     // loaded rows so archived-only projects on later pages still appear.
     useArchivedProjectNames: () => ({ data: mocks.projectNames }),
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
-    // Mirrors react-query's mutate: per-call `onSuccess` runs once the
-    // mutation settles, which is what drives the post-unarchive navigation.
+    // Only mutateAsync: per-call mutate callbacks never run in the app, because the
+    // unarchived row unmounts before the request settles.
     useArchiveConversation: () => ({
-      mutate: (vars: { id: string; archived: boolean }, opts?: { onSuccess?: () => void }) => {
-        mocks.archiveMutate(vars, opts);
-        opts?.onSuccess?.();
+      mutateAsync: async (vars: { id: string; archived: boolean }) => {
+        mocks.archiveMutate(vars);
+        await mocks.archiveGate;
+        if (mocks.archiveFails) throw new Error("PATCH failed");
+        return { id: vars.id, archived: vars.archived, updated_at: 1 };
       },
       isPending: false,
     }),
@@ -324,7 +349,7 @@ function expectSearchToMatchAdminViewSwitch() {
   expect(screen.getByTestId("search-offers-admin-view")).toHaveTextContent(String(shown));
 }
 
-function renderPage(path = "/settings") {
+function renderPage(path = "/settings", extra?: ReactNode) {
   // The Appearance section lists the agent catalog (picker visibility), so the
   // page needs a query client like it has in the real app. Retries off so a
   // failed fetch surfaces as an empty list instead of hanging the test.
@@ -340,6 +365,7 @@ function renderPage(path = "/settings") {
             <SettingsPage />
             <LocationProbe />
             <AdminViewSearchProbe />
+            {extra}
           </MemoryRouter>
         </Embed>
       </TooltipProvider>
@@ -363,6 +389,8 @@ beforeEach(() => {
   mocks.bootFallback = false;
   mocks.sessionTitleInstructions = false;
   mocks.projectKanban = false;
+  mocks.chromeBrowser = false;
+  mocks.githubReadBudget = false;
   mocks.floatingComposer = false;
   mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
@@ -378,6 +406,13 @@ beforeEach(() => {
   mocks.pages = undefined;
   mocks.projectNames = [];
   mocks.hasNextPage = false;
+  mocks.conversationSearch.mockReset();
+  mocks.listError = false;
+  mocks.listLoading = false;
+  mocks.nextPageError = false;
+  mocks.archiveFails = false;
+  mocks.archiveGate = null;
+  mocks.refetch.mockReset();
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
 });
 afterEach(() => {
@@ -391,10 +426,25 @@ afterEach(() => {
   // selected in one test doesn't leak into the next.
   document.documentElement.removeAttribute("data-theme");
   document.documentElement.removeAttribute("data-custom-translucent-sidebar");
+  document.documentElement.removeAttribute("data-full-width-chat");
   for (const property of Array.from(document.documentElement.style)) {
     if (property.startsWith("--custom-")) document.documentElement.style.removeProperty(property);
   }
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
+});
+
+describe("Keyboard shortcuts", () => {
+  it("offers a search field, and lets Settings search reveal every row", () => {
+    renderPage("/settings/shortcuts");
+
+    expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeTruthy();
+    expect(screen.getAllByRole("searchbox", { name: "Search shortcuts" })).toHaveLength(1);
+    const row = (label: string) => screen.getByText(label, { selector: "span" }).closest("li");
+    expect(row("Open command palette")?.getAttribute("data-settings-item")).toBe(
+      "shortcut.palette.commands",
+    );
+    expect(row("Stop response")?.getAttribute("data-settings-item")).toBe("shortcut.response.stop");
+  });
 });
 
 describe("Import sessions", () => {
@@ -551,6 +601,7 @@ describe("SettingsPage", () => {
   beforeEach(() => {
     localStorage.removeItem(BACKGROUND_SESSION_TITLES_STORAGE_KEY);
     localStorage.removeItem(OPEN_SUBAGENTS_IN_PANEL_STORAGE_KEY);
+    localStorage.removeItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY);
   });
 
   it("groups General settings into titled outlined cards and hides its description on mobile", () => {
@@ -562,6 +613,7 @@ describe("SettingsPage", () => {
     for (const testId of [
       "settings-group-composer",
       "settings-group-sessions",
+      "settings-group-notifications",
       "settings-group-terminal",
     ]) {
       const group = screen.getByTestId(testId);
@@ -703,6 +755,27 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem(PROJECT_KANBAN_BOARD_STORAGE_KEY)).toBeNull();
   });
 
+  it("offers nested-session cards under Projects, off until switched on", () => {
+    mocks.projectKanban = true;
+    renderPage("/settings/general");
+    const projects = screen.getByTestId("settings-group-projects");
+    const toggle = within(projects).getByRole("switch", { name: "Cards for nested sessions" });
+    expect(toggle).not.toBeChecked();
+
+    fireEvent.click(toggle);
+    expect(toggle).toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBe("true");
+    fireEvent.click(toggle);
+    expect(toggle).not.toBeChecked();
+    expect(localStorage.getItem(PROJECT_KANBAN_NESTED_CARDS_STORAGE_KEY)).toBeNull();
+
+    // Turning boards off leaves nothing for the switch to change.
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeDisabled();
+    fireEvent.click(within(projects).getByRole("switch", { name: "Kanban board views" }));
+    expect(toggle).toBeEnabled();
+  });
+
   it("renders session auto-rename enabled by default", async () => {
     renderPage("/settings/general");
 
@@ -753,6 +826,118 @@ describe("SettingsPage", () => {
     fireEvent.click(toggle);
     expect(toggle).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("notifies for every finished turn by default and persists waiting for background work", () => {
+    const firstVisit = renderPage("/settings/general");
+    const toggleOf = () => screen.getByTestId("hold-notifications-for-background-work-toggle");
+    expect(screen.getByTestId("settings-group-notifications")).toContainElement(toggleOf());
+    expect(toggleOf()).toHaveAccessibleName("Wait for background work before notifying");
+    expect(screen.getByText(/Approvals and questions still notify/)).toBeInTheDocument();
+    expect(toggleOf()).not.toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBe("true");
+
+    // A later visit reads the saved choice.
+    firstVisit.unmount();
+    renderPage("/settings/general");
+    expect(toggleOf()).toBeChecked();
+
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
+    expect(localStorage.getItem(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_STORAGE_KEY)).toBeNull();
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    const toastError = vi.spyOn(toast, "error").mockImplementation(() => "");
+    fireEvent.click(toggleOf());
+    expect(toggleOf()).not.toBeChecked();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  describe("where links open", () => {
+    const withInAppBrowser = () => {
+      (window as unknown as Record<string, unknown>).omnigentDesktop = {
+        kind: "electron",
+        browserOpenOrNavigate: vi.fn(),
+      };
+    };
+
+    it("keeps the in-app switch, as before, without the Chrome browser", () => {
+      withInAppBrowser();
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      const toggle = screen.getByRole("switch", { name: "Open links in the in-app browser" });
+      expect(toggle).toBeChecked();
+      expect(screen.queryByTestId("default-browser-select")).toBeNull();
+      fireEvent.click(toggle);
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("false");
+    });
+
+    it("shows no links setting in a plain browser without the Chrome browser", () => {
+      renderPage("/settings/general");
+      expect(screen.queryByTestId("settings-group-links")).toBeNull();
+    });
+
+    it("turns the switch into a default browser choice, keeping what it said", () => {
+      mocks.chromeBrowser = true;
+      withInAppBrowser();
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      expect(screen.queryByRole("switch", { name: "Open links in the in-app browser" })).toBeNull();
+      const select = screen.getByTestId("default-browser-select");
+      expect(select).toHaveValue("in-app");
+      expect(
+        within(select)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["System browser", "In-app browser", "Chrome browser"]);
+      fireEvent.change(select, { target: { value: "chrome" } });
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("chrome");
+      fireEvent.change(select, { target: { value: "system" } });
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("false");
+    });
+
+    it("offers only the system and Chrome browsers in a plain browser", () => {
+      mocks.chromeBrowser = true;
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      const select = screen.getByTestId("default-browser-select");
+      // No in-app browser here, so the switch's "on" shows as what it falls back to.
+      expect(select).toHaveValue("system");
+      expect(
+        within(select)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["System browser", "Chrome browser"]);
+    });
+  });
+
+  it("offers the open pull request's refresh only with the read budget on, Standard by default", () => {
+    renderPage("/settings/general");
+    expect(screen.queryByTestId("settings-group-pull-requests")).toBeNull();
+    cleanup();
+
+    mocks.githubReadBudget = true;
+    renderPage("/settings/general");
+    const select = screen.getByTestId("pull-request-refresh-select");
+    expect(select).toHaveValue("standard");
+    expect(
+      within(select)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual(["Standard", "Faster"]);
+    expect(screen.getByText(/uses more of the host's GitHub API budget/)).toBeInTheDocument();
+    fireEvent.change(select, { target: { value: "faster" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBe("faster");
+    fireEvent.change(select, { target: { value: "standard" } });
+    expect(localStorage.getItem("omnigent:pull-request-refresh")).toBeNull();
   });
 
   it("asks before terminal copying by default and explains the scope", () => {
@@ -1090,6 +1275,72 @@ describe("SettingsPage", () => {
     );
   });
 
+  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
+    mocks.workspaceSidebarV2 = true;
+    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
+    renderPage("/settings/appearance");
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
+    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+    // A page the session opened from + stays open.
+    expect(readSessionWorkspaceState("opened")).toEqual({
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+
+    // Another window changes the pins: the buttons and the picker follow without a remount.
+    act(() => {
+      localStorage.setItem("omnigent:pinned-workspace-tabs", '["changes","tasks"]');
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    for (const [label, pressed] of [
+      ["Files", "false"],
+      ["Changes", "true"],
+      ["Tasks", "true"],
+    ] as const) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        pressed,
+      );
+    }
+    const picker = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
+    expect(
+      within(picker)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["Changes", "Tasks"]);
+    expect(within(picker).getByRole("radio", { name: "Changes" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    // A reset in another window clears them again.
+    act(() => {
+      localStorage.removeItem("omnigent:pinned-workspace-tabs");
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+  });
+
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
     writeSessionWorkspaceState("file", {
       rightRailTab: "files",
@@ -1156,19 +1407,6 @@ describe("SettingsPage", () => {
     expect(select.value).toBe("github");
     expect(document.documentElement.getAttribute("data-theme")).toBe("github");
     expect(localStorage.getItem("omnigent:ui-theme-palette")).toBe(JSON.stringify("github"));
-  });
-
-  it("saves this device's Pane corners choice from its dropdown, where the design exists", () => {
-    mocks.workspaceSidebarV2 = true;
-    onTestFinished(() => void paneCornersPreference.write("automatic"));
-    renderPage("/settings/appearance");
-    const select = screen.getByTestId("pane-corners-select") as HTMLSelectElement;
-    expect(select.value).toBe("automatic");
-
-    fireEvent.change(select, { target: { value: "floating" } });
-    expect(select.value).toBe("floating");
-    expect(paneCornersPreference.read()).toBe("floating");
-    expect(localStorage.getItem(PANE_CORNERS_STORAGE_KEY)).toContain("floating");
   });
 
   it("creates and applies a custom theme when a guided color control changes", () => {
@@ -1481,6 +1719,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
     fireEvent.click(screen.getByTestId("hide-unconfigured-harnesses-toggle"));
     fireEvent.click(screen.getByTestId("fold-assistant-narration-toggle"));
+    fireEvent.click(screen.getByTestId("full-width-chat-toggle"));
     fireEvent.change(screen.getByTestId("project-folder-page-size-input"), {
       target: { value: "3" },
     });
@@ -1518,6 +1757,7 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:code-font-size")).toBe("15");
     expect(localStorage.getItem("omnigent:code-font-weight")).toBe("500");
     expect(localStorage.getItem("omnigent:fold-assistant-narration")).toBe("true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
     expect(screen.getByTestId("fold-assistant-narration-toggle")).toHaveAttribute(
       "aria-checked",
       "true",
@@ -1590,6 +1830,25 @@ describe("SettingsPage", () => {
       "true",
     );
     expect(localStorage.getItem("omnigent:hidden-picker-agents")).toBeNull();
+    expect(screen.getByTestId("full-width-chat-toggle")).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
+  });
+
+  it("applies the full-width chat toggle immediately and persists it", () => {
+    renderPage("/settings/appearance");
+    const toggle = screen.getByTestId("full-width-chat-toggle");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
+    expect(document.documentElement).toHaveAttribute("data-full-width-chat", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("false");
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
   });
 
   it("lets you clear and retype the font size without clamping mid-edit", () => {
@@ -1873,8 +2132,25 @@ describe("SettingsPage", () => {
   });
 
   it("surfaces manual update-check failures in Settings", async () => {
+    // electron-updater's HTTP error for a blocked feed request, as older shells forward it.
+    const olderShellHttpError =
+      '429 \n"method: GET url: https://updates.example/latest-mac.yml?noCache=1\\n\\nData:\\n' +
+      "<html><head><title>Security Checkpoint</title></head>" +
+      '<body><noscript>Enable JavaScript to continue</noscript></body></html>\\n"\n' +
+      'Headers: {\n  "content-type": "text/html; charset=utf-8"\n}';
+    const currentShellMessage =
+      "The update server returned HTTP 429 (Too Many Requests). Try again later.";
+    const ipcPrefix = "Error invoking remote method 'omnigent:update-check':";
     const { bridge, emitStatus } = installUpdateBridge();
-    vi.mocked(bridge.check).mockRejectedValueOnce(new Error("Cannot find latest.yml: 404"));
+    vi.mocked(bridge.check)
+      .mockRejectedValueOnce(new Error("Cannot find latest.yml: 404"))
+      .mockRejectedValueOnce(
+        new Error(
+          `${ipcPrefix} HttpError: ${olderShellHttpError.replace("429 ", "403 Forbidden")}`,
+        ),
+      )
+      .mockRejectedValueOnce(new Error(`${ipcPrefix} Error: ${currentShellMessage}`))
+      .mockRejectedValueOnce(new Error(`${ipcPrefix} Error: `));
 
     renderPage("/settings/updates");
     expect(await screen.findByRole("heading", { name: "Updates" })).toBeInTheDocument();
@@ -1891,6 +2167,31 @@ describe("SettingsPage", () => {
 
     emitStatus({ state: "idle", lastError: "Feed provider failed" });
     expect(await screen.findByText("Feed provider failed")).toBeInTheDocument();
+
+    emitStatus({ state: "error-security", lastError: "sha512 checksum mismatch\nexpected: abc" });
+    expect(await screen.findByText("sha512 checksum mismatch")).toBeInTheDocument();
+    expect(screen.queryByText(/expected: abc/)).toBeNull();
+
+    emitStatus({ state: "idle", lastError: "x".repeat(400) });
+    expect(await screen.findByText(`${"x".repeat(299)}…`)).toBeInTheDocument();
+
+    emitStatus({ state: "idle", lastError: olderShellHttpError });
+    expect(
+      await screen.findByText("The update server returned HTTP 429. Try again later."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Security Checkpoint|Headers:/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText("The update server returned HTTP 403.")).toBeInTheDocument();
+    expect(screen.queryByText(/Security Checkpoint|Error invoking remote method/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText(currentShellMessage)).toBeInTheDocument();
+    expect(screen.queryByText(/Error invoking remote method/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check for updates now" }));
+    expect(await screen.findByText("No details were reported.")).toBeInTheDocument();
+    expect(screen.getByText("Last check failed")).toBeInTheDocument();
   });
 
   it("unsubscribes from update status events when Settings unmounts", async () => {
@@ -2166,6 +2467,7 @@ describe("SettingsPage", () => {
       "always-steer",
       "background-session-titles",
       "open-subagents-in-panel",
+      "hold-notifications-for-background-work",
     ]) {
       expect(document.querySelector(`[data-settings-item="${id}"]`)).not.toBeNull();
     }
@@ -2222,30 +2524,37 @@ describe("SettingsPage", () => {
     ).toContain("Databricks status is unavailable.");
   });
 
-  it("lists archived sessions and unarchives on click", () => {
-    mocks.conversations = [
-      conv("conv_active"),
-      conv("conv_archived", { archived: true, title: "Old chat" }),
-    ];
+  it("stays on Archived when unarchiving fails", async () => {
+    mocks.archiveFails = true;
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
     renderPage("/settings/archived");
 
-    expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
-      includeArchived: true,
-      project: undefined,
-      visibility: "archived",
-    });
-    const rows = screen.getAllByTestId("archived-row");
-    expect(rows).toHaveLength(1);
-    expect(within(rows[0]).getByText("Old chat")).toBeInTheDocument();
-
     fireEvent.click(screen.getByTestId("unarchive-conversation"));
-    expect(mocks.archiveMutate.mock.calls[0][0]).toEqual({
-      id: "conv_archived",
-      archived: false,
-    });
-    // Unarchiving opens the restored session (the mock mutate runs onSuccess).
-    expect(screen.getByTestId("location").textContent).toBe("/c/conv_archived");
+    await waitFor(() => expect(mocks.archiveMutate).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.getByTestId("location").textContent).toBe("/settings/archived");
   });
+
+  it.each([
+    ["to another section", "/settings/appearance", "/settings/appearance"],
+    // The list stays mounted, so only the changed location tells the restore not to navigate.
+    ["within Archived", "/settings/archived#archived-sessions:search", "/settings/archived"],
+  ])(
+    "leaves the user where they went if they move on %s before unarchiving finishes",
+    async (_where, destination, expectedPath) => {
+      let settle!: () => void;
+      mocks.archiveGate = new Promise<void>((resolve) => {
+        settle = resolve;
+      });
+      mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+      renderPage("/settings/archived", <Link to={destination}>Move on</Link>);
+
+      fireEvent.click(screen.getByTestId("unarchive-conversation"));
+      fireEvent.click(screen.getByRole("link", { name: "Move on" }));
+      await act(async () => settle());
+      expect(screen.getByTestId("location").textContent).toBe(expectedPath);
+    },
+  );
 
   it("deletes an archived session after confirming, with no row-click navigation", () => {
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
@@ -2263,11 +2572,17 @@ describe("SettingsPage", () => {
   it("scopes the archived list to the project picked in the filter", () => {
     mocks.projectNames = ["Alpha", "Beta"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
       conv("conv_b", {
         archived: true,
         title: "Beta chat",
-        labels: { omni_project: "Beta" },
+        project_id: "project-Beta",
+        labels: {},
         owner: "bob",
       }),
       conv("conv_active"),
@@ -2328,7 +2643,12 @@ describe("SettingsPage", () => {
   it("shows a project-scoped empty state when the picked project has no rows", () => {
     mocks.projectNames = ["Alpha"];
     mocks.conversations = [
-      conv("conv_a", { archived: true, title: "Alpha chat", labels: { omni_project: "Alpha" } }),
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
     ];
     renderPage("/settings/archived");
 
@@ -2356,8 +2676,8 @@ describe("SettingsPage", () => {
   it("treats a project literally named __all__ as a real project, not the clear-filter sentinel", () => {
     mocks.projectNames = ["Other", "__all__"];
     mocks.conversations = [
-      conv("x1", { archived: true, title: "Edge chat", labels: { omni_project: "__all__" } }),
-      conv("o1", { archived: true, title: "Other chat", labels: { omni_project: "Other" } }),
+      conv("x1", { archived: true, title: "Edge chat", project_id: "project-__all__", labels: {} }),
+      conv("o1", { archived: true, title: "Other chat", project_id: "project-Other", labels: {} }),
     ];
     renderPage("/settings/archived");
 
@@ -2377,6 +2697,137 @@ describe("SettingsPage", () => {
 
     fireEvent.click(screen.getByTestId("archived-load-more"));
     expect(mocks.fetchNextPage).toHaveBeenCalled();
+  });
+
+  it("lists archived sessions, searches them once typing pauses, and unarchives a match", async () => {
+    mocks.conversations = [
+      conv("conv_active", { title: "Deploy notes" }),
+      conv("conv_deploy", { archived: true, title: "Deploy checklist" }),
+      conv("conv_lunch", { archived: true, title: "Lunch plans" }),
+    ];
+    vi.useFakeTimers();
+    try {
+      renderPage("/settings/archived");
+      expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
+        includeArchived: true,
+        project: undefined,
+        visibility: "archived",
+      });
+      // Active sessions stay out of the Archived list.
+      expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
+
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
+        target: { value: "  deploy " },
+      });
+      act(() => vi.advanceTimersByTime(299));
+      expect(mocks.conversationSearch).toHaveBeenLastCalledWith("");
+      // The trimmed query reaches the list once typing pauses.
+      act(() => vi.advanceTimersByTime(1));
+      expect(mocks.conversationSearch).toHaveBeenLastCalledWith("deploy");
+      const rows = screen.getAllByTestId("archived-row");
+      expect(rows).toHaveLength(1);
+      expect(within(rows[0]).getByText("Deploy checklist")).toBeInTheDocument();
+
+      fireEvent.click(within(rows[0]).getByTestId("unarchive-conversation"));
+      expect(mocks.archiveMutate.mock.calls[0][0]).toEqual({
+        id: "conv_deploy",
+        archived: false,
+      });
+      // Unarchiving opens the restored session once the request settles.
+      await act(async () => {});
+      expect(screen.getByTestId("location").textContent).toBe("/c/conv_deploy");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says it's searching while a search loads", async () => {
+    mocks.listLoading = true;
+    renderPage("/settings/archived");
+    expect(screen.getByText("Loading…")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
+      target: { value: "deploy" },
+    });
+    expect(await screen.findByText("Searching…")).toBeInTheDocument();
+  });
+
+  it("names the query when nothing matches and restores the list on clear", async () => {
+    mocks.projectNames = ["Alpha"];
+    mocks.conversations = [
+      conv("conv_a", {
+        archived: true,
+        title: "Alpha chat",
+        project_id: "project-Alpha",
+        labels: {},
+      }),
+      conv("conv_b", { archived: true, title: "Beta chat" }),
+    ];
+    renderPage("/settings/archived");
+    const search = screen.getByRole("searchbox", { name: "Search archived sessions" });
+
+    fireEvent.change(search, { target: { value: "zebra" } });
+    expect(await screen.findByText("No archived sessions match “zebra”.")).toBeInTheDocument();
+    expect(screen.queryByTestId("archived-row")).toBeNull();
+
+    // The search narrows within a picked project, and the message says so.
+    fireEvent.change(screen.getByTestId("archived-project-filter"), {
+      target: { value: "project:Alpha" },
+    });
+    expect(
+      screen.getByText("No archived sessions in this project match “zebra”."),
+    ).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "alpha" } });
+    await waitFor(() => expect(mocks.conversationSearch).toHaveBeenLastCalledWith("alpha"));
+    expect(mocks.conversationQuery).toHaveBeenLastCalledWith({
+      includeArchived: true,
+      project: "Alpha",
+      visibility: undefined,
+    });
+    expect(screen.getAllByTestId("archived-row")).toHaveLength(1);
+
+    // Clearing applies at once, without waiting on the debounce.
+    fireEvent.change(screen.getByTestId("archived-project-filter"), { target: { value: "all" } });
+    fireEvent.change(search, { target: { value: "" } });
+    expect(mocks.conversationSearch).toHaveBeenLastCalledWith("");
+    expect(screen.getAllByTestId("archived-row")).toHaveLength(2);
+  });
+
+  it("offers Retry instead of an empty state when the search fails", async () => {
+    mocks.conversations = [conv("conv_a", { archived: true, title: "Alpha chat" })];
+    renderPage("/settings/archived");
+    mocks.listError = true;
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search archived sessions" }), {
+      target: { value: "zebra" },
+    });
+
+    expect(await screen.findByText("Couldn't search archived sessions.")).toBeInTheDocument();
+    expect(screen.queryByText(/No archived sessions/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.refetch).toHaveBeenCalled();
+  });
+
+  it("flags a failed refresh above the results it still shows", () => {
+    mocks.listError = true;
+    mocks.conversations = [conv("conv_a", { archived: true, title: "Alpha chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByText("Couldn't refresh archived sessions.")).toBeInTheDocument();
+    expect(screen.getByTestId("archived-row")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.refetch).toHaveBeenCalled();
+  });
+
+  it("retries loading the next page when that is what failed", () => {
+    mocks.nextPageError = true;
+    mocks.hasNextPage = true;
+    mocks.conversations = [conv("conv_a", { archived: true, title: "Alpha chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByText("Couldn't load more archived sessions.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(mocks.fetchNextPage).toHaveBeenCalled();
+    expect(mocks.refetch).not.toHaveBeenCalled();
   });
 
   it("keeps Load more available when page 1 has only active rows, then pages to archived", () => {

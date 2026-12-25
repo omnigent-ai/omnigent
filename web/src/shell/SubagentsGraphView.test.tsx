@@ -35,6 +35,11 @@ vi.mock("./SubagentsGraphView", () => ({
   ),
 }));
 
+// The panel's tree listing needs a QueryClient these tests don't mount.
+vi.mock("@/hooks/useSessionDescendants", () => ({
+  useSubAgentParents: () => ({ ids: new Set<string>(), incomplete: false }),
+}));
+
 vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
   ...(await importOriginal<typeof UseChildSessionsModule>()),
   useChildSessions: vi.fn(),
@@ -46,7 +51,9 @@ vi.mock("@/hooks/useAgentCosts", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentCostsModule>()),
   useAgentCosts: () => ({ data: agentCosts.current }),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: vi.fn(),
 }));
 
@@ -307,8 +314,9 @@ describe("sessionStatus", () => {
     expect(sessionStatus("launching").activity).toBe("launching");
   });
 
-  it("maps running to working and idle to idle", () => {
+  it("maps running and waiting to working and idle to idle", () => {
     expect(sessionStatus("running").activity).toBe("working");
+    expect(sessionStatus("waiting").activity).toBe("working");
     expect(sessionStatus("idle").activity).toBe("idle");
   });
 

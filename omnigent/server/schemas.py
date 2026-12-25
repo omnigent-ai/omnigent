@@ -12,7 +12,8 @@ delineator further down:
 from __future__ import annotations
 
 import re
-from typing import Annotated, Any, Literal, Self, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Self, get_args
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -21,11 +22,12 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import JsonValue, SkipJsonSchema
 
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
@@ -44,6 +46,8 @@ from omnigent.entities import (
 from omnigent.entities.conversation import StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.client_capabilities import client_permission_level
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -88,7 +92,9 @@ class MCPServerSummary(BaseModel):
 
     Header values are redacted (``"[REDACTED]"``) so callers can see
     which headers are configured without leaking the actual secrets.
-    ``env`` is still fully excluded.
+    ``env`` is still fully excluded. Build it with :func:`mcp_server_summary`,
+    which also reduces ``url`` to its origin and empties ``args`` for callers
+    who can't edit the agent.
 
     :param name: Server name as declared in the agent spec,
         e.g. ``"github"``.
@@ -115,6 +121,75 @@ class MCPServerSummary(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     command: str | None = None
     args: list[str] = Field(default_factory=list)
+
+
+if TYPE_CHECKING:
+    from omnigent.spec.types import MCPServerConfig
+
+
+def _mcp_url_origin(url: str | None) -> str | None:
+    """
+    Reduce an MCP server URL to ``scheme://host[:port]``.
+
+    Credentials ride in the userinfo, path or query (``?api_key=...``), and the
+    server expands ``${VAR}`` in operator agents before this runs.
+
+    :param url: Configured URL, e.g. ``"https://u:p@mcp.example.com/v1?key=k"``.
+    :returns: The origin, e.g. ``"https://mcp.example.com"``, or ``None``.
+    """
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        return None
+    if not parts.scheme or not host:
+        return None
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def _hidden_mcp_url(server: MCPServerConfig) -> str | None:
+    """
+    The URL shown to a caller who may not see the endpoint.
+
+    An origin taken from an operator ``${VAR}`` is server configuration, so it is
+    not shown at all. Other URLs show their origin.
+
+    :param server: Parsed MCP server config.
+    :returns: The URL origin, or ``None``.
+    """
+    if server.url_host_from_env:
+        return None
+    return _mcp_url_origin(server.url)
+
+
+def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
+    """
+    Build the API summary of one MCP server.
+
+    Header values are always masked and ``env`` is never included. The URL and
+    ``args`` can carry credentials, or operator ``${VAR}`` values the server
+    expanded, so only callers who may edit this agent's MCP configuration see
+    them; everyone else gets the URL origin (none when the host came from the
+    server environment) and no args.
+
+    :param server: Parsed MCP server config.
+    :param reveal_endpoint: Whether the caller may see the full URL and args.
+    :returns: The summary for the API response.
+    """
+    return MCPServerSummary(
+        name=server.name,
+        transport=server.transport,
+        description=server.description,
+        url=server.url if reveal_endpoint else _hidden_mcp_url(server),
+        headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
+        command=server.command,
+        args=list(server.args or []) if reveal_endpoint else [],
+    )
 
 
 _MCP_SERVER_NAME_RE = r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$"
@@ -181,7 +256,8 @@ class LiveMCPServerStatus(BaseModel):
     :param name: Server name as the harness reports it, e.g. ``"docs"`` or
         ``"plugin:tools:docs"``.
     :param status: ``"connected"``, ``"failed"``, ``"needs-auth"``,
-        ``"pending"``, or ``"disabled"``; other harness values pass through.
+        ``"pending"``, ``"disabled"``, or ``"enabled"`` (on, connection unknown);
+        other harness values pass through.
     :param error: The harness's reason for a failed connection, or ``None``.
     :param scope: Where the harness loaded the server from, e.g. ``"user"``.
     """
@@ -203,6 +279,11 @@ class SessionLiveMCPServers(BaseModel):
         not answer). ``None`` when ``live`` is true.
     :param detail: Readable explanation for ``"unavailable"``, or ``None``.
     :param servers: The harness's servers; empty unless ``live``.
+    :param partial: ``True`` when ``servers`` lists only some servers, e.g.
+        claude-native's disabled ones and those it has already seen enabled; an
+        omitted server is then enabled with no known connection state, not unloaded.
+    :param can_toggle: ``True`` when the harness can enable and disable servers
+        in place.
     :param reconnect_error: On a reconnect response, the harness's reason the
         reconnect failed, or ``None`` when it succeeded.
     """
@@ -211,6 +292,8 @@ class SessionLiveMCPServers(BaseModel):
     reason: Literal["not_running", "unsupported", "unavailable"] | None = None
     detail: str | None = None
     servers: list[LiveMCPServerStatus] = Field(default_factory=list)
+    partial: bool = False
+    can_toggle: bool = False
     reconnect_error: str | None = None
 
 
@@ -221,6 +304,15 @@ class ReconnectLiveMCPServerRequest(BaseModel):
 
     # A blank name can never match a server, so reject it before asking the runner.
     name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+
+
+class SetLiveMCPServerEnabledRequest(BaseModel):
+    """Body for enabling or disabling one MCP server in a session's running harness."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=256, pattern=r"\S")
+    enabled: bool
 
 
 class MCPServerPatch(BaseModel):
@@ -842,6 +934,30 @@ class SessionResourcePaginatedList(BaseModel):
     has_more: bool = False
 
 
+class TerminalShellState(BaseModel):
+    """Whether a session terminal runs anything besides its login shell.
+
+    Only what a close confirmation needs: never a pid, an argument or another process.
+    """
+
+    state: Literal["idle", "busy", "unknown"] = Field(
+        description="`idle`: only the login shell runs, with no other process; a loop of "
+        "shell builtins still reads idle. `busy`: something else does. `unknown`: it "
+        "couldn't be told in time, or the terminal doesn't run a shell; treat it as busy."
+    )
+    foreground: str | None = Field(
+        default=None,
+        description="When busy, the foreground job's command name, e.g. `vim`; cleaned and "
+        "at most 32 characters. Null when it can't be told.",
+    )
+    background_jobs: int | None = Field(
+        default=None,
+        ge=0,
+        description="When busy, how many other jobs run. Null when jobs can't be told apart, "
+        "as in a sandboxed pane.",
+    )
+
+
 # ── Conversations ───────────────────────────────────────────────
 
 
@@ -1446,6 +1562,15 @@ class ElicitationResult(BaseModel):
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
+class ChildQuestionWake(BaseModel):
+    """The parent reservation and deadline a runner is trying to announce."""
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    elicitation_id: str = Field(min_length=1, max_length=256)
+    generation: str = Field(min_length=1, max_length=128)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class SessionEventInput(BaseModel):
     """
     A single client-submitted event/input item for a session.
@@ -1479,6 +1604,7 @@ class SessionEventInput(BaseModel):
         originated events that are triggered by a prior human turn.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param question_wake: Optional identity limiting a runner wake to a live child question.
     """
 
     type: str
@@ -1490,6 +1616,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod
@@ -1763,6 +1892,20 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
         the spec's declared harness. Create-time only — there is no
         PATCH path, since the harness process spawns on the first
         turn.
+    :param automatic_approval: Whether a top-level session starts in its
+        harness's automatic-review mode (Claude Code ``auto``, Codex
+        ``approve-for-me``, Cursor ``auto-review``, Devin ``smart``), applied
+        after the harness is resolved. ``None`` (the default) turns it on only
+        for a Smart Routing create, in the routed harness's mode, and ``true``
+        asks for it on any other create. ``false`` starts a Smart Routing create
+        in the routed harness's explicit manual mode (Claude Code ``default``,
+        Codex ``ask-for-approval``; harnesses without such a flag keep their
+        default) and changes nothing on any other create.
+        ``terminal_launch_args``, ``permission_mode`` and an agent spec's own
+        mode win. Ignored for child, worker, automation and Factory role
+        sessions, which keep their own permission rules, and for harnesses
+        without such a mode. A CLI that refuses the mode at launch, as Claude
+        Code does when its settings turn auto mode off, starts in its default.
     :param smart_routing_message: The user's first-message text, used to
         route the harness at create time. Only read on the top-level
         Smart Routing path (``harness_override: "auto"`` on a native
@@ -1780,6 +1923,8 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     # main's ordering. Concrete public models narrow the wire type below.
     agent_id: Any
     project_id: str | None = None
+    # A role in a Factory project to start this session as; ignored where Factory is off.
+    project_identity_id: str | None = None
     initial_items: list[SessionEventInput] = Field(default_factory=list)
     initial_input: SessionStartupInput | None = None
     workflow_id: str | None = None
@@ -1802,6 +1947,7 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     git: SessionGitOptions | None = None
     terminal_launch_args: list[str] | None = None
     permission_mode: str | None = Field(default=None, min_length=1, max_length=64)
+    automatic_approval: Annotated[bool, Strict()] | None = None
     model_override: str | None = None
     reasoning_effort: str | None = None
     cost_control_mode_override: str | None = None
@@ -2359,6 +2505,10 @@ class SessionResponse(BaseModel):
         still reads ``"running"`` then, so older clients keep treating the run
         as unfinished; clients that know this field show the session as
         waiting, with its composer free. ``None`` otherwise.
+    :param waiting: ``True`` while the session's turn has ended but it waits on
+        background work, such as sub-agents or workers it started. :attr:`status`
+        still reads ``"running"`` then; clients that know this field treat the
+        turn as finished, so the composer is free. ``False`` otherwise.
     :param background_task_count: Background shells (claude-native) still
         running as of the last status edge, so a reload re-shows "N shells
         still running" even though the session has settled to ``"idle"``.
@@ -2388,10 +2538,11 @@ class SessionResponse(BaseModel):
     :param host_online: Whether the session's host tunnel is live
         (status online and fresh within the host liveness TTL).
         ``None`` when the session has no ``host_id`` (CLI/local).
-        Used only to choose what the open view shows when
+        Used to choose what the open view shows when
         ``runner_online`` is ``False`` — host alive ⇒ "send a
         message to wake the runner"; host dead ⇒ "reconnect /
-        fork". Never participates in the reachability decision.
+        fork". The web client also uses it to time releasing sends held
+        for an offline host. Never participates in the reachability decision.
     :param host_resumable: Whether this session is bound to a dormant
         managed host the server can wake in place (its provider sets
         :attr:`SandboxLauncher.can_resume`). The open view reads it only
@@ -2425,7 +2576,7 @@ class SessionResponse(BaseModel):
         ``root_conversation_id`` column (not expected post-migration).
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled (single-user mode without a permission store).
     :param llm_model: The model this session is actually on. When the
         harness has reported one (``reported_model``, written by
@@ -2549,11 +2700,16 @@ class SessionResponse(BaseModel):
         Ordinary native sends use the in-memory
         :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
         survive server restart in the conversation store.
+    :param dropped_pending_inputs: Waiting messages the in-memory index dropped
+        past its per-session cap, as counted by the replica that served the
+        read. ``0`` when none were dropped.
     :param failed_inputs: Durable managed-startup inputs that were never
         delivered, e.g. because the sandbox host did not come online. Same
         shape as ``pending_inputs``, in submission order; their file blocks
-        keep ids that still resolve under this session. Empty when nothing
-        failed.
+        keep ids that still resolve under this session. Each also carries
+        ``preceding_item_ids`` and ``following_item_ids``: up to 20 ids each
+        of the transcript items saved just before it (newest first) and just
+        after it (oldest first). Empty when nothing failed.
     :param workspace: Absolute path on disk where the runner cd's,
         e.g. ``"/Users/corey/universe/src/foo"``. Set when the
         session was bound to a host workspace at create-time, or
@@ -2574,6 +2730,11 @@ class SessionResponse(BaseModel):
     :param todos: Current native Plan items reported by a harness. Each has
         ``content``, ``status``, and ``activeForm``. Persisted in conversation
         metadata; empty before the first report or after an explicit clear.
+    :param background_work_running: Whether work outlives the session's turn,
+        as the session list reports it.
+    :param blocked_on: Why a ``running`` session's agent is parked on a terminal
+        prompt, e.g. ``"permission prompt"``, as the session list reports it.
+        ``None`` when it isn't parked.
     :param model_options: Runner-owned model-picker options for native
         sessions. Claude supplies launch-time gateway aliases; Codex includes
         each model's supported reasoning efforts. Empty while unavailable.
@@ -2617,6 +2778,7 @@ class SessionResponse(BaseModel):
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
+    waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
     created_at: int
@@ -2633,6 +2795,11 @@ class SessionResponse(BaseModel):
     reasoning_effort: str | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     sub_agent_name: str | None = None
     kind: str = "default"
     parent_session_id: str | None = None
@@ -2658,12 +2825,16 @@ class SessionResponse(BaseModel):
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
     # Each {"pending_id", "content"} restores a pending bubble on reconnect.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
+    # Additive: older clients ignore it. Per process, like pending_inputs.
+    dropped_pending_inputs: int = 0
     # Startup inputs that were never delivered, shown as undelivered messages.
     failed_inputs: list[dict[str, Any]] = Field(default_factory=list)
     workspace: str | None = None
     git_branch: str | None = None
     archived: bool = False
     todos: list[dict[str, Any]] = Field(default_factory=list)
+    background_work_running: bool = False
+    blocked_on: str | None = None
     model_options: list[NativeModelOption] = Field(default_factory=list)
     inference_configured: bool = False
     inference_error: str | None = None
@@ -2678,8 +2849,7 @@ class SessionResponse(BaseModel):
     mcp_startup: dict[str, McpServerStartup] | None = None
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
-    # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
-    # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
+    # unfiled. Set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     # The session whose Workspace rail lists this one as a side chat; ``None``
@@ -2760,11 +2930,11 @@ class UpdateSessionRequest(BaseModel):
         it can be changed at any point in a session.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
-        turns sharing on, ``False`` turns it off (back to edit-only, the
-        default), ``None`` leaves it unchanged. Manage-gated — it sits with
-        the grant/revoke and public-access controls that decide who can see
-        the session. Never widens absolute-path browsing, which stays
-        owner-only.
+        turns sharing on, ``False`` turns it off (back to the default, where
+        browsing needs comment access), ``None`` leaves it unchanged.
+        Manage-gated — it sits with the grant/revoke and public-access
+        controls that decide who can see the session. Never widens
+        absolute-path browsing, which stays owner-only.
     :param external_session_id: Runtime-native session id captured
         by a wrapper bridge (e.g. Claude Code's session uuid for
         ``omnigent claude`` sessions). Idempotent on same-value
@@ -2803,8 +2973,7 @@ class UpdateSessionRequest(BaseModel):
         field leaves membership unchanged; an explicit ``null`` is rejected
         (400) so it can't silently unfile. Owner-only: because projects are
         owner-private, only the session owner may file it, and only into a
-        project they own — the server verifies both. Independent of the
-        legacy ``omni_project`` label, which is set via ``labels``.
+        project they own — the server verifies both.
     """
 
     runner_id: str | None = None
@@ -3083,6 +3252,17 @@ class SessionForkRequest(_SandboxProfileSelection):
         capability gate, label and ``409`` as a managed create's ``host_id``.
         ``None`` lets the server mint one. Only valid with
         ``host_type: "managed"``.
+    :param continuation: The fork carries the source's conversation on rather
+        than starting a new one, as a rewind does. It is shared as the source is
+        (the source's grants, and its public access only where still allowed)
+        instead of with the creation defaults, and only the source's owner may ask.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items, or a source with more
+        than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
+        part, and so is the field while ``GET /v1/info`` does not report
+        ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
+    :param empty: With ``continuation``, the fork copies none of the source's items, as a
+        rewind to before the first prompt does; it is still shared as the source is.
+        Mutually exclusive with ``up_to_response_id``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3116,8 +3296,19 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    continuation: bool = False
+    empty: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_empty_continuation(self) -> Self:
+        """Require ``empty`` to be a continuation with no response cutoff to name."""
+        if self.empty and not self.continuation:
+            raise ValueError("empty is only valid with continuation")
+        if self.empty and self.up_to_response_id is not None:
+            raise ValueError("empty cannot be combined with up_to_response_id")
+        return self
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:
@@ -3195,11 +3386,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -3275,6 +3473,108 @@ class SessionRewindResponse(BaseModel):
     prompt: str
     attachments: list[SessionRewindAttachment] = Field(default_factory=list)
     attachments_incomplete: bool = False
+
+
+class ContextBreakdownAttachment(BaseModel):
+    """
+    One attachment still in a session's live conversation history.
+
+    :param file_id: Uploaded file id, e.g. ``"file_abc123"``; ``None`` for
+        bytes sent inline in the message.
+    :param filename: Display name, e.g. ``"report.pdf"``; ``None`` when unknown.
+    :param content_type: Stored MIME type, e.g. ``"image/png"``.
+    :param bytes: Stored or inline-decoded size in bytes; ``None`` when
+        unknown (the file is gone or the block is a remote URL).
+    :param delivery: ``"inline"`` (sent to the model), ``"workspace"``
+        (saved to disk, as a native harness does with each attachment it can
+        decode; only its path reaches the model) or ``"missing"`` (not
+        delivered: the file record is gone, or a native harness could not
+        write the block to disk).
+    :param estimated_tokens: Estimated prompt tokens for an inline
+        attachment; ``None`` when its type has no reliable estimate (e.g. a
+        PDF) or it is not inline.
+    """
+
+    file_id: str | None = None
+    filename: str | None = None
+    content_type: str | None = None
+    bytes: int | None = None
+    delivery: Literal["inline", "workspace", "missing"]
+    estimated_tokens: int | None = None
+
+
+class ContextBreakdownMeasured(BaseModel):
+    """
+    The provider-reported usage a breakdown is relative to.
+
+    :param total_tokens: Tokens the last turn's request used, e.g. ``48200``.
+    :param context_window: The model's window in tokens, e.g. ``200000``;
+        ``None`` when it is not known.
+    """
+
+    total_tokens: int
+    context_window: int | None = None
+
+
+class ContextBreakdownCategory(BaseModel):
+    """
+    One row of a context breakdown.
+
+    :param kind: What the row covers: ``"system_prompt"`` (instructions
+        Omnigent composes), ``"skills"`` (the skill listing inside them),
+        ``"tools"`` (tool schemas), ``"attachments"`` (inline attachments),
+        ``"history"`` (earlier messages and tool calls/results),
+        ``"message"`` (the current message, itemized only by a runner),
+        ``"other"`` (the measured total minus the itemized rows) or
+        ``"free"`` (the window minus the measured total).
+    :param tokens: The row's size in tokens; ``None`` when it has no figure.
+    :param source: ``"measured"`` (from the provider's report),
+        ``"estimated"`` (from content size, or derived from an estimate) or
+        ``"unknown"`` (no figure).
+    :param origin: Who produced the row: the ``"server"`` from stored
+        content, or the ``"runner"`` from the request it sent.
+    :param count: Items the row covers, e.g. ``2`` attachments; ``None``
+        when a count does not apply.
+    :param detail: A short explanation to show under the row, e.g.
+        ``"12 messages and tool calls"``.
+    """
+
+    kind: Literal[
+        "system_prompt", "skills", "tools", "attachments", "history", "message", "other", "free"
+    ]
+    tokens: int | None = None
+    source: Literal["measured", "estimated", "unknown"]
+    origin: Literal["runner", "server"] = "server"
+    count: int | None = None
+    detail: str | None = None
+
+
+class SessionContextBreakdown(BaseModel):
+    """
+    Response for ``GET /v1/sessions/{session_id}/context-breakdown``.
+
+    One resolved view: the server picks each row's figure and computes the
+    remainder, so clients only render ``categories`` in order. Content a
+    harness adds itself (its own system prompt, tool schemas, project
+    instructions) is only visible as part of the ``"other"`` row.
+
+    :param session_id: The session, e.g. ``"conv_abc123"``.
+    :param measured: The provider-reported usage read with this breakdown;
+        ``None`` when the harness has reported none, in which case there is
+        no ``"other"`` or ``"free"`` row.
+    :param categories: The rows, in display order.
+    :param estimates_exceed_measured: The itemized estimates add up to more
+        than the measured total, so they run high and ``"other"`` is ``0``.
+    :param attachments: Attachments in the live history, oldest first.
+    :param bytes_per_token: Ratio behind the text estimates, e.g. ``4``.
+    """
+
+    session_id: str
+    measured: ContextBreakdownMeasured | None = None
+    categories: list[ContextBreakdownCategory] = Field(default_factory=list)
+    estimates_exceed_measured: bool = False
+    attachments: list[ContextBreakdownAttachment] = Field(default_factory=list)
+    bytes_per_token: int
 
 
 class ReadStatePutRequest(BaseModel):
@@ -3821,7 +4121,7 @@ class SessionListItem(BaseModel):
     :param reasoning_effort: Per-session reasoning-effort hint.
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled.
     :param owner: The user_id of the session owner, or ``None``
         when permissions are disabled. Included so the sidebar
@@ -3846,6 +4146,10 @@ class SessionListItem(BaseModel):
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
         outstanding elicitations.
+    :param pending_elicitations_revision: Changes on every park and resolve
+        of this session's prompts, so a client sees a re-asked prompt even when
+        the count reads the same. Clients fall back to the count and
+        ``updated_at`` when a server omits it.
     :param background_work_running: ``True`` while work outlives the
         session's ended turn, such as a background shell or a Codex goal that
         keeps running between turns. The sidebar shows such a session as
@@ -3895,6 +4199,10 @@ class SessionListItem(BaseModel):
     :param viewer_unread: Whether the *requesting user* explicitly
         marked this session unread. Per-viewer; lifts the active-row
         dot suppression on the client. ``False`` by default.
+    :param viewer_read_state_revision: Epoch-microsecond revision of the
+        *requesting user's* latest read-state write for this session, or
+        ``None``. Increases with every write on the serving replica;
+        in-memory only.
     :param search_snippet: Excerpt of the chat content that matched the
         request's ``search_query``, centered on the match with ``…``
         marking elided ends, so the search UI can show *where* a session
@@ -3903,6 +4211,8 @@ class SessionListItem(BaseModel):
         when only the title matched.
     :param pull_request: The session's first linked pull request, or
         ``None`` when it has none.
+    :param additional_pull_request_numbers: Numbers of the other linked pull
+        requests, in display order, for finding sessions by PR number.
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
@@ -3924,10 +4234,19 @@ class SessionListItem(BaseModel):
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     owner: str | None = None
     external_session_id: str | None = None
     shared_with_others: bool | None = None
     pending_elicitations_count: int = 0
+    # Changes on every park and resolve of this session's prompts, even when the
+    # count reads the same (a re-ask within one stream tick). Clients key their
+    # prompt snapshot on it. Absent from older servers.
+    pending_elicitations_revision: int = 0
     background_work_running: bool = False
     blocked_on: str | None = None
     workspace: str | None = None
@@ -3937,13 +4256,15 @@ class SessionListItem(BaseModel):
     comments_updated_at: int | None = None
     viewer_last_seen: int | None = None
     viewer_unread: bool = False
+    viewer_read_state_revision: int | None = None
     search_snippet: str | None = None
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Lets the sidebar group sessions by project without a follow-up
-    # GET. Distinct from the legacy ``omni_project`` label in ``labels``.
+    # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
+    additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
 
 
@@ -4052,6 +4373,8 @@ class SessionMessageItem(_SessionItemCommon):
         transcripts; omitted when ``False``.
     :param user_authored: ``True`` for confirmed or conservatively
         preserved user input; omitted when ``False``.
+    :param origin: What sent a user message no human typed, e.g. ``"loop"``
+        for a recurring prompt; omitted when unset.
     :param subagent_return_id: Native task id of an explicitly completed
         child; omitted when unset.
     :param interrupted: ``True`` for a partial assistant response from an
@@ -4070,6 +4393,7 @@ class SessionMessageItem(_SessionItemCommon):
     model: str | None = None
     is_meta: bool = False
     user_authored: bool = False
+    origin: str | None = None
     subagent_return_id: str | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
@@ -4192,12 +4516,16 @@ class SideChatSummary(BaseModel):
     :param object: Fixed resource type, always ``"side_chat"``.
     :param created_at: Unix epoch seconds when the side chat was created.
     :param title: The side chat's title, when available.
+    :param source_response_id: The parent response the side chat was forked from, e.g.
+        ``"resp_abc123"``; the parent's transcript links the side chat under it. ``None``
+        when the side chat was not started from a response.
     """
 
     id: str
     object: Literal["side_chat"] = "side_chat"
     created_at: int
     title: str | None = None
+    source_response_id: str | None = None
 
 
 class SideChatList(BaseModel):
@@ -4296,6 +4624,17 @@ class UsageReport(BaseModel):
 # ── Permissions ────────────────────────────────────────────────────
 
 
+#: Levels a grant request may set. Owner (4) comes only from creating the session.
+GRANTABLE_PERMISSION_LEVELS: tuple[int, ...] = (
+    LEVEL_READ,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_COMMENT,
+)
+#: The same levels, typed for the grant request's JSON schema ``enum``.
+_GRANTABLE_PERMISSION_LEVELS_JSON: list[JsonValue] = [*GRANTABLE_PERMISSION_LEVELS]
+
+
 class GrantPermissionRequest(BaseModel):
     """
     Request body for ``PUT /v1/sessions/{id}/permissions``.
@@ -4304,13 +4643,21 @@ class GrantPermissionRequest(BaseModel):
         ``"alice@example.com"`` or ``"__public__"`` for public
         access subject to the server's public permission ceiling.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage.
+        ``2`` = edit, ``3`` = manage, ``5`` = comment.
     :param ensure_minimum: Preserve a stronger existing grant atomically.
     """
 
     user_id: str
-    level: int = Field(ge=1, le=3)
+    # A plain int, not a Literal, so a numeric string such as "2" coerces.
+    level: int = Field(json_schema_extra={"enum": _GRANTABLE_PERMISSION_LEVELS_JSON})
     ensure_minimum: bool = False
+
+    @field_validator("level")
+    @classmethod
+    def _require_grantable_level(cls, level: int) -> int:
+        if level not in GRANTABLE_PERMISSION_LEVELS:
+            raise ValueError(f"level must be one of {list(GRANTABLE_PERMISSION_LEVELS)}")
+        return level
 
 
 class PermissionObject(BaseModel):
@@ -4321,12 +4668,17 @@ class PermissionObject(BaseModel):
     :param conversation_id: The session, e.g.
         ``"conv_abc123"``.
     :param level: Numeric permission level (1=read, 2=edit,
-        3=manage).
+        3=manage, 4=owner, 5=comment). A comment grant reads as 1 to
+        clients that don't advertise the comment level.
     """
 
     user_id: str
     conversation_id: str
     level: int
+
+    @field_serializer("level")
+    def _serialize_level(self, level: int) -> int:
+        return client_permission_level(level)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -4989,8 +5341,9 @@ class SessionInterruptedPayload(BaseModel):
 
     :param requested_at: Unix epoch seconds when the interrupt
         request reached the server, e.g. ``1704067200``.
-    :param response_id: Optional active response id for terminal-backed
-        integrations, e.g. ``"codex_turn_abc123"``.
+    :param response_id: Id of the turn the Stop targeted, when the server
+        knew it, e.g. ``"resp_abc123"`` or ``"codex_turn_abc123"``. Clients
+        ignore the event for display when it names a different active turn.
     """
 
     requested_at: int
@@ -5080,7 +5433,7 @@ class SessionCreatedEvent(_SSEEventBase):
 
 
 # Why a session's work moved to another session (``session.superseded``).
-SupersessionReason = Literal["clear", "rewind"]
+SupersessionReason = Literal["clear", "rewind", "role_restart"]
 
 
 class SessionSupersededEvent(_SSEEventBase):
@@ -5113,7 +5466,8 @@ class SessionSupersededEvent(_SSEEventBase):
     :param target_conversation_id: The conversation to follow to, e.g.
         ``"conv_new"``.
     :param reason: Why the session was superseded: ``"clear"`` (a
-        ``/clear``) or ``"rewind"`` (a ``/rewind`` onto a truncated fork).
+        ``/clear``), ``"rewind"`` (a ``/rewind`` onto a truncated fork),
+        or ``"role_restart"`` (a teammate replacement keeping its history).
     """
 
     type: Literal["session.superseded"]
@@ -5297,10 +5651,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):
@@ -5363,11 +5721,16 @@ class HeartbeatEvent(_SSEEventBase):
         ``None`` before any user-visible event has fired (first
         heartbeat of the turn, before deltas land), or when the
         producer chose not to populate it.
+    :param input_held: ``True`` when the turn held its input before
+        handing it to the agent since the previous heartbeat (e.g. while
+        Codex is still starting), so the server keeps waiting for the
+        input's transcript receipt. ``None`` otherwise.
     """
 
     type: Literal["response.heartbeat"]
     server_time: str | None = None
     last_event_seq: int | None = None
+    input_held: bool | None = None
 
 
 class SessionHeartbeatEvent(_SSEEventBase):
@@ -5386,8 +5749,8 @@ class SessionHeartbeatEvent(_SSEEventBase):
     client's SSE read-timeout can leave a half-open stream
     undetected for minutes after a network event (laptop sleep,
     Wi-Fi handoff). The heartbeat puts a regular byte on the wire
-    so the client's read-timeout and the server's
-    ``request.is_disconnected()`` check both fire promptly.
+    so the client's read-timeout and the server's disconnect
+    detection both fire promptly.
 
     Consumers MAY ignore the payload entirely (the bytes crossing
     the wire are sufficient). The optional ``server_time`` mirrors
@@ -5580,12 +5943,22 @@ class BrowserActionRequestEvent(_SSEEventBase):
         ``"snapshot"``, ``"click"``, ``"type"``, ``"screenshot"``.
     :param args: Action arguments forwarded from the tool call, e.g.
         ``{"url": "https://example.com"}``.
+    :param mac_chrome_eligible: Whether the owner's Mac Chrome may run this
+        action: the session's own runner marked it eligible while
+        ``chrome_browser`` was on and no one else could add input to the
+        session. ``False``
+        for an older runner, or a request from anyone else.
+    :param bound_device: The desktop device a ``mac_chrome`` claim must come from,
+        e.g. ``"device-1"``; ``None`` unless the action is eligible and the
+        session is bound.
     """
 
     type: Literal["browser.action_request"]
     action_id: str
     action: str
     args: dict[str, Any]
+    mac_chrome_eligible: bool = False
+    bound_device: str | None = None
 
 
 class ElicitationResolvedEvent(_SSEEventBase):
@@ -6377,10 +6750,28 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
+class HarnessModelOptionsEvent(_SSEEventBase):
+    """
+    Runner-internal marker: the models the harness agent itself offers.
+
+    Emitted by the adapter from a
+    :class:`~omnigent.inner.executor.ModelOptionsReported`. The runner POSTs it to
+    the server as ``external_model_options`` so the session's model picker lists
+    them. **Never** relayed to external clients.
+
+    :param type: Always ``"harness.model_options"``.
+    :param models: Picker rows; ``isDefault`` marks the model a reset returns to.
+    """
+
+    type: Literal["harness.model_options"]
+    models: list[NativeModelOption]
+
+
 HarnessStreamEvent = (
     ServerStreamEvent
     | InjectionConsumedEvent
     | PolicyEvaluationRequestEvent
+    | HarnessModelOptionsEvent
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
@@ -6388,6 +6779,14 @@ HarnessStreamEvent = (
 
 
 # ── User settings ─────────────────────────────────────────────────
+
+
+class ManagedMemorySettings(BaseModel):
+    """The caller's workspace-wide choice, independent of service availability."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = Field(strict=True)
 
 
 class SessionTitleInstructionsRequest(BaseModel):
@@ -6456,6 +6855,14 @@ class ProjectObject(BaseModel):
     config: dict[str, Any] = Field(default_factory=dict)
 
 
+class SharedProjectObject(ProjectObject):
+    """A shared project with the caller's permission level."""
+
+    shared: Literal[True] = True
+    permission_level: int
+    owner_id: str | None = None
+
+
 class ProjectList(BaseModel):
     """Response for ``GET /v1/projects``.
 
@@ -6465,28 +6872,25 @@ class ProjectList(BaseModel):
 
     object: Literal["list"] = "list"
     data: list[ProjectObject]
+    shared_projects: list[SharedProjectObject] | None = None
+    shared_next_cursor: str | None = None
 
 
 class SessionProjectSummary(BaseModel):
-    """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
+    """A first-class project folder in ``GET /v1/sessions/projects``.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
-
-    :param id: First-class project id when one exists, or ``None`` for a
-        label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
-    :param icon: The project's chosen emoji icon (a unicode grapheme), read
-        from its ``config``; ``None`` when unset or for a label-only folder,
-        so the sidebar falls back to the default folder glyph.
-    :param muted: Whether the owner muted notifications for every session in
-        the project, read from its ``config``; ``False`` for a label-only folder.
+    :param id: Required project id.
+    :param name: Project display name.
+    :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
+    :param muted: Whether the owner muted the project's notifications.
+    :param factory_enabled: Whether the project's config enables Factory.
     """
 
-    id: str | None = None
+    id: str
     name: str
     icon: str | None = None
     muted: bool = False
+    factory_enabled: bool = False
 
 
 class CreateProjectRequest(BaseModel):
@@ -6497,12 +6901,16 @@ class CreateProjectRequest(BaseModel):
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
         Omitted / empty stores no defaults.
+    :param factory_enabled: Whether the caller intends to turn on Factory after
+        creation. This lets the server validate connected-host runtime defaults
+        before the project row is written; Factory opt-in remains a separate route.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     name: str
     config: dict[str, Any] = Field(default_factory=dict)
+    factory_enabled: Annotated[bool, Strict()] = False
 
     @field_validator("name")
     @classmethod

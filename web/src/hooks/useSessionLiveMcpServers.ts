@@ -1,4 +1,4 @@
-// The MCP connections a session's running harness holds, and reconnecting one.
+// The MCP connections a session's running harness holds, and reconnecting or toggling one.
 
 import {
   skipToken,
@@ -15,7 +15,7 @@ import { apiErrorFromResponse } from "@/lib/sessionsApi";
 export interface LiveMcpServer {
   /** The harness's name for it; plugin servers read `plugin:<plugin>:<server>`. */
   name: string;
-  /** `connected`, `failed`, `needs-auth`, `pending`, or `disabled`; others pass through. */
+  /** `connected`, `failed`, `needs-auth`, `pending`, `disabled`, or `enabled`; others pass through. */
   status: string;
   error?: string | null;
   scope?: string | null;
@@ -27,6 +27,10 @@ export interface SessionLiveMcpServers {
   reason?: "not_running" | "unsupported" | "unavailable" | null;
   detail?: string | null;
   servers: LiveMcpServer[];
+  /** Only some servers are listed; an omitted one is enabled, connection unknown. */
+  partial?: boolean;
+  /** The harness can enable and disable servers in this session. */
+  can_toggle?: boolean;
   /** On a reconnect response, the harness's reason it refused. */
   reconnect_error?: string | null;
 }
@@ -37,14 +41,24 @@ export interface LiveMcpReconnectError {
   message: string;
 }
 
-interface LiveMcpReconnectTarget {
+/** An enable or disable the harness did not apply. */
+export interface LiveMcpToggleError extends LiveMcpReconnectError {
+  enabled: boolean;
+}
+
+interface LiveMcpTarget {
   sessionId: string;
   name: string;
+}
+
+interface LiveMcpToggleTarget extends LiveMcpTarget {
+  enabled: boolean;
 }
 
 // Re-read while a server is still connecting, so the row settles without a reopen.
 const LIVE_MCP_PENDING_POLL_MS = 2_000;
 const LIVE_MCP_RECONNECT_MUTATION_KEY = ["live-mcp-reconnect"] as const;
+const LIVE_MCP_TOGGLE_MUTATION_KEY = ["live-mcp-toggle"] as const;
 
 // A server that predates the route answers its generic 404; a missing session names itself.
 const ROUTE_NOT_FOUND_MESSAGES = new Set([
@@ -79,14 +93,15 @@ async function fetchSessionLiveMcpServers(
   return (await response.json()) as SessionLiveMcpServers;
 }
 
-async function postLiveMcpReconnect(
+async function postLiveMcpAction(
   sessionId: string,
-  name: string,
+  action: "reconnect" | "enabled",
+  body: Record<string, unknown>,
 ): Promise<SessionLiveMcpServers> {
-  const response = await authenticatedFetch(`${sessionLiveMcpServersPath(sessionId)}/reconnect`, {
+  const response = await authenticatedFetch(`${sessionLiveMcpServersPath(sessionId)}/${action}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return (await response.json()) as SessionLiveMcpServers;
@@ -109,12 +124,24 @@ export function useSessionLiveMcpServers(sessionId: string | null, enabled: bool
   });
 }
 
-/** Reconnect one of the session harness's MCP servers; the panel shows the outcome. */
-export function useReconnectLiveMcpServer(sessionId: string | null) {
+/**
+ * Run one live MCP action per session and keep each session's last failure.
+ * The response is the harness's snapshot, which replaces the cached read.
+ * The returned call, pending target and error are scoped to `sessionId`.
+ */
+function useLiveMcpServerAction<
+  Target extends LiveMcpTarget,
+  Failure extends LiveMcpReconnectError,
+>(
+  sessionId: string | null,
+  mutationKey: readonly string[],
+  post: (target: Target) => Promise<SessionLiveMcpServers>,
+  failure: (target: Target, message: string | null) => Failure,
+) {
   const client = useQueryClient();
   // Keyed by session, so switching away and back keeps each session's failure.
-  const [errors, setErrors] = useState<ReadonlyMap<string, LiveMcpReconnectError>>(new Map());
-  const setError = useCallback((target: string, error: LiveMcpReconnectError | null) => {
+  const [errors, setErrors] = useState<ReadonlyMap<string, Failure>>(new Map());
+  const setError = useCallback((target: string, error: Failure | null) => {
     setErrors((current) => {
       if (error === null && !current.has(target)) return current;
       const next = new Map(current);
@@ -123,45 +150,81 @@ export function useReconnectLiveMcpServer(sessionId: string | null) {
       return next;
     });
   }, []);
-  // Each reconnect carries its session, so one that settles after a switch stays with it.
+  // Each action carries its session, so one that settles after a switch stays with it.
   const { mutate } = useMutation({
-    mutationKey: LIVE_MCP_RECONNECT_MUTATION_KEY,
-    mutationFn: ({ sessionId: target, name }: LiveMcpReconnectTarget) =>
-      postLiveMcpReconnect(target, name),
-    onMutate: ({ sessionId: target }) => setError(target, null),
-    onSuccess: async (result, { sessionId: target, name }) => {
+    mutationKey,
+    mutationFn: post,
+    onMutate: (target: Target) => setError(target.sessionId, null),
+    onSuccess: async (result, target) => {
       const { reconnect_error: reconnectError, ...snapshot } = result;
-      const queryKey = sessionLiveMcpServersQueryKey(target);
-      // A poll that started before the reconnect would overwrite its newer snapshot.
+      const queryKey = sessionLiveMcpServersQueryKey(target.sessionId);
+      // A poll that started before the action would overwrite its newer snapshot.
       await client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, snapshot);
-      if (reconnectError) setError(target, { name, message: reconnectError });
+      if (reconnectError) setError(target.sessionId, failure(target, reconnectError));
     },
-    onError: (failure: Error, { sessionId: target, name }) => {
-      setError(target, { name, message: failure.message || "Couldn’t reconnect. Try again." });
+    onError: (error: Error, target) => {
+      setError(target.sessionId, failure(target, error.message || null));
       // The harness may have changed state before the request failed.
-      void client.invalidateQueries({ queryKey: sessionLiveMcpServersQueryKey(target) });
+      void client.invalidateQueries({ queryKey: sessionLiveMcpServersQueryKey(target.sessionId) });
     },
   });
   // The observer tracks only its latest call, so ask the cache what each session has running.
   const pendingTargets = useMutationState({
-    filters: { mutationKey: LIVE_MCP_RECONNECT_MUTATION_KEY, status: "pending" },
-    select: (pending) => pending.state.variables as LiveMcpReconnectTarget | undefined,
+    filters: { mutationKey, status: "pending" },
+    select: (pending) => pending.state.variables as Target | undefined,
   });
-  const reconnect = useCallback(
-    (name: string) => {
-      if (sessionId !== null) mutate({ sessionId, name });
+  const run = useCallback(
+    (action: Omit<Target, "sessionId">) => {
+      if (sessionId !== null) mutate({ ...action, sessionId } as Target);
     },
     [mutate, sessionId],
   );
   const clearError = useCallback(() => {
     if (sessionId !== null) setError(sessionId, null);
-  }, [sessionId, setError]);
-  const pending = pendingTargets.find((target) => target?.sessionId === sessionId);
+  }, [setError, sessionId]);
   return {
-    reconnect,
-    reconnectingName: pending?.name ?? null,
+    run,
+    pending: pendingTargets.find((target) => target?.sessionId === sessionId) ?? null,
     error: (sessionId !== null && errors.get(sessionId)) || null,
+    clearError,
+  };
+}
+
+/** Reconnect one of the session harness's MCP servers; the panel shows the outcome. */
+export function useReconnectLiveMcpServer(sessionId: string | null) {
+  const { run, pending, error, clearError } = useLiveMcpServerAction(
+    sessionId,
+    LIVE_MCP_RECONNECT_MUTATION_KEY,
+    ({ sessionId: target, name }: LiveMcpTarget) =>
+      postLiveMcpAction(target, "reconnect", { name }),
+    ({ name }, message): LiveMcpReconnectError => ({
+      name,
+      message: message ?? "Couldn’t reconnect. Try again.",
+    }),
+  );
+  const reconnect = useCallback((name: string) => run({ name }), [run]);
+  return { reconnect, reconnectingName: pending?.name ?? null, error, clearError };
+}
+
+/** Enable or disable one of the session harness's MCP servers. */
+export function useSetLiveMcpServerEnabled(sessionId: string | null) {
+  const { run, pending, error, clearError } = useLiveMcpServerAction(
+    sessionId,
+    LIVE_MCP_TOGGLE_MUTATION_KEY,
+    ({ sessionId: target, name, enabled }: LiveMcpToggleTarget) =>
+      postLiveMcpAction(target, "enabled", { name, enabled }),
+    ({ name, enabled }, message): LiveMcpToggleError => ({
+      name,
+      enabled,
+      message: message ?? "Couldn’t change it. Try again.",
+    }),
+  );
+  const setEnabled = useCallback((name: string, enabled: boolean) => run({ name, enabled }), [run]);
+  return {
+    setEnabled,
+    pending: pending ? { name: pending.name, enabled: pending.enabled } : null,
+    error,
     clearError,
   };
 }
@@ -183,8 +246,14 @@ export function liveMcpRowFields(server: LiveMcpServer): {
 export function liveMcpStatusNote(
   result: SessionLiveMcpServers | undefined,
   failed: boolean,
+  canToggle = true,
 ): string | undefined {
   if (failed) return "Couldn’t read this session’s live MCP connections.";
+  // A read-only viewer gets no Enable or Disable, so there is nothing to explain.
+  if (result?.live && result.can_toggle)
+    return canToggle
+      ? "Enable and Disable run Claude Code’s /mcp in this session and are saved for this project folder."
+      : undefined;
   if (result === undefined || result.live) return undefined;
   if (result.reason === "not_running")
     return "Live connection status appears once this session’s agent is running; send a message to start it.";

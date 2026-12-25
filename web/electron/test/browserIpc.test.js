@@ -546,6 +546,7 @@ function makeRegistry(conversationId, webContents) {
   const suppressedCalls = []; // booleans passed to setSuppressed, in order
   const recentSessionSupportCalls = [];
   const openTabSupportCalls = [];
+  const forwardedChordCalls = [];
   let recentSessionCancelCount = 0;
   return {
     get: (id) => entries.get(id) ?? null,
@@ -575,10 +576,15 @@ function makeRegistry(conversationId, webContents) {
       openTabSupportCalls.push(supported);
       return { ok: true };
     },
+    setForwardedChords: (chords) => {
+      forwardedChordCalls.push(chords);
+      return { ok: true, count: Array.isArray(chords) ? chords.length : 0 };
+    },
     close: () => ({ ok: true, removed: true }),
     suppressedCalls,
     recentSessionSupportCalls,
     openTabSupportCalls,
+    forwardedChordCalls,
     recentSessionCancelCount: () => recentSessionCancelCount,
   };
 }
@@ -1070,6 +1076,7 @@ describe("browserIpc — trust gate", () => {
       "omnigent:browser-set-suppressed",
       "omnigent:browser-set-recent-session-switch-supported",
       "omnigent:browser-set-open-tab-supported",
+      "omnigent:browser-set-forwarded-chords",
       "omnigent:browser-cancel-recent-session-switch",
       "omnigent:browser-resize",
       "omnigent:browser-screenshot",
@@ -1194,6 +1201,28 @@ describe("browserIpc — modifier-click new tabs", () => {
 
     assert.equal(result.ok, false);
     assert.deepEqual(registry.openTabSupportCalls, []);
+  });
+});
+
+describe("browserIpc — forwarded app chords", () => {
+  const COMMAND_K = { key: "k", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+
+  it("hands the trusted renderer's chords to the registry", async () => {
+    const { ipcMain, registry, event } = setup();
+    await ipcMain.invoke("omnigent:browser-set-forwarded-chords", event, { chords: [COMMAND_K] });
+    await ipcMain.invoke("omnigent:browser-set-forwarded-chords", event, {});
+
+    assert.deepEqual(registry.forwardedChordCalls, [[COMMAND_K], undefined]);
+  });
+
+  it("rejects an unpinned sender, so it can't take a page's keys", async () => {
+    const { ipcMain, registry, event } = setup({ pinned: false });
+    const result = await ipcMain.invoke("omnigent:browser-set-forwarded-chords", event, {
+      chords: [COMMAND_K],
+    });
+
+    assert.equal(result.ok, false);
+    assert.deepEqual(registry.forwardedChordCalls, []);
   });
 });
 
@@ -2145,6 +2174,36 @@ describe("browserIpc — typed actions", () => {
       assert.ok(wc.scripts.some((js) => js.includes(script)));
     }
     assert.equal(commands.filter(([m]) => m === "Input.insertText").length, 0);
+  });
+
+  it("snapshots a page's visible text, as every agent browser does", async () => {
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(
+      "<main><h1>Echo</h1><p>You typed: hello</p><input aria-label='Message'></main>",
+      { url: "https://example.com", runScripts: "outside-only" },
+    );
+    for (const el of dom.window.document.querySelectorAll("*")) {
+      el.getBoundingClientRect = () => ({
+        width: 100,
+        height: 20,
+        top: 0,
+        bottom: 20,
+        left: 0,
+        right: 100,
+      });
+    }
+    const wc = makeWebContents();
+    // The page runs the script the in-app browser sends it.
+    wc.executeJavaScript = async (js) => dom.window.eval(js);
+    const { ipcMain, event } = setup({ webContents: wc });
+    const result = await ipcMain.invoke("omnigent:browser-perform-action", event, {
+      conversationId: "conv_1",
+      action: "snapshot",
+      params: {},
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.match(JSON.parse(result.result).tree, /- text "You typed: hello"/);
+    dom.window.close();
   });
 
   it("types with real input only when the request says the session expects it", async () => {

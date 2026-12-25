@@ -13,23 +13,31 @@ import * as identity from "./identity";
 import {
   LEGACY_AUTOMATION_RECREATE_REASON,
   LEGACY_AUTOMATION_SHARE_REASON,
+  LEVEL_COMMENT,
   LEVEL_EDIT,
+  LEVEL_MANAGE,
   LEVEL_OWNER,
   LEVEL_READ,
   automationShareDisabledReason,
   canBrowseWorkspaceFiles,
+  canCommentLevel,
+  canReadLevel,
   canShareAutomation,
   derivePermissionLevel,
+  grantCovers,
   grantPermission,
   grantSharePermission,
+  isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
   listAutomationPermissions,
+  listSpacePermissions,
   listPermissions,
   listWorkflowPermissions,
   revokePermission,
   revokeSharePermission,
   sharedAutomationsListed,
+  spaceSharingAvailable,
   workflowSharingAvailable,
   workspaceSharingBlocked,
 } from "./permissionsApi";
@@ -147,6 +155,69 @@ describe("grantPermission", () => {
       ensure_minimum: true,
     });
     expect(result.level).toBe(2);
+  });
+
+  it("asks for at least a level on a space and returns the higher grant kept", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ user_id: "bob", space_id: "g1", level: 3, display_name: "Bob" }),
+    );
+
+    const result = await grantSharePermission({ kind: "space", id: "g1" }, "bob", 1, true);
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toContain("/v1/spaces/g1/permissions");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body as string)).toEqual({
+      user_id: "bob",
+      level: 1,
+      ensure_minimum: true,
+    });
+    expect(result.level).toBe(3);
+  });
+
+  it("follows every page of a space's grants", async () => {
+    const grant = (userId: string) => ({
+      user_id: userId,
+      space_id: "app-1",
+      level: 2,
+      display_name: userId,
+    });
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ permissions: [grant("a@example.com")], next_cursor: "c1" }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ permissions: [grant("b@example.com")], next_cursor: null }),
+      );
+
+    const grants = await listSpacePermissions("app-1");
+
+    const urls = fetchMock.mock.calls.map((call) => String(call[0]));
+    expect(urls[0]).toMatch(/\/v1\/spaces\/app-1\/permissions$/);
+    expect(urls[1]).toMatch(/\/v1\/spaces\/app-1\/permissions\?after=c1$/);
+    expect(grants.permissions.map((item) => item.user_id)).toEqual([
+      "a@example.com",
+      "b@example.com",
+    ]);
+  });
+
+  it("grants and revokes access to a space", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ user_id: "team", space_id: "app-1", level: 1, display_name: "Team" }),
+      )
+      .mockResolvedValueOnce(mockResponse(null, { status: 204 }));
+
+    const granted = await grantSharePermission({ kind: "space", id: "app-1" }, "team", 1);
+    await revokeSharePermission({ kind: "space", id: "app-1" }, "a b");
+
+    expect(granted.level).toBe(1);
+    const [, put] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(put.method).toBe("PUT");
+    expect(JSON.parse(put.body as string)).toEqual({ user_id: "team", level: 1 });
+    const [deleteUrl, del] = fetchMock.mock.calls[1] as [string, RequestInit];
+    expect(String(deleteUrl)).toMatch(/\/v1\/spaces\/app-1\/permissions\/a%20b$/);
+    expect(del.method).toBe("DELETE");
   });
 
   it("PUTs /v1/sessions/{id}/permissions with user_id and level", async () => {
@@ -472,6 +543,20 @@ describe("workflowSharingAvailable", () => {
   });
 });
 
+describe("spaceSharingAvailable", () => {
+  const sharing = { ...FALLBACK_SERVER_INFO, features: { spaces: true }, space_sharing: true };
+  it.each([
+    ["a multi-user server that keeps space grants", sharing, true],
+    ["a server that says it keeps no space grants", { ...sharing, space_sharing: false }, false],
+    ["a server that doesn't say", { ...sharing, space_sharing: undefined }, false],
+    ["a single-user server", { ...sharing, single_user: true }, false],
+    ["a server without spaces", { ...sharing, features: {} }, false],
+    ["a server still loading", "loading" as const, false],
+  ])("answers for %s", (_label, info, expected) => {
+    expect(spaceSharingAvailable(info)).toBe(expected);
+  });
+});
+
 describe("canShareAutomation", () => {
   const sharing = { ...FALLBACK_SERVER_INFO, scheduled_task_sharing: true };
   const owner = "alice@example.com";
@@ -683,23 +768,70 @@ describe("isPermissionLevelPending", () => {
 });
 
 describe("isOwnerLevel — owner boundary", () => {
-  it("treats the owner level and above as owner", () => {
+  it("treats only the owner level as owner", () => {
     expect(isOwnerLevel(LEVEL_OWNER)).toBe(true);
-    expect(isOwnerLevel(LEVEL_OWNER + 1)).toBe(true);
   });
 
-  it("treats read / edit / manage (below owner) as non-owner", () => {
+  it("treats read / comment / edit / manage as non-owner", () => {
     // These are the collaborator levels that must NOT be allowed to
     // type into the shared terminal — they attach read-only instead.
-    expect(isOwnerLevel(1)).toBe(false);
-    expect(isOwnerLevel(2)).toBe(false);
-    expect(isOwnerLevel(3)).toBe(false);
+    // COMMENT is numerically above OWNER, so a `>=` check would leak here.
+    expect(isOwnerLevel(LEVEL_READ)).toBe(false);
+    expect(isOwnerLevel(LEVEL_COMMENT)).toBe(false);
+    expect(isOwnerLevel(LEVEL_EDIT)).toBe(false);
+    expect(isOwnerLevel(LEVEL_MANAGE)).toBe(false);
+  });
+
+  it("fails closed on an unknown level", () => {
+    expect(isOwnerLevel(99)).toBe(false);
   });
 
   it("treats null (single-user / unresolved) permissively as owner", () => {
     // Matches derivePermissionLevel/useCanEdit: a null level means
     // permissions are off or still loading, so don't lock the owner out.
     expect(isOwnerLevel(null)).toBe(true);
+  });
+});
+
+describe("level membership helpers", () => {
+  // COMMENT ranks between READ and EDIT but is numerically 5, so each helper
+  // is a fixed set — pinned here per level so a regression to `>=` fails.
+  it.each([
+    // level, isEditorLevel, canCommentLevel, canReadLevel
+    [LEVEL_READ, false, false, true],
+    [LEVEL_COMMENT, false, true, true],
+    [LEVEL_EDIT, true, true, true],
+    [LEVEL_MANAGE, true, true, true],
+    [LEVEL_OWNER, true, true, true],
+    [0, false, false, false],
+    [99, false, false, false],
+  ] as const)(
+    "level %d → editor %s, commenter %s, reader %s",
+    (level, editor, commenter, reader) => {
+      expect(isEditorLevel(level)).toBe(editor);
+      expect(canCommentLevel(level)).toBe(commenter);
+      expect(canReadLevel(level)).toBe(reader);
+    },
+  );
+
+  it("treats null (single-user / unresolved) permissively", () => {
+    expect(isEditorLevel(null)).toBe(true);
+    expect(canCommentLevel(null)).toBe(true);
+    expect(canReadLevel(null)).toBe(true);
+  });
+});
+
+describe("grantCovers — rank order", () => {
+  it("ranks Comment above Read and below Edit, despite its numeric value", () => {
+    expect(grantCovers(LEVEL_COMMENT, LEVEL_READ)).toBe(true);
+    expect(grantCovers(LEVEL_READ, LEVEL_COMMENT)).toBe(false);
+    expect(grantCovers(LEVEL_COMMENT, LEVEL_EDIT)).toBe(false);
+    expect(grantCovers(LEVEL_EDIT, LEVEL_COMMENT)).toBe(true);
+  });
+
+  it("lets a higher grant cover a lower one, and a grant cover itself", () => {
+    expect(grantCovers(LEVEL_OWNER, LEVEL_MANAGE)).toBe(true);
+    expect(grantCovers(LEVEL_COMMENT, LEVEL_COMMENT)).toBe(true);
   });
 });
 
@@ -733,6 +865,10 @@ describe("canBrowseWorkspaceFiles", () => {
   it("lets editors read the workspace's files, with or without sharing", () => {
     expect(canBrowseWorkspaceFiles(session(LEVEL_EDIT, false))).toBe(true);
     expect(canBrowseWorkspaceFiles(session(LEVEL_OWNER))).toBe(true);
+  });
+
+  it("lets commenters read them whatever the owner shares", () => {
+    expect(canBrowseWorkspaceFiles(session(LEVEL_COMMENT, false))).toBe(true);
   });
 
   it("lets a viewer read them only when the owner shared files", () => {
