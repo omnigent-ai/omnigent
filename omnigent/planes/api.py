@@ -49,6 +49,24 @@ class TurnDeliveryReply(BaseModel):
     result: Literal["delivering", "saved"]
 
 
+class SessionInterruptRequest(BaseModel):
+    """Request the ordinary Stop for a session in this project."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    workspace_id: int
+    project_id: str
+    session_id: str
+
+
+class SessionInterruptReply(BaseModel):
+    """Whether Stop reached the runner or the plane predates this operation."""
+
+    model_config = ConfigDict(extra="ignore", frozen=True)
+
+    result: Literal["stopped", "unsupported"]
+
+
 class WithdrawForwardsRequest(BaseModel):
     """Drop a session's queued forwards that came through one removed Slack link."""
 
@@ -85,6 +103,23 @@ class TurnDelivery(Protocol):
         """Drop the session's unclaimed forwards through a removed link; how many.
 
         A session plane that predates this request drops nothing, which is logged.
+        """
+        ...
+
+
+class CrossReplicaInterrupt(Protocol):
+    """A delivery that can reach the replica holding the session's runner implements this.
+
+    A delivery advertising this capability must authenticate the router,
+    because the receiver acts as the session owner.
+    """
+
+    interrupt_reaches_other_replicas: bool
+
+    async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
+        """Return stopped when Stop reached the runner, or unsupported for an older plane.
+
+        Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
 
@@ -284,6 +319,7 @@ class TicketUpdateRequest(TicketWriteRequest):
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
     comment: str | None = None
+    ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)

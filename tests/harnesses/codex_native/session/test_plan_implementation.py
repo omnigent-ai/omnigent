@@ -13,6 +13,7 @@ from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
 from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
 )
+from tests._helpers.child_questions import question_family
 from tests.harnesses.codex_native.session._support import (
     _completed_event,
     _expected_delta_data,
@@ -25,6 +26,7 @@ from tests.harnesses.codex_native.session._support import (
 
 def test_forwarder_synthesizes_plan_implementation_prompt_after_completed_plan_turn(
     tmp_path: Path,
+    db_uri: str,
 ) -> None:
     """
     Completed Plan-mode turns surface the final implementation prompt in Omnigent Web.
@@ -98,6 +100,52 @@ def test_forwarder_synthesizes_plan_implementation_prompt_after_completed_plan_t
                     forwarder_state=forwarder_state,
                 )
             await coalescer.close()
+
+        from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+        from omnigent.runtime import pending_elicitations
+        from omnigent.server.child_questions import _registration_tasks
+        from tests._helpers.polling import poll_until_async
+
+        async with question_family(db_uri, "codex-native") as family:
+            payload = request_bodies[-1]
+            elicitation_id = codex_elicitation_id(
+                family.child_id, payload["method"], payload["id"]
+            )
+            prompt = asyncio.create_task(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/hooks/codex-elicitation-request", json=payload
+                )
+            )
+            try:
+                await poll_until_async(
+                    lambda: pending_elicitations.lookup(
+                        elicitation_id, conversation_id=family.child_id
+                    ),
+                    timeout_s=3,
+                )
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *tuple(_registration_tasks.get((family.child_id, elicitation_id), ()))
+                    ),
+                    3,
+                )
+                assert family.deliveries == []
+                assert not prompt.done()
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/{elicitation_id}/resolve",
+                    json={
+                        "action": "accept",
+                        "content": {"plan_implementation": "No, stay in Plan mode"},
+                    },
+                )
+                assert response.status_code == 202, response.text
+                result = await asyncio.wait_for(prompt, 3)
+                assert result.json() == {
+                    "answers": {"plan_implementation": {"answers": ["No, stay in Plan mode"]}}
+                }
+            finally:
+                prompt.cancel()
+                await asyncio.gather(prompt, return_exceptions=True)
 
     asyncio.run(run())
 
