@@ -11360,6 +11360,28 @@ async def test_relay_persists_pre_stop_narration_on_fenced_incomplete(
         assert " DOOMED TAIL" not in published_deltas, published_deltas
         # The terminal lifted the fence without waiting for the next turn.
         assert sid not in sessions_module._interrupt_fenced_sessions
+
+        rejoined_store = _ConversationStore()
+        _install_fence()
+        rejoined_client = _ScriptedStreamingRunnerClient(
+            [
+                _sse_frame({"type": "response.output_text.delta", "delta": " DOOMED TAIL"}),
+                _sse_frame(
+                    {
+                        "type": "response.incomplete",
+                        "response": {"id": "resp_int", "model": "m"},
+                        "relay_segment": {
+                            "text": "Partial thought. DOOMED TAIL",
+                            "response_id": "resp_int",
+                            "model_id": "m",
+                        },
+                    }
+                ),
+                "data: [DONE]\n\n",
+            ]
+        )
+        await _relay_runner_stream(sid, rejoined_client, rejoined_store)  # type: ignore[arg-type]
+        assert [i for i in rejoined_store.appended_items if i.type == "message"] == []
     finally:
         sessions_module._interrupt_fenced_sessions.discard(sid)
         inflight_text.reset_for_tests()

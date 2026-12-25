@@ -66,15 +66,19 @@ class ConversationEventAccumulator:
                     self.model_id = model_id
         self.segment_started = True
 
-    def runner_segment(self, event: dict[str, Any]) -> dict[str, Any] | None:
+    def runner_segment(self, event: dict[str, Any], wanted: bool) -> dict[str, Any] | None:
         self.observe(event)
         if not self.text or not self.text_boundaries(event):
             return None
-        segment = {
-            "text": "".join(self.text),
-            "response_id": self.response_id,
-            "model_id": self.model_id,
-        }
+        segment = (
+            {
+                "text": "".join(self.text),
+                "response_id": self.response_id,
+                "model_id": self.model_id,
+            }
+            if wanted
+            else None
+        )
         self.text.clear()
         return segment
 

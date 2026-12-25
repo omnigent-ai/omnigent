@@ -2302,6 +2302,7 @@ def create_runner_app(
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
     _session_relay_segments: dict[str, ConversationEventAccumulator] = {}
+    _session_relay_rejoins: set[str] = set()
     app.state.session_event_queues = _session_event_queues
     app.state.session_sub_agent_refusals = _session_sub_agent_refusals
     from omnigent.runner.native_input_completion import NativeInputCompletions
@@ -2653,7 +2654,11 @@ def create_runner_app(
         relay_segments = _session_relay_segments.setdefault(
             session_id, ConversationEventAccumulator()
         )
-        if (relay_segment := relay_segments.runner_segment(event_body)) is not None:
+        relay_segment = relay_segments.runner_segment(
+            event_body, session_id in _session_relay_rejoins
+        )
+        if relay_segment is not None:
+            _session_relay_rejoins.discard(session_id)
             event_body = {**event_body, "relay_segment": relay_segment}
         if event_body.get("type") in TERMINAL_RESPONSE_EVENT_TYPES:
             _session_relay_segments.pop(session_id, None)
@@ -5040,52 +5045,59 @@ def create_runner_app(
                 queue = asyncio.Queue()
                 _session_event_queues[session_id] = queue
             heartbeat_frame = b'data: {"type": "session.heartbeat"}\n\n'
-            yield heartbeat_frame
-            # The server may have restarted while a harness still awaits an answer.
-            # Replaying only live prompts restores its index without replaying turns.
-            for pending in pending_elicitations.snapshot_for(session_id):
-                yield _encode_sse_event(pending)
-            while True:
-                # Held input-only reports go only to a server that accepts them; one
-                # that does not leaves them held (and the watchdog with them).
-                while _server_accepts_input_only_failures and (
-                    reports := _undelivered_input_reports.get(session_id)
-                ):
-                    report = reports[0]
+            if (relay_segments := _session_relay_segments.get(session_id)) and relay_segments.text:
+                _session_relay_rejoins.add(session_id)
+            try:
+                yield heartbeat_frame
+                # The server may have restarted while a harness still awaits an answer.
+                # Replaying only live prompts restores its index without replaying turns.
+                for pending in pending_elicitations.snapshot_for(session_id):
+                    yield _encode_sse_event(pending)
+                while True:
+                    # Held input-only reports go only to a server that accepts them; one
+                    # that does not leaves them held (and the watchdog with them).
+                    while _server_accepts_input_only_failures and (
+                        reports := _undelivered_input_reports.get(session_id)
+                    ):
+                        report = reports[0]
+                        try:
+                            yield ("data: " + json.dumps(report) + "\n\n").encode("utf-8")
+                        except (GeneratorExit, asyncio.CancelledError):
+                            return
+                        if reports and reports[0] is report:
+                            reports.pop(0)
+                        if not reports:
+                            _undelivered_input_reports.pop(session_id, None)
                     try:
-                        yield ("data: " + json.dumps(report) + "\n\n").encode("utf-8")
+                        event = await asyncio.wait_for(
+                            queue.get(), timeout=_SESSION_STREAM_HEARTBEAT_S
+                        )
+                    except TimeoutError:
+                        yield heartbeat_frame
+                        continue
+                    if event is None:
+                        break
+                    if event is _INPUT_REPORTS_READY:
+                        continue
+                    # Drop inferred edges queued before a reconnect until the new server
+                    # accepts them.
+                    if event.get("inferred") is True and not _server_accepts_inferred_status:
+                        continue
+                    frame = "data: " + json.dumps(event) + "\n\n"
+                    try:
+                        yield frame.encode("utf-8")
                     except (GeneratorExit, asyncio.CancelledError):
+                        bounded_put(
+                            queue,
+                            event,
+                            cap=EVENT_QUEUE_CAP,
+                            what="event queue",
+                            session_id=session_id,
+                        )
                         return
-                    if reports and reports[0] is report:
-                        reports.pop(0)
-                    if not reports:
-                        _undelivered_input_reports.pop(session_id, None)
-                try:
-                    event = await asyncio.wait_for(
-                        queue.get(), timeout=_SESSION_STREAM_HEARTBEAT_S
-                    )
-                except TimeoutError:
-                    yield heartbeat_frame
-                    continue
-                if event is None:
-                    break
-                if event is _INPUT_REPORTS_READY:
-                    continue
-                # Drop inferred edges queued before a reconnect until the new server accepts them.
-                if event.get("inferred") is True and not _server_accepts_inferred_status:
-                    continue
-                frame = "data: " + json.dumps(event) + "\n\n"
-                try:
-                    yield frame.encode("utf-8")
-                except (GeneratorExit, asyncio.CancelledError):
-                    bounded_put(
-                        queue,
-                        event,
-                        cap=EVENT_QUEUE_CAP,
-                        what="event queue",
-                        session_id=session_id,
-                    )
-                    return
+            finally:
+                if session_id in _session_event_queues:
+                    _session_relay_rejoins.add(session_id)
             yield b"data: [DONE]\n\n"
 
         return StreamingResponse(
@@ -5339,6 +5351,7 @@ def create_runner_app(
         _session_histories.pop(session_id, None)
         _last_server_item_id.pop(session_id, None)
         _session_relay_segments.pop(session_id, None)
+        _session_relay_rejoins.discard(session_id)
         for pending in pending_elicitations.snapshot_for(session_id):
             pending_elicitations.resolve(session_id, pending["elicitation_id"])
         if torn_down_event_queue := _session_event_queues.pop(session_id, None):

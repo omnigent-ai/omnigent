@@ -9893,13 +9893,22 @@ export async function pumpStreamEvents(
         // first unstamped match is the one this item persisted.
         const itemId = block.ctx.itemId;
         const committed: TextDone = block;
-        const matchesStreamed = (b: AnyBlock): b is TextDone =>
+        const matchesExactly = (b: AnyBlock): b is TextDone =>
           b.type === "text_done" &&
           !b.ctx.itemId &&
-          ((b.ctx.responseId === committed.ctx.responseId && b.fullText === committed.fullText) ||
-            (b.fullText.length > 0 &&
-              b.fullText.length < committed.fullText.length &&
-              committed.fullText.endsWith(b.fullText)));
+          b.ctx.responseId === committed.ctx.responseId &&
+          b.fullText === committed.fullText;
+        const matchesSuffix = (b: AnyBlock): b is TextDone =>
+          b.type === "text_done" &&
+          !b.ctx.itemId &&
+          (!b.ctx.responseId || b.ctx.responseId === committed.ctx.responseId) &&
+          b.fullText.trim().length > 0 &&
+          b.fullText.length < committed.fullText.length &&
+          committed.fullText.endsWith(b.fullText);
+        const matchesStreamed =
+          buffer.some(matchesExactly) || get().blocks.some(matchesExactly)
+            ? matchesExactly
+            : matchesSuffix;
         const stamped = (streamed: TextDone): TextDone =>
           streamed.fullText === committed.fullText
             ? { ...streamed, ctx: { ...streamed.ctx, itemId } }

@@ -2941,11 +2941,54 @@ async def test_session_stream_receives_events() -> None:
     assert len(harness_events) >= 2, (
         f"Expected at least 2 harness events, got {len(harness_events)}: {harness_events}"
     )
-    streamed_text = "".join(
-        e["delta"] for e in harness_events if e.get("type") == "response.output_text.delta"
+    assert all("relay_segment" not in e for e in harness_events)
+
+
+@pytest.mark.asyncio
+async def test_session_stream_reopen_attaches_relay_segment_once() -> None:
+    """A dropped server stream makes the next text boundary carry the whole segment."""
+    app, _pm, _hc = _build_lifecycle_app()
+    session_id = "5c1f0e7a9b2d4c6e8f0a1b2c3d4e5f60"
+    stream_endpoint = next(
+        route.endpoint
+        for route in app.routes
+        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
     )
-    completed = next(e for e in harness_events if e.get("type") == "response.completed")
-    assert completed["relay_segment"]["text"] == streamed_text
+
+    async with _runner_client(app) as client:
+        await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        dropped = (await stream_endpoint(session_id)).body_iterator
+        await anext(dropped)
+        await dropped.aclose()
+
+        for _ in range(2):
+            resp = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "hi"}],
+                    "harness": "openai-agents",
+                },
+            )
+            async for _ in resp.aiter_text():
+                pass
+            await asyncio.sleep(0.05)
+        queue = app.state.session_event_queues[session_id]
+        completed = [
+            event
+            for event in list(queue._queue)
+            if isinstance(event, dict) and event.get("type") == "response.completed"
+        ]
+
+    assert [event.get("relay_segment") for event in completed] == [
+        {"text": "hi", "response_id": None, "model_id": None},
+        None,
+    ]
 
 
 @pytest.mark.asyncio

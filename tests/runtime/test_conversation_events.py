@@ -285,18 +285,21 @@ async def test_relay_joining_mid_segment_persists_the_runner_segment() -> None:
     assert all("relay_segment" not in event for event in published)
 
 
-def test_runner_segment_carries_text_on_each_boundary() -> None:
+def test_runner_segment_carries_text_only_when_wanted() -> None:
     from omnigent.runtime.conversation_events import ConversationEventAccumulator
 
     events = ConversationEventAccumulator()
     events.observe({"type": "response.in_progress", "response": {"id": "turn-1", "model": "m"}})
-    assert events.runner_segment({"type": "response.output_text.delta", "delta": "Before"}) is None
-    assert events.runner_segment(tool_event()) == {
+    delta = {"type": "response.output_text.delta", "delta": "Before"}
+    assert events.runner_segment(delta, True) is None
+    assert events.runner_segment(tool_event(), False) is None
+    assert events.runner_segment(delta, True) is None
+    assert events.runner_segment(tool_event(), True) == {
         "text": "Before",
         "response_id": "turn-1",
         "model_id": "m",
     }
-    assert events.runner_segment({"type": "response.completed"}) is None
+    assert events.runner_segment({"type": "response.completed"}, True) is None
 
 
 async def test_invalid_and_whitespace_deltas_do_not_create_text_items() -> None:
