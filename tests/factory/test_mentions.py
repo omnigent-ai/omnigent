@@ -65,15 +65,16 @@ def test_role_mentions_keep_indented_list_continuations_routable() -> None:
 def test_strict_role_mentions_after_url(separator: str) -> None:
     """A path mention stays inside the URL while the following role remains addressable."""
     roles = {"reviewer": "Reviewer", "qa": "QA"}
-    assert mentioned_roles(f"https://x.io/@Reviewer{separator}@QA", roles, strict=True) == ["qa"]
+    text = f"https://example.org/@Reviewer{separator}@QA"
+    assert mentioned_roles(text, roles, strict=True) == ["qa"]
 
 
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("https://x.io/pr/1@Reliability", ["gate"]),
-        ("see https://x.io/pr/1 @Reliability", ["gate"]),
-        ("https://user@Reliability/pr/1", []),
+        ("https://example.org/pr/1@Reliability", ["gate"]),
+        ("see https://example.org/pr/1 @Reliability", ["gate"]),
+        ("https://user-@Reliability.test/pr/1", []),
     ],
 )
 def test_strict_role_mentions_at_url_path_boundaries(text: str, expected: list[str]) -> None:

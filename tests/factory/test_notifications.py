@@ -2788,10 +2788,10 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ),
         ("Example:\n```text\n@Reviewer", "live", ["Reviewer"]),
         ("Log:\n```\ntrace\nDone. @Reviewer can you check @QA", "live", ["Reviewer"]),
-        ("See https://x/@Reviewer", "live", ["Reviewer"]),
+        ("See https://example.org/@Reviewer", "live", ["Reviewer"]),
         ("See @Reviewer@example.com", "live", ["Reviewer"]),
         ("``@Reviewer`` @QA check the logs.", "live", ["Reviewer", "QA"]),
-        ("https://x.io/@Reviewer,@QA", "live", ["Reviewer", "QA"]),
+        ("https://example.org/@Reviewer,@QA", "live", ["Reviewer", "QA"]),
         (
             "@Engineer @QA @qa @Design @Docs @Reliability Reviewer",
             "live",
@@ -2965,7 +2965,7 @@ async def test_reserved_review_refusal_is_final_per_session(board: _Board, scena
             assert not updates
             assert len(locks) <= 1
             assert all("PROJECT_TICKET_EVENTS" in sql for sql in locks)
-            # Main's SQLite pass uses 23 reads. Allow one extra reservation lookup.
+            # A held ask needs 23 SQLite reads plus at most one reservation lookup.
             if board.db_uri.startswith("sqlite"):
                 assert len(selects) <= 24
         return sum("PAYLOAD" in sql for sql in updates)
@@ -3032,7 +3032,7 @@ async def test_agent_mentions_outside_review(board: _Board) -> None:
     target = board.role(project, "Tester").active_session_id
     assert author is not None and target is not None
     ticket = board.ticket(project, author)
-    board.comment(project, ticket, "See ``@Tester`` and https://x/@Tester", by=author)
+    board.comment(project, ticket, "See ``@Tester`` and https://example.org/@Tester", by=author)
     text = "@Engineer @Tester check the logs."
     board.comment(project, ticket, text, by=author)
     await board.worker.run_pass()
@@ -3068,7 +3068,7 @@ def test_agent_mentions_disabled_read_only_existing_roles(board: _Board, in_revi
     )
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         assert board.worker._plan(project, change.events[0]) == NOTIFICATION_SKIPPED
-    # Main reads the ticket and roles, plus the Reviewer's session, metadata and labels in review.
+    # Budget two reads for ticket and roles, plus three for Reviewer session data in review.
     queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
     assert len(queries) == (5 if in_review else 2)
     assert all(sql.lstrip().upper().startswith("SELECT") for sql in queries)
@@ -3083,11 +3083,11 @@ def test_agent_mentions_disabled_read_only_existing_roles(board: _Board, in_revi
     [
         (False, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (False, "@Lead @Tester check the logs.", NOTIFICATION_DIGEST_PENDING),
-        (False, "See https://x/@Lead @Tester", NOTIFICATION_DIGEST_PENDING),
+        (False, "See https://example.org/@Lead @Tester", NOTIFICATION_DIGEST_PENDING),
         (True, "See ``@Lead`` @Tester", NOTIFICATION_DIGEST_PENDING),
         (True, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (True, "@Tester pushed 4f9c2ab.", NOTIFICATION_QUEUED),
-        (True, "See https://x/@Reviewer", NOTIFICATION_QUEUED),
+        (True, "See https://example.org/@Reviewer", NOTIFICATION_QUEUED),
         (True, "See @Reviewer@example.com", NOTIFICATION_QUEUED),
         (True, "See ``@Reviewer``", NOTIFICATION_QUEUED),
         (True, "Log:\n```\ntrace\nDone. @Reviewer can you check @Tester", NOTIFICATION_QUEUED),
@@ -3175,7 +3175,27 @@ async def test_agent_mentions_disabled_retry_keeps_replanned_state(board: _Board
     assert len(worker._relays[(0, project.id, ticket)]) == 1
 
 
-async def _assert_review_digest(board: _Board, escalation: str) -> None:
+@pytest.mark.parametrize(
+    ("mentions_enabled", "reason"),
+    [
+        (False, "ask"),
+        (False, "final"),
+        (False, "cleared_needs_human"),
+        (False, "router"),
+        (True, "ask"),
+        (True, "final"),
+        (True, "cleared_needs_human"),
+        (True, "router"),
+        (True, "router-url"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_agent_mentions_preserve_review_digest(
+    board: _Board, request: pytest.FixtureRequest, mentions_enabled: bool, reason: str
+) -> None:
+    """Mentioning a live role must not divert an informational review escalation."""
+    if mentions_enabled:
+        request.getfixturevalue("enable_agent_mentions")
     project = board.project()
     board.lead(project)
     reviewer = board.role(project, "Reviewer")
@@ -3190,12 +3210,12 @@ async def _assert_review_digest(board: _Board, escalation: str) -> None:
     board.sent.turns.clear()
     # Delivery can see a ticket back in review after a final update was written.
     payload: dict[str, Any] = {"text": "@Tester the logs are attached."}
-    if escalation == "router-url":
-        payload["text"] = "See https://x/@Lead @Tester"
-    elif escalation == "router":
+    if reason == "router-url":
+        payload["text"] = "See https://example.org/@Lead @Tester"
+    elif reason == "router":
         payload["text"] = "@Lead @Tester the logs are attached."
     else:
-        payload[escalation] = True
+        payload[reason] = True
     board.factory.tickets.append_event(
         project.id,
         ticket,
@@ -3207,21 +3227,6 @@ async def _assert_review_digest(board: _Board, escalation: str) -> None:
     assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
     assert board.sent.turns == []
     assert not board.worker._relays.get((0, project.id, ticket))
-
-
-@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router"])
-@pytest.mark.asyncio
-async def test_agent_mentions_disabled_review_digest(board: _Board, reason: str) -> None:
-    """An omitted gate preserves the router's digest for informational review escalations."""
-    await _assert_review_digest(board, reason)
-
-
-@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router", "router-url"])
-@pytest.mark.usefixtures("enable_agent_mentions")
-@pytest.mark.asyncio
-async def test_agent_mentions_preserve_review_digest(board: _Board, reason: str) -> None:
-    """Mentioning a live role must not divert an informational review escalation."""
-    await _assert_review_digest(board, reason)
 
 
 @pytest.mark.parametrize("escalation", ["ask", "router", "router-url", "router-code"])
@@ -3243,7 +3248,11 @@ async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: 
             comment="@Tester which release window should we use?",
         )
     else:
-        router = {"router": "@Lead", "router-url": "https://x/@Lead", "router-code": "``@Lead``"}
+        router = {
+            "router": "@Lead",
+            "router-url": "https://example.org/@Lead",
+            "router-code": "``@Lead``",
+        }
         board.comment(project, ticket, f"{router[escalation]} @Tester check the logs.", by=author)
     await board.worker.run_pass()
     assert board.sent.to() == []
