@@ -86,8 +86,6 @@ def test_non_sqlite_engine_has_pool_settings(
 
     _create_engine("postgresql://user:pass@localhost/testdb")
 
-    # An idle connection is pinged at checkout, which prevents "server has
-    # gone away" errors after idle periods.
     assert captured_kwargs.get("pool_pre_ping") is False
     assert len(mock_engine.pool.dispatch.checkout) == 1
 
