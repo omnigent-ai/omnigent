@@ -3389,11 +3389,12 @@ export function useDeleteProject() {
         onTicketProgress,
         onSessionProgress,
       } = variables;
+      const previous = lastCleanup.current;
       const advertised =
         queryClient
           .getQueryData<ProjectSummary[]>(["projects"])
           ?.find((project) => project.id === id)?.project_sessions_cleanup === true;
-      if (advertised) {
+      if (advertised || previous?.id === id) {
         cleanupAttempts.current.add(variables);
         const attempt = new ProjectDeletionAttempt(onSessionProgress);
         const paused = (): DeleteProjectResult => ({
@@ -3405,7 +3406,6 @@ export function useDeleteProject() {
           requestLimit: attempt.limit,
         });
         try {
-          const previous = lastCleanup.current;
           const resuming = confirmCleanup && previous?.id === id;
           if (resuming) {
             attempt.begin({

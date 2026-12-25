@@ -46,6 +46,7 @@ from omnigent.server.project_session_cleanup import (
     project_uses_factory,
     require_cleanup_family_size,
     require_family_in_project,
+    verify_missing_project_members,
 )
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -466,6 +467,7 @@ def create_projects_router(
         )
         batches: list[tuple[str, list[Conversation]]] = []
         selected: set[str] = set()
+        missing_members: dict[str, list[str]] = {}
         for _ in range(_PROJECT_DELETE_PAGES_PER_REQUEST):
             member_ids = await asyncio.to_thread(
                 conversation_store.list_project_conversation_ids_page,
@@ -499,6 +501,10 @@ def create_projects_router(
                 if member_count > remaining_members:
                     break
                 batches.append((session_id, members))
+                surviving_ids = {member.id for member in members}
+                missing_members[session_id] = [
+                    key for key in placements if key not in surviving_ids
+                ]
                 selected.update(placements)
                 remaining_members -= member_count
             else:
@@ -506,21 +512,27 @@ def create_projects_router(
                 continue
             break
         # Only whole families that finished preflight may enter the apply loop.
-        preflighted: list[tuple[str, list[Conversation]]] = []
+        preflighted: list[
+            tuple[str, list[Conversation], dict[str, tuple[str | None, str | None]]]
+        ] = []
         local: dict[str, list[Conversation]] = {}
         remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
         try:
             for session_id, members in batches:
+                bindings = await verify_missing_project_members(
+                    request, missing_members[session_id], conversation_store
+                )
                 local[session_id], remote[session_id] = await preflight_project_family_archive(
                     request, members, conversation_store, reconcile_archived=True
                 )
-                preflighted.append((session_id, members))
+                preflighted.append((session_id, members, bindings))
         except CleanupPending:
             # An empty prefix cannot advance on a fresh request either.
             if not preflighted:
                 raise CleanupCollectionTooLarge from None
         can_detach = any(
-            not local[session_id] and not remote[session_id] for session_id, _ in preflighted
+            not local[session_id] and not remote[session_id]
+            for session_id, _, _bindings in preflighted
         )
         first_remote = next((error for errors in remote.values() for _, error in errors), None)
         if first_remote is not None and not any(local.values()) and not can_detach:
@@ -543,7 +555,7 @@ def create_projects_router(
         progressed = False
         failure: Exception | None = None
         try:
-            for session_id, _members in preflighted:
+            for session_id, _members, bindings in preflighted:
                 await apply_project_family_cleanup(
                     request,
                     user_id,
@@ -555,6 +567,7 @@ def create_projects_router(
                     wait_for_stop=True,
                     defer_unfile=bool(remote[session_id]),
                     expected_members=_members,
+                    missing_runner_bindings=bindings,
                 )
                 progressed = progressed or bool(local[session_id]) or not remote[session_id]
         except CleanupPending:

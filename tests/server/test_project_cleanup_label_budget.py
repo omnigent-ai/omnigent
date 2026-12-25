@@ -1408,6 +1408,7 @@ async def test_cleanup_walks_resume_with_a_total_read_budget(
 @pytest.mark.parametrize(
     ("status", "cleanup", "expected"),
     [
+        ("failed", False, False),
         ("malformed", False, True),
         ("stopped", True, True),
         ("legacy", True, False),

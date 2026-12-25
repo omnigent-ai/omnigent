@@ -5361,6 +5361,7 @@ describe("useDeleteProject", () => {
     "ticket-refusal-recovery",
     "ticket-refusal-exhaustion",
     "factory-off",
+    "capability-lost",
   ] as const)("accounts for the combined deletion flow (%s)", async (fault) => {
     vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
     resetRateLimitWindowForTests();
@@ -5382,6 +5383,7 @@ describe("useDeleteProject", () => {
     let stalls = 0;
     let cleanupCalls = 0;
     let deleted = false;
+    let factoryOff = fault === "factory-off";
     let resumed = false;
     let raced = false;
     let finalDeletes = 0;
@@ -5393,6 +5395,10 @@ describe("useDeleteProject", () => {
       const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
       if (fault === "factory-off" && method === "GET" && path === "/v1/sessions/projects")
         return json([{ id: "p_1", name: "Board", project_sessions_cleanup: false }]);
+      if (fault === "capability-lost" && method === "GET") {
+        if (path.startsWith("/v1/sessions?")) return json({ data: [], has_more: false });
+        if (path === "/v1/projects/p_1") return json({ config: { factory: { enabled: true } } });
+      }
       const refused = () =>
         json(
           {
@@ -5408,7 +5414,7 @@ describe("useDeleteProject", () => {
           409,
         );
       if (method === "DELETE") {
-        if (fault === "factory-off") {
+        if (factoryOff) {
           const url = new URL(path, "https://example.com");
           if (url.searchParams.get("require_session_cleanup") === "true")
             return json(
@@ -5440,6 +5446,8 @@ describe("useDeleteProject", () => {
         deleted = true;
         return json({ deleted: true });
       }
+      if (fault === "capability-lost" && path.endsWith("tickets:delete-all?dry_run=true"))
+        return json({ deleted: 0, removed_rows: 0, remaining: tickets });
       if (path.endsWith("tickets:delete-all")) {
         if (
           fault.startsWith("ticket-refusal") &&
@@ -5458,6 +5466,17 @@ describe("useDeleteProject", () => {
       }
       if (path.endsWith("sessions:cleanup")) {
         cleanupCalls++;
+        if (factoryOff)
+          return json(
+            {
+              error: {
+                code: "conflict",
+                cleanup_code: "factory_off",
+                message: "Factory is off",
+              },
+            },
+            409,
+          );
         if (fault === "rate-limited" && cleanupCalls <= 3)
           return json({ error: { code: "rate_limited", message: "Wait" } }, 429);
         if (fault === "routing" && cleanupCalls === 1)
@@ -5507,6 +5526,40 @@ describe("useDeleteProject", () => {
       return;
     }
     requests.length = 0;
+    if (fault === "capability-lost") {
+      factoryOff = true;
+      queryClient.setQueryData(
+        ["projects"],
+        [
+          {
+            id: "p_1",
+            name: "Board",
+            project_sessions_cleanup: false,
+          },
+        ],
+      );
+      let refusal: unknown;
+      await act(async () => {
+        refusal = await result.current
+          .mutateAsync({
+            id: "p_1",
+            name: "Board",
+            confirmCleanup: true,
+          })
+          .catch((error: unknown) => error);
+      });
+      expect(
+        requests.filter(
+          (request) =>
+            request.method === "DELETE" && !request.path.includes("require_session_cleanup=true"),
+        ),
+      ).toEqual([]);
+      expect(refusal).toMatchObject({ errorFields: { cleanup_code: "factory_off" } });
+      expect(requests.map(({ path }) => path)).toEqual(["/v1/projects/p_1/sessions:cleanup"]);
+      expect(deleted).toBe(false);
+      expect(remaining).toBe(members);
+      return;
+    }
     let outcome: Awaited<ReturnType<typeof result.current.mutateAsync>>;
     await act(async () => {
       outcome = await result.current.mutateAsync({

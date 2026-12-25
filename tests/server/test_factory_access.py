@@ -868,11 +868,23 @@ async def test_factory_project_session_cleanup_and_delete(
         (split, history, mixed)
         for split, mixed in ((False, False), (True, False), (False, True))
         for history in ("representative_missing", "all_missing")
+    ]
+    + [
+        (split, evidence, False)
+        for split in (False, True)
+        for evidence in ("verified_stop", "stop_unavailable")
     ],
 )
 async def test_project_cleanup_recovers_missing_family_history(
     tmp_path: Path, split_database: bool, history: str, mixed_project: bool
 ) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.host.session_stop_tracking import SessionStopTracking
+    from omnigent.stores.host_store import HostStore
+
     enabled_users = {ALICE}
 
     class LiveFlags(FeatureFlags):
@@ -884,6 +896,9 @@ async def test_project_cleanup_recovers_missing_family_history(
     sessions = SqlAlchemyConversationStore(db_uri, conversation_uri)
     app, _provider = _app(db_uri, tmp_path, LiveFlags(), conversation_store=sessions)
     permissions = SqlAlchemyPermissionStore(db_uri)
+    peer = None
+    retained_binding = history in {"verified_stop", "stop_unavailable"}
+    probes = []
     try:
         async with _client(app) as client:
             created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
@@ -909,6 +924,66 @@ async def test_project_cleanup_recovers_missing_family_history(
                         .values(project_id=other_project_id)
                     )
 
+            if retained_binding:
+                host_id, runner_id = "a" * 32, "b" * 32
+                hosts = HostStore(db_uri)
+                hosts.upsert_on_connect(host_id, "example", ALICE)
+                app.state.host_store = hosts
+                sessions.set_host_id(root.id, host_id, workspace="/tmp/example")
+                sessions.set_runner_id(root.id, runner_id)
+                tracking = SessionStopTracking()
+                tracking.started(root.id, runner_id)
+                host_connection = app.state.host_registry.register(
+                    host_id,
+                    SimpleNamespace(),
+                    HostHelloFrame(
+                        version="test",
+                        frame_protocol_version=1,
+                        name="example",
+                        capabilities=["session_stop_status"],
+                    ),
+                    ALICE,
+                )
+
+                async def answer_host():
+                    while (outbound := await host_connection.outbound_queue.get()) is not None:
+                        frame = json.loads(outbound.data)
+                        probes.append(frame)
+                        if frame["kind"] == "host.stop_runner":
+                            assert frame["runner_id"] == runner_id
+                            tracking.completed(root.id, runner_id)
+                            host_connection.pending_stops[frame["request_id"]].set_result(
+                                {"status": "stopped", "exit_confirmed": True}
+                            )
+                        elif frame["kind"] == "host.session_stop_status":
+                            host_connection.pending_session_stop_status[
+                                frame["request_id"]
+                            ].set_result(
+                                {
+                                    **frame,
+                                    "status": tracking.status(
+                                        frame["session_id"], frame["runner_id"]
+                                    ),
+                                }
+                            )
+                        else:
+                            assert frame["kind"] == "host.runner_status"
+                            host_connection.pending_runner_status[frame["request_id"]].set_result(
+                                {"status": "unknown"}
+                            )
+
+                peer = asyncio.create_task(answer_host())
+                if history == "verified_stop":
+                    stopped = await client.post(
+                        f"/v1/sessions/{root.id}/events",
+                        headers=AS_ALICE,
+                        json={"type": "stop_session"},
+                    )
+                    assert stopped.status_code == 202, stopped.text
+                    assert tracking.status(root.id, runner_id) == "stopped"
+                retained = sessions.get_profile_host_binding(root.id)
+                assert (retained.host_id, retained.runner_id) == (host_id, runner_id)
+
             removed_ids = [root.id]
             if history == "all_missing":
                 removed_ids.append(sibling.id)
@@ -921,11 +996,11 @@ async def test_project_cleanup_recovers_missing_family_history(
                 root.id: other_project_id if mixed_project else project_id,
                 sibling.id: project_id,
             }
-            anchor_id = sibling.id if history == "representative_missing" else root.id
+            anchor_id = sibling.id if history != "all_missing" else root.id
             assert sessions.get_session_family_placements(anchor_id) == expected_placements
             family = sessions.get_session_family(anchor_id)
             assert {member.id for member in family} == (
-                {sibling.id} if history == "representative_missing" else set()
+                {sibling.id} if history != "all_missing" else set()
             )
 
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
@@ -947,14 +1022,35 @@ async def test_project_cleanup_recovers_missing_family_history(
                 assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None
                 return
 
-            assert response.status_code == 200 and response.json()["remaining"] is False, (
-                response.text
-            )
+            if history == "stop_unavailable":
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "missing_history_stop_unavailable"
+                assert error["session_id"] == root.id and error["retryable"] is False
+                assert root.id in error["message"] and "administrator" in error["message"]
+                assert not any(map(is_write_statement, statements))
+                assert sessions.get_session_family_placements(anchor_id) == expected_placements
+                assert not sessions.get_conversation(sibling.id).archived
+            else:
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+            if retained_binding:
+                status_queries = [
+                    frame for frame in probes if frame["kind"] == "host.session_stop_status"
+                ]
+                assert status_queries and all(
+                    (frame["session_id"], frame["runner_id"]) == (root.id, runner_id)
+                    for frame in status_queries
+                )
+                if history == "stop_unavailable":
+                    return
+
             assert sessions.get_session_family_placements(anchor_id) == {
                 root.id: None,
                 sibling.id: None,
             }
-            if history == "representative_missing":
+            if history != "all_missing":
                 restored = sessions.get_conversation(sibling.id)
                 assert restored is not None and restored.archived and restored.project_id is None
             else:
@@ -967,6 +1063,9 @@ async def test_project_cleanup_recovers_missing_family_history(
             deleted = await client.delete(f"/v1/projects/{project_id}", headers=AS_ALICE)
             assert deleted.status_code == 200, deleted.text
     finally:
+        if peer is not None:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
         app.state.factory.close()
 
 

@@ -16,10 +16,17 @@ from fastapi import Request
 from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.host.frames import (
+    CAP_SESSION_STOP_STATUS,
+    HostSessionStopStatusFrame,
+    encode_host_frame,
+)
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.project_cleanup_walks import (
+    CLEANUP_CERTIFICATE_KEYS,
+    CLEANUP_CERTIFICATE_STATEMENTS,
     CleanupAncestry,
     CleanupPending,
     cleanup_teardown_scope,
@@ -31,14 +38,16 @@ from omnigent.server.session_orchestration import require_archive_outside_source
 from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+    ConversationNotFoundError,
     ConversationStore,
     ProjectFenceOptions,
 )
 from omnigent.stores.project_store import factory_config_enabled
+from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
-    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _ARCHIVE_CONCURRENCY = 32
 
@@ -58,6 +67,10 @@ _MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY
 _COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
 CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
 STOP_EVIDENCE_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
+
+# An orphan check fits the existing cheap-check allowance, including the host probe.
+assert len(PROFILE_LABEL_KEYS) + 3 <= CLEANUP_CERTIFICATE_KEYS
+assert CLEANUP_CERTIFICATE_STATEMENTS >= 4
 
 
 def require_cleanup_family_size(count: int) -> None:
@@ -289,6 +302,53 @@ class RunnerExitEvidenceUnavailable(OmnigentError):
     """A rejected stop left no exit evidence for this runner generation."""
 
 
+async def _query_host_session_stop_status(
+    connection: HostConnection, registry: HostRegistry, session_id: str, runner_id: str
+) -> str | None:
+    """Read exact-session, exact-generation evidence from one connected host."""
+    from omnigent.server.routes import sessions as facade
+
+    if CAP_SESSION_STOP_STATUS not in connection.hello.capabilities:
+        raise HostUpgradeRequired(
+            f"Upgrade host '{connection.hello.name}' and retry project cleanup.",
+            code=ErrorCode.CONFLICT,
+            fields={
+                "cleanup_code": "host_upgrade_required",
+                "host_id": connection.host_id,
+                "retryable": True,
+            },
+        )
+    budget = current_cleanup_budget()
+    if budget is not None:
+        budget.take(1)
+    request_id = secrets.token_hex(8)
+    future: asyncio.Future[dict[str, str | None]] = asyncio.get_running_loop().create_future()
+    connection.pending_session_stop_status[request_id] = future
+    try:
+        registry.send_text(
+            connection,
+            encode_host_frame(
+                HostSessionStopStatusFrame(
+                    request_id=request_id,
+                    session_id=session_id,
+                    runner_id=runner_id,
+                )
+            ),
+        )
+        result = await asyncio.wait_for(future, timeout=facade._HOST_RUNNER_STATUS_TIMEOUT_S)
+        if (
+            registry.get(connection.host_id) is connection
+            and result.get("session_id") == session_id
+            and result.get("runner_id") == runner_id
+        ):
+            return result.get("status")
+    except (TimeoutError, ConnectionError):
+        return None
+    finally:
+        connection.pending_session_stop_status.pop(request_id, None)
+    return None
+
+
 async def query_session_stop_status(
     member: Conversation,
     conversation_store: ConversationStore,
@@ -300,12 +360,6 @@ async def query_session_stop_status(
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Ask only the connected owner about this exact session generation."""
-    from omnigent.host.frames import (
-        CAP_SESSION_STOP_STATUS,
-        HostSessionStopStatusFrame,
-        encode_host_frame,
-    )
-    from omnigent.server.routes import sessions as facade
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
 
     if not member.runner_id or registry is None:
@@ -323,32 +377,13 @@ async def query_session_stop_status(
     connection = registry.get(owner.host_id)
     if connection is None or connection.host_id != owner.host_id:
         return None
-    if CAP_SESSION_STOP_STATUS not in connection.hello.capabilities:
-        raise HostUpgradeRequired(
-            f"Upgrade host '{connection.hello.name}' and retry project cleanup.",
-            code=ErrorCode.CONFLICT,
-            fields={
-                "cleanup_code": "host_upgrade_required",
-                "host_id": owner.host_id,
-                "retryable": True,
-            },
-        )
     budget = current_cleanup_budget()
-    if budget is not None:
-        budget.take(1)
-    request_id = secrets.token_hex(8)
-    future: asyncio.Future[dict[str, str | None]] = asyncio.get_running_loop().create_future()
-    connection.pending_session_stop_status[request_id] = future
     try:
-        registry.send_text(
-            connection,
-            encode_host_frame(
-                HostSessionStopStatusFrame(
-                    request_id=request_id, session_id=session_id, runner_id=member.runner_id
-                )
-            ),
+        status = await _query_host_session_stop_status(
+            connection, registry, session_id, member.runner_id
         )
-        result = await asyncio.wait_for(future, timeout=facade._HOST_RUNNER_STATUS_TIMEOUT_S)
+        if status is None:
+            return None
         current_ancestry = None
         if ancestry is not None:
             # The initial owner walk already bounded and loaded this entire lineage.
@@ -398,10 +433,8 @@ async def query_session_stop_status(
             and current_owner is not None
             and (current_owner.id, current_owner.host_id, current_owner.runner_id)
             == (owner.id, owner.host_id, member.runner_id)
-            and result.get("session_id") == session_id
-            and result.get("runner_id") == member.runner_id
         ):
-            if require_exit_evidence and result.get("status") == "unknown":
+            if require_exit_evidence and status == "unknown":
                 raise RunnerExitEvidenceUnavailable(
                     f"Session '{member.id}' has no confirmed runner exit evidence on "
                     f"host '{connection.hello.name}' ({owner.host_id}); have the session "
@@ -415,11 +448,7 @@ async def query_session_stop_status(
                         "retryable": False,
                     },
                 )
-            if (
-                record_receipt
-                and session_id == member.id == owner.id
-                and result.get("status") == "stopped"
-            ):
+            if record_receipt and session_id == member.id == owner.id and status == "stopped":
                 if budget is not None:
                     # The receipt reuses the generation's already-counted key.
                     budget.take(0)
@@ -432,11 +461,9 @@ async def query_session_stop_status(
                         )
                     },
                 )
-            return result.get("status")
+            return status
     except (TimeoutError, ConnectionError):
         return None
-    finally:
-        connection.pending_session_stop_status.pop(request_id, None)
     return None
 
 
@@ -507,6 +534,73 @@ async def archive_project_member(
                     discard_cleanup_walks(member.id, member.runner_id)
 
 
+class MissingHistoryStopUnavailable(OmnigentError):
+    """An orphaned binding needs an owner's host or administrator repair."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(
+            f"Session '{session_id}' has missing history and unverified teardown. "
+            "Reconnect or upgrade its owning host and stop its runner, or ask an "
+            "administrator to restore its history or repair its orphaned project "
+            "placement after confirming the runner stopped; then retry cleanup.",
+            code=ErrorCode.CONFLICT,
+            fields={
+                "cleanup_code": "missing_history_stop_unavailable",
+                "session_id": session_id,
+                "retryable": False,
+            },
+        )
+
+
+async def verify_missing_project_members(
+    request: Request, session_ids: list[str], conversation_store: ConversationStore
+) -> dict[str, tuple[str | None, str | None]]:
+    """Keep orphan bindings only after exact-generation stop evidence is confirmed."""
+    verified = {}
+    registry = getattr(request.app.state, "host_registry", None)
+    for session_id in session_ids:
+        async with cleanup_teardown_scope(certificate=True) as budget:
+            # Seven profile keys, one metadata key, one child probe and one status charge.
+            budget.take(len(PROFILE_LABEL_KEYS) + 1)
+            budget.take(0)
+            try:
+                binding = await asyncio.to_thread(
+                    conversation_store.get_profile_host_binding, session_id
+                )
+            except ConversationNotFoundError:
+                continue
+            budget.take(1)
+            children = await asyncio.to_thread(
+                conversation_store.list_child_conversation_ids_page, session_id, limit=1
+            )
+            if children:
+                raise MissingHistoryStopUnavailable(session_id)
+            if binding.runner_id is not None or binding.host_id is not None:
+                connection = (
+                    registry.get(binding.host_id)
+                    if registry is not None and binding.host_id is not None
+                    else None
+                )
+                if (
+                    registry is None
+                    or not binding.runner_id
+                    or not binding.host_id
+                    or connection is None
+                    or connection.host_id != binding.host_id
+                ):
+                    raise MissingHistoryStopUnavailable(session_id)
+                try:
+                    status = await _query_host_session_stop_status(
+                        connection, registry, session_id, binding.runner_id
+                    )
+                except OmnigentError as error:
+                    raise MissingHistoryStopUnavailable(session_id) from error
+                if status != "stopped":
+                    raise MissingHistoryStopUnavailable(session_id)
+            verified[session_id] = (binding.runner_id, binding.host_id)
+    return verified
+
+
 async def unfile_archived_project_family(
     project: Project,
     session_id: str,
@@ -514,6 +608,7 @@ async def unfile_archived_project_family(
     conversation_store: ConversationStore,
     *,
     expected_members: list[Conversation] | None = None,
+    missing_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
 ) -> None:
     snapshots = members if expected_members is None else expected_members
     if not await asyncio.to_thread(
@@ -523,7 +618,8 @@ async def unfile_archived_project_family(
         expected_project_id=project.id,
         require_archived=True,
         expected_runner_bindings={
-            member.id: (member.runner_id, member.host_id) for member in snapshots
+            **(missing_runner_bindings or {}),
+            **{member.id: (member.runner_id, member.host_id) for member in snapshots},
         },
     ):
         raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
@@ -695,6 +791,7 @@ async def apply_project_family_cleanup(
     wait_for_stop: bool = False,
     defer_unfile: bool = False,
     expected_members: list[Conversation] | None = None,
+    missing_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
 ) -> set[str]:
     """Stop local members, then detach only families whose teardown is complete."""
     remote_host_ids: set[str] = set()
@@ -741,7 +838,12 @@ async def apply_project_family_cleanup(
     require_family_in_project(current, project.id, placements)
     if not defer_unfile and (not current or all(member.archived for member in current)):
         await unfile_archived_project_family(
-            project, session_id, current, conversation_store, expected_members=expected_members
+            project,
+            session_id,
+            current,
+            conversation_store,
+            expected_members=expected_members,
+            missing_runner_bindings=missing_runner_bindings,
         )
     return remote_host_ids
 
