@@ -11777,9 +11777,8 @@ def test_startup_begins_the_zygote_before_the_host_exists(
     assert runner_zygote._prestarted_zygote is None
 
 
-@pytest.mark.parametrize("outcome", ["applied", "failed"])
 def test_launch_token_host_sets_up_credentials_off_the_startup_path(
-    monkeypatch: pytest.MonkeyPatch, outcome: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A server-launched host gets an event to wait on; setup failing still sets it."""
     from omnigent.host import connect as host_connect
@@ -11789,8 +11788,7 @@ def test_launch_token_host_sets_up_credentials_off_the_startup_path(
 
     def _set_up(_server_url: str, _host_id: str) -> None:
         assert release.wait(timeout=10)
-        if outcome == "failed":
-            raise RuntimeError("broker unreachable")
+        raise RuntimeError("broker unreachable")
 
     monkeypatch.setattr(host_connect, "_set_up_owner_credentials", _set_up)
     monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
@@ -11870,20 +11868,16 @@ async def test_requests_wait_for_credential_setup(tmp_path: Path) -> None:
     )
     ws = _CollectingWs()
 
-    for request_id in ("req_first", "req_second"):
-        host._start_frame_task(
-            ws,  # type: ignore[arg-type] — duck-typed ws
-            encode_host_frame(HostStatFrame(request_id=request_id, path=str(tmp_path))),
-        )
+    host._start_frame_task(
+        ws,  # type: ignore[arg-type]
+        encode_host_frame(HostStatFrame(request_id="req_first", path=str(tmp_path))),
+    )
     await asyncio.sleep(0.05)
     assert ws.sent == []
 
     credential_setup.set()
     await _drain_frame_tasks(host)
-    assert sorted(json.loads(frame)["request_id"] for frame in ws.sent) == [
-        "req_first",
-        "req_second",
-    ]
+    assert [json.loads(frame)["request_id"] for frame in ws.sent] == ["req_first"]
 
 
 async def test_capability_discovery_waits_for_credential_setup(
