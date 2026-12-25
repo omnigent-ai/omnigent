@@ -1344,7 +1344,7 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         :param run: Runs the exec instead of :meth:`run`, for a launcher that
             must pass it more than the command, such as an environment.
         :returns: The workspace root, e.g. ``"/home/agent/workspace"``, and whether
-            the installed host waits for :data:`HOST_DIAL_GATE_ENV_VAR`'s file.
+            the installed host waits for the dial gate.
         """
         if any(repo.git_clone != _sandbox_types.GitCloneOptions() for repo in repos):
             if not self.capabilities.git_clone_options:
