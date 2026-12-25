@@ -95,6 +95,11 @@ _SHELL_RESULT = {
 # Drives one operation on an app, its client and their database; returns the observer
 # that saw it and the session the operation's log must name.
 _Run = Callable[[FastAPI, httpx.AsyncClient, str], Awaitable[tuple[RecordingObserver, str | None]]]
+# As a _Run, and also returns the response the operation answered with.
+_AnsweredRun = Callable[
+    [FastAPI, httpx.AsyncClient, str],
+    Awaitable[tuple[RecordingObserver, str | None, httpx.Response]],
+]
 
 
 def _logged(
@@ -196,16 +201,16 @@ async def _runner(
 
 async def _create(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, **create: Any
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     agent = await create_test_agent(client)
     observer = observe_activity()
     response = await client.post("/v1/sessions", json={"agent_id": agent["id"], **create})
-    return observer, response.json().get("id")
+    return observer, response.json().get("id"), response
 
 
 async def _bundled_create(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, bundle: bytes | None = None
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     if bundle is None:
         bundle = build_agent_bundle("activity-agent", executor=_CLAUDE_SDK)
     observer = observe_activity()
@@ -214,7 +219,7 @@ async def _bundled_create(
         data={"metadata": json.dumps({})},
         files={"bundle": ("agent.tar.gz", bundle, "application/gzip")},
     )
-    return observer, response.json().get("session_id")
+    return observer, response.json().get("session_id"), response
 
 
 async def _update(
@@ -222,18 +227,19 @@ async def _update(
     client: httpx.AsyncClient,
     db_uri: str,
     patch: dict[str, Any] | None = None,
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client)
     observer = observe_activity()
-    await client.patch(
+    response = await client.patch(
         f"/v1/sessions/{session_id}", json=patch or {"model_override": "gpt-5.6-sol"}
     )
-    return observer, session_id
+    assert response.json().get("id") == session_id, response.text
+    return observer, session_id, response
 
 
 async def _update_the_runner_refuses_in_part(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     """The runner takes the model change, then refuses the Plan mode the same PATCH asks for."""
 
     def answer(request: httpx.Request) -> httpx.Response | None:
@@ -249,16 +255,16 @@ async def _update_the_runner_refuses_in_part(
         )
         session_id = created.json()["id"]
         observer = observe_activity()
-        await client.patch(
+        response = await client.patch(
             f"/v1/sessions/{session_id}",
             json={"model_override": "gpt-5.6-sol", "collaboration_mode": "plan"},
         )
-    return observer, session_id
+    return observer, session_id, response
 
 
 async def _fork(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(
         client, store, host=False, runner_id=None, executor=_CLAUDE_SDK
@@ -267,24 +273,25 @@ async def _fork(
     response = await client.post(
         f"/v1/sessions/{source_id}/fork", json={"up_to_response_id": "resp_1"}
     )
-    return observer, response.json().get("id")
+    return observer, response.json().get("id"), response
 
 
 async def _upload(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client)
     observer = observe_activity()
-    await client.post(
+    response = await client.post(
         f"/v1/sessions/{session_id}/resources/files",
         files={"file": ("notes.txt", b"data", "text/plain")},
     )
-    return observer, session_id
+    assert response.json().get("session_id") == session_id, response.text
+    return observer, session_id, response
 
 
 async def _shell(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, runner_status: int = 200
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response | None:
         if not request.url.path.endswith("/shell"):
             return None
@@ -295,21 +302,21 @@ async def _shell(
     session_id = await _session(client)
     observer = observe_activity()
     async with _runner(app, db_uri, session_id, answer):
-        await client.post(
+        response = await client.post(
             f"/v1/sessions/{session_id}/resources/environments/default/shell",
             json={"command": "echo hello"},
         )
-    return observer, session_id
+    return observer, session_id, response
 
 
 async def _message_the_runner_takes(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client)
     observer = observe_activity()
     async with _runner(app, db_uri, session_id):
-        await _post(client, session_id, _message())
-    return observer, session_id
+        response = await _post(client, session_id, _message())
+    return observer, session_id, response
 
 
 async def _control(
@@ -318,18 +325,18 @@ async def _control(
     db_uri: str,
     event_type: str = "interrupt",
     batched: bool = False,
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client)
     observer = observe_activity()
     event = {"type": event_type, "data": {}}
     # A batch's entry logs the status the route answers with, as a single event does.
-    await _post(client, session_id, [event] if batched else event)
-    return observer, session_id
+    response = await _post(client, session_id, [event] if batched else event)
+    return observer, session_id, response
 
 
 async def _transcript_items_in_a_batch(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client)
     observer = observe_activity()
     item_data = {
@@ -347,12 +354,12 @@ async def _transcript_items_in_a_batch(
     (logged,) = observer.logs
     assert logged.body.data == item["data"]
     assert logged.conversation is not None and logged.conversation.id == session_id
-    return observer, session_id
+    return observer, session_id, response
 
 
 async def _side_chat_control(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, event_type: str, closed: bool = False
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     """A control event on a codex side chat with no turn; *closed* stops it first."""
     parent_id = await _session(client, _CODEX)
     store = SqlAlchemyConversationStore(db_uri)
@@ -374,7 +381,7 @@ async def _side_chat_control(
     observer = observe_activity()
     response = await _post(client, side_chat_id, {"type": event_type, "data": {}})
     assert response.json() == {"queued": False}
-    return observer, side_chat_id
+    return observer, side_chat_id, response
 
 
 def _resolve_the_skill(request: httpx.Request) -> httpx.Response | None:
@@ -386,17 +393,17 @@ def _resolve_the_skill(request: httpx.Request) -> httpx.Response | None:
 
 async def _skill_command_the_runner_takes(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = await _session(client, skills=[_SKILL])
     observer = observe_activity()
     async with _runner(app, db_uri, session_id, _resolve_the_skill):
-        await _post(client, session_id, _SKILL_COMMAND)
-    return observer, session_id
+        response = await _post(client, session_id, _SKILL_COMMAND)
+    return observer, session_id, response
 
 
 async def _message_whose_terminal_fails_to_start(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     def answer(request: httpx.Request) -> httpx.Response | None:
         if request.url.path.endswith("/resources/terminals"):
             error = {"code": "native_terminal_start_failed", "message": "No codex CLI."}
@@ -406,13 +413,13 @@ async def _message_whose_terminal_fails_to_start(
     session_id = await _session(client, _CODEX)
     observer = observe_activity()
     async with _runner(app, db_uri, session_id, answer):
-        await _post(client, session_id, _message())
-    return observer, session_id
+        response = await _post(client, session_id, _message())
+    return observer, session_id, response
 
 
 async def _native_message_with_no_runner(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     agent = await create_test_agent(client)
     created = await client.post(
         "/v1/sessions",
@@ -420,20 +427,20 @@ async def _native_message_with_no_runner(
     )
     session_id = created.json()["id"]
     observer = observe_activity()
-    await _post(client, session_id, _message())
-    return observer, session_id
+    response = await _post(client, session_id, _message())
+    return observer, session_id, response
 
 
 async def _slash_command_with_no_agent(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
+) -> tuple[RecordingObserver, str | None, httpx.Response]:
     session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
     observer = observe_activity()
     async with _runner(app, db_uri, session_id):
-        await _post(
+        response = await _post(
             client, session_id, {"type": "slash_command", "data": {"kind": "skill", "name": "x"}}
         )
-    return observer, session_id
+    return observer, session_id, response
 
 
 _ACCEPTED = {"outcome": "accepted"}
@@ -560,15 +567,16 @@ async def test_an_operation_logs_once_it_ends(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
-    run: _Run,
+    run: _AnsweredRun,
     name: str,
     status: int | None,
     attributes: dict[str, Any],
 ) -> None:
-    observer, session_id = await run(app, client, db_uri)
+    observer, session_id, response = await run(app, client, db_uri)
 
     activity = _logged(observer, name, session_id, status, attributes)
     assert activity.request is not None
+    assert response.status_code == activity.http_status, response.text
 
 
 def _status(status: str, response_id: str, **data: Any) -> dict[str, Any]:
