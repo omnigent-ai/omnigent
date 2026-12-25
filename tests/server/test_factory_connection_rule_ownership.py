@@ -92,9 +92,10 @@ def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRul
         destination_project_id=project,
         desired_state="active",
         revision=1,
-        watcher_generation=1,
         manager_task_id=task.id if watcher == "current" else None,
-        retiring_manager_task_id=task.id if watcher == "retiring" else None,
+        extra={"manager_pending_retirement": {"task_id": task.id}}
+        if watcher == "retiring"
+        else {},
         created_by="owner@example.test",
         created_at=1,
         request_key=uuid.uuid4().hex,
@@ -121,7 +122,7 @@ def _owned(
         rule = _rule(project, task, provider, watcher)
         assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
         connection_id = rule.id
-        target = {"projectId": project, "ruleId": rule.id, "generation": 1}
+        target = {"projectId": project, "ruleId": rule.id}
     config = {"source": provider, "factoryTarget": target}
     task = tasks.update(
         task.id, prompt=f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch"
@@ -144,10 +145,10 @@ def _owned(
     }
 
 
-def test_rule_revisions_do_not_change_watcher_generation(
+def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     connections: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rule saves must reject stale revisions, preserve newer fields and retain generations."""
+    """Rule saves must reject stale revisions and preserve newer fields."""
     _, project, beta, tasks, _ = connections
     task = _task(tasks)
     store = ConnectionRuleStore(beta)
@@ -476,7 +477,6 @@ def test_managed_list_batches_distinct_documents(
             "factoryTarget": {
                 "projectId": uuid.uuid4().hex,
                 "ruleId": uuid.uuid4().hex,
-                "generation": 1,
             },
         }
         capped.append(

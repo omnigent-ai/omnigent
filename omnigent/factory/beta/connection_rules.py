@@ -64,12 +64,10 @@ class ConnectionRule:
     destination_project_id: str
     desired_state: Literal["active", "paused"]
     revision: int
-    watcher_generation: int
     created_by: str
     created_at: int
     request_key: str
     manager_task_id: str | None = None
-    retiring_manager_task_id: str | None = None
     manager_operation: dict[str, Any] | None = None
     # Post a link to the Factory ticket on the source item; off unless stored as JSON true.
     post_ticket_link: bool = False
@@ -159,7 +157,7 @@ def _require_field_types(rule: ConnectionRule) -> None:
 
 
 class ConnectionRuleStore:
-    """Store rule revisions without changing watcher generations or task state."""
+    """Store rule revisions without changing task state."""
 
     def __init__(self, store: SqlAlchemyBetaFactoryStore) -> None:
         self._store = store

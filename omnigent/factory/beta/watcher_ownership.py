@@ -122,9 +122,7 @@ def managed_tasks(
             result[task_id] = {"kind": UNVERIFIED}
             continue
         pending = payload.get("manager_pending_retirement")
-        retiring = payload.get("retiring_manager_task_id")
-        if target.kind == "slack_binding" and isinstance(pending, dict):
-            retiring = pending.get("task_id")
+        retiring = pending.get("task_id") if isinstance(pending, dict) else None
         watcher = (
             "current"
             if payload.get("manager_task_id") == task_id

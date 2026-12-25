@@ -95,9 +95,6 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
             return None
         connection, kind = binding, "slack_binding"
     else:
-        generation = target.get("generation")
-        if type(generation) is not int or generation < 1:
-            return None
         connection, kind = rule, "connection_rule"
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
