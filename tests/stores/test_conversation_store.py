@@ -9909,6 +9909,17 @@ def test_background_flag_keeps_the_newest_report_and_resets_with_the_runner(
     assert conversation_store.set_runner_id(conv.id, "runner_c")
     assert flag() is None
 
+    conversation_store.set_background_work_running(
+        conv.id, True, runner_id="runner_c", reported_at=6_000
+    )
+    # A conditional rebind moves only the binding it expects, and resets the flag with it.
+    assert not conversation_store.set_runner_id(conv.id, "runner_d", expected_runner_id="runner_a")
+    assert flag() is True
+    assert conversation_store.set_runner_id(conv.id, "runner_d", expected_runner_id="runner_c")
+    assert flag() is None
+    moved = conversation_store.get_conversation(conv.id)
+    assert moved is not None and moved.runner_id == "runner_d"
+
 
 def test_runner_change_resets_a_flag_stored_after_the_row_was_read(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch

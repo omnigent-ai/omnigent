@@ -4125,6 +4125,20 @@ async def _persist_external_codex_subagent_start(
         )
     if existing is not None:
         await asyncio.to_thread(conversation_store.set_labels, existing.id, labels)
+        # The parent resumed on a new runner and its forwarder registered this thread again.
+        if (
+            parent_conv.runner_id is not None
+            and existing.runner_id != parent_conv.runner_id
+            and not is_side_chat_child(existing.labels)
+            and not is_side_chat_child(labels)
+        ):
+            # Moves only the binding read above, so one made after the lookup wins.
+            await asyncio.to_thread(
+                conversation_store.set_runner_id,
+                existing.id,
+                parent_conv.runner_id,
+                expected_runner_id=existing.runner_id,
+            )
         await record_subagent_activity(
             existing.id, "delegated", conversation_store, parent_id=parent_id
         )

@@ -2580,7 +2580,9 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def set_runner_id(
+        self, conversation_id: str, runner_id: str, *, expected_runner_id: str | None = None
+    ) -> bool:
         """
         Atomically pin ``conversations.runner_id`` only if currently NULL.
 
@@ -2590,12 +2592,18 @@ class ConversationStore(ABC):
         already-bound / missing row) get ``False``. Closes the TOCTOU on
         host-launch binding (see ``resolve_host_launch``).
 
+        With *expected_runner_id*, the row must be bound to that runner instead of
+        unbound, so a rebind moves only the binding its caller read. Neither form
+        loads the conversation or its labels.
+
         :param conversation_id: Conversation to pin, e.g.
             ``"conv_abc123"``.
         :param runner_id: Runner id to bind to, e.g.
             ``"runner_abc123"``.
-        :returns: ``True`` if this call won the bind (NULL → runner_id);
-            ``False`` if already bound or the row doesn't exist.
+        :param expected_runner_id: Runner the row must currently be bound to, e.g.
+            ``"runner_old"``. ``None`` requires an unbound row.
+        :returns: ``True`` if this call won the bind; ``False`` if the binding
+            differs or the row doesn't exist.
         """
         ...
 

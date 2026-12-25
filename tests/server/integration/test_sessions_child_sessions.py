@@ -35,9 +35,11 @@ from fastapi import FastAPI
 
 from omnigent.entities import Conversation
 from omnigent.entities.conversation import MessageData, NewConversationItem
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
@@ -46,6 +48,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
 from tests.server.integration.test_session_worktree_create import (
     _HOST_ID,
@@ -55,6 +58,15 @@ from tests.server.integration.test_session_worktree_create import (
 from tests.server.integration.test_session_worktree_create import (
     register_worktree_host as register_worktree_host,
 )
+from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.routes.test_agent_session_scope import (
+    _project_id,
+    _session,
+    _set_factory,
+)
+from tests.server.routes.test_projects_crud import ALICE, _as_user
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -3221,6 +3233,121 @@ async def test_side_chat_settings_support_follows_parent_runner_handshake(
     assert recovered.json()["side_chat_settings_supported"] is True
     assert recovered.json()["labels"][resume_label] == "true"
     assert recovered.json()["reasoning_effort"] == "low"
+
+
+async def test_codex_subagent_restart_moves_child_to_parent_runner(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-registered Codex sub-agent follows its parent to the parent's new runner.
+
+    Side chats keep their binding, and a re-registration that finds the binding
+    already current writes nothing.
+    """
+    register_test_runner(app, "runner_a")
+    register_test_runner(app, "runner_b")
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
+    parent = await _create_parent_session(client, agent_name="subagent-rebind")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent["id"], "runner_a")
+
+    async def register_thread(thread_id: str, nickname: str) -> str:
+        started = await client.post(
+            f"/v1/sessions/{parent['id']}/events",
+            json={
+                "type": "external_codex_subagent_start",
+                "data": {"thread_id": thread_id, "agent_nickname": nickname},
+            },
+        )
+        assert started.status_code == 202, started.text
+        return started.json()["child_session_id"]
+
+    helper_id = await register_thread("thread-helper", "Helper")
+    side_chat_id = await register_thread("thread-side", "Side chat")
+    store.replace_runner_id(parent["id"], "runner_b")
+
+    def binding_writes(statements: list[str]) -> list[str]:
+        return [
+            statement
+            for statement in statements
+            if "UPDATE omnigent_conversation_metadata SET runner_id" in statement
+        ]
+
+    with recorded_statements(db_uri) as moving_statements:
+        assert await register_thread("thread-helper", "Helper") == helper_id
+        assert await register_thread("thread-side", "Side chat") == side_chat_id
+    assert len(binding_writes(moving_statements)) == 1
+    assert store.get_conversation(helper_id).runner_id == "runner_b"
+    started = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={"type": "external_codex_subagent_start", "data": {"thread_id": "thread-side"}},
+    )
+    assert started.status_code == 202, started.text
+    assert started.json()["child_session_id"] == side_chat_id
+    assert store.get_conversation(side_chat_id).runner_id == "runner_a"
+
+    with recorded_statements(db_uri) as current_statements:
+        assert await register_thread("thread-helper", "Helper") == helper_id
+    assert binding_writes(current_statements) == []
+
+    assert store.clear_runner_id(helper_id)
+    assert await register_thread("thread-helper", "Helper") == helper_id
+    assert store.get_conversation(helper_id).runner_id == "runner_b"
+
+
+async def test_factory_subagent_reports_from_new_runner_after_parent_restart(
+    multi_user_client: httpx.AsyncClient,
+    multi_user_app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In a Factory project, a sub-agent accepts status from the runner its parent resumed on."""
+    client, app = multi_user_client, multi_user_app
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+    monkeypatch.setattr(sessions_module, "_get_runner_client", AsyncMock(return_value=None))
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    project_id = await _project_id(client, "Factory project")
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    parent = _session(db_uri, agent_id, project_id=project_id)
+    old_headers = _bind_runner(db_uri, parent)
+    old_runner_id = token_bound_runner_id(old_headers[RUNNER_TUNNEL_TOKEN_HEADER])
+    register_test_runner(app, old_runner_id, owner=ALICE)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent, {"omnigent.wrapper": "codex-native-ui"})
+    _set_factory(app, True)
+    start_event = {
+        "type": "external_codex_subagent_start",
+        "data": {"thread_id": "thread-factory", "agent_nickname": "Helper"},
+    }
+    started = await client.post(
+        f"/v1/sessions/{parent}/events",
+        headers={**_as_user(ALICE), **old_headers},
+        json=start_event,
+    )
+    assert started.status_code == 202, started.text
+    child = started.json()["child_session_id"]
+
+    new_token = "runner-token-after-a-restart"
+    new_runner_id = token_bound_runner_id(new_token)
+    register_test_runner(app, new_runner_id, owner=ALICE)
+    store.replace_runner_id(parent, new_runner_id)
+    new_headers = {**_as_user(ALICE), RUNNER_TUNNEL_TOKEN_HEADER: new_token}
+    restarted = await client.post(
+        f"/v1/sessions/{parent}/events", headers=new_headers, json=start_event
+    )
+    assert restarted.status_code == 202, restarted.text
+    assert restarted.json()["child_session_id"] == child
+    status = await client.post(
+        f"/v1/sessions/{child}/events",
+        headers=new_headers,
+        json={"type": "external_session_status", "data": {"status": "running"}},
+    )
+    assert status.status_code == 202, status.text
 
 
 # ── ?descendants=true ────────────────────────────────────

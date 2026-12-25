@@ -7931,7 +7931,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         return self.get_conversation(conversation_id)
 
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def set_runner_id(
+        self, conversation_id: str, runner_id: str, *, expected_runner_id: str | None = None
+    ) -> bool:
         """
         Pin a conversation to a runner via atomic
         ``UPDATE ... WHERE runner_id IS NULL``.
@@ -7947,6 +7949,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param conversation_id: Conversation to pin.
         :param runner_id: Runner UUID to pin to.
+        :param expected_runner_id: Match this binding instead of ``runner_id IS NULL``.
         :returns: ``True`` if this call won the race and
             transitioned the row from NULL → ``runner_id``;
             ``False`` if the row was already pinned or doesn't
@@ -7955,19 +7958,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         from sqlalchemy import update
 
         def write(session: Session) -> bool:
+            bound_to = SqlConversationMetadata.runner_id
+            # A flag written while unbound or by another runner is not the new runner's to report.
+            reset = (
+                {"background_work_running": None, "background_work_reported_at": None}
+                if runner_id != expected_runner_id
+                else {}
+            )
             stmt = (
                 update(SqlConversationMetadata)
                 .where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
                     SqlConversationMetadata.id == conversation_id,
                 )
-                .where(SqlConversationMetadata.runner_id.is_(None))
-                # A flag written while unbound is not the new runner's to report.
-                .values(
-                    runner_id=runner_id,
-                    background_work_running=None,
-                    background_work_reported_at=None,
+                .where(
+                    bound_to.is_(None)
+                    if expected_runner_id is None
+                    else bound_to == expected_runner_id
                 )
+                .values(runner_id=runner_id, **reset)
             )
             result = cast(_RowCountResult, session.execute(stmt))
             return result.rowcount == 1
