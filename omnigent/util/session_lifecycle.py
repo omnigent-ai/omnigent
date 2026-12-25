@@ -4,12 +4,40 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
 CLOSED_LABEL_KEY = "omnigent.closed"
 CLOSED_LABEL_VALUE = "true"
 CLOSED_TITLE_INFIX = ":closed:"
 
 
-def title_without_closed_marker(title: str | None) -> str | None:
+def _same_id(left: str, right: str) -> bool:
+    """Whether two id spellings (bare, dashed, ``conv_``-prefixed, any case) name one row."""
+    if left == right:
+        return True
+    try:
+        return uuid_to_bytes(left) == uuid_to_bytes(right)
+    except InvalidUuidError:
+        return False
+
+
+def _closed_marker_start(title: str | None, conversation_id: str | None) -> int | None:
+    """
+    Where the row's own closed suffix starts in *title*, or ``None`` without one.
+
+    The suffix is ``":closed:"`` followed by this row's id in any spelling it has
+    been written with, e.g. ``conv_<hex>`` before the id migration. Any other text
+    after ``":closed:"`` is user text.
+    """
+    if not title or not conversation_id:
+        return None
+    start = title.rfind(CLOSED_TITLE_INFIX)
+    if start < 0:
+        return None
+    return start if _same_id(title[start + len(CLOSED_TITLE_INFIX) :], conversation_id) else None
+
+
+def title_without_closed_marker(title: str | None, *, conversation_id: str | None) -> str | None:
     """
     Remove the legacy internal closed marker from a stored title.
 
@@ -21,26 +49,29 @@ def title_without_closed_marker(title: str | None) -> str | None:
 
     :param title: Stored conversation title, e.g.
         ``"researcher:auth:closed:conv_abc123"``.
+    :param conversation_id: The row's own id, which the marker ends with. A
+        title is only treated as marked when it carries that exact suffix, so a
+        user-chosen title containing ``":closed:"`` is left alone. Pass ``None``
+        when the row's id is unknown; the title is then returned unchanged.
     :returns: Title without the closed suffix, e.g.
         ``"researcher:auth"``, or the original value when no marker
         is present.
     """
-    if title is None:
-        return None
-    visible, marker, _suffix = title.partition(CLOSED_TITLE_INFIX)
-    return visible if marker else title
+    start = _closed_marker_start(title, conversation_id)
+    return title if start is None or title is None else title[:start]
 
 
-def has_closed_title_marker(title: str | None) -> bool:
+def has_closed_title_marker(title: str | None, *, conversation_id: str | None) -> bool:
     """
     Return whether a stored title carries the legacy closed marker.
 
     :param title: Stored conversation title, e.g.
         ``"researcher:auth:closed:conv_abc123"``.
-    :returns: ``True`` when the title contains
-        :data:`CLOSED_TITLE_INFIX`.
+    :param conversation_id: The row's own id, which the marker ends with.
+        An unknown (``None``) id never matches.
+    :returns: ``True`` when the title ends with this row's closed suffix.
     """
-    return bool(title and CLOSED_TITLE_INFIX in title)
+    return _closed_marker_start(title, conversation_id) is not None
 
 
 def closed_title(title: str, session_id: str, max_chars: int) -> str:
@@ -56,7 +87,7 @@ def closed_title(title: str, session_id: str, max_chars: int) -> str:
     :param max_chars: Longest stored title the server accepts, e.g. ``200``.
     :returns: e.g. ``"researcher:auth:closed:conv_abc123"``.
     """
-    if has_closed_title_marker(title):
+    if has_closed_title_marker(title, conversation_id=session_id):
         return title
     suffix = f"{CLOSED_TITLE_INFIX}{session_id}"
     return title[: max(max_chars - len(suffix), 0)] + suffix
@@ -65,6 +96,8 @@ def closed_title(title: str, session_id: str, max_chars: int) -> str:
 def labels_with_closed_status(
     labels: Mapping[str, str] | None,
     title: str | None,
+    *,
+    conversation_id: str | None,
 ) -> dict[str, str]:
     """
     Return labels augmented with the derived closed-state marker.
@@ -77,11 +110,12 @@ def labels_with_closed_status(
         ``{"omnigent.wrapper": "codex-native-ui"}``.
     :param title: Stored conversation title, e.g.
         ``"researcher:auth:closed:conv_abc123"``.
+    :param conversation_id: The row's own id, which the marker ends with.
     :returns: A mutable labels dict with ``omnigent.closed=true``
         added when the title marker is present.
     """
     result = dict(labels or {})
-    if has_closed_title_marker(title):
+    if has_closed_title_marker(title, conversation_id=conversation_id):
         result[CLOSED_LABEL_KEY] = CLOSED_LABEL_VALUE
     return result
 
@@ -89,6 +123,8 @@ def labels_with_closed_status(
 def is_session_closed(
     labels: Mapping[str, str] | None,
     title: str | None = None,
+    *,
+    conversation_id: str | None,
 ) -> bool:
     """
     Return whether a session is closed to new user input.
@@ -97,9 +133,12 @@ def is_session_closed(
         ``{"omnigent.closed": "true"}``.
     :param title: Optional stored title for legacy closed rows, e.g.
         ``"researcher:auth:closed:conv_abc123"``.
+    :param conversation_id: The row's own id, which the legacy marker ends
+        with. With ``None`` only the label is consulted, so a title is never
+        mistaken for internal state.
     :returns: ``True`` when the explicit label is set or the legacy
         title marker is present.
     """
     return (labels or {}).get(CLOSED_LABEL_KEY) == CLOSED_LABEL_VALUE or has_closed_title_marker(
-        title
+        title, conversation_id=conversation_id
     )

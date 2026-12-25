@@ -411,6 +411,7 @@ async def test_saved_message_recovery(
     # Real delivery, receipts and reconnects expose stranded work that empty-queue budgets miss.
     env = recovery
     enabled = bool(features)
+    expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     conv = env.session()
     text = f"saved-target-{uuid4().hex}"
     if case in {"tunnel_drop", "retry_waiting_only", "scheduled_first", "other_replica"}:
@@ -526,9 +527,7 @@ async def test_saved_message_recovery(
             assert response.status_code == 202, response.text
         else:
             await env.connect()
-        limit = _DELIVERY_WINDOW_SECONDS
-        if not enabled or case in {"stopped", "other_replica"}:
-            limit = _DISABLED_WINDOW_SECONDS
+        limit = _DELIVERY_WINDOW_SECONDS if expected else _DISABLED_WINDOW_SECONDS
         delivered = False
         elapsed = None
         with contextlib.suppress(TimeoutError):
@@ -555,7 +554,6 @@ async def test_saved_message_recovery(
     if output := os.environ.get("SAVED_RECOVERY_MEASUREMENTS"):
         with Path(output).open("a") as stream:
             stream.write(json.dumps(result) + "\n")
-    expected = case == "scheduled_first" or (enabled and case not in {"stopped", "other_replica"})
     assert delivered == expected, result
     submitted = [json.dumps(row) for row in await env.requests()]
     assert sum(text in row for row in submitted) == (1 if expected else 0), result
