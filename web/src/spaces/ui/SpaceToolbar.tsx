@@ -40,7 +40,7 @@ import {
 } from "@/lib/permissionsApi";
 import { useRebasePath } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import { MAX_SPACE_NAME_LENGTH, type Space, type SpaceContent } from "@/spaces/api/spaceApi";
 import {
   type SpaceConsentKind,
   forgetSpaceConsentEverywhere,
@@ -49,7 +49,6 @@ import {
 import { CopySpaceDialog } from "./CopySpaceDialog";
 import { CreateSpaceAutomationDialog, spaceAutomationDraft } from "./CreateSpaceAutomationDialog";
 import { DeleteSpaceDialog } from "./DeleteSpaceDialog";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { spaceErrorMessage, spaceLink } from "./spaceNavigation";
 import { usePinSpace, useRenameSpace, useSpaceShelf } from "./spaceQueries";
 import type { SpaceComments } from "./useSpaceComments";

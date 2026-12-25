@@ -1,13 +1,21 @@
 // A space with its controls and comments, as a session's side panel and New session show it.
 // Its actions, quotes and addressed comments go to `sessionId` when it is shown beside a
 // session, and otherwise to the viewer's space session.
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
-import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
@@ -27,6 +35,10 @@ import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
+
+const CommentsPanel = lazy(() =>
+  import("@/shell/CommentsPanel").then((m) => ({ default: m.CommentsPanel })),
+);
 
 /**
  * While a newly published revision loads, the page keeps running the one before it, so a
@@ -396,12 +408,14 @@ export function SpaceView({
           )}
         </div>
         {comments.open && (
-          <CommentsPanel
-            {...comments.panel}
-            onClose={closeComments}
-            // Short screens keep part of the space: the panel takes at most 40% of the height.
-            className="max-md:h-[min(16rem,40dvh)]"
-          />
+          <Suspense fallback={null}>
+            <CommentsPanel
+              {...comments.panel}
+              onClose={closeComments}
+              // Short screens keep part of the space: the panel takes at most 40% of the height.
+              className="max-md:h-[min(16rem,40dvh)]"
+            />
+          </Suspense>
         )}
       </div>
     </div>

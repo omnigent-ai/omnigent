@@ -1,6 +1,6 @@
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer } from "@/shell/lazyWorkspaceViews";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import {
   ProjectFileScopeContext,

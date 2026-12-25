@@ -476,7 +476,7 @@ describe("WorkspacePanel render failures", () => {
     ["search", { selectedFilePath: "results.csv", showContentSearch: true }],
   ] satisfies [string, Parameters<typeof renderWorkspace>[0]][])(
     "contains a %s failure while keeping pane navigation available (%j)",
-    (pane, overrides) => {
+    async (pane, overrides) => {
       const error = new Error("Workspace content failed");
       const suppressExpectedError = (event: ErrorEvent) => {
         if (event.error === error) event.preventDefault();
@@ -488,7 +488,7 @@ describe("WorkspacePanel render failures", () => {
       });
       try {
         const { rerender, onRightRailTabChange } = renderWorkspace(overrides);
-        expect(screen.getByRole("alert")).toHaveTextContent(
+        expect(await screen.findByRole("alert")).toHaveTextContent(
           "Unable to display this workspace pane.",
         );
         if (pane !== "file" && "selectedFilePath" in overrides) {
@@ -1583,7 +1583,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
 
     await openNewChromeBrowser();
-    expect(chromePane.props?.focusAddress).toBe(true);
+    await waitFor(() => expect(chromePane.props?.focusAddress).toBe(true));
 
     act(() => chromePane.props?.onFocused?.());
     expect(chromePane.props?.focusAddress).toBe(false);

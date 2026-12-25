@@ -1,5 +1,6 @@
+import { useEffect, useReducer } from "react";
 import { cjk } from "@streamdown/cjk";
-import { createMathPlugin } from "@streamdown/math";
+import type { MathPlugin } from "@streamdown/math";
 import { mermaid } from "./mermaidPlugin";
 import { defaultRehypePlugins, type LinkSafetyConfig, type StreamdownProps } from "streamdown";
 import { lazyCodePlugin } from "./lazyCodePlugin";
@@ -22,18 +23,57 @@ type StreamdownSanitizePlugin = StreamdownPluginTuple & {
   1: StreamdownSanitizeSchema;
 };
 
-export const STREAMDOWN_PLUGINS = {
-  cjk,
-  code: lazyCodePlugin,
-  // Only `$$…$$` opens math. A single `$` is prose far more often than it is a
-  // math delimiter — currency ($5), rates ($/PR, $/session), shell variables
-  // ($LLM_API_KEY) — and single-dollar math pairs any two of them up, rendering
-  // the whole span between them as letter-by-letter math soup. Explicit TeX
-  // delimiters (`\(…\)`, `\[…\]`), which is what LLMs emit for real math, are
-  // rewritten to `$$…$$` by `normalizeExplicitMathDelimiters`.
-  math: createMathPlugin({ singleDollarTextMath: false }),
-  mermaid,
-};
+const BASE_STREAMDOWN_PLUGINS = { cjk, code: lazyCodePlugin, mermaid };
+
+type StreamdownPlugins = typeof BASE_STREAMDOWN_PLUGINS & { math?: MathPlugin };
+
+let mathStreamdownPlugins: StreamdownPlugins | null = null;
+let mathPluginsPromise: Promise<StreamdownPlugins> | null = null;
+
+function loadMathStreamdownPlugins(): Promise<StreamdownPlugins> {
+  mathPluginsPromise ??= (async () => {
+    try {
+      const { createMathPlugin } = await import("@streamdown/math");
+      mathStreamdownPlugins = {
+        ...BASE_STREAMDOWN_PLUGINS,
+        // Only `$$…$$` opens math. A single `$` is prose far more often than it is a
+        // math delimiter — currency ($5), rates ($/PR, $/session), shell variables
+        // ($LLM_API_KEY) — and single-dollar math pairs any two of them up, rendering
+        // the whole span between them as letter-by-letter math soup. Explicit TeX
+        // delimiters (`\(…\)`, `\[…\]`), which is what LLMs emit for real math, are
+        // rewritten to `$$…$$` by `normalizeExplicitMathDelimiters`.
+        math: createMathPlugin({ singleDollarTextMath: false }),
+      };
+      return mathStreamdownPlugins;
+    } catch (error) {
+      mathPluginsPromise = null;
+      throw error;
+    }
+  })();
+  return mathPluginsPromise;
+}
+
+export function useStreamdownPlugins(source: unknown): StreamdownPlugins {
+  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const needsMath =
+    mathStreamdownPlugins === null && typeof source === "string" && source.includes("$$");
+  useEffect(() => {
+    if (!needsMath) return;
+    let active = true;
+    void (async () => {
+      try {
+        await loadMathStreamdownPlugins();
+      } catch {
+        return;
+      }
+      if (active) rerender();
+    })();
+    return () => {
+      active = false;
+    };
+  }, [needsMath]);
+  return mathStreamdownPlugins ?? BASE_STREAMDOWN_PLUGINS;
+}
 export const SECURE_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(false);
 export const FILE_LINK_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(true);
 export const WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(

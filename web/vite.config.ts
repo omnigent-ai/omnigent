@@ -418,7 +418,14 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id),
+        codeSplitting: {
+          groups: [
+            {
+              name: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id) ?? null,
+              includeDependenciesRecursively: false,
+            },
+          ],
+        },
       },
     },
   },

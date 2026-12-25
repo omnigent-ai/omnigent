@@ -75,7 +75,6 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
-import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
 import {
   CHROME_BROWSER_LABEL,
   type ChromeNewTabResult,
@@ -130,11 +129,14 @@ import {
 import { FilesPanel } from "./FilesPanel";
 import { resolveWorkspaceActiveView } from "./workspaceActiveView";
 import { ContentSearchPanel } from "./ContentSearchPanel";
-import { FileViewer } from "./FileViewer";
 import { ResponsiveViewerSlot } from "./ResponsiveViewerSlot";
 import { TasksPanel } from "./TasksPanel";
-import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
-import { PullRequestPanel } from "./PullRequestPanel";
+import {
+  ChromeBrowserPane,
+  FileViewer,
+  PullRequestPanel,
+  SessionDescendantRuns,
+} from "./lazyWorkspaceViews";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { useTerminalStatuses } from "./useTerminalStatuses";

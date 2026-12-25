@@ -70,9 +70,9 @@ describe("CachedSpaceFrame", () => {
     uninstall();
   });
 
-  it("keeps the frame running when its page goes, and shows the same one when the page is back", () => {
+  it("keeps the frame running when its page goes, and shows the same one when the page is back", async () => {
     const view = render(<App page={<Page sessionId="session-1" />} />);
-    const frame = screen.getByTestId("frame");
+    const frame = await screen.findByTestId("frame");
     expect(screen.getByTestId("page").contains(frame)).toBe(true);
     expect(frame.dataset.parked).toBe("false");
 

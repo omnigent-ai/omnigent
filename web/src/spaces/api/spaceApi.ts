@@ -13,6 +13,9 @@ import type {
 
 const SPACES_PATH = "/v1/spaces";
 
+/** The longest name the server takes. */
+export const MAX_SPACE_NAME_LENGTH = 120;
+
 export interface SpacePermissions {
   read: boolean;
   write_data: boolean;

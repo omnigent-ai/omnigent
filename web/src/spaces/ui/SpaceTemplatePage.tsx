@@ -21,6 +21,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
+  MAX_SPACE_NAME_LENGTH,
   type SpaceTemplateSummary,
   createSpaceFromTemplate,
   getSpaceTemplate,
@@ -29,7 +30,6 @@ import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
 import { useNavigate, useParams } from "@/lib/routing";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { useSpaceNavigate } from "./spaceNavigation";
-import { MAX_SPACE_NAME_LENGTH } from "./SpaceTemplateGallery";
 import { SpaceTemplatePreview } from "./SpaceTemplatePreview";
 import { SPACES_KEY, invalidateSpaces } from "./spaceQueries";
 

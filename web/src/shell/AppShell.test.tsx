@@ -6763,7 +6763,7 @@ describe("Mobile session menu", () => {
 
     const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
-    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+    expect(await within(drawer).findByTestId("pull-request-panel")).toHaveAttribute(
       "data-conversation-id",
       "conv_abc",
     );

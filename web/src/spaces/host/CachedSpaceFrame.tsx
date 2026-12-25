@@ -1,11 +1,11 @@
 // A space's frame as a page shows it: handed to the frame cache where there is one, so leaving
 // the page keeps the frame running off screen and coming back shows it as it was.
-import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 
-import { SpaceFrame, type SpaceFrameProps } from "./SpaceFrame";
+import type { SpaceFrameProps } from "./SpaceFrame";
 import {
   cachedSpaceFrames,
   canMoveSpaceFrames,
@@ -18,6 +18,8 @@ import {
   subscribeSpaceFrames,
   updateSpaceFrame,
 } from "./spaceFrameCache";
+
+const SpaceFrame = lazy(() => import("./SpaceFrame").then((m) => ({ default: m.SpaceFrame })));
 
 type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped" | "onStarted"> & {
   /** What the frame runs: a place asking with the same key gets the same running frame. */
@@ -71,7 +73,11 @@ function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProp
   });
   return (
     <div ref={slotRef} data-space-frame-slot="" className="flex min-h-0 flex-1 flex-col">
-      {own && <SpaceFrame {...props} />}
+      {own && (
+        <Suspense fallback={null}>
+          <SpaceFrame {...props} />
+        </Suspense>
+      )}
     </div>
   );
 }
@@ -82,7 +88,12 @@ function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProp
  * browser that would reload a moved frame.
  */
 export function CachedSpaceFrame({ cacheKey, onRestored, ...props }: CachedSpaceFrameProps) {
-  if (props.preview || !canMoveSpaceFrames()) return <SpaceFrame key={cacheKey} {...props} />;
+  if (props.preview || !canMoveSpaceFrames())
+    return (
+      <Suspense fallback={null}>
+        <SpaceFrame key={cacheKey} {...props} />
+      </Suspense>
+    );
   return <SpaceFrameSlot key={cacheKey} cacheKey={cacheKey} onRestored={onRestored} {...props} />;
 }
 
@@ -125,12 +136,14 @@ export function SpaceFrameCacheHost() {
         createPortal(
           // A frame that fails to render is not kept; its place can show a new one.
           <RenderErrorBoundary name="this space" onError={() => stopSpaceFrame(frame.id)}>
-            <SpaceFrame
-              {...frame.props}
-              parked={!frame.shown}
-              onStopped={() => stopSpaceFrame(frame.id)}
-              onStarted={() => noteSpaceFrameStarted(frame.id)}
-            />
+            <Suspense fallback={null}>
+              <SpaceFrame
+                {...frame.props}
+                parked={!frame.shown}
+                onStopped={() => stopSpaceFrame(frame.id)}
+                onStarted={() => noteSpaceFrameStarted(frame.id)}
+              />
+            </Suspense>
           </RenderErrorBoundary>,
           frame.host,
           frame.id,
