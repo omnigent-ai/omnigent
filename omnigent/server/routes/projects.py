@@ -38,6 +38,7 @@ from omnigent.server.project_cleanup_walks import (
 )
 from omnigent.server.project_session_cleanup import (
     CLEANUP_LABEL_KEYS,
+    DescendantStopRequired,
     HostUpgradeRequired,
     RunnerExitEvidenceUnavailable,
     apply_project_family_cleanup,
@@ -565,7 +566,12 @@ def create_projects_router(
         remaining = await read_remaining_members()
         if isinstance(
             failure,
-            (HostUpgradeRequired, CleanupCollectionTooLarge, RunnerExitEvidenceUnavailable),
+            (
+                HostUpgradeRequired,
+                CleanupCollectionTooLarge,
+                RunnerExitEvidenceUnavailable,
+                DescendantStopRequired,
+            ),
         ):
             raise failure
         if failure is not None or remaining is None:

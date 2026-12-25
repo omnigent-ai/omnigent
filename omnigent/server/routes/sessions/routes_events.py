@@ -136,6 +136,7 @@ from omnigent.server.failed_status_diagnostics import (
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
+from omnigent.server.project_session_cleanup import query_session_stop_status
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -3259,6 +3260,19 @@ def register_events_routes(
                     ),
                 )
                 stop_confirmed = stop_delivered or host_stopped
+                factory = getattr(request.app.state, "factory", None)
+                if (
+                    host_stopped
+                    and stop_conv.project_id is None
+                    and stop_conv.parent_conversation_id is not None
+                    and factory is not None
+                    and factory.may_be_enabled()
+                    and factory.enabled_for(user_id)
+                ):
+                    # Exact host confirmation persists the receipt for another replica's walk.
+                    await query_session_stop_status(
+                        stop_conv, conversation_store, stop_host_registry, record_receipt=True
+                    )
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)

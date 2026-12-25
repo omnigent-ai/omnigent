@@ -227,7 +227,16 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
-from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
+from omnigent.server.project_cleanup_walks import (
+    CLEANUP_WALK_MEMBER_CAP,
+    CleanupAncestry,
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    RunnerStatusWalk,
+    current_cleanup_budget,
+    require_cleanup_collection_size,
+    runner_status_walks,
+)
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -1069,7 +1078,6 @@ async def _prepare_cleanup_descendant_stop(
     conversation_store: ConversationStore,
 ) -> list[str]:
     """Check descendant and runner-sharing cleanup limits before the archive write."""
-    from omnigent.server.project_cleanup_walks import CleanupAncestry, current_cleanup_budget
     from omnigent.server.project_session_cleanup import STOP_EVIDENCE_LABEL_KEYS
 
     budget = current_cleanup_budget()
@@ -1191,11 +1199,17 @@ async def _best_effort_stop(
                 from omnigent.runtime import get_runner_client
 
                 control_router = None if get_runner_client() is not None else runner_router
-                stopped = await _stop_session_via_runner(
-                    target_id, control_router, conversation=target, cleanup=True
-                )
+                remote_error = None
+                try:
+                    stopped = await _stop_session_via_runner(
+                        target_id, control_router, conversation=target, cleanup=True
+                    )
+                except WrongReplicaError as error:
+                    stopped = False
+                    remote_error = error
                 if require_ack and not stopped:
                     from omnigent.server.project_session_cleanup import (
+                        DescendantStopRequired,
                         cleanup_descendant_stop_confirmed,
                     )
 
@@ -1205,6 +1219,20 @@ async def _best_effort_stop(
                         cleanup_host_registry,
                         budget.descendant_snapshots[session_id].ancestry,
                     ):
+                        if remote_error is not None:
+                            raise DescendantStopRequired(
+                                f"Stop descendant session '{target_id}' with POST "
+                                f"/v1/sessions/{target_id}/events (type stop_session), routed "
+                                f"with host '{remote_error.host_id}' as the slice key, "
+                                "then retry project cleanup.",
+                                code=ErrorCode.CONFLICT,
+                                fields={
+                                    "cleanup_code": "descendant_stop_required",
+                                    "session_id": target_id,
+                                    "host_id": remote_error.host_id,
+                                    "retryable": True,
+                                },
+                            ) from remote_error
                         raise OmnigentError(
                             "Descendant stop was not confirmed; retry project cleanup.",
                             code=ErrorCode.CONFLICT,
@@ -1314,15 +1342,6 @@ async def _collect_runner_stop_statuses(
     cleanup: bool = False,
 ) -> dict[str, str | None]:
     """Collect runner stop targets, retaining bounded cleanup walks for reuse."""
-    from omnigent.server.project_cleanup_walks import (
-        CLEANUP_WALK_MEMBER_CAP,
-        CleanupCollectionTooLarge,
-        CleanupPending,
-        RunnerStatusWalk,
-        current_cleanup_budget,
-        require_cleanup_collection_size,
-        runner_status_walks,
-    )
 
     budget = current_cleanup_budget() if cleanup else None
     walk = (
@@ -1413,8 +1432,6 @@ async def _stop_host_runner_intentionally(
     # An unsuccessful concurrent stop must not roll back a delivered stop's intent.
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
     async with lock:
-        from omnigent.server.project_cleanup_walks import current_cleanup_budget
-
         statuses = await _collect_runner_stop_statuses(
             session_id, runner_id, conversation_store, cleanup=cleanup_ack
         )
@@ -1669,7 +1686,6 @@ async def _archive_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
-    from omnigent.server.project_cleanup_walks import CleanupCollectionTooLarge, CleanupPending
     from omnigent.server.project_session_cleanup import (
         HostUpgradeRequired,
         RunnerExitEvidenceUnavailable,
@@ -1848,7 +1864,6 @@ async def _archive_stop(
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
     if require_stop_ack and runner_teardown_ok:
-        from omnigent.server.project_cleanup_walks import current_cleanup_budget
         from omnigent.server.project_session_cleanup import (
             _COMPLETION_CERTIFICATE_LABEL,
             _MEMBER_TEARDOWN_LABEL,

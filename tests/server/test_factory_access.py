@@ -1053,11 +1053,13 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("remote_descendant", [False, True], ids=["sibling", "descendant"])
 async def test_project_cleanup_routes_each_family_member_to_its_host(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    remote_descendant: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1088,6 +1090,7 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
         pending_stops={},
         pending_runner_status={},
     )
+    remote_tunnel = SimpleNamespace(**{**vars(tunnel), "host_id": host_b})
     stopped: set[str] = set()
 
     def send(connection: Any, text: str) -> None:
@@ -1115,7 +1118,7 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
         first.state.host_registry, "get", lambda host: tunnel if host == host_a else None
     )
     monkeypatch.setattr(
-        second.state.host_registry, "get", lambda host: tunnel if host == host_b else None
+        second.state.host_registry, "get", lambda host: remote_tunnel if host == host_b else None
     )
     monkeypatch.setattr(_host_launch, "_host_sharded", True)
 
@@ -1127,9 +1130,15 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
     try:
         async with _client(first) as a, _client(second) as b:
             root, project_id = await _seed(db_uri, a, opted_in=True, level=None)
-            remote_member = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
-            permissions.grant(BOB, remote_member.id, LEVEL_OWNER)
-            stores.add_new_sibling(root, remote_member.id, user_id=ALICE, move_existing=True)
+            remote_member = stores.create_conversation(
+                agent_id=AGENT_ID,
+                project_id=None if remote_descendant else project_id,
+                parent_conversation_id=root if remote_descendant else None,
+                kind="sub_agent" if remote_descendant else "default",
+            )
+            permissions.grant(ALICE if remote_descendant else BOB, remote_member.id, LEVEL_OWNER)
+            if not remote_descendant:
+                stores.add_new_sibling(root, remote_member.id, user_id=ALICE, move_existing=True)
             completed = stores.create_conversation(agent_id=AGENT_ID, project_id=project_id)
             stores.add_new_sibling(root, completed.id, user_id=ALICE, move_existing=True)
             stores.update_conversation(completed.id, archived=True)
@@ -1141,6 +1150,36 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
             common._session_status_cache[remote_member.id] = "running"
             url = f"/v1/projects/{project_id}/sessions:cleanup"
             response = await a.post(url, headers=AS_ALICE)
+            if remote_descendant:
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "descendant_stop_required"
+                assert error["session_id"] == remote_member.id
+                assert error["host_id"] == host_b and error["retryable"] is True
+                assert f"/v1/sessions/{remote_member.id}/events" in error["message"]
+                assert loaded(root).project_id == project_id
+                misrouted = await a.post(
+                    f"/v1/sessions/{remote_member.id}/events",
+                    headers=AS_ALICE,
+                    json={"type": "stop_session"},
+                )
+                assert misrouted.status_code == 400, misrouted.text
+                assert misrouted.json()["error"]["slice_key"] == host_b
+                stopped_remote = await b.post(
+                    f"/v1/sessions/{remote_member.id}/events",
+                    headers={**AS_ALICE, "X-Databricks-Omnigent-Slice-Key": host_b},
+                    json={"type": "stop_session"},
+                )
+                assert stopped_remote.status_code == 202, stopped_remote.text
+                assert runner_b in stopped
+                response = await a.post(url, headers=AS_ALICE)
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+                assert loaded(root).archived and loaded(root).project_id is None
+                assert loaded(remote_member.id).project_id is None
+                assert stopped == {runner_a, runner_b}
+                return
             assert response.status_code == 200 and response.json()["remaining"] is True
             response = await a.post(url, headers=AS_ALICE)
             assert response.status_code == 400, response.text

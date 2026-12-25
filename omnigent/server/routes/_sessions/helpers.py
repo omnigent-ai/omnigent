@@ -9803,7 +9803,9 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
-    routing_options: dict[str, Any] = {"label_keys": ROUTING_LABEL_KEYS} if cleanup else {}
+    routing_options: dict[str, Any] = (
+        {"label_keys": ROUTING_LABEL_KEYS, "raise_wrong_replica": True} if cleanup else {}
+    )
     if conversation is None:
         runner_client = await _get_runner_client(
             session_id, runner_router, for_control=True, **routing_options

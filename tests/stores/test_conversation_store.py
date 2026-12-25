@@ -9147,16 +9147,19 @@ def test_fork_of_sub_agent_is_top_level(
     assert fork.id not in child_ids, "Promoted fork must not appear in the parent's children"
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_fork_conversation_files_into_project(
-    conversation_store: SqlAlchemyConversationStore,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
 ) -> None:
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
     from sqlalchemy import func, select
 
-    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.db_models import SqlConversationItem, SqlSessionJournalHead
     from omnigent.db.utils import _supports_fts5
 
+    conversation_store = request.getfixturevalue(store_fixture)
     project_id = "b" * 32
     projects = SqlAlchemyProjectStore(conversation_store.storage_location)
     projects.create(project_id, "Board", None)
@@ -9202,6 +9205,15 @@ def test_fork_conversation_files_into_project(
         assert conversation_store.get_conversation(source.id) is not None
         assert conversation_store.list_items(source.id).data == history
         assert conversation_store.get_conversation(rejected_id) is None
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == rejected_id)
+                )
+                == 0
+            )
         with conversation_store._conv_engine.connect() as connection:
             assert (
                 connection.scalar(

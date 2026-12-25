@@ -271,6 +271,10 @@ async def cleanup_stop_bindings_unchanged(
     return all(binding(current.get(key)) == binding(target) for key, target in ancestry.items())
 
 
+class DescendantStopRequired(OmnigentError):
+    """An unfiled descendant needs an owner-routed stop before cleanup can resume."""
+
+
 class HostUpgradeRequired(OmnigentError):
     """The owner host cannot supply session-scoped teardown evidence."""
 
