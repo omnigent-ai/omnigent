@@ -16,6 +16,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   factoryKeys,
+  WATCHER_STATE_LABELS,
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
@@ -250,13 +251,6 @@ function EnabledSlackLinksSettings({
     mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
     onSettled: refresh,
   });
-  const stateLabels = {
-    active: "Active",
-    paused: "Paused",
-    starting: "Starting",
-    needs_repair: "Needs repair",
-    lead_not_started: "Lead not started",
-  };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
   const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const selectedRow = useConnectionSelection<HTMLLIElement>({
@@ -346,7 +340,7 @@ function EnabledSlackLinksSettings({
                         aria-hidden="true"
                         className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
                       />
-                      {stateLabels[current.manager_state]}
+                      {WATCHER_STATE_LABELS.get(current.manager_state) ?? "Unavailable"}
                     </span>
                   )}
                 </div>

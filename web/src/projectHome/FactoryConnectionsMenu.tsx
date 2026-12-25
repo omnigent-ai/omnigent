@@ -26,6 +26,8 @@ import { Link, useRebasePath, useSearchParams, useReplaceSearchParams } from "@/
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   factoryKeys,
+  WATCHER_STATE_LABELS,
+  watcherActionLabel,
   getProjectConnections,
   getConnectionRule,
   listConnectionRules,
@@ -315,7 +317,9 @@ function ReaderConnections({
     <div className="space-y-1 pt-2 text-sm">
       {SOURCES.map((provider) => {
         const configured = connections.sources.find((source) => source.provider === provider);
-        const state = configured?.states.map((value) => value.replaceAll("_", " ")).join(", ");
+        const state = configured?.states
+          .map((value) => WATCHER_STATE_LABELS.get(value) ?? "Unavailable")
+          .join(", ");
         const stateSuffix = state ? ` · ${state}` : "";
         let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
         if (configured) {
@@ -688,19 +692,19 @@ function RuleReadView({
 
 function RuleDetails({ rule }: { rule: ConnectionRule }) {
   // Connection rules are read-only on this surface.
-  const health = rule.health.state.replaceAll("_", " ");
+  const action = rule.can_manage ? watcherActionLabel(rule.health.action) : undefined;
   return (
     <div className="space-y-1 text-sm">
       <p className="font-medium">{rule.source_label}</p>
-      <p>State: {rule.desired_state.replaceAll("_", " ")}</p>
-      <p>Health: {health ? health[0].toUpperCase() + health.slice(1) : "Unavailable"}</p>
+      <p>State: {WATCHER_STATE_LABELS.get(rule.desired_state) ?? "Unavailable"}</p>
+      <p>Health: {WATCHER_STATE_LABELS.get(rule.health.state) ?? "Unavailable"}</p>
       <p>Events: {rule.events.join(", ")}</p>
       <p>Destination: {rule.destination.kind.replaceAll("_", " ")}</p>
       {rule.can_manage && (
         <>
           <p>Connected by: {rule.account_user_id}</p>
           {rule.health.reason && <p>{rule.health.reason}</p>}
-          {rule.health.action && <p>{rule.health.action}</p>}
+          {action && <p>{action}</p>}
         </>
       )}
     </div>

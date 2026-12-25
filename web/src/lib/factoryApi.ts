@@ -629,6 +629,27 @@ export interface ProjectConnections {
   slack_count_more: boolean;
 }
 
+export const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherActionLabel(action: string | null): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
 export type ConnectionRuleProvider = "jira" | "linear" | "github" | "pagerduty";
 
 interface ConnectionRuleRead {

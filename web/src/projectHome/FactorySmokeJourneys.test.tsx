@@ -1296,7 +1296,7 @@ it.each([
     return;
   }
   if (mode.startsWith("shared")) {
-    expect(await screen.findByText("1 configured · active")).toBeVisible();
+    expect(await screen.findByText("1 configured · Active")).toBeVisible();
     expect(screen.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(screen.getByText("1 linked")).toBeVisible();
     expect(screen.getByText(/read-only for your project role/)).toBeVisible();
@@ -1310,7 +1310,7 @@ it.each([
       await act(() =>
         view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
       );
-      expect(await screen.findByText("1+ configured · active")).toBeVisible();
+      expect(await screen.findByText("1+ configured · Active")).toBeVisible();
       expect(screen.getAllByText("Unknown")).toHaveLength(3);
       expect(screen.queryByText("Not configured")).toBeNull();
       expect(connectionReads()).toHaveLength(2);
@@ -4311,7 +4311,7 @@ function connectionRule(
         health: {
           state: "needs_repair",
           reason: "The watcher is missing.",
-          action: "Repair this connection.",
+          action: "repair_watcher",
         },
         account_user_id: OWNER,
       }
@@ -4376,7 +4376,8 @@ it.each([
     if (owner) {
       expect(within(current).getByText(`Connected by: ${OWNER}`)).toBeVisible();
       expect(within(current).getByText("The watcher is missing.")).toBeVisible();
-      expect(within(current).getByText("Repair this connection.")).toBeVisible();
+      expect(within(current).getByText("Connect a host, then repair the watcher.")).toBeVisible();
+      expect(within(current).queryByText("repair_watcher")).toBeNull();
     } else {
       expect(screen.queryByText("The watcher is missing.")).toBeNull();
       expect(screen.queryByRole("button", { name: /Pause|Repair|Disconnect|Set up/ })).toBeNull();
