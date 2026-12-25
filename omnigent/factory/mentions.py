@@ -15,16 +15,13 @@ _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
 
 
 def _after_url(match: re.Match[str]) -> str:
-    # Only @ after a non-separator path character can start a role beside a link.
-    url = match.group()
-    in_path = False
-    for index in range(url.index("://") + 3, len(url)):
-        if url[index] in "?#":
-            break
-        if url[index] == "/":
-            in_path = True
-        elif in_path and url[index] == "@" and url[index - 1] not in "/=&":
-            return " " + url[index:]
+    # Only a handle ending the path counts, so ? and # hide everything that follows.
+    url = match.group().partition("?")[0].partition("#")[0]
+    path = url.partition("://")[2].partition("/")[2].rstrip(".!:")
+    for index in range(1, len(path)):
+        if path[index] == "@" and path[index - 1] not in "/=&@":
+            handle = path[index:]
+            return " " + handle if re.fullmatch(r"@[\w-]+", handle) else " "
     return " "
 
 
