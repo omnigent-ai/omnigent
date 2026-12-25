@@ -166,7 +166,7 @@ async def test_runner_upload_notices_reach_sdk_on_fresh_and_reused_sessions(
 async def test_recovery_notice_reaches_sdk_after_assistant_and_tool_history(
     tmp_path: Path,
 ) -> None:
-    from omnigent.inner.claude_sdk_executor import _current_turn_notices
+    from omnigent.inner.claude_sdk_executor import _current_turn_framework_context
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
     from omnigent.runtime.host_restart import HOST_UNKNOWN_NOTICE, HostRestartNotices
 
@@ -188,7 +188,7 @@ async def test_recovery_notice_reaches_sdk_after_assistant_and_tool_history(
     messages = _translate_input_to_messages(
         body["content"], include_tool_history=executor.replays_tool_history()
     )
-    assert _current_turn_notices(messages) == HOST_UNKNOWN_NOTICE
+    assert _current_turn_framework_context(messages).text == HOST_UNKNOWN_NOTICE
     prompt = executor._build_prompt(messages, resume_session=False)
     assert "saved result" in str(prompt) and HOST_UNKNOWN_NOTICE not in str(prompt)
     assert notices.instructions("example-session") == (HOST_UNKNOWN_NOTICE,)

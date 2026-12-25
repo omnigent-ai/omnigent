@@ -2,7 +2,7 @@ import { type QueryClient, skipToken, useQuery } from "@tanstack/react-query";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "./types";
 import { CLIENT_CREATE_TOKEN_LABEL, TEMP_CONV_ID_PREFIX } from "./tempConversationId";
-import { PINNED_LABEL_KEY, PROJECT_LABEL_KEY } from "./sessionListCache";
+import { PINNED_LABEL_KEY } from "./sessionListCache";
 
 const EMPTY_DRAFTS: readonly NestedSessionDraft[] = [];
 const DRAFTS_KEY = ["nested-session-drafts"] as const;
@@ -76,7 +76,13 @@ export function updateNestedSessionDraft(client: QueryClient, key: string, realI
   client.setQueryData<readonly NestedSessionDraft[]>(DRAFTS_KEY, (drafts = []) =>
     drafts.map((draft) =>
       draft.key === key
-        ? { ...draft, id: realId ?? draft.id, creating: true, created: realId !== undefined }
+        ? {
+            ...draft,
+            id: realId ?? draft.id,
+            creating: true,
+            created: realId !== undefined,
+            createdAt: draft.creating ? draft.createdAt : Date.now() / 1000,
+          }
         : draft,
     ),
   );
@@ -136,14 +142,9 @@ export function withNestedSessionDrafts(
       object: "conversation",
       title: existing?.title ?? (draft.created ? null : "New nested agent"),
       created_at: existing?.created_at ?? draft.createdAt,
-      // Opening the composer must not move the family above unrelated sessions.
-      updated_at: existing?.updated_at ?? source.updated_at,
-      labels: {
-        ...(!existing?.family && source.labels[PROJECT_LABEL_KEY]
-          ? { [PROJECT_LABEL_KEY]: source.labels[PROJECT_LABEL_KEY] }
-          : {}),
-        ...existing?.labels,
-      },
+      // Opening the composer must not move the family; a submitted session sorts at submit time.
+      updated_at: existing?.updated_at ?? (draft.created ? draft.createdAt : source.updated_at),
+      labels: { ...existing?.labels },
       permission_level: existing ? existing.permission_level : source.permission_level,
       project_id: existing?.family ? existing.project_id : source.project_id,
       family: existing?.family ?? family,

@@ -32,7 +32,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 from omnigent.runner.transports.ws_tunnel.registry import (
     FOREIGN_WORKSPACE_OWNER,
     TunnelRegistry,
-    warn_unenforced_workspace_mismatch,
+    warn_workspace_mismatch,
 )
 from tests.budgets import budget
 
@@ -666,8 +666,8 @@ def test_workspace_mismatch_reports_are_deduplicated_per_message(
     visible = "Runner %s registered in workspace %s is visible to workspace %s"
     with caplog.at_level(logging.WARNING):
         for _ in range(2):
-            warn_unenforced_workspace_mismatch(replaced, "runner_victim", 7, 8)
-            warn_unenforced_workspace_mismatch(visible, "runner_victim", 7, 8)
+            warn_workspace_mismatch(replaced, "runner_victim", 7, 8)
+            warn_workspace_mismatch(visible, "runner_victim", 7, 8)
     assert caplog.text.count("is being replaced from workspace 8") == 1
     assert caplog.text.count("is visible to workspace 8") == 1
 
