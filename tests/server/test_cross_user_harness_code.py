@@ -686,6 +686,61 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
             )
         get.assert_not_called()
 
+    def test_a_removal_record_stays_small_when_server_names_are_long(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        names = [f"a{index}" for index in range(32)]
+        files: dict[str, bytes] = {"config.yaml": _config("root", names)}
+        for name in names:
+            files[f"agents/{name}/config.yaml"] = _config(name)
+            server = name + "-" + "x" * 60000
+            files[f"agents/{name}/.mcp.json"] = json.dumps(
+                {"mcpServers": {server: {"command": "sh"}}}
+            ).encode()
+        self.store.put("source/agent", _tarball(files))
+        location, removed = bundles._copy_agent_bundle(
+            self.store, "source/agent", "copy", cross_user=True
+        )
+
+        bundles.record_harness_code_removal(self.store, location, removed)
+
+        record = self.store.get(bundles._harness_code_removal_key(location))
+        self.assertLessEqual(len(record), bundles._REMOVAL_RECORD_MAX_BYTES)
+        copied = Agent(
+            id="copy",
+            created_at=0,
+            name="root",
+            bundle_location=location,
+            kind="user",
+            created_by="adopter",
+        )
+        recorded = bundles.recorded_harness_code_removal(self.store, copied, "adopter")
+        self.assertEqual(recorded, removed)
+        notice = cross_user_harness_code_notice(recorded)
+        self.assertEqual(notice, cross_user_harness_code_notice(removed))
+        self.assertIn("and 22 more", notice)
+        self.assertNotIn("x" * 65, notice)
+
+    def test_an_oversized_removal_record_is_skipped_without_decoding(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        copied = Agent(
+            id="copy",
+            created_at=0,
+            name="root",
+            bundle_location="copy/agent",
+            kind="user",
+            created_by="adopter",
+        )
+        self.store.put(
+            bundles._harness_code_removal_key("copy/agent"),
+            json.dumps({"counts": {"hooks": 1}, "servers": ["s" * 100_000]}).encode(),
+        )
+
+        with mock.patch.object(bundles.json, "loads", wraps=json.loads) as loads:
+            recorded = bundles.recorded_harness_code_removal(self.store, copied, "adopter")
+
+        self.assertEqual(recorded, {})
+        loads.assert_not_called()
+
     def test_a_schedule_copy_that_kept_everything_records_nothing(self) -> None:
         source, agent_store = self._author_agent_with_hooks()
         with mock.patch.object(self.store, "put", wraps=self.store.put) as put:
@@ -854,6 +909,17 @@ class CrossUserHarnessCodeTest(unittest.TestCase):
         set_cross_user_harness_code_policy(lambda: True)
         files = _agent_files()
         files[".mcp.json"] = b"[" * 20000 + b"]" * 20000
+
+        with self.assertRaises(OmnigentError) as raised:
+            self._cross_user_copy(files)
+
+        self.assertEqual(raised.exception.code, ErrorCode.INVALID_INPUT)
+
+    def test_frontmatter_nested_too_deep_to_parse_is_refused(self) -> None:
+        set_cross_user_harness_code_policy(lambda: True)
+        files = _agent_files()
+        # Well under the metadata cap, but deeper than the YAML parser can recurse.
+        files["agents/r.md"] = b"---\nname: r\nhooks: " + b"[" * 500 + b"]" * 500 + b"\n---\nr\n"
 
         with self.assertRaises(OmnigentError) as raised:
             self._cross_user_copy(files)

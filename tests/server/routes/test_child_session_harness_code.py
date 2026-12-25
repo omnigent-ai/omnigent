@@ -278,6 +278,30 @@ class ChildSessionOfAnotherUsersSessionTest(unittest.TestCase):
 
                 self.assertEqual(self._notices(fork["id"]), [])
 
+    def test_a_bundle_nested_too_deep_to_strip_is_refused_not_a_server_error(self) -> None:
+        files = _agent_files()
+        files["agents/r.md"] = b"---\nname: r\nhooks: " + b"[" * 500 + b"]" * 500 + b"\n---\nr\n"
+        data = _tarball(files)
+        agent_id = generate_agent_id()
+        location = bundles.bundle_location(agent_id, data)
+        self.artifacts.put(location, data)
+        self.agent = self.agents.create_user_agent(agent_id, "root", location, owner=_AUTHOR)
+        self.parent_id = self._create(_AUTHOR)["id"]
+        self.permissions.grant(_COLLABORATOR, self.parent_id, LEVEL_EDIT)
+        set_cross_user_harness_code_policy(lambda: True)
+        headers = {"X-Forwarded-Email": _COLLABORATOR}
+
+        child = self.client.post(
+            "/v1/sessions",
+            json={"agent_id": self.agent.id, "parent_session_id": self.parent_id},
+            headers=headers,
+        )
+        fork = self.client.post(f"/v1/sessions/{self.parent_id}/fork", json={}, headers=headers)
+
+        for response in (child, fork):
+            self.assertGreaterEqual(response.status_code, 400, response.text)
+            self.assertLess(response.status_code, 500, response.text)
+
     def test_collaborators_child_keeps_the_parents_agent_without_a_policy(self) -> None:
         self.assertEqual(self._child_agent(_COLLABORATOR).id, self.agent.id)
 

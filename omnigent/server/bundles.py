@@ -1132,14 +1132,24 @@ def _rewrite_content(candidate: str, data: bytes) -> tuple[bytes | None, int]:
 class HarnessCodeRemoval(dict[str, int]):
     """What a cross-user copy left out: the count per kind, and the names of its stdio servers.
 
-    It compares as the plain count mapping; the names only feed the adopter's notice.
+    It compares as the plain count mapping; the names only feed the adopter's notice. At most
+    ``_NOTICE_MAX_SERVER_NAMES`` names are kept, each shortened for the notice, and the rest
+    are counted in ``omitted_servers``.
     """
 
     def __init__(
-        self, counts: dict[str, int] | None = None, stdio_servers: Sequence[str] = ()
+        self,
+        counts: dict[str, int] | None = None,
+        stdio_servers: Sequence[object] = (),
+        omitted_servers: int = 0,
     ) -> None:
         super().__init__(counts or {})
-        self.stdio_servers = tuple(stdio_servers)
+        self.stdio_servers = tuple(
+            _notice_server_name(name) for name in stdio_servers[:_NOTICE_MAX_SERVER_NAMES]
+        )
+        self.omitted_servers = max(0, omitted_servers) + max(
+            0, len(stdio_servers) - _NOTICE_MAX_SERVER_NAMES
+        )
 
 
 def _stdio_names(servers: object) -> list[str]:
@@ -1203,9 +1213,9 @@ def _refuse_case_folded_aliases(paths: list[str], standalone_yamls: frozenset[st
 
 def _harness_code_plan(
     bundle_bytes: bytes,
-) -> tuple[dict[str, bytes | None], dict[str, int], list[str]]:
-    """What a cross-user copy of *bundle_bytes* changes, the counts per kind, and the stdio
-    server names it removes.
+) -> tuple[dict[str, bytes | None], dict[str, int], list[str], int]:
+    """What a cross-user copy of *bundle_bytes* changes, the counts per kind, the first stdio
+    server names it removes (shortened for the notice), and how many more it removes.
 
     The first map takes a member path to its new content, or ``None`` to drop it. Only the
     files whose content decides are read, so a copy that keeps everything holds no more of
@@ -1214,6 +1224,7 @@ def _harness_code_plan(
     changes: dict[str, bytes | None] = {}
     counts: dict[str, int] = {}
     stdio_servers: list[str] = []
+    omitted_servers = 0
     try:
         with tarfile.open(fileobj=io.BytesIO(bundle_bytes), mode="r:*") as archive:
             members = archive.getmembers()
@@ -1242,10 +1253,15 @@ def _harness_code_plan(
                 if removed:
                     changes[path] = new_data
                     counts[candidate] = counts.get(candidate, 0) + removed
-                    stdio_servers.extend(_stdio_server_names(candidate, path, data))
-    except (tarfile.TarError, OSError, EOFError, zlib.error):
+                    for name in _stdio_server_names(candidate, path, data):
+                        if len(stdio_servers) < _NOTICE_MAX_SERVER_NAMES:
+                            stdio_servers.append(_notice_server_name(name))
+                        else:
+                            omitted_servers += 1
+    # Metadata nested too deep to parse or rewrite is refused like a bad bundle.
+    except (tarfile.TarError, OSError, EOFError, zlib.error, RecursionError):
         raise OmnigentError(_INVALID_BUNDLE_MESSAGE, code=ErrorCode.INVALID_INPUT) from None
-    return changes, counts, stdio_servers
+    return changes, counts, stdio_servers, omitted_servers
 
 
 def _without_cross_user_harness_code(bundle_bytes: bytes) -> tuple[bytes, HarnessCodeRemoval]:
@@ -1260,7 +1276,7 @@ def _without_cross_user_harness_code(bundle_bytes: bytes) -> tuple[bytes, Harnes
 
 def _stripped_harness_code(bundle_bytes: bytes) -> tuple[bytes, HarnessCodeRemoval]:
     """*bundle_bytes* without its harness code; the caller has already asked the policy."""
-    changes, counts, stdio_servers = _harness_code_plan(bundle_bytes)
+    changes, counts, stdio_servers, omitted_servers = _harness_code_plan(bundle_bytes)
     if not counts:
         return bundle_bytes, HarnessCodeRemoval()
     observer = _cross_user_harness_code_observer
@@ -1283,7 +1299,7 @@ def _stripped_harness_code(bundle_bytes: bytes) -> tuple[bytes, HarnessCodeRemov
             rewritten = copy.copy(member)
             rewritten.size = len(new_data)
             archive.addfile(rewritten, io.BytesIO(new_data))
-    return output.getvalue(), HarnessCodeRemoval(counts, stdio_servers)
+    return output.getvalue(), HarnessCodeRemoval(counts, stdio_servers, omitted_servers)
 
 
 def _harness_code_noun(kind: str, count: int) -> str:
@@ -1318,13 +1334,9 @@ def cross_user_harness_code_notice(removed: HarnessCodeRemoval) -> str:
     if removed.stdio_servers or any(kind in removed for kind in _STDIO_MCP_KINDS):
         names = ""
         if removed.stdio_servers:
-            shown = [
-                _notice_server_name(name)
-                for name in removed.stdio_servers[:_NOTICE_MAX_SERVER_NAMES]
-            ]
-            omitted = len(removed.stdio_servers) - _NOTICE_MAX_SERVER_NAMES
-            if omitted > 0:
-                shown.append(f"and {omitted} more")
+            shown = list(removed.stdio_servers)
+            if removed.omitted_servers:
+                shown.append(f"and {removed.omitted_servers} more")
             names = f" ({', '.join(shown)})"
         notice += (
             f" The MCP servers left out{names} run a local command, so they are not part of "
@@ -1467,6 +1479,10 @@ def adopt_agent_for_user(
     return copied, removed
 
 
+# A removal record holds at most the notice's names, so a larger one is not decoded.
+_REMOVAL_RECORD_MAX_BYTES = 8 * 1024
+
+
 def _harness_code_removal_key(location: str) -> str:
     return f"{location}.harness-code-removed.json"
 
@@ -1480,7 +1496,11 @@ def record_harness_code_removal(
     """
     if not removed:
         return
-    record = {"counts": dict(removed), "servers": [str(name) for name in removed.stdio_servers]}
+    record = {
+        "counts": dict(removed),
+        "servers": list(removed.stdio_servers),
+        "omitted": removed.omitted_servers,
+    }
     try:
         artifact_store.put(_harness_code_removal_key(location), json.dumps(record).encode())
     except Exception:
@@ -1502,9 +1522,17 @@ def recorded_harness_code_removal(
     ):
         return HarnessCodeRemoval()
     try:
-        record = json.loads(artifact_store.get(_harness_code_removal_key(agent.bundle_location)))
+        data = artifact_store.get(_harness_code_removal_key(agent.bundle_location))
+        if len(data) > _REMOVAL_RECORD_MAX_BYTES:
+            _logger.warning("skipped an oversized record of what agent %s left out", agent.id)
+            return HarnessCodeRemoval()
+        record = json.loads(data)
         counts = {str(kind): int(count) for kind, count in record["counts"].items()}
-        return HarnessCodeRemoval(counts, [str(name) for name in record["servers"]])
+        return HarnessCodeRemoval(
+            counts,
+            [str(name) for name in record["servers"]],
+            int(record.get("omitted", 0)),
+        )
     except KeyError:
         return HarnessCodeRemoval()
     except Exception:
