@@ -51,7 +51,7 @@ didn't reach is absent.
     when cleared), ``clear_model`` and ``deferred`` (it takes effect at the next turn),
     with ``conversation`` the session as it was before.
 
-With no observer passed, the server installs a do-nothing observer.
+With no observer passed, nothing is reported.
 
 The observer is process-wide: the most recent ``create_app`` call installs it.
 """
@@ -118,21 +118,13 @@ class ServerActivityObserver(Protocol):
         ...
 
 
-class _NoObserver:
-    """The installed observer when none was passed: it does nothing."""
-
-    def handle(self, report: ActivityReport) -> None:
-        del report
-
-
-_NO_OBSERVER = _NoObserver()
-_observer: ServerActivityObserver = _NO_OBSERVER
+_observer: ServerActivityObserver | None = None
 
 
 def install_server_activity_observer(observer: ServerActivityObserver | None) -> None:
-    """Install *observer* process-wide, or the do-nothing observer for ``None``."""
+    """Install *observer* process-wide; with ``None``, nothing is reported."""
     global _observer
-    _observer = observer if observer is not None else _NO_OBSERVER
+    _observer = observer
 
 
 @contextlib.contextmanager
@@ -194,7 +186,7 @@ def _http_status(exc: Exception) -> int | None:
 def _hand(report: ActivityReport) -> None:
     """Hand *report* to the installed observer; an observer's ``Exception`` is logged."""
     observer = _observer
-    if observer is _NO_OBSERVER:
+    if observer is None:
         return
     try:
         observer.handle(report)

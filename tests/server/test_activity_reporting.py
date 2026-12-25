@@ -57,7 +57,7 @@ def _app(db_uri: str, tmp_path: Path, **kwargs: Any) -> FastAPI:
 def test_an_installed_observer_receives_reports_until_none_is_installed() -> None:
     observer = observe_activity()
     report_activity("comment.created", session_id="conv_a")
-    # None installs the default, which observes nothing.
+    # With None installed, nothing is reported.
     activity_reporting.install_server_activity_observer(None)
     report_activity("comment.created", session_id="conv_b")
     assert [r.session_id for r in observer.reports] == ["conv_a"]
@@ -69,7 +69,7 @@ def test_create_app_installs_the_observer_it_is_passed_until_the_next_create_app
     observer = RecordingObserver()
     _app(db_uri, tmp_path / "first", activity_observer=observer)
     report_activity("comment.created", session_id="first")
-    # A later app passed no observer, so it installs the default.
+    # A later app passed no observer, so it removes this one.
     _app(db_uri, tmp_path / "second")
     report_activity("comment.created", session_id="second")
     assert [r.session_id for r in observer.reports] == ["first"]

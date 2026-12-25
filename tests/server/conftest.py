@@ -465,7 +465,7 @@ def _reset_elicitation_state() -> Iterator[None]:
 
 @pytest.fixture(autouse=True)
 def _reset_server_activity_observer() -> Iterator[None]:
-    """Put the do-nothing server activity observer back after every test.
+    """Remove the server activity observer after every test.
 
     The observer is process-wide, and ``create_app(activity_observer=...)``
     installs it, so one a test passed would otherwise see every later test's
