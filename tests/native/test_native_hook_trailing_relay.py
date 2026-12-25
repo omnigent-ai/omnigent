@@ -11,6 +11,7 @@ import asyncio
 import io
 import json
 import threading
+import time
 import types
 import urllib.error
 import urllib.request
@@ -240,7 +241,9 @@ def test_inbound_codex_transfer_starts_a_relay_the_hook_then_uses(monkeypatch, t
             relays = []
 
             # Start the real relay without the runner app.
-            async def start_relay(session_id, *, explicit_bridge_dir, await_notify):  # type: ignore[no-untyped-def]
+            async def start_relay(
+                session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+            ):  # type: ignore[no-untyped-def]
                 relays.append(
                     claude_bridge.start_tool_relay(
                         bridge_dir=explicit_bridge_dir,
@@ -314,3 +317,555 @@ def test_codex_hook_keeps_a_reminted_bearer_for_the_next_hook(monkeypatch, tmp_p
 
     assert presented == ["Bearer launch", "Bearer reminted", "Bearer reminted"]
     assert minted == ["reminted"]
+
+
+def _post_tool_relay(
+    bridge_dir: Path,
+    path: str,
+    body: dict[str, Any],
+    *,
+    relay_session: str | None,
+    active_session: str | None,
+) -> tuple[dict[str, Any], list[str], list[dict[str, Any]]]:
+    """POST body to path on a relay serving relay_session; bridge.json names active_session if set.
+
+    Returns the JSON answer, the tool names the relay's executor ran, and the payloads its
+    file-change observer recorded.
+    """
+    if active_session is not None:
+        (bridge_dir / "bridge.json").write_text(json.dumps({"active_session_id": active_session}))
+    executed: list[str] = []
+    observed: list[dict[str, Any]] = []
+
+    async def tool_executor(name, arguments):  # type: ignore[no-untyped-def]
+        executed.append(name)
+        return {"content": [{"type": "text", "text": "ran"}]}
+
+    async def file_change_observer(payload):  # type: ignore[no-untyped-def]
+        observed.append(payload)
+
+    async def exercise() -> dict[str, Any]:
+        handler = claude_bridge._tool_relay_handler_factory(
+            "relay-token",
+            tool_executor,
+            asyncio.get_running_loop(),
+            session_id=relay_session,
+            bridge_dir=bridge_dir,
+            file_change_observer=file_change_observer,
+        )
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as relay:
+            thread = threading.Thread(target=relay.serve_forever, daemon=True)
+            thread.start()
+
+            def post() -> dict[str, Any]:
+                request = urllib.request.Request(
+                    f"http://127.0.0.1:{relay.server_port}{path}",
+                    data=json.dumps(body).encode(),
+                    headers={
+                        "Authorization": "Bearer relay-token",
+                        "Content-Type": "application/json",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    return json.loads(response.read().decode().strip().splitlines()[-1])
+
+            try:
+                return await asyncio.to_thread(post)
+            finally:
+                await asyncio.to_thread(relay.shutdown)
+                await asyncio.to_thread(thread.join)
+
+    return asyncio.run(exercise()), executed, observed
+
+
+TOOL_CALL = {"name": "sys_session_list", "arguments": {}}
+OBSERVED_TOOL = {
+    "hook_event_name": "PostToolUse",
+    "tool_name": "Write",
+    "tool_input": {"file_path": "a.txt"},
+}
+
+
+def test_relay_runs_no_tool_for_a_session_the_bridge_left(tmp_path: Path) -> None:
+    # The relay's executor acts as the relay's own session, so a call that arrives after the
+    # bridge moved on must not reach it.
+    answer, executed, _ = _post_tool_relay(
+        tmp_path, "/tool", TOOL_CALL, relay_session=PREVIOUS, active_session=CURRENT
+    )
+    assert answer["isError"] is True
+    assert executed == []
+
+
+def test_relay_runs_tools_for_its_own_active_session(tmp_path: Path) -> None:
+    answer, executed, _ = _post_tool_relay(
+        tmp_path, "/tool", TOOL_CALL, relay_session=CURRENT, active_session=CURRENT
+    )
+    assert not answer.get("isError")
+    assert executed == ["sys_session_list"]
+
+
+def test_relay_records_no_file_change_for_a_session_the_bridge_left(tmp_path: Path) -> None:
+    _, _, observed = _post_tool_relay(
+        tmp_path,
+        "/hook/observe-tool",
+        OBSERVED_TOOL,
+        relay_session=PREVIOUS,
+        active_session=CURRENT,
+    )
+    assert observed == []
+
+
+def test_relay_records_file_changes_for_its_own_active_session(tmp_path: Path) -> None:
+    _, _, observed = _post_tool_relay(
+        tmp_path,
+        "/hook/observe-tool",
+        OBSERVED_TOOL,
+        relay_session=CURRENT,
+        active_session=CURRENT,
+    )
+    assert observed == [OBSERVED_TOOL]
+
+
+async def _serve_relay(
+    bridge_dir: Path,
+    session_id: str | None,
+    executed: list[tuple[str | None, str]],
+    observed: list[dict[str, Any]],
+) -> tuple[ThreadingHTTPServer, str]:
+    """Serve one Claude tool relay for session_id; its executor records (session, tool)."""
+
+    async def tool_executor(name, arguments):  # type: ignore[no-untyped-def]
+        executed.append((session_id, name))
+        return {"content": [{"type": "text", "text": "ran"}]}
+
+    async def file_change_observer(payload):  # type: ignore[no-untyped-def]
+        observed.append(payload)
+
+    handler = claude_bridge._tool_relay_handler_factory(
+        "relay-token",
+        tool_executor,
+        asyncio.get_running_loop(),
+        session_id=session_id,
+        bridge_dir=bridge_dir,
+        file_change_observer=file_change_observer,
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd, f"http://127.0.0.1:{httpd.server_port}"
+
+
+async def _close_relay(httpd: ThreadingHTTPServer) -> None:
+    await asyncio.to_thread(httpd.shutdown)
+    httpd.server_close()
+
+
+def _advertise(bridge_dir: Path, url: str, session_id: str | None) -> None:
+    info: dict[str, Any] = {
+        "url": url,
+        "token": "relay-token",
+        "tools": [{"name": "sys_session_list"}],
+    }
+    if session_id is not None:
+        info["session_id"] = session_id
+    (bridge_dir / "tool_relay.json").write_text(json.dumps(info))
+
+
+def _set_active(bridge_dir: Path, session_id: str) -> None:
+    (bridge_dir / "bridge.json").write_text(json.dumps({"active_session_id": session_id}))
+
+
+def test_helper_waits_for_the_relay_serving_the_bridge_session(tmp_path: Path) -> None:
+    # The new session's relay is advertised only once its MCP tools are listed, so for a while
+    # tool_relay.json names the previous session's relay. The helper waits for the advertised
+    # relay to serve the bridge's session, then calls it.
+    executed: list[tuple[str | None, str]] = []
+    _set_active(tmp_path, CURRENT)
+
+    async def exercise() -> dict[str, Any]:
+        previous, previous_url = await _serve_relay(tmp_path, PREVIOUS, executed, [])
+        current, current_url = await _serve_relay(tmp_path, CURRENT, executed, [])
+        _advertise(tmp_path, previous_url, PREVIOUS)
+        asyncio.get_running_loop().call_later(0.3, _advertise, tmp_path, current_url, CURRENT)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(previous)
+            await _close_relay(current)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
+def test_helper_gives_up_with_the_mcp_error_when_the_relay_never_catches_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    executed: list[tuple[str | None, str]] = []
+    _set_active(tmp_path, CURRENT)
+
+    async def exercise() -> dict[str, Any]:
+        previous, previous_url = await _serve_relay(tmp_path, PREVIOUS, executed, [])
+        _advertise(tmp_path, previous_url, PREVIOUS)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(previous)
+
+    answer = asyncio.run(exercise())
+    assert answer["isError"] is True
+    assert executed == []
+
+
+def test_helper_waits_for_bridge_json_to_catch_up_with_the_advertised_relay(
+    tmp_path: Path,
+) -> None:
+    # The forwarder rotates bridge.json after the new relay is advertised.
+    executed: list[tuple[str | None, str]] = []
+    _set_active(tmp_path, PREVIOUS)
+
+    async def exercise() -> dict[str, Any]:
+        current, current_url = await _serve_relay(tmp_path, CURRENT, executed, [])
+        _advertise(tmp_path, current_url, CURRENT)
+        asyncio.get_running_loop().call_later(0.3, _set_active, tmp_path, CURRENT)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(current)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
+def test_relay_without_a_session_id_serves_calls(tmp_path: Path) -> None:
+    # start_tool_relay documents session_id as optional; a relay that names none has nothing
+    # to compare against the bridge.
+    executed: list[tuple[str | None, str]] = []
+    _set_active(tmp_path, CURRENT)
+
+    async def exercise() -> dict[str, Any]:
+        relay, url = await _serve_relay(tmp_path, None, executed, [])
+        _advertise(tmp_path, url, None)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(relay)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert executed == [(None, "sys_session_list")]
+
+
+def test_claude_relay_refuses_calls_when_the_active_session_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    claude_root = tmp_path / "claude-native"
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", claude_root)
+    bridge_dir = claude_root / "bridge"
+    bridge_dir.mkdir(parents=True)
+    # No bridge.json: the active session cannot be read.
+    answer, executed, _ = _post_tool_relay(
+        bridge_dir, "/tool", TOOL_CALL, relay_session=CURRENT, active_session=None
+    )
+    assert answer["isError"] is True
+    assert executed == []
+    _, _, observed = _post_tool_relay(
+        bridge_dir,
+        "/hook/observe-tool",
+        OBSERVED_TOOL,
+        relay_session=CURRENT,
+        active_session=None,
+    )
+    assert observed == []
+
+
+def test_non_claude_relay_keeps_serving_when_the_active_session_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Codex, Antigravity, Hermes and Pi relays run over token-only or absent bridge.json files.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    bridge_dir = tmp_path / "codex-native" / "bridge"
+    bridge_dir.mkdir(parents=True)
+    answer, executed, _ = _post_tool_relay(
+        bridge_dir, "/tool", TOOL_CALL, relay_session=CURRENT, active_session=None
+    )
+    assert not answer.get("isError")
+    assert executed == ["sys_session_list"]
+    _, _, observed = _post_tool_relay(
+        bridge_dir,
+        "/hook/observe-tool",
+        OBSERVED_TOOL,
+        relay_session=CURRENT,
+        active_session=None,
+    )
+    assert observed == [OBSERVED_TOOL]
+
+
+def test_helper_calls_a_session_tagged_relay_over_a_token_only_bridge_at_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Codex and the other non-Claude harnesses start session-tagged relays, but their bridge.json
+    # names no session. The helper calls the relay without waiting for the settle timeout.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    bridge_dir = tmp_path / "codex-native" / "bridge"
+    bridge_dir.mkdir(parents=True)
+    (bridge_dir / "bridge.json").write_text(json.dumps({"token": "t"}))
+    executed: list[tuple[str | None, str]] = []
+
+    async def exercise() -> dict[str, Any]:
+        relay, url = await _serve_relay(bridge_dir, CURRENT, executed, [])
+        _advertise(bridge_dir, url, CURRENT)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(relay)
+
+    started = time.monotonic()
+    answer = asyncio.run(exercise())
+    assert time.monotonic() - started < 2.0
+    assert not answer.get("isError")
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
+def test_helper_still_waits_for_an_unreadable_claude_bridge(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Under the Claude-native root an unreadable active session is refused by the relay, so the
+    # helper keeps waiting and then reports the MCP error.
+    claude_root = tmp_path / "claude-native"
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", claude_root)
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    bridge_dir = claude_root / "bridge"
+    bridge_dir.mkdir(parents=True)
+    executed: list[tuple[str | None, str]] = []
+
+    async def exercise() -> dict[str, Any]:
+        relay, url = await _serve_relay(bridge_dir, CURRENT, executed, [])
+        _advertise(bridge_dir, url, CURRENT)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(relay)
+
+    answer = asyncio.run(exercise())
+    assert answer["isError"] is True
+    assert executed == []
+
+
+def test_inbound_claude_transfer_starts_a_relay_the_helper_then_uses(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, CURRENT)
+    executed: list[tuple[str | None, str]] = []
+    attempts: list[str] = []
+
+    async def exercise() -> dict[str, Any]:
+        relays: list[ThreadingHTTPServer] = []
+
+        # Stands in for the runner's relay starter: its first start fails to advertise, as a
+        # failed early start does, and a later one succeeds.
+        async def start_relay(
+            session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+        ):  # type: ignore[no-untyped-def]
+            attempts.append(session_id)
+            if len(attempts) == 1:
+                return
+            httpd, url = await _serve_relay(explicit_bridge_dir, session_id, executed, [])
+            relays.append(httpd)
+            _advertise(explicit_bridge_dir, url, session_id)
+
+        try:
+            await runner_app._start_claude_relay_for_inbound_transfer(
+                CURRENT,
+                server_client=None,
+                session_labels=labels,
+                ensure_comment_relay=start_relay,
+            )
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, bridge_dir, "sys_session_list", {}
+            )
+        finally:
+            for httpd in relays:
+                await _close_relay(httpd)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert len(attempts) == 2
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
+def test_inbound_claude_transfer_retries_after_a_start_that_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A start that raises (e.g. a failed agent-spec fetch) must not end the retries.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, CURRENT)
+    attempts: list[str] = []
+
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
+        attempts.append(session_id)
+        if len(attempts) == 1:
+            raise RuntimeError("agent spec fetch failed")
+        _advertise(explicit_bridge_dir, "http://127.0.0.1:9/relay", session_id)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert attempts == [CURRENT, CURRENT]
+    assert claude_bridge.tool_relay_session_id(bridge_dir) == CURRENT
+
+
+def test_inbound_claude_transfer_starts_while_the_bridge_still_names_the_previous_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A rotation binds the new session, which starts this relay, before it moves the
+    # bridge to that session, so the start must not treat the previous session as a
+    # later transfer, neither before an attempt nor while it backs off.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, PREVIOUS)
+    owners: list[frozenset[str] | None] = []
+
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
+        owners.append(bridge_owner_session_ids)
+        if len(owners) == 1:
+            # The first start fails, and the rotation then moves the bridge.
+            _set_active(explicit_bridge_dir, CURRENT)
+            return
+        _advertise(explicit_bridge_dir, "http://127.0.0.1:9/relay", session_id)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert owners == [frozenset({CURRENT, PREVIOUS})] * 2
+    assert claude_bridge.tool_relay_session_id(bridge_dir) == CURRENT
+
+
+def test_inbound_claude_transfer_stops_a_retry_superseded_by_another_session(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A failed start leaves a backoff; a later transfer takes the bridge during it. The
+    # superseded start must not retry and replace the newer session's advertisement.
+    monkeypatch.setattr(claude_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.01)
+    labels = {claude_bridge.BRIDGE_ID_LABEL_KEY: "bridge_shared"}
+    bridge_dir = claude_bridge.bridge_dir_for_bridge_id("bridge_shared")
+    bridge_dir.mkdir(parents=True)
+    _set_active(bridge_dir, CURRENT)
+    attempts: list[str] = []
+    newer = "sess_newer"
+
+    async def start_relay(
+        session_id, *, explicit_bridge_dir, await_notify, bridge_owner_session_ids=None
+    ):  # type: ignore[no-untyped-def]
+        attempts.append(session_id)
+        # The first start fails, and the next transfer takes the bridge before the retry.
+        _set_active(explicit_bridge_dir, newer)
+
+    asyncio.run(
+        runner_app._start_claude_relay_for_inbound_transfer(
+            CURRENT,
+            server_client=None,
+            session_labels=labels,
+            ensure_comment_relay=start_relay,
+        )
+    )
+    assert attempts == [CURRENT]
+    assert claude_bridge.read_active_session_id(bridge_dir) == newer
+
+
+def test_helper_uses_the_advertisement_whose_session_it_checked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # The previous relay's advertisement is read, then replaced by the current one before
+    # anything else reads it; the helper must not pair the old URL with the new session.
+    monkeypatch.setattr(claude_bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 5.0)
+    _set_active(tmp_path, CURRENT)
+    executed: list[tuple[str | None, str]] = []
+
+    async def exercise() -> dict[str, Any]:
+        old_httpd, old_url = await _serve_relay(tmp_path, PREVIOUS, executed, [])
+        new_httpd, new_url = await _serve_relay(tmp_path, CURRENT, executed, [])
+        _advertise(tmp_path, old_url, PREVIOUS)
+        read_json_file = claude_bridge._read_json_file
+        replaced: list[bool] = []
+
+        def read_then_replace(path: Path) -> dict[str, Any]:
+            data = read_json_file(path)
+            if path.name == "tool_relay.json" and not replaced:
+                replaced.append(True)
+                _advertise(tmp_path, new_url, CURRENT)
+            return data
+
+        monkeypatch.setattr(claude_bridge, "_read_json_file", read_then_replace)
+        try:
+            return await asyncio.to_thread(
+                claude_bridge._call_relay_tool, tmp_path, "sys_session_list", {}
+            )
+        finally:
+            await _close_relay(old_httpd)
+            await _close_relay(new_httpd)
+
+    answer = asyncio.run(exercise())
+    assert not answer.get("isError")
+    assert executed == [(CURRENT, "sys_session_list")]
+
+
+def test_cancelled_call_stops_waiting_for_a_lagging_relay(tmp_path: Path) -> None:
+    # A cancelled MCP call must not sit out the settle timeout, nor reach the relay it names.
+    _set_active(tmp_path, CURRENT)
+    _advertise(tmp_path, "http://127.0.0.1:9/relay", PREVIOUS)
+    cancelled = threading.Event()
+    cancelled.set()
+    token = claude_bridge._MCP_CALL_CANCEL_EVENT.set(cancelled)
+    try:
+        started = time.monotonic()
+        answer = claude_bridge._call_relay_tool(tmp_path, "sys_session_list", {})
+        elapsed = time.monotonic() - started
+    finally:
+        claude_bridge._MCP_CALL_CANCEL_EVENT.reset(token)
+    assert answer["isError"] is True
+    assert "cancelled before dispatch" in answer["content"][0]["text"]
+    assert elapsed < 5.0

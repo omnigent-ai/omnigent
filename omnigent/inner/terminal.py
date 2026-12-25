@@ -64,8 +64,10 @@ from .os_env import (
 from .sandbox import (
     SandboxPolicy,
     cleanup_private_tmpdir,
+    containment_prefix,
     create_exec_launcher,
     create_private_tmpdir,
+    has_unresolved_symlink,
     resolve_sandbox,
     with_additional_read_roots,
     with_additional_write_roots,
@@ -1141,6 +1143,147 @@ def reap_orphaned_terminals() -> int:
     return reaped
 
 
+class CwdOverrideRefused(ValueError):
+    """A terminal cwd override was refused; the message is safe to show the caller."""
+
+
+def resolve_cwd_override_path(base_cwd: str, cwd_override: str) -> tuple[str, str]:
+    """
+    Resolve *base_cwd* and a caller-supplied cwd override, each exactly once.
+
+    A result that still contains a symlink (resolution gave up at a loop) is
+    refused, because a later open or bind would follow that link. Callers that
+    need containment pass the returned pair to :func:`require_cwd_within`, which
+    compares these same strings without resolving again, so the path that is
+    checked is the path that is used.
+
+    :param base_cwd: The terminal's cwd before any override, e.g. ``"/work/repo"``.
+    :param cwd_override: The requested cwd, absolute or relative to *base_cwd*.
+    :returns: ``(root, resolved)``: the canonical root and the canonical override.
+    :raises CwdOverrideRefused: When either path cannot be resolved.
+    """
+    root = os.path.realpath(os.path.expanduser(base_cwd))
+    if has_unresolved_symlink(root):
+        raise CwdOverrideRefused(f"terminal cwd root {root} could not be resolved")
+    expanded = os.path.expanduser(cwd_override)
+    candidate = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
+    resolved = os.path.realpath(candidate)
+    if has_unresolved_symlink(resolved):
+        raise CwdOverrideRefused(
+            f"cwd override {cwd_override!r} could not be resolved: "
+            "its path goes through a symlink loop."
+        )
+    return root, resolved
+
+
+def require_cwd_within(
+    root: str, resolved: str, cwd_override: str, *, sandboxed: bool = False
+) -> None:
+    """
+    Refuse *resolved* unless it is *root* or under it.
+
+    A pure string comparison on the canonical paths from
+    :func:`resolve_cwd_override_path`; nothing is resolved again here.
+
+    :param root: Canonical root, e.g. ``"/work/repo"``.
+    :param resolved: Canonical override, e.g. ``"/work/repo/sub"``.
+    :param cwd_override: The override as the caller gave it, for the message.
+    :param sandboxed: The terminal runs sandboxed, so the refusal says why the
+        root matters. Set it only when the launch decision says so.
+    :raises CwdOverrideRefused: When *resolved* is outside *root*.
+    """
+    probe = resolved if resolved.endswith(os.sep) else resolved + os.sep
+    if probe.startswith(containment_prefix(root)):
+        return
+    if sandboxed:
+        reason = (
+            "This terminal runs sandboxed, so an escaping path would become the "
+            "sandbox's workspace root; the override must stay under the root."
+        )
+    else:
+        # The builder check's original wording, kept verbatim.
+        reason = (
+            "A terminal cwd override must point at the spec's cwd or a subdirectory "
+            "of it; pointing elsewhere would escape the sandbox's filesystem and "
+            "dotfile-masking anchors."
+        )
+    raise CwdOverrideRefused(
+        f"cwd override {cwd_override!r} resolves to {resolved} which is outside the "
+        f"allowed root {root}. {reason}"
+    )
+
+
+def resolve_cwd_override(
+    base_cwd: str,
+    cwd_override: str,
+    *,
+    contain: bool = True,
+    sandboxed: bool = False,
+) -> str:
+    """
+    Resolve a caller-supplied cwd override against *base_cwd*.
+
+    The override is resolved once (see :func:`resolve_cwd_override_path`). With
+    *contain*, that same resolved path must be *base_cwd* or under it. Callers
+    pass ``contain`` when the terminal will run sandboxed, since then an
+    escaping path could become the sandbox's workspace root.
+
+    :param base_cwd: The terminal's cwd before any override, e.g. ``"/work/repo"``.
+    :param cwd_override: The requested cwd, absolute or relative to *base_cwd*.
+    :param contain: Refuse a result outside *base_cwd*.
+    :param sandboxed: Passed to :func:`require_cwd_within` for the message.
+    :returns: The resolved absolute path to start the terminal in.
+    :raises CwdOverrideRefused: When the override cannot be resolved, or escapes
+        *base_cwd* while *contain* is set.
+    """
+    root, resolved = resolve_cwd_override_path(base_cwd, cwd_override)
+    if contain:
+        require_cwd_within(root, resolved, cwd_override, sandboxed=sandboxed)
+    return resolved
+
+
+def sdk_default_sandbox_applies(environment_spec: OSEnvSpec, *, sdk_model_access: bool) -> bool:
+    """
+    Whether a terminal with no ``sandbox:`` block gets the platform default sandbox.
+
+    Only SDK-owned terminals (launched with Claude model access) inherit implicit
+    containment. Every other pane starts unwrapped. The registry's launch and the
+    cwd-override containment decision both call this, so the two cannot drift.
+
+    :param environment_spec: The effective :class:`OSEnvSpec` of the launch.
+    :param sdk_model_access: Whether the launch has Claude model access.
+    :returns: ``True`` when the platform default sandbox should be used.
+    """
+    return environment_spec.sandbox is None and sdk_model_access
+
+
+def launch_sandbox_active(
+    environment_spec: OSEnvSpec,
+    *,
+    sdk_model_access: bool,
+    cwd: Path,
+) -> bool:
+    """
+    Whether a terminal built from *environment_spec* runs inside an active sandbox.
+
+    Mirrors the launch: ``type: none`` is unsandboxed, an omitted block is sandboxed
+    only when :func:`sdk_default_sandbox_applies`, and any other block is decided by
+    :func:`resolve_sandbox`. Errors from that decision propagate to the caller.
+
+    :param environment_spec: The effective :class:`OSEnvSpec` of the launch.
+    :param sdk_model_access: Whether the launch has Claude model access.
+    :param cwd: The directory the sandbox would be resolved against.
+    :returns: ``True`` when the launch runs sandboxed.
+    """
+    sandbox = environment_spec.sandbox
+    if sandbox is None:
+        if not sdk_default_sandbox_applies(environment_spec, sdk_model_access=sdk_model_access):
+            return False
+    elif sandbox.type == "none":
+        return False
+    return resolve_sandbox(environment_spec, cwd).active
+
+
 def build_terminal_os_env_spec(
     spec: TerminalEnvSpec,
     *,
@@ -1165,46 +1308,24 @@ def build_terminal_os_env_spec(
 
     if cwd_override is not None:
         if not spec.allow_cwd_override:
-            raise ValueError("This terminal does not allow cwd overrides")
-        # Containment check: the LLM-supplied cwd must resolve to the
-        # spec's cwd or a subdirectory of it. Without this guard, an
-        # LLM with ``allow_cwd_override: true`` could repoint the
-        # terminal anchor anywhere — e.g. ``/``, ``~/.ssh``, ``/etc`` —
-        # which would:
-        #
-        # - On bwrap: bind-mount that location as the workspace root
-        #   (escapes the project sandbox).
-        # - On seatbelt: anchor the dotfile/credential masker at the
-        #   wrong root so e.g. ``~/.ssh/id_rsa`` is no longer a
-        #   "hidden" path under the new cwd.
-        # - Resolve ``write_paths: ["."]`` to the new root, granting
-        #   writes anywhere the LLM picks.
+            raise CwdOverrideRefused("This terminal does not allow cwd overrides")
+        # Containment check, for every launch through this builder (REST
+        # included): the cwd override must resolve to the spec's cwd or a
+        # subdirectory of it. Without this guard, an override with
+        # ``allow_cwd_override: true`` could repoint the terminal anchor
+        # anywhere (``/``, ``~/.ssh``, ``/etc``), which would move the
+        # sandbox's bind root or the dotfile-masking anchor, and grant
+        # writes via ``write_paths: ["."]``.
         #
         # Relative overrides are interpreted against the spec's cwd
         # (not the supervisor's ``os.getcwd()``) so the LLM can say
         # ``cd .worktrees/foo`` without depending on where the
-        # supervisor was launched from. Absolute overrides are
-        # checked literally; they must still be under the spec cwd.
-        if effective_os_env_spec.cwd:
-            allowed_root = Path(effective_os_env_spec.cwd).expanduser().resolve(strict=False)
-        else:
-            allowed_root = Path(os.getcwd()).resolve(strict=False)
-        override_path = Path(cwd_override).expanduser()
-        if override_path.is_absolute():
-            resolved_override = override_path.resolve(strict=False)
-        else:
-            resolved_override = (allowed_root / override_path).resolve(strict=False)
-        try:
-            resolved_override.relative_to(allowed_root)
-        except ValueError as exc:
-            raise ValueError(
-                f"cwd override {cwd_override!r} resolves to {resolved_override} "
-                f"which is outside the allowed root {allowed_root}. A terminal "
-                "cwd override must point at the spec's cwd or a subdirectory "
-                "of it; pointing elsewhere would escape the sandbox's "
-                "filesystem and dotfile-masking anchors."
-            ) from exc
-        effective_os_env_spec.cwd = str(resolved_override)
+        # supervisor was launched from. Both forms are fully resolved
+        # (symlinks included) before the check, and a result that
+        # still contains a link is refused.
+        effective_os_env_spec.cwd = resolve_cwd_override(
+            effective_os_env_spec.cwd or os.getcwd(), cwd_override, contain=True
+        )
 
     if sandbox_override is not None:
         if not spec.allow_sandbox_override:

@@ -521,6 +521,13 @@ class ClaudeNativeUcodeConfig:
     subscription_auth: bool = False
     catalog_stale: bool = False
 
+    @property
+    def require_model(self) -> bool:
+        """Gateway helper routes need an explicit or configured launch model."""
+        return (
+            self.api_key_helper is not None and self.env.get(_CLAUDE_CODE_USE_GATEWAY_ENV) == "1"
+        )
+
 
 def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> bool:
     """Whether the config's endpoint accepts canonical Anthropic ids and aliases.
@@ -4026,13 +4033,9 @@ _CONNECT_BROKER_UCODE_ENV_ALLOWLIST = frozenset(
 )
 
 
-def _connect_broker_default_model() -> str:
-    """The model a managed connect session pins: the deployment override if set,
-    else the bundled Databricks Claude catalog default."""
-    pinned = os.environ.get(_DATABRICKS_GATEWAY_MODEL_ENV, "").strip()
-    if pinned:
-        return pinned
-    return model_catalog.resolve_catalog_model("databricks", family="claude").model_id
+def _connect_broker_default_model() -> str | None:
+    """Use only the deployment's configured gateway model as a default."""
+    return os.environ.get(_DATABRICKS_GATEWAY_MODEL_ENV, "").strip() or None
 
 
 def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
@@ -4090,7 +4093,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
         _CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV: "1",
         _CLAUDE_CODE_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
     }
-    model = _connect_broker_default_model()
+    model = None
     adopted_ug_route = False
 
     from omnigent.onboarding.ucode_state import read_ucode_state
@@ -4115,9 +4118,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             }
             env = {**env, **allowed, _UCODE_CLAUDE_BASE_URL_ENV: ucode_base_url}
             adopted_ug_route = True
-            # The served model is adopted only alongside a trusted (guarded) base
-            # URL; a model with no/off-host URL falls back to the catalog default
-            # rather than trusting a half-validated state entry.
+            # Adopt the served model only alongside a trusted base URL.
             if agent_state.model:
                 model = agent_state.model
         elif ucode_base_url:
@@ -4133,6 +4134,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
             via_ug=adopted_ug_route,
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
+    model = model or env.get(_ANTHROPIC_MODEL_ENV) or _connect_broker_default_model()
     return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
 
 
@@ -7787,6 +7789,7 @@ def _claude_terminal_request(
     claude_args = _merge_default_model_arg(
         claude_args,
         model=claude_config.model if claude_config is not None else None,
+        required=claude_config.require_model if claude_config is not None else False,
     )
     args = augment_claude_args(
         claude_args,
@@ -7871,6 +7874,7 @@ def _merge_default_model_arg(
     claude_args: tuple[str, ...],
     *,
     model: str | None,
+    required: bool = False,
 ) -> tuple[str, ...]:
     """
     Add a ucode model default unless the user already selected one.
@@ -7879,13 +7883,19 @@ def _merge_default_model_arg(
         ``("--model", "sonnet")``.
     :param model: Ucode model id, e.g.
         ``"databricks-claude-opus-4-7"``.
+    :param required: Fail when neither arguments nor configuration select a model.
     :returns: Args with ``--model <model>`` appended when appropriate.
     """
-    if not model:
-        return claude_args
     for arg in claude_args:
         if arg == "--model" or arg.startswith("--model="):
             return claude_args
+    if not model:
+        if required:
+            raise click.ClickException(
+                "No Claude model is configured for the connected Databricks gateway. "
+                "Select an explicit model or configure a served gateway model."
+            )
+        return claude_args
     return (*claude_args, "--model", model)
 
 

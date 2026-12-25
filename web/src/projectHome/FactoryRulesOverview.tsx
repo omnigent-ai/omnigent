@@ -309,7 +309,7 @@ export function FactoryRulesOverview({
             />
           ) : (
             <p className="text-muted-foreground">
-              Effective sign-off policy: Not available yet. Check the ticket for current
+              Effective approval policy: Not available yet. Check the ticket for current
               requirements.
             </p>
           )}

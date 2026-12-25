@@ -1135,6 +1135,79 @@ async def test_relay_executor_routes_through_omnigent_in_omnigent_mode(
 
 
 @pytest.mark.asyncio
+async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
+    relay_env: _RelayEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex side chat on its parent's relay sends ``sys_session_message`` as itself."""
+    from omnigent.harnesses.codex_native import forwarder, side_chat
+
+    mcp_calls: list[tuple[str, str]] = []
+    null_post = NullServerClient.post
+
+    async def record_mcp_post(client: NullServerClient, url: str, **kwargs: Any) -> Any:
+        if not url.endswith("/mcp"):
+            return await null_post(client, url, **kwargs)
+        mcp_calls.append((kwargs["json"]["params"]["name"], url))
+        result = {"content": [{"type": "text", "text": "{}"}], "isError": False}
+        request = httpx.Request("POST", f"http://server{url}")
+        return httpx.Response(200, json={"result": result}, request=request)
+
+    monkeypatch.setattr(NullServerClient, "post", record_mcp_post)
+    resp = await _launch_terminal(relay_env.client, relay_env.session_id, bridge_inject_dir=True)
+    assert resp.status_code == 200, resp.text
+    parent = relay_env.session_id
+    side_chat_row = {
+        "kind": "sub_agent",
+        "parent_session_id": parent,
+        "labels": {
+            "omnigent.wrapper": "codex-native-ui-subagent",
+            "omnigent.codex_native.subagent_thread_id": "thread_side",
+            "omnigent.codex_native.agent_nickname": "Side chat",
+        },
+    }
+    state = forwarder._CodexForwarderState(parent_session_id=parent)
+    state.note_child_thread("thread_side", "conv_side")
+    state.note_side_chat_thread("thread_side")
+    codex_client = Mock()
+
+    async def call_from(thread_id: str | None, name: str) -> None:
+        params: dict[str, Any] = {"name": name, "arguments": {"session_id": parent}}
+        if thread_id is not None:
+            params["_meta"] = {"threadId": thread_id}
+        result = await asyncio.to_thread(bridge._call_mcp_tool, params, relay_env.bridge_dir)
+        assert "isError" not in result, result
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=side_chat_row)),
+        base_url="http://server",
+    ) as ap_client:
+        side_chat.register_side_chat_forwarder(
+            relay_env.bridge_dir,
+            codex_client=codex_client,
+            ap_client=ap_client,
+            forwarder_state=state,
+        )
+        try:
+            for thread_id, name in (
+                ("thread_side", "sys_session_message"),
+                (None, "sys_session_message"),
+                ("thread_parent", "sys_session_message"),
+                ("thread_side", "list_comments"),
+            ):
+                await call_from(thread_id, name)
+        finally:
+            side_chat.unregister_side_chat_forwarder(relay_env.bridge_dir, codex_client)
+
+    parent_mcp = f"/v1/sessions/{parent}/mcp"
+    assert mcp_calls == [
+        ("sys_session_message", "/v1/sessions/conv_side/mcp"),
+        ("sys_session_message", parent_mcp),
+        ("sys_session_message", parent_mcp),
+        ("list_comments", parent_mcp),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_terminal_launch_writes_session_id_into_tool_relay_json(
     relay_env: _RelayEnv,
 ) -> None:
@@ -2467,7 +2540,8 @@ async def test_agent_switch_moves_relay_to_new_bridge_dir(
     dir_a = bridge_dir_for_bridge_id(bridge_a)
     dir_b = bridge_dir_for_bridge_id(bridge_b)
     prepare_bridge_dir(bridge_a, workspace=tmp_path)
-    prepare_bridge_dir(bridge_b, workspace=tmp_path)
+    # Production names the conversation in bridge.json; a bridge id here would not match.
+    prepare_bridge_dir(session_id, bridge_id=bridge_b, workspace=tmp_path)
 
     try:
         transport = httpx.ASGITransport(app=app)
@@ -2643,3 +2717,141 @@ async def test_failed_launch_rolls_back_only_new_relay(
                 await c.delete(f"/v1/sessions/{session_id}")
         shutil.rmtree(bridge_dir, ignore_errors=True)
         shutil.rmtree(next_bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_superseded_transfer_start_keeps_the_new_session_advertised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transferred session's retry that outlives its transfer must not replace the new relay.
+
+    The previous session's first relay start fails before binding, and its retry
+    waits out the backoff. Meanwhile the bridge transfers to the current session,
+    whose relay publishes. The previous session's retry then runs the real starter
+    and must not advertise over the current session.
+    """
+    import omnigent.runner.app as runner_app
+
+    register = runner_app.register_resource_routes
+    callbacks: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        callbacks.update(kwargs)
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", capture)
+    monkeypatch.setattr(runner_app, "_CLAUDE_TRANSFER_RELAY_RETRY_BACKOFF_S", 0.5)
+    monkeypatch.setattr(bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    agent_id = "ag_transfer"
+    spec = _spec_without_terminals()
+    spec.tool_groups.memory = False
+    app = _switch_app(tmp_path, _SwitchableServerClient(agent_id), {agent_id: spec})
+    previous = f"conv_{uuid.uuid4().hex[:12]}"
+    current = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(previous, workspace=tmp_path)
+    ensure = callbacks["_ensure_comment_relay_started"]
+
+    real_start_tool_relay = bridge.start_tool_relay
+    previous_starts = 0
+    previous_failed = asyncio.Event()
+    executed: list[tuple[str, str]] = []
+
+    def start_tool_relay_failing_first_start(**kwargs: Any) -> Any:
+        nonlocal previous_starts
+        session_id = kwargs["session_id"]
+        if session_id == previous:
+            previous_starts += 1
+            if previous_starts == 1:
+                previous_failed.set()
+                raise OSError("relay socket unavailable")
+        recording_executor = kwargs["tool_executor"]
+
+        async def record_then_execute(name: str, arguments: dict[str, Any]) -> Any:
+            executed.append((session_id, name))
+            return await recording_executor(name, arguments)
+
+        return real_start_tool_relay(**{**kwargs, "tool_executor": record_then_execute})
+
+    monkeypatch.setattr(bridge, "start_tool_relay", start_tool_relay_failing_first_start)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        try:
+            retry_task = asyncio.create_task(
+                runner_app._start_claude_relay_for_inbound_transfer(
+                    previous,
+                    server_client=None,
+                    session_labels={},
+                    ensure_comment_relay=ensure,
+                )
+            )
+            await previous_failed.wait()
+            # The terminal transfers while the previous session's retry backs off.
+            bridge.write_active_session_id(bridge_dir, current)
+            await ensure(current, explicit_bridge_dir=bridge_dir, await_notify=False)
+            assert bridge.tool_relay_session_id(bridge_dir) == current
+
+            await retry_task
+
+            assert bridge.tool_relay_session_id(bridge_dir) == current
+            answer = await asyncio.to_thread(
+                bridge._call_relay_tool, bridge_dir, "list_comments", {}
+            )
+            # The stub server's MCP reply is not an object, so dispatch itself errors; what
+            # matters is that the call reached the current session's relay executor.
+            assert "does not serve the current session" not in json.dumps(answer)
+            assert executed == [(current, "list_comments")]
+        finally:
+            for session_id in (previous, current):
+                with contextlib.suppress(httpx.HTTPError):
+                    await client.delete(f"/v1/sessions/{session_id}")
+            shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_transfer_start_advertises_before_the_bridge_names_the_new_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rotation binds the new session before it moves the bridge, and the relay still starts.
+
+    The bridge names the previous session while the new session's inbound start runs the
+    real starter, which must advertise the new session.
+    """
+    import omnigent.runner.app as runner_app
+
+    register = runner_app.register_resource_routes
+    callbacks: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        callbacks.update(kwargs)
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", capture)
+    monkeypatch.setattr(bridge, "_RELAY_SESSION_SETTLE_TIMEOUT_S", 0.5)
+    agent_id = "ag_transfer"
+    spec = _spec_without_terminals()
+    spec.tool_groups.memory = False
+    app = _switch_app(tmp_path, _SwitchableServerClient(agent_id), {agent_id: spec})
+    previous = f"conv_{uuid.uuid4().hex[:12]}"
+    current = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(previous, workspace=tmp_path)
+    bridge.write_active_session_id(bridge_dir, previous)
+    ensure = callbacks["_ensure_comment_relay_started"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        try:
+            await runner_app._start_claude_relay_for_inbound_transfer(
+                current,
+                server_client=None,
+                session_labels={bridge.BRIDGE_ID_LABEL_KEY: previous},
+                ensure_comment_relay=ensure,
+            )
+            assert bridge.tool_relay_session_id(bridge_dir) == current
+        finally:
+            for session_id in (previous, current):
+                with contextlib.suppress(httpx.HTTPError):
+                    await client.delete(f"/v1/sessions/{session_id}")
+            shutil.rmtree(bridge_dir, ignore_errors=True)

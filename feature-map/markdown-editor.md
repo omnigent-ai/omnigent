@@ -37,6 +37,9 @@ and the recording protocol for comparing revisions.
 ## How to get to it (user POV)
 
 - `files`: open a session's Workspace panel, select Files, then a Markdown file.
+  Below edit access, and in a read-only sub-agent session (a Claude Code
+  sub-agent, or a closed sub-agent other than a Codex side chat) even for its
+  owner, the session's files open read-only.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.

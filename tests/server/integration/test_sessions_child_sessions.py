@@ -2098,6 +2098,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "content": [{"type": "input_text", "text": "build the patch"}],
                 "model": expected_model,
                 "harness": harness,
+                "factory_role_automation": False,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
                 # The server's live host-Chrome and chrome_browser answers (off here).

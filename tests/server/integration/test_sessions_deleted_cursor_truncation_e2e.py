@@ -34,6 +34,7 @@ from omnigent.runtime.policies.builder import load_session_usage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.conversation_store import FullRowsStore
 from tests.server.helpers import create_test_agent
 
 _PAGE_LIMIT = 2
@@ -123,30 +124,70 @@ async def test_session_enumeration_not_silently_truncated_by_deleted_cursor(
 class _DeleteCursorBetweenPages:
     """Store proxy landing a delete of the page-1 cursor row between pages.
 
-    Delegates every call to the real store; the first paged
-    ``list_conversations`` read triggers a real ``delete_conversation`` of
-    that page's cursor row *after* the page is read and *before* the caller
-    requests the next one — the concurrent user delete, made deterministic.
+    Delegates every call to the real store; the first paged tree read triggers
+    a real ``delete_conversation`` of that page's cursor row *after* the page
+    is read and *before* the caller requests the next one.
     """
 
-    def __init__(self, inner: SqlAlchemyConversationStore) -> None:
+    def __init__(
+        self, inner: SqlAlchemyConversationStore, *, member_ids: set[str], delete_tail: bool
+    ) -> None:
         self._inner = inner
+        self._member_ids = member_ids
+        self._delete_tail = delete_tail
         self.deleted_id: str | None = None
+        self.deleted_ids: set[str] = set()
+        self.listed_member_ids: set[str] = set()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
-        page = self._inner.list_conversations(*args, **kwargs)
+    def _delete_cursor_after_page(self, page: Any, *, after: str | None) -> Any:
+        if after is None:
+            self.listed_member_ids.clear()
+        self.listed_member_ids.update(row.id for row in page.data)
         if self.deleted_id is None and page.has_more and page.last_id is not None:
             self.deleted_id = page.last_id
-            assert asyncio.run(self._inner.delete_conversation(self.deleted_id))
+            self.deleted_ids = {self.deleted_id} | {
+                member_id
+                for member_id in self._member_ids
+                if self._delete_tail and member_id > self.deleted_id
+            }
+            for member_id in sorted(self.deleted_ids):
+                assert asyncio.run(self._inner.delete_conversation(member_id))
         return page
 
+    def list_conversations(self, *args: Any, **kwargs: Any) -> Any:
+        return self._delete_cursor_after_page(
+            self._inner.list_conversations(*args, **kwargs), after=kwargs.get("after")
+        )
 
+    def list_spawn_tree_usage_page(self, *args: Any, **kwargs: Any) -> Any:
+        read_page = getattr(self._inner, "list_spawn_tree_usage_page", None)
+        if read_page is None:
+            return None
+        page = read_page(*args, **kwargs)
+        return (
+            None
+            if page is None
+            else self._delete_cursor_after_page(page, after=kwargs.get("after"))
+        )
+
+
+@pytest.mark.parametrize(
+    ("store_type", "delete_tail"),
+    [
+        (SqlAlchemyConversationStore, False),
+        (SqlAlchemyConversationStore, True),
+        (FullRowsStore, False),
+    ],
+    ids=["remaining-page", "empty-page", "remaining-page-full-rows"],
+)
 def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    store_type: type[SqlAlchemyConversationStore],
+    delete_tail: bool,
 ) -> None:
     """A concurrent delete must not silently under-count the spend seed.
 
@@ -159,26 +200,29 @@ def test_policy_usage_seed_not_silently_truncated_by_concurrent_delete(
     surviving tree's spend — a truncated total moves budget gates and can
     allow an over-budget tool call.
     """
-    store = SqlAlchemyConversationStore(db_uri)
-    root = store.create_conversation(title="usage-root")
+    store = store_type(db_uri)
+    root = store.create_conversation(conversation_id="0" * 32, title="usage-root")
+    member_ids = {root.id}
     store.set_session_usage(root.id, {"total_cost_usd": 1.0})
     # Small pages keep the tree a couple of pages long without thousands of rows.
     monkeypatch.setattr(builder, "_SUBTREE_USAGE_PAGE_SIZE", 25)
     n_children = builder._SUBTREE_USAGE_PAGE_SIZE + 4
-    for i in range(n_children):
+    for index in range(n_children):
         child = store.create_conversation(
+            conversation_id=f"{index + 1:032x}",
             kind="sub_agent",
             parent_conversation_id=root.id,
-            sub_agent_name=f"worker-{i}",
+            sub_agent_name=f"worker-{index}",
         )
+        member_ids.add(child.id)
         store.set_session_usage(child.id, {"total_cost_usd": 1.0})
 
-    proxy = _DeleteCursorBetweenPages(store)
+    proxy = _DeleteCursorBetweenPages(store, member_ids=member_ids, delete_tail=delete_tail)
     usage = load_session_usage(root.id, proxy)
 
     assert proxy.deleted_id is not None, "test setup: tree never paged"
-    # 1 root + n_children rows at $1 each, minus the one deleted mid-read.
-    surviving_total = float(1 + n_children - 1)
+    assert proxy.listed_member_ids == member_ids - proxy.deleted_ids
+    surviving_total = float(len(member_ids - proxy.deleted_ids))
     got = float(usage.get("total_cost_usd", 0.0))
     assert got == pytest.approx(surviving_total), (
         f"spend seed misreports the surviving tree after a concurrent "

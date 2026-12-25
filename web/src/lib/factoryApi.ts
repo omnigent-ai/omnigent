@@ -290,6 +290,8 @@ export interface TicketAsk {
   options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
+  /** People who can settle a Technical review ask; older servers omit it. */
+  deciders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */
   position?: number | null;
   raised_at?: number | null;
@@ -1420,6 +1422,10 @@ export interface ProjectIdentity {
     pending_elicitations_count: number;
     blocked_on: string | null;
     updated_at: number;
+    host_id?: string | null;
+    harness?: string | null;
+    sandbox_status?: "starting" | "failed" | null;
+    is_sandbox?: boolean;
   } | null;
   session_started_by?: string;
   session_stopped_by?: string;

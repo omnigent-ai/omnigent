@@ -2184,10 +2184,15 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
         (linked_git_dir / "commondir").symlink_to("/dev/zero")
     elif marker == "oversized_commondir":
         (linked_git_dir / "commondir").write_text(f"{linked_git_dir}\n" + " " * (1 << 20))
-    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
-    rows = reader.list_changed_files("session", limit=100)
-    assert [row["path"] for row in rows] == ["repo/file.txt"]
-    assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+    try:
+        reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+        rows = reader.list_changed_files("session", limit=100)
+        assert [row["path"] for row in rows] == ["repo/file.txt"]
+        assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+    finally:
+        # pytest keeps tmp_path, and tools that later walk it (ripgrep) follow tooling/.git
+        # and read this commondir: /dev/zero until memory runs out, a FIFO forever.
+        (linked_git_dir / "commondir").unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize(
