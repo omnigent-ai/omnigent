@@ -25,9 +25,11 @@ export interface BulkSessionFacts {
   unread: number;
   /** Selected rows that can be marked unread; muted ones can't. */
   flaggable: number;
-  /** Selected rows the viewer owns; archive, move and delete act on these only. */
+  /** Selected rows the viewer owns; move and delete act on these only. */
   owned: number;
-  ownedArchived: number;
+  /** Owned rows that archive and unarchive act on: all but a Factory role's current session. */
+  archivable: number;
+  archivableArchived: number;
   /** Every selected nested session's top session is selected too, so the family moves together. */
   canMove: boolean;
   /** An archive, delete or move is still saving. */
@@ -47,9 +49,10 @@ export const BULK_NONE_OWNED_REASON = "You can only change sessions you own.";
 export const BULK_MOVE_FAMILY_REASON = "Select a nested session's top session to move it.";
 
 export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand[] {
-  const ownedUnarchived = facts.owned - facts.ownedArchived;
-  // The bar swaps Archive for Unarchive when every owned row is archived.
-  const allArchived = facts.owned > 0 && ownedUnarchived === 0;
+  // The bar swaps Archive for Unarchive when every archivable row is archived.
+  const allArchived = facts.archivable > 0 && facts.archivableArchived === facts.archivable;
+  // Owned rows that are all a role's current session leave nothing to archive.
+  const onlyRoleSessions = facts.owned > 0 && facts.archivable === 0;
   const unlessBusy = (blocked: string | null): CommandAvailability => {
     if (facts.busy) return unavailableBecause(BULK_BUSY_REASON);
     if (blocked) return unavailableBecause(blocked);
@@ -77,8 +80,8 @@ export function bulkSessionCommands(facts: BulkSessionFacts): BulkSessionCommand
     {
       id: "archive",
       label: "Archive selected",
-      // Archive is listed only while some owned row isn't archived, so it needs no reason of its own.
-      availability: listedIf(!allArchived, unlessBusy(noneOwned)),
+      // Archive is listed only while some archivable row isn't, so it needs no reason of its own.
+      availability: listedIf(!allArchived && !onlyRoleSessions, unlessBusy(noneOwned)),
       destructive: false,
     },
     {

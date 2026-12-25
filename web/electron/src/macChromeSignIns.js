@@ -19,6 +19,9 @@ const cookieStore = require("./chromeCookieStore");
 const DEFAULT_SIGN_IN_URL = "https://accounts.google.com/";
 // The dialog lists the deployment's sites plus the user's own; more is a mistake, not a choice.
 const MAX_COPY_DOMAINS = 50;
+// A copy of every site names at most this many sites per list, with totals: there can be
+// thousands, and the pane shows a few.
+const MAX_REPORTED_COPY_SITES = 50;
 const SET_COOKIES_BATCH = 200;
 
 const SAME_SITE_FOR_DEVTOOLS = {
@@ -202,12 +205,14 @@ async function addCookies(connection, cookies) {
 }
 
 /**
- * Copy the everyday Chrome's cookies for `domains` into the Mac Chrome on `connect()`.
+ * Copy the everyday Chrome's cookies for `domains`, or with `all` for every site it has, into
+ * the Mac Chrome on `connect()`.
  *
  * @returns {Promise<object>} the copy route's result shape
  */
 async function copySignInsToMacChrome({
   domains: rawDomains,
+  all = false,
   connect,
   rootDir,
   run,
@@ -218,51 +223,59 @@ async function copySignInsToMacChrome({
   nowMs = Date.now(),
   log = () => {},
 }) {
-  const parsed = copyDomains(rawDomains);
+  const parsed = all ? { domains: [] } : copyDomains(rawDomains);
   if (parsed.error) return emptyCopyResult("invalid", { error: parsed.error });
-  const { domains } = parsed;
+  let { domains } = parsed;
   const profile = await everydayChromeProfile({ rootDir, fsImpl });
   if (!profile) {
     return emptyCopyResult("refused", { reason: "no_source", domains });
   }
   let rows;
   try {
-    rows = await cookieStore.readCookieRows({
-      cookieDbPath: profile.cookieDbPath,
-      scopes: domains,
-      run,
-      fsImpl,
-    });
+    rows = all
+      ? await cookieStore.readAllSitesRows({ cookieDbPath: profile.cookieDbPath, run, fsImpl })
+      : await cookieStore.readCookieRows({
+          cookieDbPath: profile.cookieDbPath,
+          scopes: domains,
+          run,
+          fsImpl,
+        });
   } catch (error) {
     return emptyCopyResult("failed", { error: error.message, domains });
   }
-  // Each row counts for every listed site it applies to, parents' domain cookies included.
   const live = cookieStore.selectUnexpiredCookies(rows, nowMs);
+  const ownSite = (row) => row.hostKey.replace(/^\./, "");
+  // Every site: each cookie counts for its own site, so nothing is matched (linear).
+  if (all) domains = [...new Set(live.map(ownSite))].sort();
+  // Each row counts for every listed site it applies to, parents' domain cookies included.
   const selected = new Map();
   for (const row of live) {
-    const sitesOfRow = domains.filter((domain) => cookieInSite(row.hostKey, domain));
+    const sitesOfRow = all
+      ? [ownSite(row)]
+      : domains.filter((domain) => cookieInSite(row.hostKey, domain));
     if (sitesOfRow.length > 0) selected.set(row, sitesOfRow);
   }
-  const covered = new Set([...selected.values()].flat());
-  const without = domains.filter((domain) => !covered.has(domain));
+  // Main's own count per site: what the user approves is what has cookies, not the renderer's list.
+  const counts = new Map();
+  for (const sitesOfRow of selected.values()) {
+    for (const site of sitesOfRow) counts.set(site, (counts.get(site) ?? 0) + 1);
+  }
+  const without = domains.filter((domain) => !counts.has(domain));
   const base = {
-    domains,
+    domains: all ? domains.slice(0, MAX_REPORTED_COPY_SITES) : domains,
     domains_without_cookies: without,
     source_profile: profile.name,
+    ...(all && { sites_total: domains.length, sites_copied_total: 0 }),
   };
-  // Main's own count per site: what the user approves is what has cookies, not the renderer's list.
-  const sitesWithCookies = domains
-    .map((domain) => ({
-      domain,
-      count: [...selected.values()].filter((sitesOfRow) => sitesOfRow.includes(domain)).length,
-    }))
-    .filter((site) => site.count > 0)
+  const sitesWithCookies = [...counts]
+    .map(([domain, count]) => ({ domain, count }))
     .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
   // Asked for every request, cookies or not, and a no says nothing of either: the renderer learns
   // which sites have cookies only from a copy the user approved.
   const approved = await confirm({
     sites: sitesWithCookies,
-    requested: domains.length,
+    // Every site was asked for, not a count of them.
+    requested: all ? null : domains.length,
     profileName: profile.name,
     cookieCount: selected.size,
   });
@@ -324,12 +337,14 @@ async function copySignInsToMacChrome({
   const rejected = [...new Set(sites.filter((_, index) => !kept[index]).flat())].sort();
   const copied = kept.filter(Boolean).length;
   log(`Mac Chrome: copied ${copied} of ${cookies.length} cookies for ${domains.length} sites`);
+  const domainsCopied = domains.filter((domain) => copiedSites.has(domain));
   return emptyCopyResult("ok", {
     ...base,
     skipped,
     copied,
-    domains_copied: domains.filter((domain) => copiedSites.has(domain)),
-    domains_rejected: rejected,
+    domains_copied: all ? domainsCopied.slice(0, MAX_REPORTED_COPY_SITES) : domainsCopied,
+    domains_rejected: all ? rejected.slice(0, MAX_REPORTED_COPY_SITES) : rejected,
+    ...(all && { sites_copied_total: domainsCopied.length }),
   });
 }
 

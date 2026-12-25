@@ -27,6 +27,24 @@ export function isValidSandboxRepoUrl(url: string): boolean {
   return name !== null && name !== "." && name !== ".." && /^[A-Za-z0-9._-]+$/.test(name);
 }
 
+/** Compare key for a repository URL: SSH and HTTPS forms, a `.git` suffix and GitHub's case agree. */
+export function repoIdentity(url: string): string {
+  const normalized = url
+    .trim()
+    .replace(/^git@([^:]+):/, "https://$1/")
+    .replace(/\/+$/, "");
+  const identity = /^https:\/\/github\.com\//i.test(normalized)
+    ? normalized.toLowerCase()
+    : normalized;
+  return identity.replace(/\.git$/, "");
+}
+
+/** Whether a sandbox provider's repository catalog lists ``url``. */
+export function isSandboxRepoInCatalog(url: string, catalog: readonly { url: string }[]): boolean {
+  const identity = repoIdentity(url);
+  return catalog.some((repo) => repoIdentity(repo.url) === identity);
+}
+
 // Each composed repository is stored in a label capped by server LABEL_VALUE_MAX_LEN.
 export const MAX_SANDBOX_WORKSPACE_LENGTH = 256;
 export const SANDBOX_WORKSPACE_LENGTH_MESSAGE = `Repository URL and branch must be at most ${MAX_SANDBOX_WORKSPACE_LENGTH} characters together.`;

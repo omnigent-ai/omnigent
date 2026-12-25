@@ -1,8 +1,8 @@
 // Guards the chat's team card: when a factory-team block becomes one, what it reads, and its rows.
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -10,6 +10,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import type { TeamFence } from "@/lib/factoryFences";
+import { teamEditorReturn } from "@/projectHome/projectHomeNavigation";
 import { BlockRenderer } from "./BlockRenderer";
 import { FactoryTeamCardView, type FactoryTeamCardProject } from "./FactoryTeamCard";
 
@@ -53,6 +54,26 @@ const MANAGER: FactoryTeamCardProject = {
 let client: QueryClient;
 let requests: string[];
 
+function LocationProbe() {
+  const location = useLocation();
+  return (
+    <output data-testid="location" data-state={JSON.stringify(location.state ?? null)}>
+      {location.pathname + location.search}
+    </output>
+  );
+}
+
+/** Where a click moved the router: its search and the team editor's way back, if any. */
+function opened() {
+  const probe = screen.getByTestId("location");
+  const href = new URL(probe.textContent!, "http://localhost");
+  return {
+    pathname: href.pathname,
+    search: Object.fromEntries(href.searchParams),
+    back: teamEditorReturn(JSON.parse(probe.dataset.state!)),
+  };
+}
+
 beforeEach(() => {
   requests = [];
   vi.stubGlobal("fetch", async (input: string | Request) => {
@@ -81,7 +102,10 @@ function show(
 ): void {
   const wrap = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={client}>
-      <MemoryRouter>{children}</MemoryRouter>
+      <MemoryRouter>
+        {children}
+        <LocationProbe />
+      </MemoryRouter>
     </QueryClientProvider>
   );
   render(
@@ -91,30 +115,28 @@ function show(
 }
 
 describe("the team card", () => {
-  it("lists each role by its current name, with the block's summary and its chat", () => {
+  it("lists each role by its current name, with the block's summary", () => {
     show();
     const card = screen.getByRole("region", { name: "Your feature team is ready" });
     expect(card).toHaveTextContent("· 3 roles");
     const rows = within(card).getAllByTestId("factory-team-row");
     expect(rows.map((row) => row.textContent)).toEqual([
-      expect.stringContaining("OttoCoordinates the project"),
-      expect.stringContaining("Frontend EngineerBuilds the interface"),
+      expect.stringMatching(/Otto.*Coordinates the project/),
+      expect.stringMatching(/Frontend Engineer.*Builds the interface/),
       expect.stringContaining("QA Engineer· No session yetTests the feature"),
     ]);
-    // Each row opens the role's chat in the project's side panel.
-    const engineer = within(rows[1]!).getByRole("link", { name: "Frontend Engineer" });
-    const href = new URL(engineer.getAttribute("href")!, "http://localhost");
-    expect(href.pathname).toBe("/projects/Payments");
-    expect(Object.fromEntries(href.searchParams)).toEqual({
-      projectId: PROJECT_ID,
-      session: "engineer-1",
-    });
-    // A role with no session has nothing to open yet.
-    expect(within(rows[2]!).queryByRole("link", { name: "QA Engineer" })).toBeNull();
     expect(rows[2]).toHaveTextContent("No session yet");
     // A session's harness badges its role's avatar.
     const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
     expect(badged).toEqual([true, true, false]);
+    const lead = within(rows[0]).getByRole("link", { name: "Edit Otto" });
+    expect(lead).toHaveAttribute("title", "Edit role · Claude Code");
+    expect(lead).toHaveAccessibleDescription("Claude Code");
+    // The stretched link owns the whole row's hover and click target.
+    expect(lead).toHaveClass("after:absolute", "after:inset-0");
+    const engineer = within(rows[1]).getByRole("link", { name: "Edit Frontend Engineer" });
+    expect(engineer).toHaveAttribute("title", "Edit role · Codex");
+    expect(engineer).toHaveAccessibleDescription("Codex");
     expect(requests).toEqual([]);
   });
 
@@ -150,22 +172,42 @@ describe("the team card", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("offers Edit to owners and Managers only, in the team editor", () => {
-    show();
-    const edit = screen.getByRole("link", { name: "Edit Frontend Engineer" });
-    const href = new URL(edit.getAttribute("href")!, "http://localhost");
-    expect(Object.fromEntries(href.searchParams)).toEqual({
-      projectId: PROJECT_ID,
-      tab: "rules",
-      rules_section: "team",
-      team_member: ENGINEER_ID,
+  it("opens a row's role in the team editor, with Back to the chat that showed the card", () => {
+    show({ ...MANAGER, chatSessionId: "lead-1" });
+    const rows = screen.getAllByTestId("factory-team-row");
+    // Each row is one link to its role, a role with no session too, and no separate Edit.
+    expect(rows.map((row) => within(row).getAllByRole("link").length)).toEqual([1, 1, 1]);
+    expect(screen.queryByText("Edit")).toBeNull();
+    const engineer = within(rows[1]!).getByRole("link", { name: "Edit Frontend Engineer" });
+    expect(engineer).toHaveAttribute("title", "Edit role · Codex");
+    expect(within(rows[2]!).getByRole("link", { name: "Edit QA Engineer" })).toBeVisible();
+    fireEvent.click(engineer);
+    expect(opened()).toEqual({
+      pathname: "/projects/Payments",
+      search: {
+        projectId: PROJECT_ID,
+        tab: "rules",
+        rules_section: "team",
+        team_member: ENGINEER_ID,
+      },
+      back: { sessionId: "lead-1", steps: 1 },
     });
-    cleanup();
-    show({ ...MANAGER, canManage: false });
-    expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
   });
 
-  it("shows a retired role as retired, with no chat to open", () => {
+  it("opens the read-only team editor for a viewer who can't manage the team", () => {
+    show({ ...MANAGER, canManage: false });
+    expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
+    const engineer = screen.getByRole("link", { name: "View Frontend Engineer" });
+    expect(engineer).toHaveAttribute("title", "View role · Codex");
+    fireEvent.click(engineer);
+    // Outside a role's chat, the editor has no chat to go back to.
+    expect(opened()).toMatchObject({
+      search: { tab: "rules", rules_section: "team", team_member: ENGINEER_ID },
+      back: null,
+    });
+  });
+
+  it("shows a retired role as retired, still opening it in the team editor", () => {
     client.setQueryData<IdentityPage>(factoryKeys.identities(PROJECT_ID), {
       data: TEAM.map((member) =>
         member.id === ENGINEER_ID ? { ...member, retired: { retired_at: 1, reason: "" } } : member,
@@ -175,8 +217,9 @@ describe("the team card", () => {
     } as IdentityPage);
     show();
     const [, engineer] = screen.getAllByTestId("factory-team-row");
-    expect(engineer).toHaveTextContent("Retired");
-    expect(within(engineer!).queryByRole("link", { name: "Frontend Engineer" })).toBeNull();
+    expect(engineer).toHaveTextContent(/Frontend Engineer.*· RetiredBuilds the interface/);
+    fireEvent.click(within(engineer!).getByRole("link", { name: "Edit Frontend Engineer" }));
+    expect(opened().search).toMatchObject({ team_member: ENGINEER_ID });
   });
 
   it("uses the default title when the block has none", () => {
@@ -287,6 +330,7 @@ describe("a factory-team block in a Lead's reply", () => {
             <ConversationScopeContext.Provider value={LEAD_SESSION}>
               <BlockRenderer items={[reply(body)]} sessionStatus="idle" />
             </ConversationScopeContext.Provider>
+            <LocationProbe />
           </MemoryRouter>
         </CapabilitiesProvider>
       </QueryClientProvider>,
@@ -300,8 +344,9 @@ describe("a factory-team block in a Lead's reply", () => {
     renderReply({ title: BLOCK.title, roles: BLOCK.roles });
     const card = await screen.findByRole("region", { name: "Your feature team is ready" });
     expect(await within(card).findAllByTestId("factory-team-row")).toHaveLength(3);
-    // A viewer reading a shared project below Manager gets no Edit.
+    // A viewer reading a shared project below Manager views the roles instead.
     expect(within(card).queryByRole("link", { name: /^Edit / })).toBeNull();
+    expect(within(card).getAllByRole("link", { name: /^View / })).toHaveLength(3);
   });
 
   it("stays code while the project's read is paused offline, then shows the card", async () => {
@@ -317,10 +362,14 @@ describe("a factory-team block in a Lead's reply", () => {
     expect(await screen.findByRole("region", { name: BLOCK.title })).toBeVisible();
   });
 
-  it("offers Edit to a Manager", async () => {
+  it("lets a Manager edit a role, with Back to the Lead's chat", async () => {
     serve({ level: LEVEL_MANAGE });
     renderReply({ roles: [BLOCK.roles[1]] });
-    expect(await screen.findByRole("link", { name: "Edit Frontend Engineer" })).toBeVisible();
+    fireEvent.click(await screen.findByRole("link", { name: "Edit Frontend Engineer" }));
+    expect(opened()).toMatchObject({
+      search: { tab: "rules", rules_section: "team", team_member: ENGINEER_ID },
+      back: { sessionId: LEAD_SESSION, steps: 1 },
+    });
   });
 
   it("stays code for a role the project doesn't have", async () => {

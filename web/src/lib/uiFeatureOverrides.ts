@@ -44,6 +44,12 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     description: "Show session cost and token usage in a sidebar beside chat.",
   },
   {
+    feature: "side_chat_anchors",
+    label: "Side chats from a response",
+    description:
+      "Start a side chat from a response, and link each response to the side chats forked from it. An older server may not support it.",
+  },
+  {
     feature: "project_kanban",
     label: "Project home",
     description:

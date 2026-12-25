@@ -61,6 +61,10 @@ interface Overlay {
   timer: ReturnType<typeof setTimeout>;
 }
 
+function targetKey(sessionId: string, githubHost: string, pr: string): string {
+  return JSON.stringify([sessionId, githubHost.toLowerCase(), pr]);
+}
+
 function memoryKey(key: CatalogKey): string {
   const { sessionId, hostId, githubHost, login } = key.reader;
   return JSON.stringify([key.pr, sessionId, hostId, githubHost, login]);
@@ -96,6 +100,8 @@ export class PullRequestMetadataClient {
   private sessionHostsChanged = false;
   private readonly overlays = new Map<string, Overlay[]>();
   private readonly listeners = new Map<string, Set<() => void>>();
+  /** By session, GitHub host and pull request: listeners to whatever reader holds it. */
+  private readonly targetListeners = new Map<string, Set<() => void>>();
   private readonly pendingUpserts = new Set<string>();
   private readonly pendingDeletes = new Map<string, CatalogKey>();
   private readonly now: () => number;
@@ -237,6 +243,26 @@ export class PullRequestMetadataClient {
   /** The namespace this client keeps, or null for memory only. */
   get namespace(): Namespace | null {
     return this.options.namespace;
+  }
+
+  /**
+   * Hear every change to the pull request `url` on a session's GitHub host, whichever reader
+   * holds it: a surface that names no login reads it with {@link lookup}.
+   */
+  subscribeTarget(
+    sessionId: string,
+    githubHost: string,
+    url: string,
+    listener: () => void,
+  ): () => void {
+    const key = targetKey(sessionId, githubHost, pullRequestKey(url));
+    let set = this.targetListeners.get(key);
+    if (!set) this.targetListeners.set(key, (set = new Set()));
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+      if (set.size === 0) this.targetListeners.delete(key);
+    };
   }
 
   subscribe(key: CatalogKey, listener: () => void): () => void {
@@ -529,9 +555,13 @@ export class PullRequestMetadataClient {
     const max = this.options.maxMemoryEntries ?? MAX_MEMORY_ENTRIES;
     if (this.entries.size <= max) return;
     // An entry still to be written stays until its flush, or the write would be lost.
-    const idle = [...this.entries].filter(
-      ([id]) => !this.listeners.has(id) && !this.pendingUpserts.has(id),
-    );
+    const watched = (id: string) => {
+      const [pr, sessionId, , githubHost] = JSON.parse(id) as [string, string, string, string];
+      return (
+        this.listeners.has(id) || this.targetListeners.has(targetKey(sessionId, githubHost, pr))
+      );
+    };
+    const idle = [...this.entries].filter(([id]) => !watched(id) && !this.pendingUpserts.has(id));
     idle.sort(([, left], [, right]) => left.lastUsedAt - right.lastUsedAt);
     for (const [id] of idle.slice(0, this.entries.size - max)) {
       this.entries.delete(id);
@@ -542,6 +572,9 @@ export class PullRequestMetadataClient {
   private changed(id: string): void {
     this.views.delete(id);
     for (const listener of this.listeners.get(id) ?? []) listener();
+    const [pr, sessionId, , githubHost] = JSON.parse(id) as [string, string, string, string];
+    for (const listener of this.targetListeners.get(targetKey(sessionId, githubHost, pr)) ?? [])
+      listener();
   }
 
   private scheduleFlush(): void {

@@ -3,10 +3,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { Toaster } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { factoryKeys, setHomeSpace } from "@/lib/factoryApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
@@ -112,6 +114,7 @@ function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
 function stubServer({
   homeSpaceId,
   omitHomeSpaceField = false,
+  refusesExpectedHomeSpace = false,
   spaces = [
     makeSpace("overview_1", "Project Overview"),
     makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
@@ -121,6 +124,7 @@ function stubServer({
 }: {
   homeSpaceId: string | null;
   omitHomeSpaceField?: boolean;
+  refusesExpectedHomeSpace?: boolean;
   spaces?: Space[];
   missingSpaceIds?: Set<string>;
 }) {
@@ -128,6 +132,7 @@ function stubServer({
     homeSpaceId,
     spaceStatusOverride: null as number | null,
     saveGate: null as Promise<void> | null,
+    nextSaveError: null as string | null,
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
@@ -170,7 +175,36 @@ function stubServer({
       }
       if (url.pathname === `${PROJECT}/factory/settings` && method === "PATCH") {
         if (state.saveGate) await state.saveGate;
-        const patch = body as { home_space_id?: string | null };
+        if (state.nextSaveError !== null) {
+          const message = state.nextSaveError;
+          state.nextSaveError = null;
+          return Response.json({ error: { code: "UNAVAILABLE", message } }, { status: 503 });
+        }
+        const patch = body as {
+          home_space_id?: string | null;
+          expected_home_space_id?: string;
+        };
+        if (refusesExpectedHomeSpace && "expected_home_space_id" in patch) {
+          return Response.json(
+            { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+            { status: 422 },
+          );
+        }
+        if (
+          patch.expected_home_space_id !== undefined &&
+          patch.expected_home_space_id !== state.homeSpaceId
+        ) {
+          return Response.json(
+            {
+              error: {
+                code: "conflict",
+                message: "The Home space changed.",
+                details: { home_space_id: state.homeSpaceId },
+              },
+            },
+            { status: 409 },
+          );
+        }
         if ("home_space_id" in patch) state.homeSpaceId = patch.home_space_id ?? null;
         return Response.json(settings());
       }
@@ -247,7 +281,7 @@ function renderWithProviders(
       mutations: { retry: false },
     },
   });
-  return render(
+  const view = render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={serverInfo({ spaces })}>
         <TooltipProvider>
@@ -262,6 +296,7 @@ function renderWithProviders(
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
+  return { ...view, client };
 }
 
 afterEach(() => {
@@ -276,6 +311,7 @@ describe("Factory Home Space", () => {
     const unlinked = stubServer({ homeSpaceId: null });
     const { unmount } = renderWithProviders(
       <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      { initialEntry: "/projects/Payments?tab=home" },
     );
 
     const navUnlinked = await screen.findByRole("navigation", { name: "Project views" });
@@ -283,7 +319,12 @@ describe("Factory Home Space", () => {
       within(navUnlinked)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Config"]);
+    ).toEqual(["Board", "Config"]);
+    expect(within(navUnlinked).getByRole("link", { name: "Board" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.queryByTestId("factory-home-space")).not.toBeInTheDocument();
     expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
     unmount();
 
@@ -294,7 +335,7 @@ describe("Factory Home Space", () => {
 
     const navLinked = await screen.findByRole("navigation", { name: "Project views" });
     const tabs = within(navLinked).getAllByRole("link");
-    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Summary", "Config"]);
+    expect(tabs.map((el) => el.textContent)).toEqual(["Home", "Board", "Config"]);
     expect(tabs[1]).toHaveAttribute("aria-current", "page");
     // Board load does not fetch the linked space until the owner opens Home.
     expect(linked.requests.some((r) => r.path === "/v1/spaces/overview_1")).toBe(false);
@@ -358,16 +399,16 @@ describe("Factory Home Space", () => {
         owned: true,
         linked: null,
         omit: false,
-        tabs: ["Board", "Summary", "Config"],
+        tabs: ["Board", "Config"],
       },
       {
         spaces: true,
         owned: false,
         linked: null,
         omit: false,
-        tabs: ["Board", "Summary", "Config"],
+        tabs: ["Board", "Config"],
       },
-      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Summary", "Config"] },
+      { spaces: true, owned: true, linked: null, omit: true, tabs: ["Board", "Config"] },
     ];
     const check = async (scenario: (typeof scenarios)[number]) => {
       ownership.owned = scenario.owned;
@@ -414,7 +455,7 @@ describe("Factory Home Space", () => {
       within(navDisabled)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Config"]);
+    ).toEqual(["Board", "Config"]);
     unmount();
 
     ownership.owned = false;
@@ -427,7 +468,7 @@ describe("Factory Home Space", () => {
       within(navMember)
         .getAllByRole("link")
         .map((el) => el.textContent),
-    ).toEqual(["Board", "Summary", "Config"]);
+    ).toEqual(["Board", "Config"]);
   });
 
   it("shows a recovery state when the linked Home space is gone", async () => {
@@ -488,7 +529,121 @@ describe("Factory Home Space", () => {
     expect(await screen.findByText(/This Home space is no longer available/i)).toBeInTheDocument();
   });
 
-  it("lets the owner pick a non-template space or remove the Home space in the dialog", async () => {
+  it.each([false, true])("confirms removal from Home (missing space: %s)", async (missing) => {
+    const server = stubServer({
+      homeSpaceId: "overview_1",
+      missingSpaceIds: new Set(missing ? ["overview_1"] : []),
+    });
+    const { client } = renderWithProviders(
+      <>
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+        <Toaster />
+      </>,
+      { initialEntry: "/projects/Payments?tab=home" },
+    );
+
+    const waitForOriginalSpace = async () => {
+      if (missing) {
+        await screen.findByText(/This Home space is no longer available/i);
+      } else {
+        await waitFor(() =>
+          expect(screen.getByTestId("mock-space-view")).toHaveAttribute(
+            "data-space-id",
+            "overview_1",
+          ),
+        );
+      }
+    };
+    const openRemoval = async () => {
+      await waitForOriginalSpace();
+      if (missing) {
+        fireEvent.click(await screen.findByRole("button", { name: "Remove Home space" }));
+      } else {
+        fireEvent.pointerDown(await screen.findByRole("button", { name: "Home space options" }), {
+          button: 0,
+        });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Remove Home space" }));
+      }
+      return within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    };
+    const patchRequests = () => server.requests.filter((request) => request.method === "PATCH");
+
+    let confirmation = await openRemoval();
+    expect(confirmation.getByText(/The space itself won’t be deleted/)).toBeInTheDocument();
+    expect(patchRequests()).toEqual([]);
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(patchRequests()).toEqual([]);
+
+    confirmation = await openRemoval();
+    server.homeSpaceId = "ops_2";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Remove Home space?" })).not.toBeInTheDocument(),
+    );
+    expect(patchRequests()).toEqual([]);
+
+    server.homeSpaceId = "overview_1";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    confirmation = await openRemoval();
+    let releaseSave!: () => void;
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const removalError = missing ? "Recovery removal failed" : "Removal failed";
+    server.nextSaveError = removalError;
+    const removeButton = confirmation.getByRole("button", { name: "Remove Home space" });
+    fireEvent.click(removeButton);
+    await waitFor(() => {
+      expect(confirmation.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(removeButton).toBeDisabled();
+    });
+    expect(confirmation.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Remove Home space?" }), {
+      key: "Escape",
+    });
+    expect(screen.getByRole("dialog", { name: "Remove Home space?" })).toBeInTheDocument();
+    server.homeSpaceId = "ops_2";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await screen.findByText("Space content for Ops Board");
+    expect(screen.getByRole("dialog", { name: "Remove Home space?" })).toBeInTheDocument();
+    server.homeSpaceId = "overview_1";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitForOriginalSpace();
+    releaseSave();
+    expect(
+      await screen.findByText(`Couldn’t remove Home space: ${removalError}`),
+    ).toBeInTheDocument();
+    expect(confirmation.getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(confirmation.getByRole("button", { name: "Remove Home space" })).toBeEnabled();
+    expect(patchRequests()).toEqual([
+      {
+        method: "PATCH",
+        path: `${PROJECT}/factory/settings`,
+        body: { home_space_id: null, expected_home_space_id: "overview_1" },
+      },
+    ]);
+    server.saveGate = null;
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    await waitFor(() => {
+      expect(patchRequests()).toHaveLength(2);
+      expect(patchRequests()[1]).toEqual(patchRequests()[0]);
+      const nav = within(screen.getByRole("navigation", { name: "Project views" }));
+      expect(nav.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
+      expect(nav.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+  });
+
+  it("lets the owner pick a non-template space or confirm removal of the Home space in the dialog", async () => {
     const server = stubServer({ homeSpaceId: "overview_1" });
     const onClose = vi.fn();
     const onSaved = vi.fn();
@@ -533,7 +688,7 @@ describe("Factory Home Space", () => {
 
     onClose.mockClear();
     onSaved.mockClear();
-    renderWithProviders(
+    const { client } = renderWithProviders(
       <FactoryHomeSpaceDialog
         projectId={PROJECT_ID}
         projectName="Payments"
@@ -541,18 +696,231 @@ describe("Factory Home Space", () => {
         onSaved={onSaved}
       />,
     );
-    const removeButton = await screen.findByRole("button", { name: "Remove Home space" });
+    fireEvent.click(await screen.findByRole("radio", { name: "Project Overview" }));
+    server.nextSaveError = "Link save failed";
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn’t update the Home space: Link save failed",
+    );
+    const patchRequests = () => server.requests.filter((request) => request.method === "PATCH");
+    expect(patchRequests()).toHaveLength(2);
+    expect(patchRequests()[1]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: "overview_1" },
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Home space" }));
+    let confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    expect(confirmation.queryByText(/Couldn’t remove Home space/)).not.toBeInTheDocument();
+    expect(patchRequests()).toHaveLength(2);
+    fireEvent.click(confirmation.getByRole("button", { name: "Cancel" }));
+    const picker = within(await screen.findByRole("dialog", { name: "Home space" }));
+    expect(picker.getByRole("radiogroup", { name: "Your spaces" })).toBeInTheDocument();
+    expect(picker.getAllByRole("radio").map((radio) => radio.textContent)).toEqual([
+      "Ops Board",
+      "Project Overview",
+    ]);
+    expect(patchRequests()).toHaveLength(2);
+
+    fireEvent.click(picker.getByRole("button", { name: "Remove Home space" }));
+    await screen.findByRole("dialog", { name: "Remove Home space?" });
+    server.homeSpaceId = null;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Remove Home space?" })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole("dialog", { name: "Home space" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove Home space" })).not.toBeInTheDocument();
+    expect(patchRequests()).toHaveLength(2);
+
+    server.homeSpaceId = "ops_2";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Remove Home space" }));
+    confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    server.nextSaveError = "Removal failed";
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    expect(await confirmation.findByRole("alert")).toHaveTextContent(
+      "Couldn’t remove Home space: Removal failed",
+    );
+    expect(patchRequests()).toHaveLength(3);
+    expect(patchRequests()[2]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null, expected_home_space_id: "ops_2" },
+    });
+    server.saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+    const removeButton = confirmation.getByRole("button", { name: "Remove Home space" });
     fireEvent.click(removeButton);
+    await waitFor(() => {
+      expect(patchRequests()).toHaveLength(4);
+      expect(confirmation.getByRole("button", { name: "Cancel" })).toBeDisabled();
+      expect(removeButton).toBeDisabled();
+    });
+    expect(confirmation.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("dialog", { name: "Remove Home space?" }), {
+      key: "Escape",
+    });
+    expect(screen.getByRole("dialog", { name: "Remove Home space?" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Home space" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("radiogroup", { name: "Your spaces" })).not.toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(removeButton);
+    });
+    expect(patchRequests()).toHaveLength(4);
+    expect(patchRequests()[3]).toEqual({
+      method: "PATCH",
+      path: `${PROJECT}/factory/settings`,
+      body: { home_space_id: null, expected_home_space_id: "ops_2" },
+    });
+    releaseSave();
     await waitFor(() => {
       expect(onSaved).toHaveBeenCalledWith(null);
     });
     expect(server.requests).toContainEqual({
       method: "PATCH",
       path: `${PROJECT}/factory/settings`,
-      body: { home_space_id: null },
+      body: { home_space_id: null, expected_home_space_id: "ops_2" },
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("retries an older server's expected-id refusal once and unlinks Home", async () => {
+    const server = stubServer({ homeSpaceId: "overview_1", refusesExpectedHomeSpace: true });
+    renderWithProviders(
+      <FactoryHomeSpaceDialog projectId={PROJECT_ID} projectName="Payments" onClose={vi.fn()} />,
+    );
+    fireEvent.click(await screen.findByRole("radio", { name: "Project Overview" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Home space" }));
+    const confirmation = within(await screen.findByRole("dialog", { name: "Remove Home space?" }));
+    fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+    await waitFor(() => {
+      expect(server.homeSpaceId).toBeNull();
+      expect(server.requests.filter((request) => request.method === "PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null, expected_home_space_id: "overview_1" },
+        },
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null },
+        },
+      ]);
+      expect(screen.queryByRole("dialog", { name: "Remove Home space?" })).not.toBeInTheDocument();
+    });
+  });
+
+  it.each([
+    { status: 422, detail: [{ type: "extra_forbidden", loc: ["body", "another_field"] }] },
+    { status: 422, detail: [{ type: "value_error", loc: ["body", "expected_home_space_id"] }] },
+    { status: 409, detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+    { status: 422, detail: null },
+  ])("does not retry an unrelated refusal: $status $detail", async ({ status, detail }) => {
+    const fetch = vi.fn(async () => Response.json({ detail }, { status }));
+    vi.stubGlobal("fetch", fetch);
+    await expect(setHomeSpace(PROJECT_ID, null, "overview_1")).rejects.toMatchObject({ status });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not retry again when an older server also refuses the fallback", async () => {
+    const fetch = vi.fn(async () =>
+      Response.json(
+        { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
+        { status: 422 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetch);
+    await expect(setHomeSpace(PROJECT_ID, null, "overview_1")).rejects.toMatchObject({
+      status: 422,
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["home", "missing", "picker"])(
+    "refreshes the current Home and shows a removal conflict from %s",
+    async (entryPoint) => {
+      const server = stubServer({
+        homeSpaceId: "overview_1",
+        missingSpaceIds: new Set(entryPoint === "missing" ? ["overview_1"] : []),
+      });
+      renderWithProviders(
+        <>
+          {entryPoint === "picker" ? (
+            <FactoryHomeSpaceDialog
+              projectId={PROJECT_ID}
+              projectName="Payments"
+              onClose={vi.fn()}
+            />
+          ) : (
+            <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+          )}
+          <Toaster />
+        </>,
+        { initialEntry: "/projects/Payments?tab=home" },
+      );
+      if (entryPoint === "home") {
+        await screen.findByText("Space content for Project Overview");
+        fireEvent.pointerDown(screen.getByRole("button", { name: "Home space options" }), {
+          button: 0,
+        });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Remove Home space" }));
+      } else {
+        if (entryPoint === "picker") {
+          fireEvent.click(await screen.findByRole("radio", { name: "Project Overview" }));
+        }
+        fireEvent.click(await screen.findByRole("button", { name: "Remove Home space" }));
+      }
+      const confirmation = within(
+        await screen.findByRole("dialog", { name: "Remove Home space?" }),
+      );
+      const settingsReads = () =>
+        server.requests.filter(
+          (request) => request.method === "GET" && request.path === `${PROJECT}/factory`,
+        ).length;
+      const readsBefore = settingsReads();
+      // Another tab links a different Home after this tab has opened confirmation.
+      server.homeSpaceId = "ops_2";
+      fireEvent.click(confirmation.getByRole("button", { name: "Remove Home space" }));
+
+      if (entryPoint === "picker") {
+        const picker = within(await screen.findByRole("dialog", { name: "Home space" }));
+        expect(picker.getByRole("alert")).toHaveTextContent("The Home space changed.");
+      } else {
+        expect(await screen.findAllByText(/The Home space changed./)).not.toHaveLength(0);
+      }
+      expect(server.requests.filter((request) => request.method === "PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: null, expected_home_space_id: "overview_1" },
+        },
+      ]);
+      await waitFor(() => {
+        expect(settingsReads()).toBeGreaterThan(readsBefore);
+        expect(
+          screen.queryByRole("dialog", { name: "Remove Home space?" }),
+        ).not.toBeInTheDocument();
+      });
+      expect(server.homeSpaceId).toBe("ops_2");
+      if (entryPoint === "picker") {
+        expect(screen.getByRole("radio", { name: "Ops Board" })).toHaveAttribute(
+          "aria-checked",
+          "true",
+        );
+      } else {
+        expect(await screen.findByText("Space content for Ops Board")).toBeInTheDocument();
+      }
+    },
+  );
 
   it("exposes Home space in the owner project menu only when spaces and server support are enabled", async () => {
     stubServer({ homeSpaceId: null });
