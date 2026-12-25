@@ -5223,6 +5223,41 @@ async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_reg
     assert fake.resumed == []
 
 
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_wait_alone(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forced wake whose wait gave up just before the winner's host registered doesn't resume."""
+    import omnigent.server.managed_hosts as managed
+
+    # The online wait gives up without a read, so the wake's next host read follows it.
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.0)
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "4c6e8a0b2d1f4e3a5c7e9b1d3f5a7c9e")
+    winner = HostStore(db_uri)
+    assert winner.claim_managed_recovery(host, "winner", lease=MANAGED_RESUME_LEASE) is True
+    original_read = host_store.get_host
+    reads = 0
+
+    def _read(host_id: str, *, include_deleted: bool = False) -> Host | None:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            # The winner's host registers on its replica, and its resume finishes.
+            winner.upsert_on_connect(host_id=host_id, name=host.name, user_id=_OWNER)
+            assert winner.update_managed_recovery(
+                host_id, "winner", finished=True, lease=MANAGED_RESUME_LEASE
+            )
+        return original_read(host_id, include_deleted=include_deleted)
+
+    monkeypatch.setattr(host_store, "get_host", _read)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert (reads, fake.resumed) == (2, [])
+
+
 async def test_resume_with_single_flight_off_reads_no_status_and_takes_no_lease(
     db_uri: str,
 ) -> None:

@@ -5358,11 +5358,12 @@ async def resume_managed_host(
     lock. With ``managed_resume_single_flight`` on, they then claim the host's
     resume lease, which other replicas share. A caller that loses the claim
     waits for the host to heartbeat after the wake began and returns once it
-    does, even a forced wake. If the host doesn't register in time, the caller
-    claims again, so a failed winner doesn't leave the host asleep. Every wait
-    shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S` deadline, and there
-    are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A cancelled winner keeps
-    its lease until its resume, host start and registration wait finish.
+    does, even a forced wake. If the host still hasn't heartbeated when that wait
+    times out, the caller claims again, so a failed winner doesn't leave the host
+    asleep. Every wait shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`
+    deadline, and there are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A
+    cancelled winner keeps its lease until its resume, host start and
+    registration wait finish.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
     + workspace are the user's and must survive for a retry.
@@ -5442,6 +5443,9 @@ async def resume_managed_host(
             host, launcher, sandbox_id = target
             if observed_after is None:
                 observed_after = host.updated_at
+            elif host_is_live(host) and host.updated_at > observed_after:
+                # The winner's host registered just after this wake's online wait gave up.
+                return
             lease_token = secrets.token_urlsafe(32)
             try:
                 claimed = await asyncio.to_thread(
