@@ -203,7 +203,12 @@ describe("the session-start controls", () => {
     let respond!: (response: Response) => void;
     vi.stubGlobal(
       "fetch",
-      vi.fn(() => new Promise<Response>((resolve) => (respond = resolve))),
+      vi.fn(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      ),
     );
     renderForm({ coding_agent_mode: true });
     fireEvent.click(startButton());
