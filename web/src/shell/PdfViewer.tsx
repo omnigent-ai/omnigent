@@ -35,6 +35,7 @@ import {
   highlightRectsForPage,
 } from "./pdfCommentHelpers";
 import { TruncatedBanner } from "./TruncatedBanner";
+import { getSelectionActionPosition } from "./selectionActionPosition";
 import "./pdfViewer.css";
 
 // Point pdf.js at its worker via a real Worker instance, mirroring
@@ -300,21 +301,8 @@ export function PdfDocumentViewer({
       }
 
       const firstRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
-      // Modal actions stay inside their focus/pointer boundary, in local coordinates.
-      const target = selectionActionContainer;
-      const bounds = target?.getBoundingClientRect();
-      const scaleX = bounds?.width && target?.offsetWidth ? bounds.width / target.offsetWidth : 1;
-      const scaleY =
-        bounds?.height && target?.offsetHeight ? bounds.height / target.offsetHeight : 1;
       setFloating({
-        x:
-          target && bounds
-            ? (firstRect.left - bounds.left) / scaleX - target.clientLeft + target.scrollLeft
-            : firstRect.left,
-        y:
-          target && bounds
-            ? (firstRect.top - 6 - bounds.top) / scaleY - target.clientTop + target.scrollTop
-            : firstRect.top - 6,
+        ...getSelectionActionPosition(firstRect.left, firstRect.top - 6, selectionActionContainer),
         selection,
       });
     };

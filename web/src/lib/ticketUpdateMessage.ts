@@ -169,7 +169,7 @@ function truncatedField(
   // Drop a `\u` escape the cut split, unless its backslash is itself escaped.
   const value = match[2]
     ? match[1]!
-    : match[1]!.replace(/(?<!\\)((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1");
+    : match[1]!.replace(/(^|[^\\])((?:\\\\)*)\\u[0-9a-fA-F]{0,3}$/, "$1$2");
   try {
     const decoded = JSON.parse(`"${value}"`) as string;
     if (match[2]) return { value: decoded, whole: true };

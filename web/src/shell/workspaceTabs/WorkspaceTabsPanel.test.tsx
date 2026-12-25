@@ -53,6 +53,7 @@ import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 import type { TerminalGroup } from "@/lib/terminalGroups";
 import {
+  defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
@@ -716,6 +717,42 @@ describe("a changed file's own Diffs tab", () => {
 });
 
 describe("WorkspaceTabsPanel diff links", () => {
+  it("opens a review's comment selection in the file tab, at its lines", async () => {
+    const sessionId = "s-review-comment";
+    renderPanels([{ conversationId: sessionId }]);
+    const session = workspaceTabsSession(sessionId);
+    await act(async () => {
+      await session.store.open({ place: { kind: "changes" } }, { opener: "user" });
+    });
+    const request = {
+      id: "selection-1",
+      path: "src/app.ts",
+      start_index: 0,
+      end_index: 4,
+      anchor_content: "code",
+      text: "code",
+    };
+    await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
+    await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
+    await waitFor(() =>
+      expect(placeViews.latest.get("files:src/app.ts")?.commentSelection).toBe(request),
+    );
+    expect(placeViews.latest.get("files:src/app.ts")?.position).toEqual({ line: 1 });
+  });
+
+  it("does not offer review comments to a read-only viewer", async () => {
+    const sessionId = "s-review-comment-read-only";
+    renderPanels([{ conversationId: sessionId, permissionLevel: LEVEL_READ }]);
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "changes" } },
+        { opener: "user" },
+      );
+    });
+    await waitFor(() => expect(placeViews.latest.get("changes:")).toBeDefined());
+    expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeUndefined();
+  });
+
   it("opens a diff link's cited lines in the review, replacing an earlier citation", async () => {
     const sessionId = "s-diff-link";
     renderPanels([{ conversationId: sessionId }]);
@@ -786,8 +823,17 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("files"));
   });
 
-  it("keeps a file a link opened before the sidebar first showed, with Settings as shipped", async () => {
+  it("pins no pages in a new session with Settings as shipped", async () => {
     window.localStorage.removeItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+    renderPanels([{ conversationId: "s-settings-shipped" }]);
+    const { store } = workspaceTabsSession("s-settings-shipped");
+    await waitFor(() => expect(store.selectedTab()?.place.kind).toBe("new"));
+    await act(async () => {});
+    expect(store.tabs().map((tab) => ("place" in tab ? tab.place.kind : null))).toEqual(["new"]);
+  });
+
+  it("keeps a file a link opened before the sidebar first showed, with every page pinned", async () => {
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
     const sessionId = "s-settings-link";
     await openWorkspaceFile(sessionId, "src/linked.ts", { line: 7, commentId: "c1" }, "link");
     const { store } = workspaceTabsSession(sessionId);
@@ -824,6 +870,55 @@ describe("WorkspaceTabsPanel and the Workspace settings", () => {
     });
     await waitFor(() => expect(hasTasks()).toBe(true));
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+});
+
+describe("pinning a page for every session from its tab's menu", () => {
+  it("offers it on a settings page's tab only, labelled by the setting as it changes", async () => {
+    renderPanels([{ conversationId: "s-pin-settings", showContentSearch: true }]);
+    const { store } = workspaceTabsSession("s-pin-settings");
+    await act(async () => {
+      await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      await store.open({ place: { kind: "search" } }, { opener: "user" });
+    });
+    const entryOf = (kind: string) =>
+      document
+        .querySelector(
+          `[data-workspace-tab-id="${store.tabs().find((tab) => "place" in tab && tab.place.kind === kind)!.id}"]`,
+        )!
+        .closest("[data-tab-strip-entry]")!;
+    const menuRows = async (kind: string) => {
+      fireEvent.contextMenu(entryOf(kind));
+      const rows = (await screen.findAllByRole("menuitem")).map((row) => row.textContent ?? "");
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      return rows.filter((row) => row.endsWith("for every session"));
+    };
+    const stored = () => window.localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY);
+
+    expect(await menuRows("search")).toEqual([]);
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+    // A change in Settings relabels the row.
+    act(() => writePinnedWorkspaceTabs(["changes"]));
+    const pinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Unpin for every session"]);
+    act(() => writePinnedWorkspaceTabs([]));
+    const unpinnedInSettings = stored();
+    expect(await menuRows("changes")).toEqual(["Pin for every session"]);
+
+    // Choosing the row stores what Settings stores.
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pin for every session" }));
+    expect(stored()).toBe(pinnedInSettings);
+    // The strip follows the setting, as it does a change in Settings.
+    const changesPinned = () =>
+      isPinnedTab(store.tabs().find((tab) => "place" in tab && tab.place.kind === "changes")!);
+    await waitFor(() => expect(changesPinned()).toBe(true));
+
+    fireEvent.contextMenu(entryOf("changes"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Unpin for every session" }));
+    expect(stored()).toBe(unpinnedInSettings);
+    await waitFor(() => expect(changesPinned()).toBe(false));
   });
 });
 

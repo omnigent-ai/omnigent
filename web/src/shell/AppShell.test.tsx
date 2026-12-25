@@ -305,8 +305,14 @@ vi.mock("./FileViewer", () => ({
 }));
 vi.mock("./InlineTerminalsSection", () => ({
   // Minimal stand-in exposing onExpand so tests can trigger the inline terminal expand path.
-  InlineTerminalsSection: ({ onExpand }: { onExpand: (key: string) => void }) => (
-    <div data-testid="inline-terminals-section">
+  InlineTerminalsSection: ({
+    onExpand,
+    showNewShell,
+  }: {
+    onExpand: (key: string) => void;
+    showNewShell?: boolean;
+  }) => (
+    <div data-testid="inline-terminals-section" data-show-new-shell={String(showNewShell ?? false)}>
       <button
         type="button"
         aria-label="rail: open terminal"
@@ -389,16 +395,19 @@ vi.mock("./TerminalsPanel", () => ({
     open,
     initialTerminalKey,
     fluid,
+    readOnly,
   }: {
     open: boolean;
     initialTerminalKey: string | null;
     fluid?: boolean;
+    readOnly?: boolean;
   }) => (
     <div
       data-testid="terminals-panel"
       data-state={open ? "open" : "closed"}
       data-initial-key={initialTerminalKey ?? ""}
       data-fluid={fluid ? "true" : "false"}
+      data-read-only={readOnly ? "true" : "false"}
     />
   ),
 }));
@@ -4949,7 +4958,11 @@ describe("Right workspace card visibility", () => {
     const panelWidth = Number.parseFloat(panel.style.width);
     const headerGroup = panel.parentElement;
     expect(headerGroup?.querySelector("header")).not.toBeNull();
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe(`${panelWidth}px`);
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe(`${panelWidth}px`);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     const exiting = document.querySelector('aside[aria-label="Workspace"]');
@@ -4959,7 +4972,11 @@ describe("Right workspace card visibility", () => {
     expect(exiting).toHaveClass("workspace-panel-motion", "md:overflow-hidden");
     expect(exiting).toHaveStyle({ width: "0px" });
     expect(headerGroup).toHaveAttribute("data-workspace-panel-animate", "true");
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe("0px");
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe("0px");
   });
 
   it("restores a different session width without visibility motion", () => {
@@ -8242,6 +8259,39 @@ describe("AppShell design-mode submission", () => {
     expect(chat.queuedMessages).toHaveLength(1);
   });
 
+  it("rejects design-mode submission for a read-only sub-agent session", () => {
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "conv_design",
+        agentId: "agent_design",
+        agentName: null,
+        runnerId: null,
+        status: "idle",
+        createdAt: 0,
+        title: null,
+        labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: 4,
+        parentSessionId: "conv_parent",
+        subAgentName: null,
+        kind: "sub_agent",
+      },
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_design");
+    submitInstruction();
+
+    expect(enqueueMessage).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(signal).toHaveBeenCalledWith("conv_design", {
+      id: 1,
+      ok: false,
+      message: "This session is read-only.",
+    });
+  });
+
   it("preserves queued instructions when always-steer is enabled mid-session", () => {
     localStorage.setItem("omnigent:always-steer", "false");
     renderShell("/c/conv_design");
@@ -8418,6 +8468,27 @@ describe("shell command drafts", () => {
       expect(createShell).toHaveBeenCalledTimes(2);
     },
   );
+
+  // Play opens a new shell, which structurally read-only sessions don't offer even to
+  // their owner.
+  it.each<{ reason: string; labels: Record<string, string> }>([
+    { reason: "closed", labels: { "omnigent.closed": "true" } },
+    { reason: "sub-agent", labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" } },
+  ])("offers no Play action on a $reason session", ({ labels }) => {
+    const createShell = vi.fn();
+    vi.mocked(useCreateTerminal).mockReturnValue({
+      mutateAsync: createShell,
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateTerminal>);
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "agent", name: "test", terminals: ["bash"] },
+    } as ReturnType<typeof useSessionAgent>);
+    mockConversations([{ id: "conv_command", permission_level: 4, labels }]);
+    render(sessionShellTree(new QueryClient(), "/c/conv_command", <CommandProbe />));
+    expect(screen.queryByRole("button", { name: "Open command" })).toBeNull();
+    expect(createShell).not.toHaveBeenCalled();
+  });
 });
 
 describe("new-session browser shortcut", () => {
@@ -8775,4 +8846,76 @@ describe("AppShell approve hotkey", () => {
     expect(approve).not.toHaveBeenCalled();
     expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
+});
+
+describe("Shell creation and workspace writes by session state", () => {
+  const closed = { "omnigent.closed": "true" };
+  const subAgent = { "omnigent.wrapper": "claude-code-native-ui-subagent" };
+
+  function declareShell() {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "agent", name: "test", terminals: ["bash"] },
+    } as ReturnType<typeof useSessionAgent>);
+  }
+
+  // Creating a shell needs the level that may type into it (owner) and a writable session.
+  it.each([
+    { viewer: "an editor in a writable session", level: 2, labels: {}, creates: false },
+    { viewer: "the owner in a writable session", level: 4, labels: {}, creates: true },
+    { viewer: "the owner of a closed session", level: 4, labels: closed, creates: false },
+  ])(
+    "gives $viewer shell creation in the Terminals panel and Shells drawer: $creates",
+    ({ level, labels, creates }) => {
+      declareShell();
+      mockConversations([{ id: "conv_shells", permission_level: level, labels }]);
+      renderShell("/c/conv_shells");
+
+      // A read-only Terminals panel attaches without input and offers no New shell.
+      expect(screen.getByTestId("terminals-panel")).toHaveAttribute(
+        "data-read-only",
+        String(!creates),
+      );
+      fireEvent.pointerDown(screen.getByTestId("session-actions-menu"), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+      expect(
+        within(screen.getByTestId("shells-panel-drawer")).getByTestId("inline-terminals-section"),
+      ).toHaveAttribute("data-show-new-shell", String(creates));
+    },
+  );
+
+  it("attaches the owner of a sub-agent session read-only", () => {
+    declareShell();
+    mockConversations([{ id: "conv_shells", permission_level: 4, labels: subAgent }]);
+    renderShell("/c/conv_shells");
+    expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-read-only", "true");
+  });
+
+  it.each([
+    { state: "writable", labels: {}, offersShell: true },
+    { state: "closed", labels: closed, offersShell: false },
+    { state: "sub-agent", labels: subAgent, offersShell: false },
+  ])(
+    "offers the owner a new shell from the workspace + menu in a $state session: $offersShell",
+    async ({ labels, offersShell }) => {
+      // Unpinned pages keep the + menu present, so the shell entry is the only difference.
+      writePinnedWorkspaceTabs([]);
+      declareShell();
+      mockConversations([{ id: "conv_ws_menu", permission_level: 4, labels }]);
+      renderShell("/c/conv_ws_menu");
+
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+      expect(await screen.findByRole("menuitem", { name: "Changes" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: /^Shell \(bash\)/ }) !== null).toBe(
+        offersShell,
+      );
+    },
+  );
 });

@@ -1,6 +1,7 @@
 // A Web Lock elects one socket owner; followers use a BroadcastChannel and
 // fall back to their own socket when the owner stops responding.
 
+import { runHostBackgroundTask } from "./host";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
 
 /** The server truncates a watch-set past this many ids. */
@@ -501,6 +502,16 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     for (const listener of this.listeners) listener(frame, discovered);
   }
 
+  /**
+   * Delivers a frame the leader's tab relayed. The leader ran its own host task
+   * in its own tab, so this tab starts one here, as its socket would. A
+   * heartbeat only proves liveness, so it runs outside any task.
+   */
+  private deliverRelayed(frame: SessionUpdatesFrame, discovered?: readonly string[]): void {
+    if (frame.type === "heartbeat") this.deliver(frame, discovered);
+    else runHostBackgroundTask("session_update", () => this.deliver(frame, discovered));
+  }
+
   private syncConnected(): void {
     let connected = false;
     if (this.mode === "attached") {
@@ -664,7 +675,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       const { frame } = message;
       if (frame.type === "snapshot" || frame.type === "removed") return;
       const announced = frameForTab(frame, new Set(), new Set(message.discovered));
-      if (announced !== null) this.deliver(announced);
+      if (announced !== null) this.deliverRelayed(announced);
       return;
     }
     // A leader this tab hasn't joined: a new one took over, so join it.
@@ -684,7 +695,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     const covered = tabId !== undefined && message.covers?.includes(tabId) === true;
     if (covered) this.endHandoff();
     const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered), covered);
-    if (own !== null) this.deliver(own, message.discovered);
+    if (own !== null) this.deliverRelayed(own, message.discovered);
   }
 
   // ── Leader ─────────────────────────────────────────────────────────────
