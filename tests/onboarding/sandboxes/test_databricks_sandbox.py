@@ -549,7 +549,7 @@ def test_start_host_bootstraps_and_launches_with_secrets_in_envs() -> None:
     api = _FakeApi()
     api.exec_results = [
         _stdout("/home/u"),
-        _stdout("launched\n"),  # detached host launch
+        _stdout("launched\n"),
     ]
     launcher = _launcher(api, proxy_bearer=True, bootstrap_command="echo bootstrap")
     stages: list[str] = []
@@ -599,10 +599,10 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     """A host that can wait starts first, and is told to dial once the repos are cloned."""
     api = _FakeApi()
     api.exec_results = [
-        _stdout("/home/u\nhost-waits-for-workspace"),  # config write, $HOME, host capability
-        _stdout("launched\n"),  # detached host launch
-        _stdout(""),  # git clone
-        _stdout(""),  # open the dial gate
+        _stdout("/home/u\nhost-waits-for-workspace"),
+        _stdout("launched\n"),
+        _stdout(""),
+        _stdout(""),
     ]
     stages: list[str] = []
 
