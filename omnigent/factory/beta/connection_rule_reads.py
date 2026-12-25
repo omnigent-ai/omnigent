@@ -1,0 +1,278 @@
+"""Read a project's connection rules, with batched, side-effect-free watcher health."""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from typing import Any, Literal, TypeGuard
+
+from fastapi import APIRouter, Depends, Query, Request
+
+from omnigent.db.account_authority import current_account_user
+from omnigent.entities import Agent, Conversation, ScheduledTask, SessionPermission
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.connection_rules import (
+    ConnectionRule,
+    ConnectionRuleStore,
+    ConnectionRuleUnreadableError,
+)
+from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.slack_manager import (
+    manager_lead_started,
+    manager_session_matches,
+    sole_owner_grant,
+)
+from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.ticket_store import parse_id
+from omnigent.server.routes.scheduled_task_permissions import (
+    owns_scheduled_task,
+    scheduled_task_owner_id,
+    scheduled_tasks_with_grants,
+)
+from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
+from omnigent.stores.host_store import Host
+from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+from omnigent.util.uuid import InvalidUuidError
+
+PAGE_SIZE = 50
+
+
+def batch_session_permissions(
+    store: PermissionStore | None,
+) -> TypeGuard[SqlAlchemyPermissionStore]:
+    """Whether batched direct grant rows mean exactly what this store's per-session reads do."""
+    return isinstance(store, SqlAlchemyPermissionStore) and all(
+        getattr(type(store), name) is getattr(SqlAlchemyPermissionStore, name)
+        for name in (
+            "list_direct_for_session",
+            "list_for_session",
+            "list_direct_for_sessions_limited",
+            "get",
+            "check_access",
+        )
+    )
+
+
+def session_usable(
+    task: ScheduledTask,
+    session: Conversation | None,
+    *,
+    target: str,
+    grants: Sequence[SessionPermission] | None,
+    permission_store: PermissionStore | None,
+    agents_by_id: Mapping[str, Agent],
+    hosts_by_id: Mapping[str, Host],
+) -> bool:
+    """Apply Slack's private-continuation checks to prefetched observations."""
+    if session is None or not manager_session_matches(task, session, target=target):
+        return False
+    batched = batch_session_permissions(permission_store)
+    if permission_store is None:
+        if task.user_id is not None:
+            return False
+    else:
+        after = None
+        if not batched:
+            grants, after = permission_store.list_direct_for_session(session.id, limit=2)
+        if grants is None or not sole_owner_grant(task, grants, after):
+            return False
+    # For the SQL store, the exact direct owner grant is the owner access check.
+    return (
+        check_continued_session(
+            task,
+            session,
+            permission_store=None if batched else permission_store,
+            host_store=None,
+            agents_by_id=agents_by_id,
+            hosts_by_id=hosts_by_id,
+        )
+        is None
+    )
+
+
+def source_label(rule: ConnectionRule) -> str:
+    """A display name for the rule's source that never shows account data."""
+    label = rule.scope_key
+    for key in ("label", "name", "project", "repository", "team", "service"):
+        value = rule.source_scope.get(key)
+        if isinstance(value, str) and value:
+            label = value
+            break
+    if (
+        "@" in label
+        or "://" in label
+        or label == rule.account_ref.connection_ref
+        or label == rule.account_ref.principal_user_id
+    ):
+        return rule.provider.title()
+    return label
+
+
+def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+    """Allowlist stored rule fields: the project owner's full view or every other reader's."""
+    result: dict[str, Any] = {
+        "object": "project.connection_rule",
+        "id": rule.id,
+        "project_id": rule.project_id,
+        "provider": rule.provider,
+        "source_label": source_label(rule),
+        "events": list(rule.events),
+        "destination": {"kind": rule.destination.kind},
+        "desired_state": rule.desired_state,
+        "post_ticket_link": rule.post_ticket_link,
+        "health": {"state": health.state},
+        "can_manage": can_manage,
+    }
+    if can_manage:
+        result.update(
+            provider_instance=rule.provider_instance,
+            source_scope=rule.source_scope,
+            filters=rule.filters,
+            destination={"kind": rule.destination.kind, "stage_id": rule.destination.stage_id},
+            destination_project_id=rule.destination_project_id,
+            revision=rule.revision,
+            health={"state": health.state, "action": health.action, "reason": health.reason},
+            account_user_id=rule.account_ref.principal_user_id,
+        )
+    return result
+
+
+def _views(
+    request: Request, caller: BetaCaller, rules: list[ConnectionRule]
+) -> list[dict[str, Any]]:
+    """Read each page's observations in a fixed number of batched queries."""
+    if not rules:
+        return []
+    factory = request.app.state.factory
+    tasks_store: ScheduledTaskStore | None = factory.slack_manager_tasks()
+    task_ids = list(dict.fromkeys(rule.manager_task_id for rule in rules if rule.manager_task_id))
+    tasks = tasks_store.get_many(task_ids) if tasks_store is not None and task_ids else {}
+    session_ids = list(
+        dict.fromkeys(task.session_id for task in tasks.values() if task.session_id)
+    )
+    conversations = factory.conversation_store
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+    sessions: dict[str, Conversation] = {}
+    if conversations is not None:
+        # Sessions times label keys stay within the 500-key limit of one statement.
+        for chunk in itertools.batched(session_ids, 500 // len(label_keys)):
+            sessions.update(conversations.get_conversations(list(chunk), label_keys=label_keys))
+    permissions = factory.slack_manager_permissions
+    shared_tasks = scheduled_tasks_with_grants(permissions, list(tasks))
+    # Two direct grants are enough to tell a sole owner grant from a shared session.
+    grants = (
+        permissions.list_direct_for_sessions_limited(list(sessions), limit=2)
+        if sessions and batch_session_permissions(permissions)
+        else {}
+    )
+    agent_ids = list(dict.fromkeys(task.agent_id for task in tasks.values() if task.agent_id))
+    agents = (
+        factory.agent_store.get_many(agent_ids)
+        if factory.agent_store is not None and agent_ids
+        else {}
+    )
+    host_store = getattr(request.app.state, "host_store", None)
+    host_ids = {session.host_id for session in sessions.values() if session.host_id}
+    hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
+    configured = caller.project.config.get("agent_id")
+    project_agent = parse_id(configured) if isinstance(configured, str) else None
+    lead_started = manager_lead_started(factory, caller.project)
+    owner = scheduled_task_owner_id(caller.project.user_id)
+    # Only the project's owner manages rules; a Manager has the owner's level but not this view.
+    can_manage = caller.is_owner
+    result = []
+    for rule in rules:
+        task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
+        session = sessions.get(task.session_id) if task is not None and task.session_id else None
+        usable = task is not None and session_usable(
+            task,
+            session,
+            target=f"{rule.project_id}:{rule.id}",
+            grants=grants.get(session.id, []) if session is not None else None,
+            permission_store=permissions,
+            agents_by_id=agents,
+            hosts_by_id=hosts,
+        )
+        health = watcher_health(
+            rule,
+            task,
+            session,
+            project_agent_id=project_agent,
+            lead_started=lead_started,
+            grant="unknown",
+            can_manage=can_manage,
+            task_owned=task is not None and owns_scheduled_task(task, owner),
+            task_has_grants=task is not None and task.id in shared_tasks,
+            session_usable=usable,
+        )
+        result.append(rule_view(rule, health, can_manage=can_manage))
+    return result
+
+
+def _missing() -> OmnigentError:
+    return OmnigentError("Connection rule not found", code=ErrorCode.NOT_FOUND)
+
+
+def add_routes(router: APIRouter, gate: BetaGate) -> None:
+    """Register project-reader routes; they never provision, repair or change a watcher."""
+    reader = Depends(gate.project())
+    base = "/v1/projects/{project_id}/connections/rules"
+
+    async def views(
+        request: Request, caller: BetaCaller, rules: list[ConnectionRule]
+    ) -> list[dict[str, Any]]:
+        # Health reads the owner's watchers, so a reader's request uses the owner's scope.
+        scope = (
+            await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
+            if rules and not caller.is_owner and current_account_user() is not None
+            else nullcontext()
+        )
+        with scope:
+            return await asyncio.to_thread(_views, request, caller, rules)
+
+    @router.get(base)
+    async def list_connection_rules(
+        request: Request,
+        caller: BetaCaller = reader,
+        provider: Literal["jira", "linear", "github", "pagerduty"] | None = None,
+        after: str | None = Query(None, max_length=64),
+        limit: int = Query(PAGE_SIZE, ge=1, le=PAGE_SIZE),
+    ) -> dict[str, Any]:
+        """One page of the project's rules in id order, optionally for one provider."""
+        page = await asyncio.to_thread(
+            ConnectionRuleStore(request.app.state.factory.beta).list_by_project,
+            caller.project.id,
+            provider=provider,
+            after=after,
+            limit=limit,
+        )
+        return {
+            "object": "list",
+            "data": await views(request, caller, page.items),
+            "next_cursor": page.next_cursor,
+        }
+
+    @router.get(base + "/{rule_id}")
+    async def get_connection_rule(
+        request: Request, rule_id: str, caller: BetaCaller = reader
+    ) -> dict[str, Any]:
+        """One rule; a rule the list would skip as unreadable is not found here either."""
+        parsed_rule_id = parse_id(rule_id)
+        if parsed_rule_id is None:
+            raise _missing()
+        try:
+            rule = await asyncio.to_thread(
+                ConnectionRuleStore(request.app.state.factory.beta).get,
+                caller.project.id,
+                parsed_rule_id,
+            )
+        except (ConnectionRuleUnreadableError, InvalidUuidError):
+            raise _missing() from None
+        if rule is None:
+            raise _missing()
+        return (await views(request, caller, [rule]))[0]
