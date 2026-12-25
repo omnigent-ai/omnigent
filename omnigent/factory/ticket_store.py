@@ -2516,10 +2516,11 @@ class SqlAlchemyProjectTicketStore:
             if route.get("current"):
                 return route
             recipients = {item["session"] for item in candidate["deliveries"]}
+            reviewer = candidate.get("reviewer")
             # A specialist who already accepted may be offline when the Reviewer starts.
             if (
                 not candidate["hold"]
-                and not candidate.get("reviewer")
+                and (not reviewer or reviewer in route.get("done", {}))
                 and any(
                     saved and session_id not in recipients
                     for session_id, saved in route.get("done", {}).items()
@@ -2707,7 +2708,7 @@ class SqlAlchemyProjectTicketStore:
         current: dict[str, Any],
         outcomes: Mapping[str, bool],
     ) -> TicketEvent | None:
-        """Remember definitive outcomes across retries of the same tier."""
+        """Remember definitive outcomes so refused ids are never attempted again."""
         # Tier completion follows durable results, including other owners' acknowledgements.
 
         def record(route: dict[str, Any], _session: Session) -> dict[str, Any]:
@@ -2737,12 +2738,6 @@ class SqlAlchemyProjectTicketStore:
                     for recipient, budget in route["capacity"].items()
                     if done.get(recipient) is not False
                 }
-            reviewer = current.get("reviewer")
-            if reviewer and done.get(reviewer) is False:
-                # A refused review ask can be retried by the same or a replacement session.
-                del done[reviewer]
-                if not unresolved:
-                    updated["current"] = None
             if current.get("after") and not unresolved and not accepted:
                 updated["after"] = current["after"]
                 updated["router"] = route.get("router", current.get("router"))

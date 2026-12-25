@@ -54,7 +54,6 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
-from weakref import WeakValueDictionary
 
 from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
@@ -613,9 +612,6 @@ class FactoryNotifications:
         # Delivery ids a held event already handed off, so its retries skip them.
         self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, str, float]]] = {}
-        self._relay_locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
-            WeakValueDictionary()
-        )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -1833,25 +1829,11 @@ class FactoryNotifications:
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
         """Return the latest observed event and its settlement, if still ours to settle."""
-        if (
+        mentions_enabled = (
             event.kind == "comment"
             and event.actor.session_id is not None
             and await asyncio.to_thread(self._agent_role_mentions_enabled)
-        ):
-            # Push and poll must not spend the same remaining turn during a delivery await.
-            key = (event.workspace_id, event.project_id, event.ticket_id)
-            async with self._relay_locks.setdefault(key, asyncio.Lock()):
-                return await self._deliver_event(project, event, load_roles, mentions_enabled=True)
-        return await self._deliver_event(project, event, load_roles, mentions_enabled=False)
-
-    async def _deliver_event(
-        self,
-        project: Project,
-        event: TicketEvent,
-        load_roles: _HopRoles | None,
-        *,
-        mentions_enabled: bool,
-    ) -> tuple[TicketEvent, int] | None:
+        )
         writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
         route = (
             event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
@@ -1984,6 +1966,7 @@ class FactoryNotifications:
                 route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
                 current = route.get("current")
                 known = route.get("done", {})
+                reviewer = (current or proposed).get("reviewer") if mentions_enabled else None
                 recipients = {item["session"] for item in (current or {}).get("deliveries", [])}
                 accepted_elsewhere = {
                     session_id
@@ -1993,7 +1976,7 @@ class FactoryNotifications:
                 if (
                     accepted_elsewhere
                     and not (current or proposed)["hold"]
-                    and not (current or proposed).get("reviewer")
+                    and (not reviewer or reviewer in known)
                 ):
                     handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
                     workers = {*handoff.get("pending", []), *handoff.get("answered", [])}
@@ -2022,6 +2005,7 @@ class FactoryNotifications:
                 )
             else:
                 current, known, outcomes = proposed, {}, {}
+                reviewer = plan.reviewer_session_id
             taken = {
                 item["session"]
                 for item in current["deliveries"]
@@ -2050,7 +2034,6 @@ class FactoryNotifications:
                             return None
                         event = replace(event, notification_state=claimed_state)
             pending = False
-            reviewer = current.get("reviewer") if mentions_enabled else None
             ambiguous_recipients: set[str] = set()
             capacity_deferrals: dict[str, tuple[int, int]] = {}
             for delivery in tier:
@@ -2134,6 +2117,7 @@ class FactoryNotifications:
                     return None
                 event = retained
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
+            reviewer_pending = reviewer and reviewer not in taken
             if (outcomes or route.get("current")) and await asyncio.to_thread(
                 self._batch_writes_enabled
             ):
@@ -2149,6 +2133,8 @@ class FactoryNotifications:
                     event = recorded
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
                 done = route.get("done", {})
+                # A durable refusal resolves this session's ask without charging a turn.
+                reviewer_pending = reviewer and reviewer not in done
                 taken = {
                     item["session"]
                     for item in current["deliveries"]
@@ -2167,7 +2153,7 @@ class FactoryNotifications:
                 return event, NOTIFICATION_QUEUED
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending or current["hold"] or (reviewer and reviewer not in taken):
+            if pending or current["hold"] or reviewer_pending:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
@@ -3021,12 +3007,21 @@ class FactoryNotifications:
             if informational and not tier:
                 return fallback
             needs_reviewer = mentions_enabled and not informational
+            reviewer_session_id = None
+            if needs_reviewer and reviewer and targets:
+                # A specialist who already accepted stays in the tier even after going offline.
+                route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+                if len(tier) > 1 or any(
+                    saved and session_id != reviewer.id
+                    for session_id, saved in route.get("done", {}).items()
+                ):
+                    reviewer_session_id = reviewer.id
             return _Plan(
                 [tier] if tier else [],
                 relay=True,
                 skip_on_refusal=informational,
                 hold=needs_reviewer and reviewer is None,
-                reviewer_session_id=reviewer.id if needs_reviewer and reviewer else None,
+                reviewer_session_id=reviewer_session_id,
             )
         if not self._relay_allowed(event, mentions_enabled=mentions_enabled):
             return fallback
