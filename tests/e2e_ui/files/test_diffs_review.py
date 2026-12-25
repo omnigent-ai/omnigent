@@ -781,3 +781,55 @@ def test_a_markdown_rich_diff_marks_its_changes_and_skips_laying_out_far_section
         themed = page.evaluate(_RICH_DIFF_STYLE)
         assert themed["tint"] != style["tint"], (style, themed)
         assert themed["word"] != style["word"], (style, themed)
+
+
+_VALUES = {
+    "src/values.py": (
+        "".join(f"value_{index} = {index}\n" for index in range(1, 13)),
+        "".join(
+            f"value_{index} = {index} * 10  # updated\n"
+            if 5 <= index <= 7
+            else f"value_{index} = {index}\n"
+            for index in range(1, 13)
+        ),
+    )
+}
+
+
+def _center(box: dict[str, float] | None) -> tuple[float, float]:
+    assert box
+    return box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+
+
+def test_changed_line_numbers_with_a_pointer_offer_actions_for_the_lines_dragged_across(
+    page: Page,
+    git_session: tuple[str, str],  # noqa: F811 — pytest injects the imported fixture
+    tmp_path: Path,
+) -> None:
+    """The current version's line numbers look clickable, and dragging across three offers
+    both actions, attaching exactly those lines; the deleted lines' numbers, which take
+    neither, don't."""
+    base_url, session_id = git_session
+    commit_then_edit(_repository(tmp_path), _VALUES)
+    _sidebar, review = open_diffs(page, base_url, session_id)
+    numbers = review.locator("[data-column-number][data-line-type='change-addition']")
+    deleted = review.locator("[data-column-number][data-line-type='change-deletion']")
+    expect(numbers).to_have_count(3, timeout=30_000)
+    # Syntax highlighting replaces the rows once; the drag measures the highlighted ones.
+    highlighted = review.locator("[data-line] span[style*='--diffs-token']")
+    expect(highlighted.first).to_be_attached(timeout=15_000)
+    numbers.first.hover()
+    expect(numbers.first).to_have_css("cursor", "pointer")
+    page.mouse.down()
+    page.mouse.move(*_center(numbers.last.bounding_box()), steps=8)
+    page.mouse.up()
+    actions = page.get_by_role("toolbar", name="Selection actions")
+    expect(actions.get_by_role("button", name="Add comment", exact=True)).to_be_visible(
+        timeout=5_000
+    )
+    attach = actions.get_by_role("button", name="Attach to agent", exact=True)
+    expect(attach).to_be_visible()
+    expect(deleted.first).not_to_have_css("cursor", "pointer")
+    attach.click()
+    composer = page.get_by_role("textbox", name="Message the agent")
+    expect(composer).to_contain_text("src/values.py:5-7", timeout=5_000)

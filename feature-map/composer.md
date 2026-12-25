@@ -707,10 +707,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   button. A side chat's composer ("Ask a side question...") shows the same
   button under the same rule; the shortcut belongs to the main composer.
 - Type `@` mid-sentence and pick a session, a subagent of this session, or (for a
-  native coding agent or a custom ACP agent enabled on this host) a file or folder;
+  harness that takes file mentions, such as a native coding agent, Claude SDK, or a
+  custom ACP agent enabled on this host) a file or folder;
   the pick becomes a pill in the sentence. Send it, then click the session pill in the sent message to open
-  that session. From the file viewer, **Attach to agent** adds a file token to
-  the end of the draft.
+  that session. For the same harnesses, **Attach to agent** on a selection in the
+  file viewer or the Changes review, including lines dragged across in its current
+  version's line numbers, adds a file token for those lines to the end of the draft.
 - Send while the agent is working to queue a message, then steer it.
 - While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
   turn stops and the message is answered next. Or click the zap button on a

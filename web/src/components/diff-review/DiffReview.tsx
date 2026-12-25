@@ -256,12 +256,20 @@ export interface DiffReviewSourceLayer<A> {
   renderGutterUtility?: (hoveredLine: DiffReviewHoveredLine, path: string) => ReactNode;
   /** Lines the source selects on either side; while set, it replaces `markedLines`. */
   selectedLines?: { path: string; range: SelectedLineRange } | null;
-  /** Line selections made with the pointer over line numbers. */
+  /**
+   * Line selections made with the pointer over line numbers, which are selectable only with it.
+   * A commit carries the viewport position of the range's first rendered line.
+   */
   onLineSelection?: (
     path: string,
     range: SelectedLineRange | null,
     phase: DiffReviewSelectionPhase,
+    position?: { left: number; top: number },
   ) => void;
+  /** Only the current version's line numbers take selections, so the old version's don't look clickable. */
+  currentVersionLineSelection?: boolean;
+  /** Whether a file's line numbers take selections; every file's do without it. */
+  lineSelectable?: (path: string) => boolean;
   /** Loads a file's full text when the reader expands unchanged lines its diff leaves out. */
   expandContext?: { load: FileDiffContentsLoader; lineCount: number };
   /** Shown in a file's header before its line counts, such as a conversation count. */
@@ -407,6 +415,19 @@ const SHADOW_CSS = `
   ${DIFF_FIND_HIGHLIGHT_CSS}
   ${CONTEXT_LOAD_CSS}
   ${FILE_HEADER_FLASH_CSS}
+`;
+
+const LINE_SELECTION_OFF_ATTRIBUTE = "data-line-selection-off";
+
+/** Line numbers of a file the source takes no selection in. */
+const LINE_SELECTION_OFF_CSS = `
+  :host([${LINE_SELECTION_OFF_ATTRIBUTE}]) [data-column-number] { cursor: auto; touch-action: auto; }
+`;
+
+/** Line numbers of the old version: deleted lines, and the split layout's left column. */
+const CURRENT_VERSION_LINE_SELECTION_CSS = `
+  [data-deletions] [data-column-number],
+  [data-column-number][data-line-type="change-deletion"] { cursor: auto; touch-action: auto; }
 `;
 
 /** How long the diff's scrollbar stays after its last scroll; hovering the diff also shows it. */
@@ -1837,6 +1858,20 @@ export function DiffReview<A = undefined>({
   const onLineSelection = source?.onLineSelection;
   const expandContext = source?.expandContext;
   const hasGutterUtility = !!source?.renderGutterUtility;
+  const hasLineSelection = !!onLineSelection;
+  const currentVersionLineSelection = !!source?.currentVersionLineSelection;
+  const lineSelectable = source?.lineSelectable;
+  const latestLineSelectable = useRef(lineSelectable);
+  latestLineSelectable.current = lineSelectable;
+  // Files are rendered and recycled by the library, so each render marks them again.
+  const markRenderedLineSelection = useCallback(() => {
+    const selectable = latestLineSelectable.current;
+    for (const { id, element } of viewer.current?.getInstance()?.getRenderedItems() ?? []) {
+      const off = !!selectable && !selectable(pathFromReviewItemId(id));
+      element.toggleAttribute(LINE_SELECTION_OFF_ATTRIBUTE, off);
+    }
+  }, []);
+  useEffect(() => markRenderedLineSelection(), [lineSelectable, markRenderedLineSelection]);
   const selectionCallbacks = useMemo(() => {
     if (!onLineSelection) return {};
     const report =
@@ -1846,7 +1881,27 @@ export function DiffReview<A = undefined>({
     return {
       onLineSelectionStart: report("preview"),
       onLineSelectionChange: report("preview"),
-      onLineSelectionEnd: report("commit"),
+      onLineSelectionEnd: (range: SelectedLineRange | null, context: { item: { id: string } }) => {
+        const root = viewer.current
+          ?.getInstance()
+          ?.getRenderedItems()
+          .find((rendered) => rendered.id === context.item.id)?.element.shadowRoot;
+        const first =
+          range && root
+            ? [
+                sideRow(root, range.start, range.side ?? "additions"),
+                sideRow(root, range.end, range.endSide ?? range.side ?? "additions"),
+              ]
+                .flatMap((row) => (row ? [row.getBoundingClientRect()] : []))
+                .sort((above, below) => above.top - below.top)[0]
+            : undefined;
+        onLineSelection(
+          pathFromReviewItemId(context.item.id),
+          range,
+          "commit",
+          first && { left: first.left, top: first.top },
+        );
+      },
     };
   }, [onLineSelection]);
   const options = useMemo(
@@ -1859,7 +1914,7 @@ export function DiffReview<A = undefined>({
       lineDiffType: "word-alt" as const,
       overflow: wrapLines ? ("wrap" as const) : ("scroll" as const),
       stickyHeaders: true,
-      enableLineSelection: true,
+      enableLineSelection: hasLineSelection,
       enableGutterUtility: hasGutterUtility,
       ...(expandContext &&
         loadFullText && {
@@ -1868,10 +1923,15 @@ export function DiffReview<A = undefined>({
         }),
       ...selectionCallbacks,
       onRenderError,
-      unsafeCSS: SHADOW_CSS + textLayer.highlightCss,
+      unsafeCSS:
+        SHADOW_CSS +
+        textLayer.highlightCss +
+        LINE_SELECTION_OFF_CSS +
+        (currentVersionLineSelection ? CURRENT_VERSION_LINE_SELECTION_CSS : ""),
       onPostRender: (...render: Parameters<typeof onTextLayerPostRender>) => {
         onTextLayerPostRender(...render);
         markRenderedContextLoads();
+        markRenderedLineSelection();
         notifyRendered();
         scheduleFindRepaint();
       },
@@ -1893,12 +1953,15 @@ export function DiffReview<A = undefined>({
       textLayer.highlightCss,
       onTextLayerPostRender,
       markRenderedContextLoads,
+      markRenderedLineSelection,
       notifyRendered,
       scheduleFindRepaint,
       hasGutterUtility,
+      hasLineSelection,
       expandContext,
       loadFullText,
       selectionCallbacks,
+      currentVersionLineSelection,
       onRenderError,
     ],
   );

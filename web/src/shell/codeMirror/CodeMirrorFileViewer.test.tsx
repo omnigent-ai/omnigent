@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { EditorView } from "@codemirror/view";
 import {
@@ -23,6 +23,7 @@ import { setCommentLayer } from "./commentHighlighting";
 import { findScopeOf } from "./findScope";
 import { isCommandListed, usePaletteCommandsStore } from "@/store/paletteCommands";
 import { useChatStore } from "@/store/chatStore";
+import { renderWithQueryClient } from "@/test/renderWithQueryClient";
 
 // jsdom has no layout; CodeMirror measures ranges when it scrolls a match into view.
 const EMPTY_RECT = { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
@@ -71,7 +72,7 @@ function viewerProps(
 
 function renderViewer(overrides: Partial<CodeMirrorFileViewerProps> = {}) {
   const props = viewerProps(overrides);
-  const result = render(
+  const result = renderWithQueryClient(
     <TooltipProvider>
       <CodeMirrorFileViewer {...props} />
     </TooltipProvider>,
@@ -295,7 +296,7 @@ describe("CodeMirrorFileViewer find opened by the editor", () => {
   it.each(findChords)(
     "keeps the toolbar toggle in sync when %s opens find",
     async (_label, chord) => {
-      const { container } = render(<ViewerWithFindToggle />);
+      const { container } = renderWithQueryClient(<ViewerWithFindToggle />);
       const content = container.querySelector<HTMLElement>(".cm-content")!;
       content.focus();
       fireEvent.keyDown(content, chord);
@@ -328,7 +329,7 @@ describe("CodeMirrorFileViewer find opened by the editor", () => {
   });
 
   it("seeds a multiline query across CRLF breaks when F3 opens find", async () => {
-    const { container } = render(<ViewerWithFindToggle content={CRLF_PAIRS} />);
+    const { container } = renderWithQueryClient(<ViewerWithFindToggle content={CRLF_PAIRS} />);
     const content = container.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     act(() => EditorView.findFromDOM(content)!.dispatch({ selection: { anchor: 0, head: 10 } }));
@@ -910,7 +911,7 @@ describe("CodeMirrorFileViewer find and replace", () => {
   });
 
   it("opens with the replace field focused from ⌥⇧⌘F and from the command palette", async () => {
-    render(<EditableViewerWithFindToggle />);
+    renderWithQueryClient(<EditableViewerWithFindToggle />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     fireEvent.keyDown(content, {
@@ -933,7 +934,7 @@ describe("CodeMirrorFileViewer find and replace", () => {
   });
 
   it("leaves ⌥⌘F to the app: it opens neither find nor replace in a focused editor", async () => {
-    render(<EditableViewerWithFindToggle />);
+    renderWithQueryClient(<EditableViewerWithFindToggle />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     content.focus();
     fireEvent.keyDown(content, { key: "ƒ", code: "KeyF", keyCode: 70, altKey: true, ...MOD });
@@ -1007,7 +1008,7 @@ describe("CodeMirrorFileViewer wrapped-height rebuild", () => {
     });
 
   it("keeps an open Find and Replace as it was, and rebuilds once it closes", async () => {
-    render(<EditableViewerWithFindToggle wrapLines />);
+    renderWithQueryClient(<EditableViewerWithFindToggle wrapLines />);
     const content = document.querySelector<HTMLElement>(".cm-content")!;
     const view = EditorView.findFromDOM(content)!;
     const setState = vi.spyOn(view, "setState");

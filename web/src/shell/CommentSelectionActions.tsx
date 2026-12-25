@@ -5,11 +5,13 @@
 import { AtSignIcon, MessageSquarePlusIcon } from "lucide-react";
 import { useId, useMemo, type FocusEvent, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { getEmbedRoot } from "@/lib/host";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import { useProjectFileScope } from "@/projectHome/projectFileViewerScope";
 import { useChatStore } from "@/store/chatStore";
 import { type PaletteCommand, usePaletteCommands } from "@/store/paletteCommands";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
+import { useSessionHostId } from "./RevealInFileManager";
 
 /** Viewport coordinates of the selection start the toolbar sits above. */
 export interface SelectionActionsPosition {
@@ -40,10 +42,21 @@ export function isInSelectionActions(element: Element | null): boolean {
   return !!element?.closest(`[${SELECTION_ACTIONS_ATTRIBUTE}]`);
 }
 
-/** Whether a selection in `path` can be attached to the session's coding agent. */
-export function useCanAttachToAgent(path: string | undefined): boolean {
+/**
+ * Whether a selection in `path` can be attached to the session's agent: the composer's "@" menu's
+ * gate, so it shows only when the agent will open the attached path.
+ */
+export function useCanAttachToAgent(conversationId: string, path: string | undefined): boolean {
   const sessionHarness = useChatStore((state) => state.sessionHarness);
-  return !!path && nativeCodingAgentForHarness(sessionHarness) !== undefined;
+  const sessionHostId = useSessionHostId(conversationId);
+  const project = useProjectFileScope(conversationId);
+  const fileMentions = useSessionFileMentions(
+    conversationId,
+    sessionHarness,
+    sessionHostId,
+    !project,
+  );
+  return !!path && fileMentions;
 }
 
 /** Tags a line span of `path` into the chat composer. */

@@ -1,8 +1,12 @@
+import type { SelectedLineRange } from "@pierre/diffs";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import type * as CommentsModule from "@/hooks/useComments";
 import type { Comment } from "@/hooks/useComments";
+import type { HarnessCatalog } from "@/lib/agentLabels";
 import { useChatStore } from "@/store/chatStore";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -42,8 +46,14 @@ function comment(id: string, path: string, start: number, end: number): Comment 
 const lines: ReadonlyMap<string, readonly string[]> = new Map([
   ["a.ts", ["const a = 1;\n", "const b = 2;\n"]],
   ["b.ts", ["export const name = 'x';\n"]],
+  ["notes.md", ["first\n", "\n", "third\n"]],
 ]);
 const otherComment = comment("other", "b.ts", 13, 17);
+
+let queryClient = new QueryClient();
+function withQueryClient({ children }: { children: ReactNode }) {
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+}
 
 interface HookProps {
   activeSelection: ActiveSelection | null;
@@ -69,7 +79,7 @@ function setup(overrides: Partial<ReviewCommentContext> = {}) {
         context: context(activeSelection),
         currentLines,
       }),
-    { initialProps: { activeSelection: null } as HookProps },
+    { initialProps: { activeSelection: null } as HookProps, wrapper: withQueryClient },
   );
   const send = (event: ReviewTextEvent) => act(() => hook.result.current.onTextEvent(event));
   return { ...hook, onSetActiveSelection, pendingBodyRef, send };
@@ -90,6 +100,7 @@ const selection: ReviewTextEvent = {
 };
 
 beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   sessionComments.list = [otherComment];
   sessionComments.read = [];
   permission.canEdit = true;
@@ -181,6 +192,23 @@ describe("useReviewCommentLayer", () => {
     });
   });
 
+  it("offers Attach to agent where the session's harness declares file mentions", () => {
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    queryClient.setQueryData<HarnessCatalog>(["harness-labels"], {
+      labels: {},
+      setupSteps: {},
+      acpHarnesses: new Set(),
+      effortFamilies: {},
+      fileMentionHarnesses: new Set(["claude-sdk"]),
+      workspaceTrustPreAnsweredHarnesses: new Set(),
+      factoryRoleModes: {},
+    });
+    const { send, result } = setup();
+    send(selection);
+    const { getByRole } = render(result.current.actions as React.ReactElement);
+    expect(getByRole("button", { name: "Attach to agent" })).toBeTruthy();
+  });
+
   it("hides the actions on scroll but keeps the selection for the command palette", () => {
     const { send, result } = setup();
     send(selection);
@@ -206,6 +234,81 @@ describe("useReviewCommentLayer", () => {
     expect(paletteLabels()).toEqual([]);
     expect(onSetActiveSelection).not.toHaveBeenCalled();
     expect(addComposerAttachment).not.toHaveBeenCalled();
+  });
+
+  it("offers both actions on the whole current lines dragged across in the line numbers", () => {
+    useChatStore.setState({ sessionHarness: "claude-native", pendingComposerAttachments: [] });
+    const { result, send, onSetActiveSelection } = setup();
+    const position = { left: 10, top: 20 };
+    // Dragged upward from a blank line, which the attachment keeps.
+    const range: SelectedLineRange = { start: 2, end: 1, side: "additions" };
+    act(() => result.current.onLineSelection!("notes.md", range, "preview"));
+    expect(result.current.selectedLines).toEqual({ path: "notes.md", range });
+    expect(result.current.actions).toBeNull();
+    act(() => result.current.cancelLineSelection());
+    expect(result.current.selectedLines).toBeUndefined();
+    act(() => result.current.onLineSelection!("notes.md", range, "commit", position));
+    // A later canceled gesture, such as a touch scroll, keeps what the pointer let go of.
+    act(() => result.current.cancelLineSelection());
+    expect(result.current.selectedLines).toEqual({ path: "notes.md", range });
+    const attach = render(result.current.actions as React.ReactElement);
+    act(() => {
+      attach
+        .getByRole("button", { name: "Attach to agent" })
+        .dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    expect(useChatStore.getState().pendingComposerAttachments).toEqual([
+      { path: "notes.md", isDir: false, lineRange: { start: 1, end: 2 } },
+    ]);
+    attach.unmount();
+    send({ kind: "click", path: "notes.md", offset: 0 });
+    expect(result.current.selectedLines).toBeUndefined();
+    expect(result.current.actions).toBeNull();
+    act(() =>
+      result.current.onLineSelection!("a.ts", { start: 2, end: 1, side: "additions" }, "commit", {
+        left: 10,
+        top: 20,
+      }),
+    );
+    const { getByRole } = render(result.current.actions as React.ReactElement);
+    act(() => {
+      getByRole("button", { name: "Add comment" }).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    expect(onSetActiveSelection).toHaveBeenCalledWith("a.ts", {
+      start_index: 0,
+      end_index: 25,
+      anchor_content: "const a = 1;\nconst b = 2;",
+    });
+    expect(result.current.selectedLines).toBeUndefined();
+  });
+
+  it("takes no line-number selection it couldn't offer an action on", () => {
+    const { result } = setup({ canCommentOn: (path) => path !== "b.ts" });
+    const position = { left: 10, top: 20 };
+    const unselected: [string, SelectedLineRange][] = [
+      // The old version's lines, and a range ending among them.
+      ["a.ts", { start: 1, end: 1, side: "deletions" }],
+      ["a.ts", { start: 1, side: "additions", end: 2, endSide: "deletions" }],
+      // A file the viewer can't comment on, and one whose current text isn't loaded.
+      ["b.ts", { start: 1, end: 1 }],
+      ["patched.ts", { start: 1, end: 1 }],
+      // Only blank lines.
+      ["notes.md", { start: 2, end: 2 }],
+    ];
+    for (const [path, range] of unselected) {
+      act(() => result.current.onLineSelection!(path, range, "preview"));
+      act(() => result.current.onLineSelection!(path, range, "commit", position));
+      expect(result.current.selectedLines).toBeUndefined();
+      expect(result.current.actions).toBeNull();
+    }
+    expect(["a.ts", "b.ts", "notes.md", "patched.ts"].map(result.current.lineSelectable)).toEqual([
+      true,
+      false,
+      true,
+      false,
+    ]);
   });
 
   it("brings a comment made active elsewhere into view", () => {
@@ -317,7 +420,7 @@ describe("useReviewCommentLayer with actions only", () => {
           context: commenting ? context : undefined,
           currentLines: lines,
         }),
-      { initialProps: { commenting: true } },
+      { initialProps: { commenting: true }, wrapper: withQueryClient },
     );
     act(() => result.current.onTextEvent(selection));
     expect(result.current.actions).not.toBeNull();

@@ -60,3 +60,7 @@ def test_uncommitted_and_untracked_changes_come_from_the_hosts_snapshot(
     expect(diff).to_contain_text("module.py", timeout=30_000)
     expect(diff).to_contain_text("draft.md")
     page.screenshot(path=str(tmp_path / "snapshot-changes.png"), animations="disabled")
+    # A diff read from the snapshot's patch has no current text for the line-number actions.
+    number = diff.locator("[data-column-number][data-line-type='change-addition']").first
+    expect(number).to_be_visible()
+    expect(number).not_to_have_css("cursor", "pointer")
