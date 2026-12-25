@@ -7142,9 +7142,9 @@ async def _maybe_relaunch_managed_sandbox(
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
-    :param held_local_tunnel: Whether this replica held a tunnel to the host when the
-        caller decided to wake it. Its heartbeats can keep the row online, so even a wake
-        no request started then resumes a running sandbox.
+    :param held_local_tunnel: Whether the caller found a tunnel to the host on this
+        replica before deciding to wake it. Its heartbeats can keep the row online, so even
+        a wake no request started then resumes a running sandbox.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7537,10 +7537,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     ):
         return False
 
-    removed_local_tunnel = host_registry is not None and host_registry.deregister(conv.host_id)
-    # The tunnel's own teardown may have removed it since it was read; its heartbeats
-    # can still have kept the row online until then.
-    held_local_tunnel = host_conn is not None or removed_local_tunnel
+    if host_registry is not None:
+        host_registry.deregister(conv.host_id)
     if tunnel_registry is not None and conv.runner_id is not None:
         # A stale tunnel is torn down, not handed to another replica.
         tunnel_registry.deregister(conv.runner_id, retire=False)
@@ -7568,7 +7566,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
-        held_local_tunnel=held_local_tunnel,
+        # A tunnel found above kept the row online, even if its teardown has removed it since.
+        held_local_tunnel=host_conn is not None,
     )
 
 

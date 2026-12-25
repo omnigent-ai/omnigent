@@ -4554,14 +4554,16 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
+@pytest.mark.parametrize("tunnel_found", [True, False], ids=["tunnel-found", "no-tunnel"])
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    tunnel_found: bool,
 ) -> None:
     """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
 
-    A wake that drops this replica's tunnel keeps the forced resume even with no request: that
-    tunnel's heartbeats can keep the row online.
+    A wake no request started keeps the forced resume only when it found this replica's tunnel
+    to the host, whose heartbeats can keep the row online.
     """
     from omnigent.server.routes import sessions as sessions_module
 
@@ -4608,7 +4610,9 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     runner_deregistered: list[tuple[str, bool]] = []
     fresh_host_conn = SimpleNamespace(last_frame_at=time.time())
     fresh_runner_session = object()
-    host_registry_state: dict[str, object | None] = {"conn": fresh_host_conn}
+    host_registry_state: dict[str, object | None] = {
+        "conn": fresh_host_conn if tunnel_found else None
+    }
 
     def _finish_wake(**kwargs: object) -> None:
         calls.append(f"wake skip_if_running={kwargs['skip_if_running']}")
@@ -4617,8 +4621,9 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
 
     def _deregister_host(host_id: str) -> bool:
         host_deregistered.append(host_id)
+        removed = host_registry_state["conn"] is not None
         host_registry_state["conn"] = None
-        return True
+        return removed
 
     monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
     app_state = SimpleNamespace(
@@ -4646,7 +4651,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             conversation_store=conv_store,
         )
     assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == ["wake skip_if_running=False"]
+    assert calls == [f"wake skip_if_running={not tunnel_found}"]
     assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
     # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
     assert runner_deregistered == [("runner_stale_tunnel", False)]
