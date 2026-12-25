@@ -38,6 +38,7 @@ def test_full_section_reaches_the_launcher() -> None:
                 "bootstrap_command": "true",
                 "proxy_bearer": True,
                 "workspace_host": _WS + "/",
+                "image_uri": "containers.example_catalog.example_schema.host_image:7",
             },
         }
     )
@@ -53,6 +54,9 @@ def test_full_section_reaches_the_launcher() -> None:
     assert launcher._bootstrap_command == "true"
     assert launcher._proxy_bearer is True
     assert launcher._workspace_host == _WS
+    assert launcher._image_uri == "containers.example_catalog.example_schema.host_image:7"
+    assert launcher.owner_credential_provider == "databricks"
+    assert not launcher.capabilities.cli_bootstrap
 
 
 def test_workspace_host_is_required() -> None:
@@ -73,6 +77,7 @@ def test_workspace_host_alone_uses_defaults() -> None:
     assert isinstance(launcher, DatabricksSandboxLauncher)
     assert launcher._prefix == "omnigent"
     assert launcher._proxy_bearer is False
+    assert launcher._image_uri is None
     # Every sandbox runs as its owner; nothing falls back to the server identity.
     assert launcher.owner_credential_provider == "databricks"
 
@@ -108,7 +113,9 @@ def _owner_deployment(
     return cfg
 
 
-@pytest.mark.parametrize("section", [{"identity": "server"}, {"profile": "sp"}])
+@pytest.mark.parametrize(
+    "section", [{"identity": "server"}, {"profile": "sp"}, {"local_auth": True}]
+)
 def test_shared_server_identity_cannot_be_configured(section: dict[str, object]) -> None:
     with pytest.raises(ValueError, match="unknown key"):
         parse_sandbox_config(
