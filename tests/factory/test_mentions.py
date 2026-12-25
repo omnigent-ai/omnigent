@@ -86,6 +86,8 @@ def test_strict_role_mentions_in_lists(text: str, expected: list[str]) -> None:
 @pytest.mark.parametrize(
     ("text", "loose", "strict"),
     [
+        ("See https://example.org/@Lead @Tester", ["lead", "tester"], ["tester"]),
+        ("See ``@Lead`` @Tester", ["lead", "tester"], ["tester"]),
         ("See ``@Reviewer``", ["reviewer"], []),
         ("Example:\n\n    @Reviewer", ["reviewer"], ["reviewer"]),
         ("Example:\n```text\n@Reviewer", ["reviewer"], []),
@@ -101,7 +103,7 @@ def test_role_mentions_for_primary_and_optional_routes(
     text: str, loose: list[str], strict: list[str]
 ) -> None:
     """Optional visibility rules must not change who receives primary review or digest work."""
-    roles = {"reviewer": "Reviewer", "qa": "QA"}
+    roles = {"reviewer": "Reviewer", "qa": "QA", "lead": "Lead", "tester": "Tester"}
     assert mentioned_roles(text, roles) == loose
     assert mentioned_roles(text, roles, strict=True) == strict
 

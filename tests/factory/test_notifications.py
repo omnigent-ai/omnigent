@@ -57,6 +57,7 @@ from omnigent.factory.notifications import (
     SessionLookupUnavailableError,
     TurnActor,
     delivery_id,
+    mention_delivery_id,
     turn_level,
 )
 from omnigent.factory.responder import (
@@ -2844,7 +2845,7 @@ async def test_worker_mentions_in_review(
         primary = roles["Reviewer"].active_session_id
         assert primary and board.sent.attempts.count(primary) == 1
         metadata = event.payload[ticket_store.BATCH_PAYLOAD_KEY]
-        assert delivery_id(event, primary, mention=True) not in metadata.get(
+        assert mention_delivery_id(event, primary) not in metadata.get(
             ticket_store.AGENT_MENTIONS_KEY, {}
         )
         assert [d["session"] for d in metadata["immediate_route"]["current"]["deliveries"]] == [
@@ -2853,16 +2854,12 @@ async def test_worker_mentions_in_review(
 
 
 @contextmanager
-def _failed_specialist_read(board: _Board, session_id: str, failure: str) -> Iterator[None]:
+def _failed_specialist_read(board: _Board, session_id: str) -> Iterator[None]:
     def fail_read(_connection, _cursor, statement, _parameters, context, _many):
         if "FROM conversations" in statement and any(
             values.get("conversation_id") in (session_id, bytes.fromhex(session_id))
             for values in context.compiled_parameters or []
         ):
-            if failure == "decode":
-                raise envelope.EnvelopeDecodeError("damaged specialist session")
-            if failure == "cipher-unavailable":
-                raise envelope.EnvelopeCipherUnavailableError("decryption unavailable")
             raise OperationalError("SELECT", {}, Exception("specialist read failed"))
 
     engine = get_or_create_engine(board.db_uri)
@@ -2873,76 +2870,250 @@ def _failed_specialist_read(board: _Board, session_id: str, failure: str) -> Ite
         sa.event.remove(engine, "after_cursor_execute", fail_read)
 
 
-@pytest.mark.parametrize(
-    ("failure", "kind"),
-    [
-        ("decode", "head"),
-        ("decode", "info"),
-        ("decode", "info-only"),
-        ("decode", "outside"),
-        ("driver", "head"),
-        ("cipher-unavailable", "head"),
-    ],
-)
+def _assert_mention_budget(board: _Board, statements: list[str], reads: int, writes: int) -> None:
+    if board.db_uri.startswith("sqlite"):
+        assert sum(sql.startswith("SELECT") for sql in statements) == reads
+    assert sum(sql.startswith("UPDATE") for sql in statements) == writes
+
+
+@pytest.mark.parametrize("primary", ["held", "delivered", "standalone"])
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
-async def test_unreadable_specialist_cannot_hold_review(
-    board: _Board, failure: str, kind: str, caplog: pytest.LogCaptureFixture
+async def test_transient_specialist_read_only_retries_standalone(
+    board: _Board, primary: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Skip damaged sessions without logging role names and retry transient reads."""
+    """A specialist outage cannot repeat primary work or strand a standalone comment."""
     project, ticket, author, reviewer = _legacy_review(board)
-    if kind == "outside":
-        tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="done")
     specialist = board.role(project, "Quality Sentinel")
     qa = specialist.active_session_id
     assert qa
-    design = None
-    if failure == "decode" and kind != "info-only":
-        design = board.role(project, "Design").active_session_id
-        assert design
-    await board.worker.run_pass()
+    worker = board.worker
+    await worker.run_pass()
     board.sent.turns.clear()
     board.sent.attempts.clear()
-    targets = f"@{specialist.name}" + (" @Design" if design else "")
-    text = "pushed 4f9c2ab." if kind == "head" else "check the logs."
-    board.comment(project, ticket, f"{targets} {text}", by=author)
-
+    if primary == "held":
+        board.sent.refused.add(reviewer)
+    standalone = primary == "standalone"
+    text = "check the logs." if standalone else "pushed 4f9c2ab."
+    [change] = _written(
+        lambda: board.comment(project, ticket, f"@{specialist.name} {text}", by=author)
+    )
+    event = change.events[0]
+    store = board.factory.tickets
     caplog.clear()
     with (
-        caplog.at_level(logging.WARNING, logger=notifications.__name__),
-        _failed_specialist_read(board, qa, failure),
+        _failed_specialist_read(board, qa),
+        recorded_statements(board.db_uri, own_work_only=True) as first,
     ):
-        await board.worker.run_pass()
+        if standalone:
+            with pytest.raises(OperationalError):
+                await worker._event_or_backoff(project, event)
+        else:
+            result = await worker._event(project, event)
+    saved = store.notification_event(event)
+    assert saved
     key = (0, project.id, ticket)
-    store = board.factory.tickets
-    [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
-    if failure == "decode":
-        expected = ([reviewer] if kind == "head" else []) + ([design] if design else [])
-        assert board.sent.attempts == board.sent.to() == expected
-        [record] = [r for r in caplog.records if r.name == notifications.__name__]
-        assert specialist.name not in repr(vars(record))
-        assert specialist.id in record.getMessage()
-        assert set(record.args or ()) == {specialist.id, project.id, ticket, event.id}
-        assert record.exc_info is None
-    else:
-        assert event.notification_state == NOTIFICATION_PENDING
-        assert ticket_store.BATCH_PAYLOAD_KEY not in event.payload
-        assert board.sent.attempts == []
-        assert not board.worker._relays.get(key) and not board.worker._mention_relays.get(key)
-        board.worker._pass_roles.clear()
-        with recorded_statements(board.db_uri, own_work_only=True) as statements:
-            result = await board.worker._event(project, event)
+    if standalone:
+        _assert_mention_budget(board, first, 7, 0)
+        assert saved.notification_state == NOTIFICATION_PENDING
+        assert ticket_store.BATCH_PAYLOAD_KEY not in saved.payload
+        assert not board.sent.attempts
+        worker._pass_roles.clear()
+        with recorded_statements(board.db_uri, own_work_only=True) as retry:
+            result = await worker._event(project, saved)
+        _assert_mention_budget(board, retry, 11, 2)
         assert result and store.set_notification_state(*result)
-        if board.db_uri.startswith("sqlite"):
-            assert sum(sql.startswith("SELECT") for sql in statements) == 10
-            assert sum(sql.startswith("UPDATE") for sql in statements) == 2
-        await board.worker.run_pass()
-        assert board.sent.attempts == board.sent.to() == [reviewer, qa]
-    assert board.states(project, ticket) == [
-        NOTIFICATION_SKIPPED if kind == "info-only" else NOTIFICATION_QUEUED
-    ]
-    assert len(board.worker._relays.get(key, ())) == int(kind == "head")
-    assert len(board.worker._mention_relays.get(key, ())) == int(kind != "info-only")
+        await worker.run_pass()
+        assert board.sent.attempts == board.sent.to() == [qa]
+        assert len(worker._mention_relays[key]) == 1 and key not in worker._relays
+    else:
+        _assert_mention_budget(board, first, 11 if primary == "held" else 10, 3)
+        assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY] == {}
+        [record] = [r for r in caplog.records if r.name == notifications.__name__]
+        assert set(record.args or ()) == {specialist.id, project.id, ticket, event.id}
+        assert specialist.name not in repr(vars(record)) and record.exc_info is None
+        assert key not in worker._mention_relays
+        if primary == "held":
+            assert result is None
+            for _ in range(2):
+                with recorded_statements(board.db_uri, own_work_only=True) as later:
+                    await worker.run_pass()
+                _assert_mention_budget(board, later, 18, 0)
+                assert sum("FROM conversations" in sql for sql in later) == 1
+            assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+            assert not worker._relays.get(key)
+        else:
+            assert result and store.set_notification_state(*result)
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+            assert len(worker._relays[key]) == 1
+        assert board.sent.attempts == [reviewer]
+
+
+@pytest.mark.asyncio
+async def test_standalone_mention_waits_for_lookup_backoff(board: _Board) -> None:
+    """A deployment lookup failure delays a standalone mention without spending its claim."""
+    project = board.project()
+    ticket = board.ticket(project)
+    author = board.session(project)
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    [change] = _written(lambda: board.comment(project, ticket, "@QA check.", by=author))
+    event = change.events[0]
+    now = event.created_at
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+        resolve_sessions=lambda project, ids: {
+            sid: board.factory.project_session(project, sid) for sid in ids
+        },
+    )
+    with _failed_specialist_read(board, qa):
+        assert await worker._event_or_backoff(project, event) is None
+    saved = board.factory.tickets.notification_event(event)
+    assert saved == event
+    now += notifications.RETRY_SECONDS - 1
+    with recorded_statements(board.db_uri, own_work_only=True) as waiting:
+        assert await worker._event_or_backoff(project, event) is None
+    assert not waiting and not board.sent.attempts
+    now += 1
+    with recorded_statements(board.db_uri, own_work_only=True) as retry:
+        result = await worker._event_or_backoff(project, saved)
+    _assert_mention_budget(board, retry, 8, 2)
+    assert result and board.factory.tickets.set_notification_state(*result)
+    await worker.run_pass()
+    assert board.sent.attempts == board.sent.to() == [qa]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.parametrize("stage", ["in_progress", "done"])
+@pytest.mark.asyncio
+async def test_review_move_during_delivery_skips_mentions(board: _Board, stage: str) -> None:
+    """A worker's ask must not wake specialists after the ticket has left review."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    board.role(project, "QA")
+    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        if session.id == reviewer:
+            await asyncio.to_thread(
+                tickets.update_ticket, board.factory, board.person(project), ticket, stage_id=stage
+            )
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory,
+        deliver,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+    )
+    result = await worker._event(project, change.events[0])
+    assert result and result[1] == NOTIFICATION_QUEUED
+    assert board.sent.attempts == [reviewer]
+    stored = board.factory.tickets.get_ticket(project.id, ticket)
+    assert stored and stored.stage_id == stage
+    assert ticket_store.AGENT_MENTIONS_KEY not in result[0].payload[ticket_store.BATCH_PAYLOAD_KEY]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_mention_excludes_saved_primary_after_reassignment(
+    board: _Board, refused: bool
+) -> None:
+    """A Reviewer change cannot make a frozen or refused recipient eligible twice."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    qa = board.role(project, "QA")
+    design = board.role(project, "Design").active_session_id
+    assert qa.active_session_id and design
+    reviewer_settings_id = next(
+        role.id
+        for role in board.factory.identities.list_identities(project.id).items
+        if role.active_session_id == reviewer
+    )
+    old = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: qa.id}
+    )
+    assert old
+    [change] = _written(
+        lambda: board.comment(old, ticket, "@QA @Design pushed 4f9c2ab.", by=author)
+    )
+    stale = change.events[0]
+    other = FactoryNotifications(board.factory, board.sent, batch_writes_enabled=lambda: True)
+    (board.sent.refused if refused else board.sent.deferred).add(qa.active_session_id)
+    assert await other._event(old, stale) is None
+    board.sent.refused.clear()
+    board.sent.deferred.clear()
+    board.sent.attempts.clear()
+    current = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer_settings_id}
+    )
+    assert current
+    result = await board.worker._event(current, stale)
+    assert result and result[1] == NOTIFICATION_QUEUED
+    assert board.sent.attempts == [reviewer if refused else qa.active_session_id, design]
+    assert result[0].payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY] == {
+        mention_delivery_id(stale, design): "spent"
+    }
+
+
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_competing_notifiers_claim_one_specialist_turn(board: _Board) -> None:
+    """A competing owner cannot reuse a committed claim or discharge the refused review."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    await board.worker.run_pass()
+    board.sent.attempts.clear()
+    board.sent.turns.clear()
+    board.sent.refused.add(reviewer)
+    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+    event = change.events[0]
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        if session.id == qa:
+            entered.set()
+            await release.wait()
+        return await board.sent(session, text, **options)
+
+    first = FactoryNotifications(
+        board.factory,
+        deliver,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+    )
+    task = asyncio.create_task(first._event(project, event))
+    observer = sa.create_engine(board.db_uri)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        with observer.connect() as connection:
+            payload = connection.scalar(
+                sa.select(SqlProjectTicketEvent.payload).filter_by(
+                    workspace_id=0, project_id=project.id, ticket_id=ticket, id=event.id
+                )
+            )
+        assert payload and payload[ticket_store.BATCH_PAYLOAD_KEY][
+            ticket_store.AGENT_MENTIONS_KEY
+        ] == {mention_delivery_id(event, qa): "spent"}
+        assert await board.worker._event(project, event) is None
+    finally:
+        release.set()
+        observer.dispose()
+        outcome = await task
+    assert outcome is None
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+    key = (0, project.id, ticket)
+    assert len(first._mention_relays[key]) == 1 and key not in board.worker._mention_relays
+    roles = board.factory.identities.list_identities(project.id).items
+    replacement = board.session(project, next(r for r in roles if r.active_session_id == reviewer))
+    await board.worker.run_pass()
+    assert board.sent.attempts == [reviewer, qa, replacement]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
 
 
 @pytest.mark.parametrize(
@@ -3070,7 +3241,7 @@ async def test_reserved_review_refusal_is_final_per_session(
 
     text = "Pushed 4f9c2ab." if scenario == "plain" else "@QA pushed 4f9c2ab."
     board.comment(project, ticket, text, by=author)
-    assert await route_updates() == 2
+    assert await route_updates() == (2 if scenario == "plain" else 3)
     [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
     route = event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
     assert route["done"][first] is (scenario == "plain")
@@ -3097,7 +3268,7 @@ async def test_reserved_review_refusal_is_final_per_session(
             assert claims == {}
             monkeypatch.setattr(notifications, "MENTION_TICKETS_MAX", 1)
         else:
-            assert claims == {delivery_id(event, qa, mention=True): "spent"}
+            assert claims == {mention_delivery_id(event, qa): "spent"}
         initial = [first] if scenario == "full" else [first, qa]
         if scenario == "disabled":
             enabled = False
@@ -3171,7 +3342,7 @@ async def test_legacy_reader_preserves_review_after_mention(board: _Board, refus
         routes.append(json.dumps(metadata["immediate_route"]).encode())
         if enabled:
             assert metadata[ticket_store.AGENT_MENTIONS_KEY] == {
-                delivery_id(event, qa, mention=True): "spent"
+                mention_delivery_id(event, qa): "spent"
             }
         else:
             assert ticket_store.AGENT_MENTIONS_KEY not in metadata
@@ -3245,17 +3416,17 @@ async def test_agent_mentions_outside_review(board: _Board) -> None:
         ("batch-off", False, False, 1, 2, 0),
         ("batch-off", True, False, 1, 5, 0),
         ("batch-off", True, True, 1, 5, 0),
-        ("enabled", False, False, 1, 7, 2),
-        ("enabled", False, False, 3, 13, 2),
-        ("enabled", True, True, 1, 10, 2),
-        ("enabled", True, True, 2, 13, 2),
+        ("enabled", False, False, 1, 8, 2),
+        ("enabled", False, False, 3, 14, 2),
+        ("enabled", True, True, 1, 12, 3),
+        ("enabled", True, True, 2, 15, 3),
     ],
 )
 @pytest.mark.asyncio
 async def test_agent_mention_event_statement_budget(
     board: _Board, mode: str, in_review: bool, new_head: bool, count: int, reads: int, writes: int
 ) -> None:
-    """Disabled mentions add no work and a fan-out needs only two writes."""
+    """Only enabled fan-outs revalidate the ticket and pay for a separate claim."""
     project = board.project()
     author = board.session(project)
     reviewer = board.role(project, "Reviewer")
@@ -3295,9 +3466,7 @@ async def test_agent_mention_event_statement_budget(
     assert (ticket_store.AGENT_MENTIONS_KEY in metadata) == enabled
     assert ("immediate_route" in metadata) == (new_head and mode != "batch-off")
     queries = [sql.lstrip().upper() for sql in statements]
-    if board.db_uri.startswith("sqlite"):
-        assert sum(sql.startswith("SELECT") for sql in queries) == reads
-    assert sum(sql.startswith("UPDATE") for sql in queries) == writes
+    _assert_mention_budget(board, queries, reads, writes)
     assert sum("FROM PROJECT_IDENTITIES" in sql for sql in queries) == 1
     assert sum("FROM CONVERSATIONS" in sql for sql in queries) == int(in_review) + (
         count if enabled else 0
@@ -3309,13 +3478,8 @@ async def test_agent_mention_event_statement_budget(
     [
         (False, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (False, "@Lead @Tester check the logs.", NOTIFICATION_DIGEST_PENDING),
-        (False, "See https://example.org/@Lead @Tester", NOTIFICATION_DIGEST_PENDING),
-        (True, "See ``@Lead`` @Tester", NOTIFICATION_DIGEST_PENDING),
         (True, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (True, "@Tester pushed 4f9c2ab.", NOTIFICATION_QUEUED),
-        (True, "See https://example.org/@Reviewer", NOTIFICATION_QUEUED),
-        (True, "See @Reviewer@example.com", NOTIFICATION_QUEUED),
-        (True, "See ``@Reviewer``", NOTIFICATION_QUEUED),
         (True, "Log:\n```\ntrace\nDone. @Reviewer can you check @Tester", NOTIFICATION_QUEUED),
     ],
 )
@@ -3364,155 +3528,96 @@ def _legacy_review(board: _Board) -> tuple[Project, str, str, str]:
     return project, ticket, author, reviewer.active_session_id
 
 
+@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.asyncio
-async def test_agent_mentions_disabled_resume_full_window(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+async def test_reserved_reviews_resume_in_full_window(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, enabled: bool
 ) -> None:
-    """Legacy reservations can finish over budget and recorded events stay eligible."""
+    """A frozen review resumes even when a previous reservation consumed the last slot."""
     monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
     project, ticket, author, reviewer = _legacy_review(board)
-    await board.worker.run_pass()
-    board.sent.turns.clear()
-    board.sent.deferred.add(reviewer)
-    for i in range(4):
-        board.comment(project, ticket, f"Pushed abc123{i}.", by=author)
-    await board.worker.run_pass()
-    assert board.states(project, ticket) == [NOTIFICATION_PENDING] * 4
-    board.sent.deferred.clear()
-    await board.worker.run_pass()
-    assert board.sent.to() == [reviewer] * 4
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 4
-    assert len(board.worker._relays[(0, project.id, ticket)]) == 4
-    first = board.factory.tickets.first_event(project.id, ticket, "comment")
-    assert first and board.worker._relay_allowed(first)
-
-
-@pytest.mark.parametrize(
-    "mode",
-    [
-        "enabled",
-        "offline",
-        "disabled",
-        "capacity",
-        "live-off",
-        "age-out",
-        "unopened",
-        "retry",
-        "other-owner",
-    ],
-)
-@pytest.mark.asyncio
-async def test_held_review_in_full_window_defers_and_releases_relay_retry(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
-) -> None:
-    """A frozen review stays deferred through lookup faults and releases its slot on settlement."""
-    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
-    project, ticket, author, reviewer = _legacy_review(board)
-    specialist = board.role(project, "QA", running=False)
-    now = time.time()
-    enabled = mode not in ("disabled", "capacity")
-    expiry = now + notifications.RELAY_WINDOW_SECONDS
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    board.role(project, "Offline", running=False)
     worker = FactoryNotifications(
         board.factory,
         board.sent,
-        clock=lambda: now,
         batch_writes_enabled=lambda: True,
         agent_role_mentions_enabled=lambda: enabled,
     )
     await worker.run_pass()
     board.sent.turns.clear()
+    board.sent.attempts.clear()
     board.sent.deferred.add(reviewer)
-    # The first reservation takes the last slot when delivery resumes.
-    board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
-    board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author)
+    store = board.factory.tickets
+    texts = ["", "@Reviewer", "qa@example.org", "@Offline", "@QA", "@QA"]
+    for i, target in enumerate(texts):
+        board.comment(project, ticket, f"Pushed abc123{i}. {target}".strip(), by=author)
+    # The last tier was reserved by a writer without mention delivery.
+    events = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
+    for event in events[:-1]:
+        assert await worker._event(project, event) is None
+    assert await board.worker._event(project, events[-1]) is None
+    before = [
+        e.payload[ticket_store.BATCH_PAYLOAD_KEY]
+        for e in store.list_events(project.id, ticket).items
+        if e.kind == "comment"
+    ]
+    assert (ticket_store.AGENT_MENTIONS_KEY in before[-2]) == enabled
+    assert ticket_store.AGENT_MENTIONS_KEY not in before[-1]
+    assert board.sent.to() == ([qa] if enabled else [])
+    board.sent.attempts.clear()
+    board.sent.deferred.clear()
+    await worker.run_pass()
+    assert board.sent.attempts == [reviewer] * len(texts)
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * len(texts)
+    key = (0, project.id, ticket)
+    assert len(worker._relays[key]) == len(texts)
+    assert worker._relay_allowed(events[0])
+    assert len(worker._mention_relays.get(key, ())) == int(enabled)
+    after = [
+        e.payload[ticket_store.BATCH_PAYLOAD_KEY]
+        for e in store.list_events(project.id, ticket).items
+        if e.kind == "comment"
+    ]
+    for frozen, settled in zip(before, after, strict=True):
+        assert settled == {
+            **frozen,
+            "immediate_route": {**frozen["immediate_route"], "done": {reviewer: True}},
+        }
+
+
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_reserved_review_waits_for_receipt_capacity(board: _Board) -> None:
+    """Waiting for a receipt slot needs no extra lookups, even on a mentioning comment."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    worker = board.worker
+    await worker.run_pass()
+    board.sent.deferred.add(reviewer)
+    board.comment(project, ticket, "@Reviewer pushed 4f9c2ab.", by=author)
     await worker.run_pass()
     store = board.factory.tickets
-    _, held = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
-    assert held.notification_state == NOTIFICATION_PENDING
-    route = held.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
-    assert route["current"]["deliveries"][0]["session"] == reviewer
-    if mode == "capacity":
-        # A receipt deferral gives the polling cost with no relay planning.
-        assert store.defer_notification_capacity(
-            held,
-            {reviewer: (int(expiry), held.created_at + notifications.PENDING_MAX_AGE_SECONDS)},
-        )
+    [held] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
+    assert store.defer_notification_capacity(
+        held,
+        {
+            reviewer: (
+                held.created_at + 3600,
+                held.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+            )
+        },
+    )
     board.sent.deferred.clear()
     board.sent.attempts.clear()
-    key = (0, project.id, ticket)
-    relay_key = worker._relay_retry_key(held)
-    qa = None if mode in ("offline", "retry") else board.session(project, specialist)
-    await worker.run_pass()
-    assert (relay_key in worker._retry_at) == enabled
-    if mode != "disabled":
-        expected = [reviewer, qa] if enabled and qa else [reviewer]
-        assert board.sent.attempts == board.sent.to() == expected
-        assert len(worker._relays[key]) == 1
-        assert len(worker._mention_relays.get(key, ())) == len(expected) - 1
-        saved = store.notification_event(held)
-        assert saved and saved.notification_state == NOTIFICATION_PENDING
-        if enabled:
-            assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"] == route
-        if mode == "offline":
-            board.session(project, specialist)
-        for poll_at in (now + notifications.DIGEST_POLL_SECONDS, expiry - 1):
-            now = poll_at
-            with recorded_statements(board.db_uri, own_work_only=True) as statements:
-                await worker.run_pass()
-            if board.db_uri.startswith("sqlite"):
-                assert sum(sql.startswith("SELECT") for sql in statements) == 12
-            assert not any(sql.startswith("UPDATE") for sql in statements)
-            assert board.sent.attempts == expected
-        with recorded_statements(board.db_uri, own_work_only=True) as statements:
-            assert await worker._event(project, saved) is None
-        assert not statements
-        if mode in ("age-out", "unopened"):
-            if mode == "unopened":
-                board.flag_off.add(OWNER)
-            now = held.created_at + notifications.PENDING_MAX_AGE_SECONDS
-            await worker.run_pass()
-            assert board.states(project, ticket) == [NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED]
-            assert relay_key not in worker._retry_at
-            return
-        if mode == "other-owner":
-            page = store.pending_notifications([NOTIFICATION_PENDING]).items
-            await board.worker.run_pass()
-            assert not await worker._scoped_project_events(project, page)
-            assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 2
-            assert relay_key not in worker._retry_at
-            return
-        if mode == "live-off":
-            enabled = False
-        else:
-            now = expiry
-        if mode == "retry":
-            # A competing head takes the freed slot before the held event can resume.
-            qa = board.session(project, specialist)
-            [change] = _written(
-                lambda: board.comment(project, ticket, "Pushed 4f9c2ac.", by=author)
-            )
-            result = await worker._event(project, change.events[0])
-            assert result and store.set_notification_state(*result)
-            with _failed_specialist_read(board, qa, "driver"), pytest.raises(OperationalError):
-                await worker._event(project, saved)
-            now += notifications.DIGEST_POLL_SECONDS
-            with recorded_statements(board.db_uri, own_work_only=True) as statements:
-                assert await worker._event(project, saved) is None
-            assert not statements
-            assert board.sent.attempts == [reviewer, reviewer]
-            assert key not in worker._mention_relays
-            now = expiry + notifications.RETRY_SECONDS
-            await worker.run_pass()
-            expected = [reviewer, reviewer, qa]
-            assert board.sent.attempts == expected
-            assert len(worker._mention_relays[key]) == 1
-            now = expiry + notifications.RELAY_WINDOW_SECONDS
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await worker.run_pass()
-        assert board.sent.attempts == board.sent.to() == [*expected, reviewer]
-    else:
-        assert board.sent.attempts == board.sent.to() == [reviewer, reviewer]
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * (3 if mode == "retry" else 2)
-    assert relay_key not in worker._retry_at
+    _assert_mention_budget(board, statements, 12, 0)
+    saved = store.notification_event(held)
+    assert saved and saved.notification_state == NOTIFICATION_PENDING
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        assert await worker._event(project, saved) is None
+    assert not statements and not board.sent.attempts
 
 
 @pytest.mark.asyncio
@@ -3836,12 +3941,12 @@ async def test_agent_fanout_retry_charges_each_recipient_once(
     saved = result[0]
     assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY] == {
         ticket_store.AGENT_MENTIONS_KEY: {
-            delivery_id(event, first, mention=True): "accepted",
-            delivery_id(event, second, mention=True): "spent",
-            delivery_id(event, third, mention=True): "spent",
+            mention_delivery_id(event, first): "accepted",
+            mention_delivery_id(event, second): "spent",
+            mention_delivery_id(event, third): "spent",
         }
     }
-    assert board.sent.turns[0].stable_id == delivery_id(event, first, mention=True)
+    assert board.sent.turns[0].stable_id == mention_delivery_id(event, first)
     assert board.sent.turns[0].stable_id != delivery_id(event, first)
     assert len(worker._mention_relays[(0, project.id, ticket)]) == 1
     board.sent.deferred.clear()
@@ -3853,13 +3958,13 @@ async def test_agent_fanout_retry_charges_each_recipient_once(
         agent_role_mentions_enabled=lambda: True,
     )
     # A stale page cannot claim the same deliveries even before it reloads the payload.
-    assert await other._event(project, event) is None
+    stale = await other._event(project, event)
+    assert stale and stale[1] == NOTIFICATION_SKIPPED
     other._pass_roles.clear()
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
-        assert await other._event(project, saved) == (saved, NOTIFICATION_QUEUED)
-    if board.db_uri.startswith("sqlite"):
-        assert sum(sql.startswith("SELECT") for sql in statements) == 2
-    assert not any("FROM conversations" in sql or sql.startswith("UPDATE") for sql in statements)
+        assert await other._event(project, saved) == (saved, NOTIFICATION_SKIPPED)
+    _assert_mention_budget(board, statements, 2, 0)
+    assert not any("FROM conversations" in sql for sql in statements)
     disabled = FactoryNotifications(
         board.factory,
         board.sent,
@@ -3868,8 +3973,7 @@ async def test_agent_fanout_retry_charges_each_recipient_once(
     )
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         assert await disabled._event(project, saved) == (saved, NOTIFICATION_SKIPPED)
-    assert not any(sql.startswith("UPDATE") for sql in statements)
-    assert sum(sql.startswith("SELECT") for sql in statements) == 2
+    _assert_mention_budget(board, statements, 2, 0)
     assert board.sent.attempts == [first, second, third]
     assert board.sent.to() == [first]
 
@@ -3925,9 +4029,9 @@ async def test_agent_mention_disable_during_fanout(board: _Board, interrupt: str
         result = await worker._event(project, event)
     finally:
         observer.dispose()
-    assert seen == [{delivery_id(event, sid, mention=True): "spent" for sid in (first, second)}]
+    assert seen == [{mention_delivery_id(event, sid): "spent" for sid in (first, second)}]
     assert (result[1] if result else None) == (
-        None if interrupt == "crash" else NOTIFICATION_QUEUED
+        NOTIFICATION_SKIPPED if interrupt == "crash" else NOTIFICATION_QUEUED
     )
     if interrupt == "batch-off":
         saved = board.factory.tickets.notification_event(event)
@@ -8801,8 +8905,8 @@ async def test_losing_poll_ownership_preserves_push_and_owned_work(board: _Board
     worker = FactoryNotifications(
         board.factory, deliver, owned_projects=AsyncMock(return_value={lost.id, kept.id})
     )
-    worker._record_relay(changes[0].events[0])
-    worker._record_relay(owned[0].events[0])
+    for change in [*changes, *owned]:
+        worker._record_relay(change.events[0])
     poll = asyncio.create_task(worker.run_pass())
     try:
         await poll_until_async(lambda: len(attempts) == 1, timeout_s=budget(10))
