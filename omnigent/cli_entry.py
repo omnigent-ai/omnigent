@@ -29,6 +29,11 @@ def _is_launched_host_start(argv: Sequence[str]) -> bool:
 
 def main() -> None:
     """Run the CLI, first starting a launched host's runner zygote."""
+    if sys.argv[1:] == ["--version"] and "OMNIGENT_REQUIRE_WRAPPER" not in os.environ:
+        from omnigent.update_check import format_version
+
+        print(format_version())
+        return
     with contextlib.suppress(Exception):
         if _is_launched_host_start(sys.argv[1:]):
             from omnigent.host.runner_zygote import prestart_runner_zygote
