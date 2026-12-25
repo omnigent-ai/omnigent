@@ -227,6 +227,7 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
+from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -1139,8 +1140,6 @@ async def _best_effort_stop(
     :returns: The sub-agent descendant ids it looked up, so the caller can
         clean them up too; empty when the lookup failed.
     """
-    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
-
     try:
         if cleanup:
             descendant_ids = (

@@ -264,6 +264,7 @@ _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
+_DELETE_ITEM_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
 _USAGE_METADATA_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
@@ -2573,8 +2574,44 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ) from exc
             raise
 
-    def _discard_unbound_conversation(self, conversation_id: str) -> None:
+    def _discard_unbound_conversation(
+        self, conversation_id: str, *, copied_history: bool = False
+    ) -> None:
         """Undo an unpublished conversation when metadata admission was rejected."""
+
+        if copied_history:
+
+            def discard_items(session: Session) -> bool:
+                keys = session.execute(
+                    select(SqlConversationItem.id, SqlConversationItem.created_at)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                    )
+                    .order_by(SqlConversationItem.position)
+                    .limit(_DELETE_ITEM_BATCH_SIZE)
+                ).all()
+                if not keys:
+                    return False
+                delete_fts_by_conversation_ids(
+                    session, [conversation_id], item_ids=[key.id for key in keys]
+                )
+                session.execute(
+                    delete(SqlConversationItem).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                            [tuple(key) for key in keys]
+                        ),
+                    )
+                )
+                return True
+
+            while run_write_transaction(
+                self._conv_session_immediate, "discard_unbound_conversation_items", discard_items
+            ):
+                pass
+            discard_fork_journal(self._session_immediate, conversation_id)
 
         def write(session: Session) -> bool:
             keys = list(
@@ -11607,8 +11644,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         except OmnigentError:
             if fence_project:
-                self._discard_unbound_conversation(new_conv_id)
-                discard_fork_journal(self._session_immediate, new_conv_id)
+                self._discard_unbound_conversation(new_conv_id, copied_history=True)
             raise
 
         return _to_conversation(new_conv, fork_meta, fork_labels)

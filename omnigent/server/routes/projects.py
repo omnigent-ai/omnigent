@@ -30,6 +30,12 @@ from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
 from omnigent.server.auth import AuthProvider
+from omnigent.server.project_cleanup_walks import (
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    cleanup_walk_scope,
+    current_cleanup_budget,
+)
 from omnigent.server.project_session_cleanup import (
     CLEANUP_LABEL_KEYS,
     HostUpgradeRequired,
@@ -498,12 +504,6 @@ def create_projects_router(
                 after = member_ids[-1]
                 continue
             break
-        from omnigent.server.project_cleanup_walks import (
-            CleanupCollectionTooLarge,
-            CleanupPending,
-            current_cleanup_budget,
-        )
-
         # Only whole families that finished preflight may enter the apply loop.
         preflighted: list[tuple[str, list[Conversation]]] = []
         local: dict[str, list[Conversation]] = {}
@@ -602,8 +602,6 @@ def create_projects_router(
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        from omnigent.server.project_cleanup_walks import cleanup_walk_scope
-
         with cleanup_walk_scope():
             return await cleanup_factory_project_members(request, user_id, project)
 
@@ -730,7 +728,8 @@ def create_projects_router(
                 )
             except OmnigentError as exc:
                 if live_cleanup and exc.fields.get("cleanup_code") == "members_remaining":
-                    exc.fields = {**exc.fields, **cleanup_fields}
+                    # Locked counts win; the earlier measurement only fills missing fields.
+                    exc.fields = {**cleanup_fields, **exc.fields}
                 raise
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

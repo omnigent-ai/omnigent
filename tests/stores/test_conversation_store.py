@@ -9152,11 +9152,28 @@ def test_fork_conversation_files_into_project(
 ) -> None:
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.utils import _supports_fts5
+
     project_id = "b" * 32
     projects = SqlAlchemyProjectStore(conversation_store.storage_location)
     projects.create(project_id, "Board", None)
     source = conversation_store.create_conversation(title="src")
     conversation_store.set_conversation_project(source.id, project_id)
+    history = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="saved-response",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Saved source history"}]
+                ),
+            )
+        ],
+    )
 
     filed_fork = conversation_store.fork_conversation(source.id, project_id=project_id)
     assert filed_fork.project_id == project_id
@@ -9173,13 +9190,44 @@ def test_fork_conversation_files_into_project(
             source.id, continue_source=continue_source, fence_project=True
         )
         assert unfiled.project_id is None
+        rejected_id = uuid.uuid4().hex
         with pytest.raises(OmnigentError, match="Project not found"):
             conversation_store.fork_conversation(
                 source.id,
+                conversation_id=rejected_id,
                 project_id=project_id,
                 continue_source=continue_source,
                 fence_project=True,
             )
+        assert conversation_store.get_conversation(source.id) is not None
+        assert conversation_store.list_items(source.id).data == history
+        assert conversation_store.get_conversation(rejected_id) is None
+        with conversation_store._conv_engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlConversationItem)
+                    .where(SqlConversationItem.conversation_id == rejected_id)
+                )
+                == 0
+            )
+            if _supports_fts5(conversation_store._conv_engine.dialect.name):
+                assert (
+                    connection.scalar(
+                        text(
+                            "SELECT count(*) FROM conversation_items_fts "
+                            "WHERE conversation_id = :id"
+                        ),
+                        {"id": rejected_id},
+                    )
+                    == 0
+                )
+                assert connection.scalar(
+                    text(
+                        "SELECT count(*) FROM conversation_items_fts WHERE conversation_id = :id"
+                    ),
+                    {"id": source.id},
+                ) == len(history)
 
 
 def test_fork_copies_terminal_launch_args_by_default(

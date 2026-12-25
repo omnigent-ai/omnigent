@@ -347,6 +347,7 @@ class SessionTriggerConfig(BaseModel):
             return False
         if self.session_ids is not None and conversation.id not in self.session_ids:
             return False
+        # Keep framework identity labels in sync with _MATCHING_SESSION_LABEL_KEYS.
         if self.created_by_session_id is not None:
             creator = conversation.labels.get(CREATED_BY_SESSION_LABEL_KEY)
             if self.created_by_session_id not in (
