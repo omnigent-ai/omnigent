@@ -18,6 +18,7 @@ from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, wo
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.beta.connection_rules import RULE_CAP
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     CLAIM_KIND,
@@ -39,6 +40,7 @@ from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
+    document_provider,
     is_connection_watcher,
     managed_run_problem,
     managed_task_message,
@@ -1611,7 +1613,7 @@ def _require_owner(task: ScheduledTask, owner: str | None, provider: ConnectionP
 
 
 def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> None:
-    """Stop a deleted project's managers before retention discards their binding records."""
+    """Stop a deleted project's watchers before retention discards their documents."""
     store = factory.beta
     lease = f"slack-manager-cleanup:{current_workspace_id()}:{project_id}"
     holder = uuid.uuid4().hex
@@ -1627,6 +1629,18 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
         page = factory.beta.list_docs_after_gate(
             project_id, BINDING_KIND, after=state.get("cursor"), limit=MANAGER_BINDING_PAGE_SIZE
         )
+        documents = [(BINDING_KIND, "Slack binding", doc) for doc in page.items]
+        if page.next_cursor is None:
+            # One page holds a project's rules: the page size is their kind's cap.
+            rules = factory.beta.list_docs_after_gate(
+                project_id, "connection_rule", limit=RULE_CAP
+            )
+            if rules.next_cursor is not None:
+                raise OmnigentError(
+                    "The project holds more connection rules than its cap",
+                    code=ErrorCode.CONFLICT,
+                )
+            documents += [("connection_rule", "connection rule", doc) for doc in rules.items]
         stuck = state.get("stuck") is True
         if page.unreadable:
             _logger.warning(
@@ -1634,28 +1648,32 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 "orphaned managers stop before polling",
                 project_id,
             )
-        for doc in page.items:
-            if doc.payload.get("v") != 1:
+        for kind, label, doc in documents:
+            provider = document_provider(kind, doc.payload)
+            if doc.payload.get("v") != 1 or provider is None:
                 _logger.warning(
-                    "Deleting an unsupported Slack binding for project %s without interpreting it",
+                    "Deleting an unsupported %s for project %s without interpreting it",
+                    label,
                     project_id,
                 )
                 continue
+            owner = provider.owner(doc.payload)
             try:
                 cleanup_pending_manager(
                     factory,
                     project_id,
                     doc.key,
                     doc.payload,
-                    provider=SLACK,
-                    actor=doc.payload.get("linked_by"),
+                    provider=provider,
+                    actor=owner,
                     bounded=True,
                     clear=False,
                 )
             except _ManagerRetirementConflict:
                 # Keep the changed task while releasing the deleted project's data.
-                record(
-                    factory.beta,
+                _audit(
+                    factory,
+                    provider,
                     project_id,
                     "manager_repair_conflict",
                     binding_id=doc.key,
@@ -1670,26 +1688,32 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 if snapshot is not None and snapshot.state != "deleted":
                     try:
                         teardown_watcher_sandbox(
-                            factory, snapshot, doc.payload, (project_id, doc.key), SLACK
+                            factory, snapshot, doc.payload, (project_id, doc.key), provider
                         )
                     except OmnigentError:
-                        # Kept for the next pass to stop again; the other links go on.
-                        _logger.warning("Could not stop Slack link %s's sandbox", doc.key)
+                        # Kept for the next pass to stop again; the other documents go on.
+                        _logger.warning(
+                            "Could not stop %s %s %s's sandbox",
+                            provider.name,
+                            provider.noun,
+                            doc.key,
+                        )
                         stuck = True
                         continue
                 action = stop_manager(
                     tasks,
                     project_id,
                     doc.payload,
-                    provider=SLACK,
-                    actor=doc.payload.get("linked_by"),
+                    provider=provider,
+                    actor=owner,
                     bounded=True,
                     permissions=factory.slack_manager_permissions,
                     snapshot=snapshot,
                     target=(project_id, doc.key),
                 )
-                record(
-                    factory.beta,
+                _audit(
+                    factory,
+                    provider,
                     project_id,
                     action,
                     binding_id=doc.key,
