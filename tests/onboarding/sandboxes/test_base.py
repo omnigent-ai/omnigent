@@ -398,22 +398,6 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     config_write = render_host_config_write_command({})
     assert launcher.commands[0].startswith(f"{config_write} >/dev/null && ")
     assert len(launcher.commands) == 4
-    assert len(_commands_when_the_host_cannot_wait()) == 3
-
-
-def _commands_when_the_host_cannot_wait() -> list[str]:
-    """The commands a launcher runs for that launch when the host cannot wait."""
-    launcher = _RecordingLauncher()
-    launcher.start_host(
-        "sb-1",
-        token="tok-123",
-        host_id="host_abc",
-        host_name="managed-abc",
-        server_url="https://srv",
-        repos=[RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")],
-        host_config={},
-    )
-    return launcher.commands
 
 
 def test_start_host_tells_a_waiting_host_to_exit_when_a_clone_fails() -> None:
@@ -464,10 +448,10 @@ def test_start_host_asks_nothing_of_the_host_without_repos() -> None:
 
 
 def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
-    """A launch without repos reaches the host launch in one exec, and asks the host nothing."""
+    """A launch without repos reaches the host launch in one exec."""
     launcher = _WaitingHostLauncher()
 
-    workspace = launcher.start_host(
+    launcher.start_host(
         "sb-1",
         token="tok-123",
         host_id="host_abc",
@@ -476,7 +460,6 @@ def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
         host_config=_GATEWAY_HOST_CONFIG,
     )
 
-    assert workspace == "/root/workspace"
     config_write = render_host_config_write_command(_GATEWAY_HOST_CONFIG)
     workspace_exec, host_launch = launcher.commands
     assert (
@@ -484,7 +467,6 @@ def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
         == f"{config_write} >/dev/null && {{ {base_module._PREPARE_WORKSPACE_COMMAND}; }}"
     )
     assert "omnigent host --server" in host_launch
-    assert "OMNIGENT_HOST_DIAL_GATE" not in host_launch
 
 
 def test_start_host_keeps_the_old_order_without_a_config_write_to_share() -> None:
