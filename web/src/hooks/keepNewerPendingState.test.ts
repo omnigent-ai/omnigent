@@ -234,6 +234,38 @@ describe("keepStreamedLiveness", () => {
     expect(fetched.data[1]?.status).toBe("running");
   });
 
+  it("follows pinned pages when the stream unpins a row while the first page is in flight", async () => {
+    let respond: ((response: Response) => void) | undefined;
+    vi.mocked(authenticatedFetch)
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            respond = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        jsonListResponse([livenessRow("sess_later", { labels: { [PINNED_LABEL_KEY]: "1" } })]),
+      );
+    const request = fetchPinnedConversations(false, 1);
+    noteStreamLiveness([{ ...livenessRow("sess_unpinned"), labels: {} }]);
+    respond!(
+      new Response(
+        JSON.stringify({
+          object: "list",
+          data: [livenessRow("sess_unpinned", { labels: { [PINNED_LABEL_KEY]: "2" } })],
+          first_id: "sess_unpinned",
+          last_id: "sess_unpinned",
+          has_more: true,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const result = await request;
+    expect(result.conversations.map((c) => c.id)).toEqual(["sess_later"]);
+    expect(result.filterHonored).toBe(true);
+  });
+
   it("keeps the later runner reading when both carry runner_observed_at", () => {
     const since = currentLivenessOrder();
     noteStreamLiveness([

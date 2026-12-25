@@ -2209,6 +2209,21 @@ async function fetchPinnedScope(
     expand_families: "true",
   });
   const byId = new Map<string, Conversation>();
+  // Honored iff the server returned nothing, or everything it returned is
+  // actually pinned. An old server returns unfiltered rows (none pinned), so a
+  // non-empty raw page with fewer pinned rows means the filter was ignored.
+  //
+  // Ambiguity: an EMPTY page is treated as honored, but "new server, no pins"
+  // and "old server, zero sessions" are indistinguishable here — we infer
+  // honored-ness from row contents rather than an explicit capability marker.
+  // This is safe in practice: an old server returns an empty page only when the
+  // account has no sessions at all, so any leftover localStorage pin ids point
+  // at sessions that no longer exist. The migration's PATCH to those ids 404s,
+  // the write is recorded as failed, and the id is RETAINED in localStorage
+  // (not cleared) — so no pin is lost even in this corner. Closing the window
+  // fully would need a server capability flag; deferred since pins haven't
+  // shipped yet.
+  let filterHonored = true;
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
@@ -2233,39 +2248,20 @@ async function fetchPinnedScope(
       rethrowListTimeout(error, true);
       throw error;
     }
+    const serverRowsPinned = wirePage.data.every(
+      (row) => row.labels?.[PINNED_LABEL_KEY] != null || !!row.family,
+    );
+    if (!serverRowsPinned) filterHonored = false;
     const reconciled = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
     const page = applySessionTombstones(reconciled, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
-    if (
-      !page.has_more ||
-      !page.last_id ||
-      page.last_id === after ||
-      page.data.some((row) => row.labels?.[PINNED_LABEL_KEY] == null && !row.family)
-    )
-      break;
+    if (!page.has_more || !page.last_id || page.last_id === after || !serverRowsPinned) break;
     after = page.last_id;
   }
   const rows = [...byId.values()];
   const conversations = rows.filter(
     (c) => c.labels?.[PINNED_LABEL_KEY] != null || c.family?.pinned,
   );
-  // Honored iff the server returned nothing, or everything it returned is
-  // actually pinned. An old server returns unfiltered rows (none pinned), so a
-  // non-empty raw page with fewer pinned rows means the filter was ignored.
-  //
-  // Ambiguity: an EMPTY page is treated as honored, but "new server, no pins"
-  // and "old server, zero sessions" are indistinguishable here — we infer
-  // honored-ness from row contents rather than an explicit capability marker.
-  // This is safe in practice: an old server returns an empty page only when the
-  // account has no sessions at all, so any leftover localStorage pin ids point
-  // at sessions that no longer exist. The migration's PATCH to those ids 404s,
-  // the write is recorded as failed, and the id is RETAINED in localStorage
-  // (not cleared) — so no pin is lost even in this corner. Closing the window
-  // fully would need a server capability flag; deferred since pins haven't
-  // shipped yet.
-  const filterHonored =
-    rows.length === 0 ||
-    rows.every((row) => row.labels?.[PINNED_LABEL_KEY] != null || !!row.family);
   // Keep ownership-dependent filtering in the reactive query selector.
   return { conversations, filterHonored };
 }
