@@ -1506,6 +1506,77 @@ def test_terminal_uses_selected_provider_and_does_not_grant_other_harnesses(
 
 
 @pytest.mark.parametrize(
+    ("ambient_env", "configured_gateway", "mints_profile"),
+    [
+        ({}, {}, True),
+        ({"HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "factory-token-reader"}, {}, False),
+        (
+            {
+                "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL": "https://workspace.example.com/ai-gateway/anthropic",
+                "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "factory-token-reader",
+            },
+            {},
+            False,
+        ),
+        (
+            {"HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "factory-token-reader"},
+            {
+                "HARNESS_CLAUDE_SDK_GATEWAY_HOST": "https://workspace.example.com",
+                "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL": "https://workspace.example.com/ai-gateway/anthropic",
+                "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "configured-gateway-auth",
+            },
+            True,
+        ),
+    ],
+)
+def test_terminal_profile_mint_does_not_replace_an_auth_command_override(
+    monkeypatch: pytest.MonkeyPatch,
+    ambient_env: dict[str, str],
+    configured_gateway: dict[str, str],
+    mints_profile: bool,
+) -> None:
+    from omnigent.inner import claude_model_access as module
+    from omnigent.runtime import workflow
+
+    for name in tuple(os.environ):
+        if name.startswith("HARNESS_CLAUDE_SDK_"):
+            monkeypatch.delenv(name)
+    for name, value in ambient_env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._databricks_gateway_host",
+        lambda profile: "https://workspace.example.com",
+    )
+    monkeypatch.setattr(module, "_resolve_auth_executable", Mock())
+    monkeypatch.setattr(module, "_pin_auth_python_runtime", lambda executable: executable)
+    mint = AsyncMock(return_value="owner-token")
+    monkeypatch.setattr(module, "mint_profile_token", mint)
+    build = Mock(
+        return_value={
+            "HARNESS_CLAUDE_SDK_GATEWAY": "true",
+            "HARNESS_CLAUDE_SDK_DATABRICKS_PROFILE": "owner-profile",
+            **configured_gateway,
+        }
+    )
+    monkeypatch.setattr(workflow, "_build_claude_sdk_spawn_env", build)
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+    )
+    if not mints_profile:
+        with pytest.raises(
+            ClaudeCredentialConfigurationError, match="renewable shell auth helper"
+        ):
+            workflow.claude_terminal_model_access(spec)
+        mint.assert_not_called()
+        return
+    access = workflow.claude_terminal_model_access(spec)
+    assert access is not None
+    assert access.credential() == "owner-token"
+    assert mint.await_args.kwargs["profile"] == "owner-profile"
+
+
+@pytest.mark.parametrize(
     ("field", "reference"),
     [
         ("api_key_ref", "env:CUSTOM_CREDENTIAL"),
