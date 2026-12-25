@@ -47,7 +47,7 @@ import {
   type IdentityPage,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
-import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { getCliServerUrl } from "@/lib/host";
@@ -141,7 +141,8 @@ export interface TeamAccess {
 }
 
 export function teamAccess(owner: boolean, level: number): TeamAccess {
-  return { owner, canManage: owner || level >= LEVEL_MANAGE };
+  // Ranked, so a Comment grant (raw value 5) does not count as manage.
+  return { owner, canManage: owner || grantCovers(level, LEVEL_MANAGE) };
 }
 
 export function FactoryTeamDialog({
@@ -1677,10 +1678,7 @@ function ReviewerChoices({
     }
   }
   const available = identities.filter(
-    (identity) =>
-      !identity.retired &&
-      !identityIds.includes(identity.id) &&
-      (identityIds.length === 0 || identity.created_by_session_id === null),
+    (identity) => !identity.retired && !identityIds.includes(identity.id),
   );
   const unavailableReason = !canManage
     ? REVIEWER_EDIT_ACCESS_MESSAGE
@@ -1697,8 +1695,7 @@ function ReviewerChoices({
       <ReviewerDescription reviewStageName={reviewStageName} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
-        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
-        person.
+        Choose up to {FACTORY_REVIEWERS_MAX} roles, including roles created by the Lead.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState owner={owner} />

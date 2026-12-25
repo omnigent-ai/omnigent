@@ -136,6 +136,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
@@ -393,6 +394,7 @@ class ServerInfoResponse(BaseModel):
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
+    comment_sharing_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -409,6 +411,10 @@ class ServerInfoResponse(BaseModel):
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
+    # Whether the same batch call takes ``dismiss: true`` and closes open
+    # (unread or read) items with the ``not_now`` resolution, atomically
+    # open-only.
+    inbox_dismiss_all: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -500,6 +506,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -2699,6 +2708,7 @@ def create_app(
     ) = None,
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
+    comment_sharing: bool | Callable[[], bool] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -2988,6 +2998,15 @@ def create_app(
         :func:`~omnigent.server.server_config.parse_filesystem_attachment_policy`).
         A callable is evaluated per request. ``None`` uses the server config
         key of the same name, read at startup.
+    :param comment_sharing: Whether comment-only (level 5) grants may be
+        created. When disabled, such grants are rejected (403) and the Share
+        modal hides the Comment option; existing comment grants keep working.
+        Accepts a static bool, a zero-arg callable resolved per request, or
+        ``None`` — which follows the ``comment_sharing`` release feature in
+        ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
+        ``comment_sharing_enabled``.
+        Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
+        build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -4175,6 +4194,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -4577,6 +4597,18 @@ def create_app(
             else filesystem_attachment_allowed_extensions
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
+    if comment_sharing is None:
+        # The feature provider is resolved at each use, unlike OMNIGENT_FEATURES,
+        # which is read at startup, so an embedded deployment can answer live.
+        app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
+            Feature.COMMENT_SHARING
+        )
+    elif callable(comment_sharing):
+        _comment_callable = comment_sharing
+        app.state.comment_sharing = lambda: bool(_comment_callable())
+    else:
+        _comment_static = bool(comment_sharing)
+        app.state.comment_sharing = lambda: _comment_static
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -4611,6 +4643,9 @@ def create_app(
         ),
     )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
+    # Lets session responses show the comment level only to clients that
+    # advertise it (older bundles would read 5 as edit/owner).
+    app.add_middleware(ClientCapabilitiesMiddleware)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
     # outermost WS middleware — a forbidden origin is closed without even
@@ -5500,6 +5535,9 @@ def create_app(
         # grant is allowed. Independent of sharing_mode — drives whether the
         # Share modal shows the "Public access" toggle.
         public_sharing_enabled = app.state.public_sharing()
+        # comment_sharing_enabled: whether comment-only grants may be created —
+        # drives whether the Share modal offers the Comment level.
+        comment_sharing_enabled = app.state.comment_sharing()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5597,6 +5635,7 @@ def create_app(
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
+                "comment_sharing_enabled": comment_sharing_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
@@ -5622,6 +5661,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -5711,6 +5751,7 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
+                "inbox_dismiss_all": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),

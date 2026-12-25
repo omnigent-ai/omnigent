@@ -109,6 +109,7 @@ from omnigent.native.permission_modes import (
     without_codex_permission_args,
 )
 from omnigent.native.session_todos import validate_session_todos
+from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.policies.types import EvaluationContext
 from omnigent.runner.identity import (
     token_bound_runner_id,
@@ -1659,10 +1660,10 @@ def _owner_from_grants(grants: list[SessionPermission]) -> str | None:
 
     :param grants: All grants for the session, as returned by
         ``permission_store.list_for_sessions()[conv_id]``.
-    :returns: The ``user_id`` of the first grant whose level is at least
+    :returns: The ``user_id`` of the first grant whose level is
         :data:`LEVEL_OWNER`, or ``None`` if no such grant exists.
     """
-    return next((g.user_id for g in grants if g.level >= LEVEL_OWNER), None)
+    return next((g.user_id for g in grants if g.level == LEVEL_OWNER), None)
 
 
 def _session_status_from_cache(
@@ -2682,94 +2683,7 @@ def _resolve_harness(*args: Any, **kwargs: Any) -> str | None:
     return _facade._resolve_harness(*args, **kwargs)
 
 
-def _resolve_harness_impl(
-    conv: Conversation | None,
-    *,
-    agent_store: AgentStore | None = None,
-    agent_cache: AgentCache | None = None,
-    agents_by_id: Mapping[str, Agent] | None = None,
-    agent: Agent | None = None,
-) -> str | None:
-    """
-    Resolve the canonical harness for a conversation's bound agent.
-
-    Mirrors :func:`_resolve_llm_model`: loads the parsed spec via the agent
-    cache and returns the executor's harness
-    (``executor.config["harness"]``, else ``executor.type``), canonicalized.
-    Surfacing this on :class:`SessionResponse` lets the REPL render the
-    active credential for the correct provider *family* — anthropic for
-    claude-sdk, openai for codex / openai-agents — instead of guessing the
-    family from the model string (which is wrong when the agent declares no
-    model, e.g. a generic-provider launcher).
-
-    :param conv: The conversation entity, or ``None``.
-    :param agent_store: Optional store for resolving the bound agent.
-    :param agent_cache: Optional cache for loading the bound agent spec.
-    :param agents_by_id: Optional preloaded agents, avoiding per-session store reads.
-    :param agent: The bound agent row when the caller already holds it, so
-        the store is not read again. Ignored unless it is ``conv``'s agent.
-    :returns: The canonical harness (e.g. ``"openai-agents"`` or
-        ``"claude-sdk"``), or ``None`` when unavailable.
-    """
-    if conv is None:
-        return None
-    # A persisted per-session override (validated + canonicalized at
-    # create) wins over the spec's declared harness, so the snapshot
-    # reports what the runner actually spawns.
-    if conv.harness_override:
-        return conv.harness_override
-    if conv.agent_id is None:
-        return None
-    try:
-        from omnigent.harness_aliases import canonicalize_harness
-        from omnigent.runtime import get_agent_cache
-
-        if agents_by_id is not None:
-            agent = agents_by_id.get(conv.agent_id)
-        elif agent is None or agent.id != conv.agent_id:
-            if agent_store is None:
-                from omnigent.runtime._globals import _agent_store
-
-                agent_store = _agent_store
-            if agent_store is None:
-                return None
-            agent = agent_store.get(conv.agent_id)
-        if agent is None:
-            return None
-        if agent_cache is None:
-            agent_cache = get_agent_cache()
-        spec = agent_cache.load_spec(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
-        executor = spec.executor
-        # For a bundled-agent head sub-agent, report the HEAD's own harness,
-        # not the bundle brain's — `harness` is this session's provider family
-        # (a gpt head runs codex, not the claude-sdk brain). Falls back to the
-        # brain harness when the head declares none or can't be matched.
-        if conv.sub_agent_name:
-            from omnigent.runtime.workflow import _find_spec_by_name
-
-            sub = _find_spec_by_name(spec, conv.sub_agent_name)
-            if sub is not None:
-                executor = sub.executor
-        harness = (
-            executor.config.get("harness") or spec.executor.config.get("harness") or executor.type
-        )
-        return canonicalize_harness(harness) or harness
-    # UUID bind failures are wrapped by SQLAlchemy; do not hide broader DB errors.
-    except (
-        KeyError,
-        AttributeError,
-        ValueError,
-        ImportError,
-        OSError,
-        RuntimeError,
-        StatementError,
-        # A corrupt/unparseable cached bundle (e.g. a spec-load race) must
-        # degrade the same as a missing agent, not crash the caller.
-        OmnigentError,
-    ):
-        return None
+_resolve_harness_impl = resolve_session_harness
 
 
 def _validated_harness_override(value: str | None, agent: Agent) -> str | None:
@@ -11300,6 +11214,11 @@ def _build_policy_engine_from_spec_impl(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_task: Any = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
 
@@ -11326,6 +11245,10 @@ def _build_policy_engine_from_spec_impl(
         policy_store=get_policy_store(),
         server_llm=caps.llm,
         host_connection=host_connection,
+        automation_factory=automation_factory,
+        automation_owner=automation_owner,
+        automation_task=automation_task,
+        automation_delete_review=automation_delete_review,
     )
 
 

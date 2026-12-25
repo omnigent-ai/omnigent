@@ -1802,6 +1802,7 @@ async def _get_session_metadata(
     session_id: str,
     *,
     timeout: float,
+    headers: dict[str, str] | None = None,
     include_items: bool = False,
     include_usage: bool = False,
     include_liveness: bool = False,
@@ -1819,6 +1820,7 @@ async def _get_session_metadata(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
     :param timeout: Request timeout in seconds.
+    :param headers: Optional request headers, e.g. the orchestration source.
     :param include_items: Return the latest committed ``items``.
     :param include_usage: Return ``total_cost_usd`` / ``usage_by_model``.
     :param include_liveness: Return ``runner_online`` / ``host_online``.
@@ -1835,6 +1837,7 @@ async def _get_session_metadata(
     return await server_client.get(
         _session_url(session_id),
         params={name: "true" if enabled else "false" for name, enabled in flags.items()},
+        headers=headers,
         timeout=timeout,
     )
 
@@ -6494,7 +6497,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(
@@ -7269,6 +7272,7 @@ async def _session_get_info_via_rest(
             server_client,
             raw_target,
             timeout=30.0,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
             include_usage=include_usage,
             include_liveness=True,
             include_live_status=True,
@@ -7412,7 +7416,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -7456,12 +7460,14 @@ async def _session_share_via_rest(
             }
         )
     # Friendly level name -> the server's numeric permission level
-    # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
-    level_by_name = {"read": 1, "edit": 2, "manage": 3}
+    # (see GrantPermissionRequest; comment is 5, not between read and edit).
+    # "manage" is no longer advertised but still accepted from older callers.
+    level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
@@ -7474,7 +7480,13 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied: dict[str, str] = {"error": "access_denied", "session_id": target}
+        # A 403 isn't always about ownership — e.g. the server refuses comment
+        # grants while comment sharing is off — so pass its reason along.
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public
@@ -8268,6 +8280,7 @@ async def _session_list_via_rest(
             sessions_page = await _collect_global_sessions(
                 server_client,
                 agent_name,
+                conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
@@ -8339,6 +8352,7 @@ async def _collect_created_sessions(
         page = await _collect_global_sessions(
             server_client,
             agent_name,
+            conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
             project=project,
@@ -8657,6 +8671,7 @@ async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
@@ -8683,6 +8698,7 @@ async def _collect_global_sessions(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
         non-empty string.
+    :param conversation_id: Calling session for the orchestration source header, if known.
     :param include_archived: Also return archived sessions, each marked
         ``archived``.
     :param visibility: The server's ownership filter. ``"mine"`` (the
@@ -8723,7 +8739,12 @@ async def _collect_global_sessions(
     if after is not None:
         params["after"] = after
     try:
-        resp = await server_client.get("/v1/sessions", params=params, timeout=30.0)
+        resp = await server_client.get(
+            "/v1/sessions",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            timeout=30.0,
+        )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
     if resp.status_code != 200:

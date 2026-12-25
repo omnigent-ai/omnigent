@@ -32,6 +32,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
 from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
@@ -183,6 +184,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
+    level_rank,
     local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
@@ -1735,7 +1737,7 @@ def _build_session_list_item(
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
-        level = project_level if level is None else max(level, project_level)
+        level = project_level if level is None else max(level, project_level, key=level_rank)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.
@@ -7098,8 +7100,10 @@ async def _maybe_relaunch_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     keyed_wake: bool | None = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
+    held_local_tunnel: bool = False,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7131,9 +7135,17 @@ async def _maybe_relaunch_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param keyed_wake: Whether the woken host routes by its own id, when a caller
         already decided it; ``None`` decides it from *conv* and *request*.
+    :param request_driven: Whether a client request started this wake, when a
+        caller already decided it; ``None`` decides it from *request*. A wake no
+        request started leaves a running sandbox alone while its host is live elsewhere.
+        A request that joins such a wake starts its own, which resumes the sandbox, if
+        that wake left it alone and this replica still has no tunnel to it.
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
+    :param held_local_tunnel: Whether the caller found a tunnel to the host on this
+        replica before deciding to wake it. Its heartbeats can keep the row online, so even
+        a wake no request started then resumes a running sandbox.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7197,6 +7209,12 @@ async def _maybe_relaunch_managed_sandbox(
                 app_state=app_state,
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
+                # A wake no request started skips a running sandbox whose host is live elsewhere,
+                # unless the row may read online only through a tunnel this replica held.
+                skip_if_running=not (
+                    held_local_tunnel
+                    or (isinstance(request, Request) if request_driven is None else request_driven)
+                ),
             )
         else:
             _kick_managed_relaunch(
@@ -7215,6 +7233,40 @@ async def _maybe_relaunch_managed_sandbox(
         await _await_settled_managed_launch(
             launch, conv, conversation_store, timeout_s=launch_wait_s
         )
+    local_host_registry = getattr(app_state, "host_registry", None)
+    if (
+        launch is not None
+        and launch.left_running_host
+        and (isinstance(request, Request) if request_driven is None else request_driven)
+        and local_host_registry is not None
+        and local_host_registry.get(conv.host_id) is None
+    ):
+        # This request joined a wake no request started, which left the running sandbox
+        # alone, and still has no tunnel to it here: start the wake it would have started.
+        with tracker.watch(session_id) as watch:
+            await _raise_if_managed_wake_misses_host_tunnel(
+                conv=conv, host=host, request=request, app_state=app_state
+            )
+            launch = watch.joinable()
+        if launch is None:
+            _kick_managed_wake(
+                session_id=session_id,
+                conv=conv,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                provider=host.sandbox_provider,
+                keyed_wake=(
+                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                ),
+            )
+            launch = tracker.get(session_id)
+        if launch is not None:
+            await _await_settled_managed_launch(
+                launch, conv, conversation_store, timeout_s=launch_wait_s
+            )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -7230,7 +7282,6 @@ async def _maybe_relaunch_managed_sandbox(
     # nothing to re-address — no host binding, no registry wired (single replica,
     # nothing can misroute), the tunnel IS here, or the host is dead everywhere
     # rather than merely elsewhere.
-    local_host_registry = getattr(app_state, "host_registry", None)
     if (
         conv.host_id is not None
         and local_host_registry is not None
@@ -7409,6 +7460,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
 ) -> bool:
@@ -7431,6 +7483,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
     :param request: The client request that triggered the wake, or ``None``.
+    :param request_driven: Whether a client request started this wake, when a caller
+        already decided it; see :func:`_maybe_relaunch_managed_sandbox`.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
@@ -7510,8 +7564,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         app_state=app_state,
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
+        request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
+        # A tunnel found above kept the row online, even if its teardown has removed it since.
+        held_local_tunnel=host_conn is not None,
     )
 
 
@@ -7524,6 +7581,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
@@ -7569,6 +7627,8 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param request_driven: Whether a client request started any wake, for a caller
+        that has one but passes no *request*; ``None`` decides it from *request*.
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
@@ -7606,6 +7666,7 @@ async def ensure_runner_connected(
         app_state=app_state,
         conversation_store=conversation_store,
         request=request,
+        request_driven=request_driven,
         unattended=unattended,
     ):
         conv = await _reread()
@@ -7708,6 +7769,7 @@ async def ensure_runner_connected(
             app_state=app_state,
             conversation_store=conversation_store,
             request=request,
+            request_driven=request_driven,
             unattended=unattended,
         ):
             conv = await _reread()
@@ -7854,6 +7916,8 @@ async def _recover_side_chat_runner_via_source(
             source_client = await _get_runner_client(source_id, runner_router, conversation=source)
         reuse_existing = source_client is not None
         if not reuse_existing:
+            # Passing *request* would apply its routing key to the source's wake; a client
+            # request still marks the wake request-driven.
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,
@@ -7861,6 +7925,7 @@ async def _recover_side_chat_runner_via_source(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 raise_host_refusal=raise_host_refusal,
+                request_driven=isinstance(request, Request),
             )
         if source_client is None or source.runner_id is None:
             return None, side_chat
@@ -8121,6 +8186,7 @@ def _kick_managed_wake(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8140,6 +8206,7 @@ def _kick_managed_wake(
         app_state=app_state,
         provider=provider,
         keyed_wake=keyed_wake,
+        skip_if_running=skip_if_running,
     )
 
 
@@ -8154,6 +8221,7 @@ def _kick_managed_wake_impl(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8176,6 +8244,8 @@ def _kick_managed_wake_impl(
         which the seeded launch status names.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8209,6 +8279,7 @@ def _kick_managed_wake_impl(
             agent_id=conv.agent_id,
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
+            skip_if_running=skip_if_running,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8229,6 +8300,7 @@ async def _run_managed_wake(
     agent_id: str | None = None,
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8264,6 +8336,8 @@ async def _run_managed_wake(
         classifier, or ``None`` to leave it unstamped.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`).
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -8339,6 +8413,7 @@ async def _run_managed_wake(
                 session_id=session_id,
                 repos=repos,
                 force=True,
+                skip_if_running=skip_if_running,
                 on_stage=_on_stage,
                 agent_name=agent_name,
                 slice_key_enabled=(
@@ -9238,6 +9313,7 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    event[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True
     event["user_authored"] = user_authored
     if factory_capped_input:
         event["factory_capped_input"] = True
@@ -9979,6 +10055,7 @@ async def _forward_event_to_runner(
     user_authored: bool,
     factory: FactoryRuntime | None,
     factory_live: bool | None = None,
+    actor_factory_live: bool | None = None,
     runs_genie: bool = False,
 ) -> str:
     """
@@ -10138,6 +10215,7 @@ async def _forward_event_to_runner(
         **host_chrome_turn_flag(),
         **child_questions_turn_flag(),
     }
+    runner_body[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
     caller_user_id = created_by
@@ -10154,7 +10232,7 @@ async def _forward_event_to_runner(
         created_by,
         user_authored=user_authored,
         factory=factory,
-        factory_live=factory_live,
+        factory_live=factory_live if actor_factory_live is None else actor_factory_live,
     )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
@@ -11068,6 +11146,27 @@ async def _dispatch_session_event_to_runner_impl(
     """
     from omnigent.server.session_journal import require_current_workflow_run
 
+    delegate_automation = False
+    actor_factory_live = factory_live
+    if (
+        (created_by is not None or user_authored)
+        and factory is not None
+        and factory.may_be_enabled()
+        and factory_live is not False
+        and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        and conv.project_id is not None
+    ):
+        if factory_project is None:
+            factory_project = await asyncio.to_thread(
+                factory.session_events_project, conv.project_id
+            )
+        if actor_factory_live is None:
+            actor_factory_live = factory_project is not None
+        delegate_automation = factory_project is not None and factory_project.id == conv.project_id
+    body = body.model_copy(
+        update={"data": {**body.data, FACTORY_ROLE_AUTOMATION_KEY: delegate_automation}}
+    )
+
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -11362,6 +11461,7 @@ async def _dispatch_session_event_to_runner_impl(
                 and conv.project_id is not None
                 and factory.may_be_enabled()
                 and factory_live is not False
+                and (not conv.labels.get(PROJECT_IDENTITY_LABEL_KEY) or delegate_automation)
                 and (
                     factory_project is not None
                     or (
@@ -11515,6 +11615,7 @@ async def _dispatch_session_event_to_runner_impl(
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,
         factory_live=factory_live,
+        actor_factory_live=actor_factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13670,11 +13771,27 @@ async def _evaluate_policy_with_fresh_engine(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_delete_review: bool = False,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
+    automation_kwargs: dict[str, Any] = {}
+    if automation_factory is not None:
+        automation_kwargs["automation_factory"] = automation_factory
+        automation_kwargs["automation_owner"] = automation_owner
+    if automation_delete_review:
+        automation_kwargs["automation_delete_review"] = True
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
-            _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx
+            _build_policy_engine_for_context,
+            spec,
+            session_id,
+            conversation_store,
+            conv,
+            ctx,
+            **automation_kwargs,
         )
         # The evaluation's label and session-state writes are store transactions:
         # run them in a worker, still under this session's evaluation lock, so they
@@ -13688,6 +13805,10 @@ def _build_policy_engine_for_context(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """
     Build a fresh engine; read an unread tool result only if it could see it.
@@ -13701,7 +13822,20 @@ def _build_policy_engine_for_context(
         it, the runner's reply is parsed into it here, before evaluation.
     :returns: The engine.
     """
-    engine = _build_policy_engine_from_spec(spec, session_id, conversation_store, conv)
+    automation_kwargs: dict[str, Any] = {}
+    if automation_factory is not None:
+        automation_kwargs["automation_factory"] = automation_factory
+        automation_kwargs["automation_owner"] = automation_owner
+        automation_kwargs["automation_task"] = ctx.automation_task
+    if automation_delete_review:
+        automation_kwargs["automation_delete_review"] = True
+    engine = _build_policy_engine_from_spec(
+        spec,
+        session_id,
+        conversation_store,
+        conv,
+        **automation_kwargs,
+    )
     if isinstance(ctx.content, _UnreadToolResult) and _tool_result_policy_may_fire(
         engine, ctx.tool_name or ""
     ):
@@ -15826,6 +15960,7 @@ async def _create_session_from_existing_agent(
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
+        validate_sandbox_profile_harness,
     )
 
     runtime_host_id = body.host_id
@@ -15868,6 +16003,7 @@ async def _create_session_from_existing_agent(
         require_spec_keeps_approval(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
+    validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
@@ -17440,6 +17576,7 @@ async def _can_guard_task_change(
             )
 
         task = await asyncio.to_thread(owned_task)
+        request.state.automation_task = task
         if task is None:
             return False
         await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
@@ -17544,7 +17681,15 @@ async def _handle_mcp_tools_call(
         unavailable, or the underlying MCP call fails.
     """
 
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
     namespaced_name = params.get("name", "")
+    # Matching headers retain delete consent when Factory cannot authorize the request.
+    automation_delete_review = (
+        namespaced_name == "sys_scheduled_task_delete"
+        and request is not None
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+    )
     arguments: dict[str, Any] = params.get("arguments") or {}
     request_state_str: str | None = params.get("requestState")
     input_responses: dict[str, Any] = params.get("inputResponses") or {}
@@ -17614,7 +17759,6 @@ async def _handle_mcp_tools_call(
         GUARDED_TASK_CHANGE_HEADER,
         GUARDED_TASK_CHANGE_SDK_V1,
         GUARDED_TASK_CHANGE_V1,
-        ORCHESTRATION_SOURCE_HEADER,
     )
     from omnigent.server.mcp_identity import runner_authorized
 
@@ -17645,6 +17789,23 @@ async def _handle_mcp_tools_call(
                 credential_user,
                 conversation_store,
             )
+        )
+
+    from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
+
+    automation_context: dict[str, Any] = {}
+    if automation_delete_review:
+        automation_context["automation_delete_review"] = True
+    if (
+        request is not None
+        and namespaced_name in POLICY_REVIEWED_AUTOMATION_TOOLS
+        and getattr(request.state, "verified_policy_source_id", None) == session_id
+    ):
+        automation_context.update(
+            {
+                "automation_factory": getattr(request.app.state, "factory", None),
+                "automation_owner": authorized_caller,
+            }
         )
 
     if is_retry:
@@ -17713,13 +17874,16 @@ async def _handle_mcp_tools_call(
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            automation_task=getattr(request.state, "automation_task", None)
+            if request is not None
+            else None,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
         )
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, retry_ctx
+            session_id, spec, conversation_store, conv, retry_ctx, **automation_context
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
@@ -17773,13 +17937,16 @@ async def _handle_mcp_tools_call(
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            automation_task=getattr(request.state, "automation_task", None)
+            if request is not None
+            else None,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
         )
         engine, call_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, call_ctx
+            session_id, spec, conversation_store, conv, call_ctx, **automation_context
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))

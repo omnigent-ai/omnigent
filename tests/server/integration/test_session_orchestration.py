@@ -1440,6 +1440,30 @@ async def test_child_is_not_blocked_by_source_sharing(auth_client, peers, db_uri
     assert "Please inspect the PR" in json.dumps(captured)
 
 
+async def test_codex_side_chat_messages_its_main_chat_as_itself(auth_client, peers, db_uri):
+    source, _target, captured = peers
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        source["id"], {WRAPPER_LABEL_KEY: "codex-native-ui"}
+    )
+    created = await auth_client.post(
+        f"/v1/sessions/{source['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    side_chat = {"id": created.json()["child_session_id"]}
+
+    refused = await _send(auth_client, source, source, "Side chat summary")
+    assert refused["delivery"] == "refused"
+    assert "Choose another session" in refused["detail"]
+    assert "Side chat summary" not in json.dumps(captured)
+    delivered = await _send(auth_client, side_chat, source, "Side chat summary")
+    assert delivered.get("queued") is True, delivered
+    assert f"[Message from session {side_chat['id']}]\\nSide chat summary" in json.dumps(captured)
+
+
 @pytest.mark.parametrize("descendant", ["side_chat", "nested_side_chat", "child"])
 @pytest.mark.parametrize("share", ["source", "side_chat"])
 async def test_side_chat_is_not_blocked_by_sharing(
@@ -3960,7 +3984,7 @@ async def test_cancelled_request_still_finishes_an_independent_create(
             return
         assert interrupted == []
         release_save.set()
-        await asyncio.wait_for(launched.wait(), timeout=2)
+        await poll_until_async(launched.is_set)
         pending = store.list_pending_inputs(session_id)
         assert [item.data.content[0]["text"] for item in pending] == [
             f"[Message from session {source['id']}]\nGo"
