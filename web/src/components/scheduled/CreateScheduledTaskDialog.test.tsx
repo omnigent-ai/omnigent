@@ -7191,6 +7191,17 @@ describe("automation harness settings", () => {
     expect(mutateAsync.mock.calls[0][0].permissionMode).toBe(mode);
   });
 
+  it("saves Antigravity's Ask every time as Request review", async () => {
+    mockHarness("antigravity-native");
+    render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
+    );
+    await choose("permission", "Ask every time");
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("request-review");
+  });
+
   it.each([
     ["codex-native", "Approve for me", ["Full Access", "Bypass approvals & sandbox"]],
     ["genie", "Approve for me", ["Full Access"]],
@@ -7309,12 +7320,10 @@ describe("automation harness settings", () => {
           />
         </CapabilitiesProvider>,
       );
-      // Without the mode the picker has nothing to offer, so it is hidden.
-      if (accepted) {
-        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Skip permissions");
-      } else {
-        expect(screen.queryByTestId("task-permission-trigger")).toBeNull();
-      }
+      // A refused saved mode falls back to Default; Ask every time is still offered.
+      expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
+        accepted ? "Skip permissions" : "Default",
+      );
       fireEvent.change(screen.getByLabelText("Instructions"), {
         target: { value: "Review again" },
       });

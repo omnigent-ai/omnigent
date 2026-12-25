@@ -3401,11 +3401,15 @@ function NewChatLandingContent({
   const [cursorExecMode, setCursorExecMode] = useState<string>(
     () => restoredDraft?.cursorExecMode ?? CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   );
-  // agy's all-or-nothing `--dangerously-skip-permissions` toggle. Only
-  // meaningful for the antigravity-native wrapper; ignored otherwise.
-  const [agySkipMode, setAgySkipMode] = useState<string>(
-    () => restoredDraft?.agySkipMode ?? AGY_NATIVE_DEFAULT_SKIP_MODE,
-  );
+  // agy's Ask every time / Skip permissions toggle. Only meaningful for the
+  // antigravity-native wrapper; ignored otherwise.
+  const [agySkipMode, setAgySkipMode] = useState<string>(() => {
+    // A draft saved before Ask every time pinned Request review holds "default".
+    const restored = restoredDraft?.agySkipMode;
+    return restored !== undefined && AGY_NATIVE_SKIP_MODES.some((m) => m.value === restored)
+      ? restored
+      : AGY_NATIVE_DEFAULT_SKIP_MODE;
+  });
   // Devin's `--permission-mode`. Only meaningful for the devin-native wrapper.
   const [devinPermissionMode, setDevinPermissionMode] = useState<string>(
     () => restoredDraft?.devinPermissionMode ?? DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -5252,7 +5256,10 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : nativePermissionOptions(permissionHarness);
+    : // agy's own default is an automation choice; New Chat asks every time or skips.
+      permissionHarness === "antigravity-native"
+      ? AGY_NATIVE_SKIP_MODES
+      : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -7585,7 +7592,7 @@ function NewChatLandingContent({
                   ? (approvalModeTable.find((m) => m.value === approvalMode)?.args ?? [])
                   : agentSupportsCursorMode && cursorExecMode !== CURSOR_NATIVE_DEFAULT_EXEC_MODE
                     ? (CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === cursorExecMode)?.args ?? [])
-                    : agentSupportsAgySkip && agySkipMode !== AGY_NATIVE_DEFAULT_SKIP_MODE
+                    : agentSupportsAgySkip
                       ? (AGY_NATIVE_SKIP_MODES.find((m) => m.value === agySkipMode)?.args ?? [])
                       : agentSupportsDevinPermission &&
                           devinPermissionMode !== DEVIN_NATIVE_DEFAULT_PERMISSION_MODE
