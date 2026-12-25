@@ -46,14 +46,14 @@ export function useProjectHomePaletteCommands(
       entries.push(
         {
           id: "settings",
-          label: "Project settings…",
+          label: "Project settings",
           icon: Settings2Icon,
           run: actions.openSettings,
         },
-        { id: "rename", label: "Rename project…", icon: PencilIcon, run: actions.openRename },
+        { id: "rename", label: "Rename project", icon: PencilIcon, run: actions.openRename },
         {
           id: "delete",
-          label: "Delete project…",
+          label: "Delete project",
           icon: Trash2Icon,
           destructive: true,
           run: actions.openDelete,

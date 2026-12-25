@@ -8,8 +8,9 @@ import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 const ROLE_DEFAULT_HARNESSES = new Set(["claude-native", "codex-native"]);
 
 /**
- * Why the project's Lead couldn't start, or `null` when it can. A native harness
- * without a declared role mode starts a role only with a saved mode Factory offers it.
+ * Why the project's Lead couldn't start, or `null` when it can or the role modes
+ * are still loading. A native harness without a declared role mode starts a role
+ * only with a saved mode Factory offers it.
  */
 export function homeProjectLeadIssue({
   harness,
@@ -26,10 +27,11 @@ export function homeProjectLeadIssue({
   /** Whether the server saves a project's permission mode. */
   modesSaved: boolean;
   /** The server's declared role modes (`useFactoryRoleModes`), e.g. `pi-native` → `ask`. */
-  roleModes: Readonly<Record<string, string>>;
+  roleModes: Readonly<Record<string, string>> | undefined;
 }): string | null {
   const native = harness ? canonicalNativeHarness(harness) : null;
   if (
+    roleModes === undefined ||
     !native?.endsWith("-native") ||
     ROLE_DEFAULT_HARNESSES.has(native) ||
     roleModes[native] ||

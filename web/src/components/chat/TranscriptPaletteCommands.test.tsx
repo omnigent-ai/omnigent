@@ -17,7 +17,7 @@ import {
   usePaletteCommandsStore,
 } from "@/store/paletteCommands";
 
-import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, ErrorBlock, UserMessageBlock } from "@/lib/blocks";
 import type * as HotkeysModule from "@/lib/hotkeys";
 import { writePeerSessionMessageDisplay } from "@/lib/peerSessionMessagePreferences";
 import { useChatStore } from "@/store/chatStore";
@@ -483,4 +483,29 @@ describe("Transcript pending approvals", () => {
     expect(screen.getByText(notice)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
   });
+});
+
+describe("Transcript recovery actions", () => {
+  it.each([
+    { session: "a read-only session", readOnly: true, resumable: false },
+    { session: "a writable session", readOnly: false, resumable: true },
+  ])(
+    "offers Resume session on a failed turn in $session: $resumable",
+    ({ readOnly, resumable }) => {
+      const failure: ErrorBlock = {
+        type: "error",
+        ctx: { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: "error_1" },
+        message: "Required terminal exited unexpectedly",
+        source: "execution",
+        code: "required_terminal_exited",
+      };
+      useChatStore.setState({
+        conversationId: "c1",
+        blocks: [userBlock("u1", [{ type: "input_text", text: "Fix the parser" }]), failure],
+      });
+      renderTranscript(false, readOnly);
+
+      expect(screen.queryByRole("button", { name: "Resume session" }) !== null).toBe(resumable);
+    },
+  );
 });

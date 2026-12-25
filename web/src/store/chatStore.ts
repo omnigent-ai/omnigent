@@ -57,6 +57,7 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { refreshAnsweredSessions } from "@/lib/answeredSessionRefresh";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -163,7 +164,6 @@ import {
   insertNewRowsIntoPages,
   markRecentlyCreated,
   overlayTitleIntoCaches,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
@@ -232,7 +232,7 @@ import {
   resolveSessionHost,
   subscribeIdentity,
 } from "@/lib/identity";
-import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, withHostBackgroundTask } from "@/lib/host";
 // Routing-free emit primitive (not "@/lib/analytics", which pulls in useLocation
 // and would form a routing↔store import cycle).
 import { emitInteractionPhase, startTimedInteraction } from "@/lib/analyticsEmit";
@@ -374,7 +374,7 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pr
  * disables per-row mutations until it's rekeyed to the real id.
  */
 export interface LocalConversationProject {
-  id: string | null;
+  id: string;
   name: string;
 }
 
@@ -390,7 +390,7 @@ function makeConvRow(
     title: null,
     created_at: now,
     updated_at: now,
-    labels: project?.id === null ? { [PROJECT_LABEL_KEY]: project.name } : {},
+    labels: {},
     permission_level: null,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(provisional ? { provisional: true } : {}),
@@ -4730,15 +4730,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ),
     }));
     // Sidebar counts drop now, before the server confirms the verdict.
-    const holdToken = beginLocalElicitationResolution(
-      elicitationId,
-      affectedSessionIds(
-        [sessionId, targetSessionId],
-        (knownSessionId) =>
-          queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-      ),
-      { nativeDelivery: Boolean(originalBlock?.nativeDelivery) },
+    const answeredIds = affectedSessionIds(
+      [sessionId, targetSessionId],
+      (knownSessionId) =>
+        queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
     );
+    const holdToken = beginLocalElicitationResolution(elicitationId, answeredIds, {
+      nativeDelivery: Boolean(originalBlock?.nativeDelivery),
+    });
     // Human-in-the-loop decision: accept = granted, decline = rejected, cancel =
     // dismissed without deciding. Fires on the user's action (live only).
     emitInteractionPhase({
@@ -4756,6 +4755,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(meta === undefined ? {} : { _meta: meta }),
       });
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+      if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
@@ -7040,9 +7040,9 @@ async function bindStream(
   // snapshot so any no-longer-pending card flips to resolved. Removed when
   // the stream unbinds (abort), so it never leaks across conversations.
   if (typeof document !== "undefined") {
-    const onVisible = (): void => {
+    const onVisible = withHostBackgroundTask("focus_refresh", (): void => {
       if (document.visibilityState === "visible") void reconcilePendingElicitations(id);
-    };
+    });
     document.addEventListener("visibilitychange", onVisible);
     controller.signal.addEventListener("abort", () => {
       document.removeEventListener("visibilitychange", onVisible);
@@ -8589,9 +8589,11 @@ export async function startStreamPump(
       statusReconcileInFlight = false;
     });
   };
+  // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
-    runGuardedStatusReconcile,
+    withHostBackgroundTask("poll", runGuardedStatusReconcile),
     ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    withHostBackgroundTask("focus_refresh", runGuardedStatusReconcile),
   );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
