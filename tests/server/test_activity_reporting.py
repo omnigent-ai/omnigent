@@ -1,10 +1,9 @@
-"""The server activity observer: installation, the report scope, and the relay stream guard."""
+"""The server activity observer: installation and the report scope."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -16,17 +15,15 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import activity_reporting
 from omnigent.server.activity_reporting import (
     ActivityReport,
-    RelayStreamObserver,
     activity_report,
     report_activity,
 )
 from omnigent.server.app import create_app
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from tests.server._activity_capture import RecordingObserver, RecordingRelayStream
+from tests.server._activity_capture import RecordingObserver
 
 
 class _Stop(BaseException):
@@ -46,43 +43,6 @@ class _RaisingHandle(RecordingObserver):
         raise self.exc
 
 
-class _RaisingOpen(RecordingObserver):
-    def __init__(self, exc: BaseException) -> None:
-        super().__init__()
-        self.exc = exc
-
-    def relay_stream(
-        self, session_id: str, conversation_store: object
-    ) -> RelayStreamObserver | None:
-        raise self.exc
-
-
-class _RaisingStream(RecordingRelayStream):
-    def __init__(self, exc: BaseException) -> None:
-        super().__init__("conv_1")
-        self.exc = exc
-
-    def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        raise self.exc
-
-    def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        raise self.exc
-
-    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
-        raise self.exc
-
-
-class _GivesStream(RecordingObserver):
-    def __init__(self, stream: RecordingRelayStream) -> None:
-        super().__init__()
-        self.stream = stream
-
-    def relay_stream(
-        self, session_id: str, conversation_store: object
-    ) -> RelayStreamObserver | None:
-        return self.stream
-
-
 def _app(db_uri: str, tmp_path: Path, **kwargs: Any) -> FastAPI:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
@@ -95,11 +55,6 @@ def _app(db_uri: str, tmp_path: Path, **kwargs: Any) -> FastAPI:
     )
 
 
-def _store() -> ConversationStore:
-    # The relay hands the observer its store; these tests never read it.
-    return object()  # type: ignore[return-value]
-
-
 # -- installation -----------------------------------------------------------------
 
 
@@ -110,7 +65,6 @@ def test_an_installed_observer_receives_reports_until_none_is_installed() -> Non
     # None installs the default, which observes nothing.
     activity_reporting.install_server_activity_observer(None)
     report_activity("comment.created", session_id="conv_b")
-    assert activity_reporting.open_relay_stream("conv_1", _store()) is None
     assert [r.session_id for r in observer.reports] == ["conv_a"]
 
 
@@ -245,63 +199,3 @@ def test_a_base_exception_from_handle_propagates() -> None:
     activity_reporting.install_server_activity_observer(_RaisingHandle(_Stop()))
     with pytest.raises(_Stop):
         report_activity("comment.created")
-
-
-# -- the relay stream -------------------------------------------------------------
-
-
-def test_an_observer_that_declines_a_stream_gets_none() -> None:
-    observer = RecordingObserver(watch_relay=False)
-    activity_reporting.install_server_activity_observer(observer)
-    assert activity_reporting.open_relay_stream("conv_1", _store()) is None
-
-
-def test_a_stream_sees_what_the_relay_passes_it() -> None:
-    stream = RecordingRelayStream("conv_1")
-    activity_reporting.install_server_activity_observer(_GivesStream(stream))
-    opened = activity_reporting.open_relay_stream("conv_1", _store())
-    assert opened is not None
-    event = {"type": "response.completed", "response": {"id": "resp_1"}}
-    opened.saw("response.completed", event)
-    opened.delivered("response.completed", event)
-    opened.turn_ended(event, response_id="resp_1")
-    assert stream.saw_events == [("response.completed", event)]
-    assert stream.delivered_events == [("response.completed", event)]
-    assert stream.turn_ends == [(event, "resp_1")]
-    assert stream.turn_ends[0][0] is event
-
-
-def test_a_stream_exception_is_logged_and_never_raised(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    activity_reporting.install_server_activity_observer(
-        _GivesStream(_RaisingStream(RuntimeError("boom")))
-    )
-    opened = activity_reporting.open_relay_stream("conv_1", _store())
-    assert opened is not None
-    event = {"type": "response.completed"}
-    with caplog.at_level(logging.WARNING, logger=activity_reporting.__name__):
-        opened.saw("response.completed", event)
-        opened.delivered("response.completed", event)
-        opened.turn_ended(event, response_id=None)
-    assert len(caplog.records) == 3
-
-
-def test_a_base_exception_from_opening_a_stream_propagates() -> None:
-    activity_reporting.install_server_activity_observer(_RaisingOpen(_Stop()))
-    with pytest.raises(_Stop):
-        activity_reporting.open_relay_stream("conv_1", _store())
-
-
-def test_a_base_exception_from_a_stream_propagates() -> None:
-    exc = _Stop()
-    activity_reporting.install_server_activity_observer(_GivesStream(_RaisingStream(exc)))
-    opened = activity_reporting.open_relay_stream("conv_1", _store())
-    assert opened is not None
-    event = {"type": "response.completed"}
-    with pytest.raises(_Stop):
-        opened.saw("response.completed", event)
-    with pytest.raises(_Stop):
-        opened.delivered("response.completed", event)
-    with pytest.raises(_Stop):
-        opened.turn_ended(event, response_id=None)

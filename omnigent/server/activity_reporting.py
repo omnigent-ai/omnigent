@@ -2,8 +2,8 @@
 
 An application that embeds the server can pass an observer to
 :func:`omnigent.server.app.create_app` (``activity_observer=``). The server hands it one
-:class:`ActivityReport` for each operation below as the operation ends, and shows it the
-events the runner relay streams. No other operation is reported. A report holds the
+:class:`ActivityReport` for each operation below as the operation ends. No other
+operation is reported. A report holds the
 objects the server already had in hand, such as the request, its body and the stored
 session, so it can carry message content. Its ``attributes`` hold decisions the server
 made along the way, under the names listed with each operation; one the operation
@@ -53,21 +53,19 @@ didn't reach is absent.
 
 With no observer passed, the server installs a do-nothing observer.
 
-The observer is process-wide, because the runner relay has no request or app in
-hand. The most recent ``create_app`` call installs it.
+The observer is process-wide: the most recent ``create_app`` call installs it.
 """
 
 from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
-    from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -106,41 +104,6 @@ class ActivityReport:
     attributes: dict[str, Attribute] = field(default_factory=dict)
 
 
-class RelayStreamObserver(Protocol):
-    """Watches the events of one runner relay stream for one session.
-
-    The relay calls each method synchronously on the server's event loop, so none may
-    block or wait; the event is the relay's live mapping, so treat it as read-only. An
-    ``Exception`` any method raises is logged and never reaches the relay.
-    """
-
-    def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        """An event the relay read, before it handles the event's type.
-
-        The relay finishes some events before this point, and those aren't shown:
-        session statuses, heartbeats, native turn signals, the failure of one
-        queued input, and output from a runner the session stopped.
-        """
-        ...
-
-    def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        """An event the relay goes on to publish as it read it.
-
-        Not shown: events the relay publishes on their own path first (streamed
-        deltas that carry no item, a terminal-pending status, a model-routing
-        decision), and a failed response it drops.
-        """
-        ...
-
-    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
-        """A terminal event the relay delivered, after the turn's state was reset.
-
-        :param response_id: The turn's response id as the relay read it from the
-            event, which may be ``None``.
-        """
-        ...
-
-
 class ServerActivityObserver(Protocol):
     """Receives server activity reports.
 
@@ -154,24 +117,12 @@ class ServerActivityObserver(Protocol):
         """Receive one report."""
         ...
 
-    def relay_stream(
-        self, session_id: str, conversation_store: ConversationStore
-    ) -> RelayStreamObserver | None:
-        """An observer for a relay stream that starts for *session_id*, or ``None``."""
-        ...
-
 
 class _NoObserver:
     """The installed observer when none was passed: it does nothing."""
 
     def handle(self, report: ActivityReport) -> None:
         del report
-
-    def relay_stream(
-        self, session_id: str, conversation_store: ConversationStore
-    ) -> RelayStreamObserver | None:
-        del session_id, conversation_store
-        return None
 
 
 _NO_OBSERVER = _NoObserver()
@@ -249,47 +200,3 @@ def _hand(report: ActivityReport) -> None:
         observer.handle(report)
     except Exception:
         _logger.warning("server activity observer failed on %s", report.name, exc_info=True)
-
-
-class _GuardedRelayStream:
-    """Calls a relay stream observer so that none of its errors reach the relay."""
-
-    def __init__(self, stream: RelayStreamObserver) -> None:
-        self._stream = stream
-
-    def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        try:
-            self._stream.saw(evt_type, event)
-        except Exception:
-            _logger.warning("server activity relay observer failed on %s", evt_type, exc_info=True)
-
-    def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
-        try:
-            self._stream.delivered(evt_type, event)
-        except Exception:
-            _logger.warning("server activity relay observer failed on %s", evt_type, exc_info=True)
-
-    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
-        try:
-            self._stream.turn_ended(event, response_id=response_id)
-        except Exception:
-            _logger.warning("server activity relay observer failed on a turn end", exc_info=True)
-
-
-def open_relay_stream(
-    session_id: str, conversation_store: ConversationStore
-) -> RelayStreamObserver | None:
-    """The installed observer's observer for a relay stream that starts, or ``None``.
-
-    ``None`` with no observer, without calling anything, and when the observer
-    returns ``None`` or raises an ``Exception``, which is logged.
-    """
-    observer = _observer
-    if observer is _NO_OBSERVER:
-        return None
-    try:
-        stream = observer.relay_stream(session_id, conversation_store)
-    except Exception:
-        _logger.warning("server activity relay observer failed to open", exc_info=True)
-        return None
-    return _GuardedRelayStream(stream) if stream is not None else None
