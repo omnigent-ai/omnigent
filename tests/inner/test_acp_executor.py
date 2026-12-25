@@ -2794,6 +2794,34 @@ async def test_end_to_end_against_fake_acp_agent(
     assert tool_done[0].status is ToolCallStatus.SUCCESS
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("idle_timeout", "times_out"), [(None, False), (0.05, True)])
+async def test_silent_prompt_waits_unless_an_idle_timeout_is_set(
+    monkeypatch: pytest.MonkeyPatch, idle_timeout: float | None, times_out: bool
+) -> None:
+    """An agent waiting on background work answers its prompt after a silent gap."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", idle_timeout)
+    executor = AcpExecutor(AcpAgentConfig(command="unused", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "acp-session"
+    loop = asyncio.get_running_loop()
+
+    async def send(message):
+        answer = executor._pending[message["id"]]
+        loop.call_later(0.3, answer.set_result, {"result": {"stopReason": "end_turn"}})
+
+    executor._send = send
+    events = [ev async for ev in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    errors = [e.message for e in events if isinstance(e, ExecutorError)]
+    if times_out:
+        assert errors == ["Timeout waiting for ACP response"]
+    else:
+        assert errors == []
+        assert any(isinstance(e, TurnComplete) for e in events)
+
+
 # ---------------------------------------------------------------------------
 # Omnigent MCP bridge (session/new.mcpServers via the shared serve-mcp relay)
 # ---------------------------------------------------------------------------
