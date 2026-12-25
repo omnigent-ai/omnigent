@@ -3,18 +3,21 @@
 import { canonicalNativeHarness, nativeDefaultPermissionMode } from "@/lib/nativeHarnessModes";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 
-// Native harnesses whose Factory roles start in an approval-asking mode when none is saved.
+// Harnesses whose Factory roles start in an approval-asking mode when none is saved,
+// on a server that doesn't declare its role modes.
 const ROLE_DEFAULT_HARNESSES = new Set(["claude-native", "codex-native"]);
 
 /**
- * Why the project's Lead couldn't start, or `null` when it can. On any other native
- * harness, a role starts only with a saved mode Factory offers it.
+ * Why the project's Lead couldn't start, or `null` when it can or the role modes
+ * are still loading. A native harness without a declared role mode starts a role
+ * only with a saved mode Factory offers it.
  */
 export function homeProjectLeadIssue({
   harness,
   agentName,
   permissionMode,
   modesSaved,
+  roleModes,
 }: {
   /** The agent's native harness, or `null` for any other agent. */
   harness: string | null;
@@ -23,12 +26,20 @@ export function homeProjectLeadIssue({
   permissionMode: string | undefined;
   /** Whether the server saves a project's permission mode. */
   modesSaved: boolean;
+  /** The server's declared role modes (`useFactoryRoleModes`), e.g. `pi-native` → `ask`. */
+  roleModes: Readonly<Record<string, string>> | undefined;
 }): string | null {
   const native = harness ? canonicalNativeHarness(harness) : null;
-  if (!native?.endsWith("-native") || ROLE_DEFAULT_HARNESSES.has(native) || permissionMode) {
+  if (
+    roleModes === undefined ||
+    !native?.endsWith("-native") ||
+    ROLE_DEFAULT_HARNESSES.has(native) ||
+    roleModes[native] ||
+    permissionMode
+  ) {
     return null;
   }
-  const offered = modesSaved ? identityPermissionModes(native) : [];
+  const offered = modesSaved ? identityPermissionModes(native, roleModes) : [];
   if (offered.length === 0) {
     return `A project’s Lead can’t run on ${agentName} yet. Choose a Claude or Codex agent.`;
   }

@@ -5126,9 +5126,12 @@ def test_global_agent_root_uses_launch_environment_and_workspace(
     assert creds.global_pi_agent_dir(env=env, workspace=tmp_path) == expected
 
 
-def test_uncataloged_gpt_without_none_effort_maps_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_uncataloged_gpt_without_none_effort_maps_levels(
+    monkeypatch: pytest.MonkeyPatch, model_id: str
+) -> None:
     """The family fallback entry carries the same level map as a cataloged one."""
-    provider = _databricks_provider_without_catalog(monkeypatch, "databricks-gpt-6-2-astra")
+    provider = _databricks_provider_without_catalog(monkeypatch, model_id)
 
     cfg = provider.to_models_config()
 
@@ -5136,7 +5139,7 @@ def test_uncataloged_gpt_without_none_effort_maps_levels(monkeypatch: pytest.Mon
         model
         for payload in cfg["providers"].values()
         for model in payload["models"]
-        if model["id"] == "databricks-gpt-6-2-astra"
+        if model["id"] == model_id
     ]
     assert entry["reasoning"] is True
     assert entry["thinkingLevelMap"] == {

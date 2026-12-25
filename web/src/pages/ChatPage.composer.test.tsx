@@ -10,6 +10,7 @@ import {
 } from "@/lib/localReviewContext";
 import { create } from "zustand";
 import {
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
@@ -85,6 +86,10 @@ import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
 import { wakeSandboxSession } from "@/hooks/useSessionReconnect";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { BlockRenderer } from "@/components/blocks/BlockRenderer";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { resetFactoryQuestionAnswers } from "@/lib/factoryQuestionAnswer";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import * as host from "@/lib/host";
@@ -318,6 +323,8 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",
@@ -333,7 +340,7 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
   ...(await importOriginal<typeof GoalApiModule>()),
   getGoal: vi.fn(),
 }));
-import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
+import type { ElicitationBlock, ErrorBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
@@ -905,16 +912,17 @@ describe("Composer Escape interrupt", () => {
     },
   );
 
-  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Session is read-only" }])(
-    "does not interrupt a read-only session: %j",
-    (overrides) => {
-      const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
-      render(<Composer {...props} />);
-      expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
-      fireEvent.keyDown(textarea(), { key: "Escape" });
-      expect(props.onStop).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { permissionLevel: 1 },
+    { permissionLevel: 5 },
+    { readOnlyReason: "Session is read-only" },
+  ])("does not interrupt a read-only session: %j", (overrides) => {
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(<Composer {...props} />);
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
 
   it("dismisses slash suggestions before interrupting", () => {
     const props = composerProps({ isWorking: true });
@@ -7560,6 +7568,19 @@ describe("Composer placeholder", () => {
     expect(input).toHaveValue("queue this next");
   });
 
+  it.each([
+    [1, "You have read-only access to this session"],
+    [5, "You have comment-only access to this session"],
+  ])("locks the composer for below-edit level %d", (permissionLevel, placeholder) => {
+    // Comment-only collaborators review files but must not message the agent.
+    const props = composerProps({ permissionLevel });
+    render(<Composer {...props} />);
+    expect(textarea().placeholder).toBe(placeholder);
+    fireEvent.change(textarea(), { target: { value: "hello agent" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it("a structural read-only reason wins over the normal placeholder", () => {
     // readOnlyReason captures a session that can't take input at all, so it
     // must not be overridden by the default prompt.
@@ -9421,7 +9442,7 @@ describe("Composer side-chat entry points", () => {
         />,
       );
 
-      fireEvent.focus(textarea());
+      act(() => textarea().focus());
       fireEvent.change(textarea(), { target: { value: "/side" } });
       expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
       fireEvent.keyDown(textarea(), { key: "Enter" });
@@ -9435,6 +9456,7 @@ describe("Composer side-chat entry points", () => {
         parentId: "conv_test",
       });
       expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).not.toHaveFocus();
       expect(textarea()).toHaveValue("");
       expect(onSend).not.toHaveBeenCalled();
       expect(createSideChat).not.toHaveBeenCalled();
@@ -9460,6 +9482,46 @@ describe("Composer side-chat entry points", () => {
     expect(textarea()).toHaveValue("");
     expect(onSend).not.toHaveBeenCalled();
     expect(createSideChat).not.toHaveBeenCalled();
+  });
+
+  it("moves focus from the composer to the side chat a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    vi.spyOn(sessionsApi, "createSideChat").mockResolvedValue({ childSessionId: "conv_side" });
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await waitFor(() => expect(useChatStore.getState().sideChatToOpen).not.toBeNull());
+
+    expect(useChatStore.getState().sideChatComposers.conv_side).toMatchObject({ autoFocus: true });
+    expect(textarea()).not.toHaveFocus();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("keeps focus in the composer when the user types while a /side question opens", async () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    let finishCreate = () => {};
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishCreate = () => resolve({ childSessionId: "conv_side" });
+        }),
+    );
+    renderWithTooltips(<Composer {...composerProps({ permissionLevel: 4 })} />);
+    act(() => textarea().focus());
+
+    fireEvent.change(textarea(), { target: { value: "/side why this one?" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    fireEvent.change(textarea(), { target: { value: "A new thought" } });
+    await act(async () => finishCreate());
+
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      childId: "conv_side",
+      parentId: "conv_test",
+    });
+    expect(useChatStore.getState().sideChatComposers.conv_side).toBeUndefined();
+    expect(textarea()).toHaveFocus();
   });
 
   it.each(["slash menu", "add menu"])(
@@ -10497,6 +10559,317 @@ describe("Composer sub-agent tray", () => {
       "before:inset-x-4",
       "before:h-px",
     );
+  });
+});
+
+// The Lead's open question peeks above the session page's composer, as in the board's panel.
+describe("Composer Factory question tray", () => {
+  const asks = (question: string) =>
+    `Next, scope.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: Billing\n\`\`\``;
+  const message = (id: string, role: "user" | "assistant", text: string) => ({
+    id,
+    response_id: id,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+  const blocks = (...items: ReturnType<typeof message>[]) =>
+    itemsToBlocks(items as Parameters<typeof itemsToBlocks>[0]);
+  const tray = () => screen.queryByTestId("composer-factory-question-tray");
+  const composerCard = () => document.querySelector("[data-composer-card]");
+  const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const questionStub = () => screen.queryByTestId("pinned-card-stub");
+  const QUESTION = "What should agents leave alone?";
+
+  afterEach(() => {
+    cleanup();
+    composerSessionSnapshot.labels = {};
+    useChatStore.setState({ blocks: [], pendingUserMessages: [], queuedMessages: [] });
+    clearSessionDrafts();
+    resetFactoryQuestionAnswers();
+  });
+
+  function renderLead({
+    factory = true,
+    roleId = "orchestrator",
+    subAgentLabel = null as string | null,
+    question = QUESTION,
+    withCard = false,
+  } = {}) {
+    composerSessionSnapshot.labels = roleId ? { "omnigent.project_identity_id": roleId } : {};
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks(question))),
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+    const props = composerProps({ subAgentLabel });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        {/* The reply's question card, as the transcript above the composer draws it. */}
+        {withCard && (
+          <MemoryRouter>
+            <ConversationScopeContext.Provider value="conv_test">
+              <BlockRenderer
+                items={[{ kind: "text", itemId: "r1", text: asks(question), final: true }]}
+                sessionStatus="idle"
+              />
+            </ConversationScopeContext.Provider>
+          </MemoryRouter>
+        )}
+        <Composer {...props} />
+      </CapabilitiesProvider>,
+    );
+    return props;
+  }
+
+  it("shows the question above the workspace bar and outlines the composer until an answer is pending", () => {
+    renderLead();
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(tray()?.nextElementSibling).toBe(screen.getByTestId("composer-workspace-controls"));
+    expect(composerCard()).toHaveClass("ring-brand-accent");
+
+    // A sent answer is pending until the server takes it; SideChatPane's test sends one for real.
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Billing" }] },
+        ],
+      }),
+    );
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it("shows the whole question, wrapping, while the sub-agent tray stays on one line", () => {
+    // Long, but under the block's 300-character question limit.
+    const long = `${"Which of the billing, payments and invoicing services ".repeat(4)}should agents leave alone?`;
+    renderLead({ question: long });
+    expect(tray()).toHaveTextContent(long);
+    const text = tray()!.querySelector("strong")!.parentElement!;
+    expect(text).toHaveClass("break-words");
+    expect(text).not.toHaveClass("truncate");
+    cleanup();
+    renderLead({ subAgentLabel: "check-account-eligibility" });
+    expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
+  });
+
+  it("pre-fills the suggested answer as normal editable text without saving it as a draft", () => {
+    const props = renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    expect(suggestionNote()).toBeVisible();
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(textarea()).toBeEnabled();
+    expect(textarea()).not.toHaveAttribute("readonly");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // Enter sends it as it is.
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Billing", undefined);
+  });
+
+  it("drops the mark on an edit, saves the edit as a draft, and doesn't fill a cleared one again", () => {
+    renderLead();
+    fireEvent.change(textarea(), { target: { value: "Billing and payments" } });
+    expect(suggestionNote()).toBeNull();
+    expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(getSessionDraft("conv_test")?.text).toBe("Billing and payments");
+
+    fireEvent.change(textarea(), { target: { value: "" } });
+    expect(textarea()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+  });
+
+  it.each([
+    ["its own text", "My own notes"],
+    ["the suggestion's text", "Billing"],
+  ])("doesn't fill or take back a saved draft of %s", (_case, saved) => {
+    setSessionDraft("conv_test", { text: saved, files: [] });
+    renderLead();
+    expect(textarea()).toHaveValue(saved);
+    expect(suggestionNote()).toBeNull();
+    expect(tray()).toBeVisible();
+
+    // The question closes, and the composer remounts: the draft stays the owner's.
+    act(() =>
+      useChatStore.setState({
+        queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+      }),
+    );
+    expect(textarea()).toHaveValue(saved);
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue(saved);
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe(saved);
+  });
+
+  it("gives a failed custom answer back, not the suggestion, when the question reopens", () => {
+    setSessionDraft("conv_test", { text: "Only the billing jobs", files: [] });
+    const props = renderLead();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).toHaveBeenCalledWith("Only the billing jobs", undefined);
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [
+          { tempId: "pend_1", content: [{ type: "input_text", text: "Only the billing jobs" }] },
+        ],
+      }),
+    );
+    expect(textarea()).toHaveValue("");
+
+    // As the store fails a send: its notice reopens the question, and the text waits to go back.
+    const asked = blocks(message("r1", "assistant", asks(QUESTION)));
+    const notice: ErrorBlock = {
+      type: "error",
+      ctx: asked[0]!.ctx,
+      message: "Network down",
+      source: "client",
+      code: "",
+      unansweredSend: { stableId: "s1" },
+    };
+    act(() =>
+      useChatStore.setState({
+        pendingUserMessages: [],
+        blocks: [...asked, notice],
+        failedSendDraft: {
+          conversationId: "conv_test",
+          text: "Only the billing jobs",
+          files: [],
+          stableId: "s1",
+        },
+      }),
+    );
+    expect(tray()).toBeVisible();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
+    expect(getSessionDraft("conv_test")?.text).toBe("Only the billing jobs");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Only the billing jobs");
+    expect(suggestionNote()).toBeNull();
+  });
+
+  it("takes back an unedited suggestion once the question is answered", async () => {
+    const answer = () =>
+      act(() =>
+        useChatStore.setState({
+          queuedMessages: [{ queueId: "q_1", text: "Billing", conversationId: "conv_test" }],
+        }),
+      );
+    renderLead();
+    answer();
+    expect(tray()).toBeNull();
+    expect(textarea()).toHaveValue("");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+
+    // An attachment saves the draft, suggestion included; taking it back saves the draft without it.
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("Billing");
+    fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["hello"], "notes.txt", { type: "text/plain" })] },
+    });
+    await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe("Billing"));
+    answer();
+    expect(textarea()).toHaveValue("");
+    cleanup();
+    renderLead();
+    expect(textarea()).toHaveValue("");
+    expect(screen.getByText("notes.txt")).toBeVisible();
+    expect(getSessionDraft("conv_test")?.text).toBe("");
+    expect(getSessionDraft("conv_test")?.files).toHaveLength(1);
+  });
+
+  it("leaves a stub of the open question's card, and sends exactly the suggestion from Use this in the tray", () => {
+    setSessionDraft("conv_test", { text: "My own notes", files: [] });
+    const props = renderLead({ withCard: true });
+    expect(screen.queryByTestId("factory-question-card")).toBeNull();
+    expect(questionStub()).toHaveTextContent("Question, shown above the message box");
+    expect(tray()).toHaveTextContent("Suggested answer: Billing");
+    fireEvent.click(within(tray()!).getByTestId("factory-question-use-suggestion"));
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("Billing");
+    expect(textarea()).toHaveValue("My own notes");
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("keeps its note, not the suggestion, while the composer holds the suggestion", () => {
+    renderLead({ withCard: true });
+    expect(textarea()).toHaveValue("Billing");
+    expect(questionStub()).toHaveTextContent("Question");
+    expect(suggestionNote()).toBeVisible();
+    expect(screen.queryByTestId("composer-factory-suggestion")).toBeNull();
+    // Edited, the composer no longer holds it, so the tray offers it.
+    fireEvent.change(textarea(), { target: { value: "Billing and payments" } });
+    expect(suggestionNote()).toBeNull();
+    expect(within(tray()!).getByTestId("factory-question-use-suggestion")).toBeVisible();
+  });
+
+  it("shows no Use this in a read-only Lead session", () => {
+    composerSessionSnapshot.labels = { "omnigent.project_identity_id": "orchestrator" };
+    setComposerState({
+      conversationId: "conv_test",
+      skills: [],
+      blocks: blocks(message("r1", "assistant", asks(QUESTION))),
+      pendingUserMessages: [],
+      queuedMessages: [],
+    });
+    renderWithTooltips(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <MemoryRouter>
+          <ConversationScopeContext.Provider value="conv_test">
+            <BlockRenderer
+              items={[{ kind: "text", itemId: "r1", text: asks(QUESTION), final: true }]}
+              sessionStatus="idle"
+            />
+          </ConversationScopeContext.Provider>
+        </MemoryRouter>
+        <Composer {...composerProps({ readOnlyReason: "Shared with you to view" })} />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
+    expect(screen.queryByTestId("factory-question-use-suggestion")).toBeNull();
+  });
+
+  it("clears for a newer reply without a question, putting the card back in its reply", () => {
+    renderLead({ withCard: true });
+    expect(questionStub()).not.toBeNull();
+    act(() =>
+      useChatStore.setState({
+        blocks: blocks(
+          message("r1", "assistant", asks("What should agents leave alone?")),
+          message("u1", "user", "Billing"),
+          message("r2", "assistant", "Drafting the mandate."),
+        ),
+      }),
+    );
+    expect(tray()).toBeNull();
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
+  });
+
+  it("shows only the sub-agent tray, without the outline, in a sub-agent's chat", () => {
+    renderLead({ subAgentLabel: "check-account-eligibility", withCard: true });
+    expect(screen.getByTestId("composer-subagent-tray")).toBeInTheDocument();
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+    // With no question tray, the card stays in its reply.
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+    expect(questionStub()).toBeNull();
+  });
+
+  it.each([
+    ["Factory is off", { factory: false }],
+    ["the session isn't a Factory role", { roleId: "" }],
+    ["the session is another role's", { roleId: "a".repeat(32) }],
+  ])("shows no tray when %s", (_case, options) => {
+    renderLead(options);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
   });
 });
 

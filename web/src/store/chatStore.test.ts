@@ -2,6 +2,7 @@
 import { useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSessionJournal } from "@/hooks/useSessionJournal";
 import { journalEntry, journalPage } from "@/test/journalFixtures";
+import * as answeredSessionRefresh from "@/lib/answeredSessionRefresh";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -40,6 +41,7 @@ import type {
 import {
   setOmnigentHostConfig,
   type OmnigentAnalyticsEvent,
+  type OmnigentBackgroundTaskKind,
   type OmnigentInteractionKind,
 } from "@/lib/host";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
@@ -2651,6 +2653,17 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().claudePermissionMode).toBe("auto");
     });
 
+    it("hides the picker when the live mode is reported unknown", () => {
+      // The unreadable-footer debounce maps to the state a reload shows.
+      useChatStore.setState({ conversationId: "conv_abc", claudePermissionMode: "auto" });
+      handleSessionEvent({
+        type: "session_permission_mode",
+        conversationId: "conv_abc",
+        permissionMode: "unknown",
+      });
+      expect(useChatStore.getState().claudePermissionMode).toBe("");
+    });
+
     it("ignores a permission-mode event from a different session", () => {
       // A late frame from an aborted stream must not retarget the open chat.
       useChatStore.setState({ conversationId: "conv_open", claudePermissionMode: "default" });
@@ -4073,6 +4086,67 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
       expect(useChatStore.getState().activeResponse).toBeNull();
     });
+
+    it("ignores a stop that names an older turn while a newer turn is active", () => {
+      // Stop A's ack arrived after turn B started: it must not cancel B.
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_a",
+      });
+
+      expect(useChatStore.getState().activeResponse).toEqual({
+        responseId: "resp_b",
+        state: "streaming",
+        error: null,
+      });
+      expect(useChatStore.getState().interruptedResponseIds).toEqual(["resp_a"]);
+    });
+
+    it("cancels the active turn when the stop names it", () => {
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_b",
+      });
+
+      expect(useChatStore.getState().activeResponse?.state).toBe("cancelled");
+    });
+
+    it.each([
+      {
+        case: "names no turn",
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null } as const,
+        responseId: undefined,
+        expectedResponseId: "resp_b",
+      },
+      {
+        case: "finds no active turn",
+        activeResponse: null,
+        responseId: "resp_a",
+        expectedResponseId: "resp_a",
+      },
+    ])(
+      "keeps the event's meaning when the stop $case",
+      ({ activeResponse, responseId, expectedResponseId }) => {
+        useChatStore.setState({ activeResponse });
+
+        handleSessionEvent({ type: "session_interrupted", requestedAt: 0, responseId });
+
+        expect(useChatStore.getState().activeResponse).toMatchObject({
+          responseId: expectedResponseId,
+          state: "cancelled",
+        });
+      },
+    );
   });
 
   describe("response.completed / response.failed (context ring)", () => {
@@ -5149,6 +5223,41 @@ describe("chatStore — submitApproval", () => {
     const childBlock = child.get().blocks[0];
     expect(childBlock?.type === "elicitation" && childBlock.status).toBe("responded");
     expect(useChatStore.getState().blocks).toHaveLength(0);
+  });
+
+  it("re-reads the answered session and its ancestors once the server acknowledges the answer", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    client.setQueryData(["session", "conv_child"], {
+      id: "conv_child",
+      parentSessionId: "conv_parent",
+    });
+    useChatStore.setState({
+      conversationId: "conv_child",
+      blocks: [elicitationBlock("elic_child_answer")],
+    });
+
+    await useChatStore.getState().submitApproval("elic_child_answer", "accept");
+
+    expect(refresh).toHaveBeenCalledWith(client, ["conv_child", "conv_parent"]);
+  });
+
+  it("leaves the sessions as they are when the answer is not acknowledged", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    useChatStore.setState({
+      conversationId: "conv_unsent",
+      blocks: [elicitationBlock("elic_unsent")],
+    });
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 500 }));
+
+    await useChatStore.getState().submitApproval("elic_unsent", "accept");
+
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   it("rolls back to 'pending' when the network call fails", async () => {
@@ -7169,6 +7278,21 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       });
     };
     seedSession(id, []);
+    // The host task each status reconcile runs in, to tell a timer tick from the shown-tab catch-up.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    const statusTasks: (OmnigentBackgroundTaskKind | null)[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
     const sinks = routeStreamOpens();
     const route = fetchMock.getMockImplementation()!;
     let resolveInfo!: (response: Response) => void;
@@ -7177,6 +7301,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     });
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (new URL(url, "http://test").pathname === `/v1/sessions/${id}`)
+        statusTasks.push(currentTask);
       if (url === "/v1/info")
         return deferred
           ? infoResponse
@@ -7245,6 +7371,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
     }
     const before = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
     });
@@ -7255,11 +7382,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(counts().map((count, index) => count - before[index])).toEqual(
       reducedPolling ? [1, 1, 1] : [7, 1, 6],
     );
+    // A paused tab's catch-up on being shown is a focus refresh; a tick that keeps running is a poll.
+    expect(statusTasks).toEqual([reducedPolling ? "focus_refresh" : "poll"]);
     const caughtUp = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
     expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    expect(statusTasks).toEqual(["poll"]);
   };
   it.each([true, false])(
     "uses the hidden-tab polling policy with reduced_ui_polling=%s",
@@ -8946,6 +9077,53 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(bound.get().sessionStatus).toBe("idle");
     expect(useChatStore.getState().sessionStatus).toBe("idle");
 
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("runs the active-session status reconcile tick as a poll host task", async () => {
+    seedSession("conv_status_poll_host", []);
+    const sink = pushableStream();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_status_poll_host/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const kinds: string[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_status_poll_host", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: {
+        responseId: "resp_status_poll",
+        state: "completed",
+        error: null,
+        completedAt: Date.now(),
+      },
+    });
+
+    const loop = startStreamPump("conv_status_poll_host", controller, bound.set, bound.get);
+    await drainAsync();
+    expect(kinds).toEqual([]);
+
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(kinds).toEqual(["poll"]);
     controller.abort();
     await drainAsync(2);
     await loop;
