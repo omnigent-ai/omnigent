@@ -749,6 +749,7 @@ describe("FileViewer comments panel open/close semantics", () => {
         end_index: start + anchor.length,
         anchor_content: anchor,
         text: "hello world",
+        madeAt: 0,
       });
       const props = { open: true, path: "file1.py", commentSelection: handed("a", 0, "hello") };
       const { rerender } = renderViewer(props);
@@ -780,6 +781,7 @@ describe("FileViewer comments panel open/close semantics", () => {
           end_index: 5,
           anchor_content: "hello",
           text: "hello world",
+          madeAt: 0,
         },
       });
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
@@ -804,6 +806,7 @@ describe("FileViewer comments panel open/close semantics", () => {
         end_index: 5,
         anchor_content: "hello",
         text: "hello world",
+        madeAt: 0,
       };
       const props = { open: true, path: "file1.py", commentSelection, initialSearch: "comment=c1" };
       const { rerender } = renderViewer(props);
@@ -816,6 +819,53 @@ describe("FileViewer comments panel open/close semantics", () => {
         "data-selection",
         JSON.stringify({ start_index: 0, end_index: 5, anchor_content: "hello" }),
       );
+    } finally {
+      mockFile.mockReset();
+    }
+  });
+
+  it("rereads a copy older than a handed selection before it says the text moved", () => {
+    vi.mocked(toast.error).mockClear();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const mockFile = vi.mocked(useFileContent);
+    const refetch = vi.fn();
+    try {
+      // The viewer's copy was read before the agent's edit the review shows.
+      const file = (content: string, readAt: number) =>
+        ({
+          data: { content, path: "file1.py" },
+          dataUpdatedAt: readAt,
+          refetch,
+        }) as unknown as ReturnType<typeof useFileContent>;
+      mockFile.mockReturnValue(file("hello", Date.now() - 60_000));
+      const props = {
+        open: true,
+        path: "file1.py",
+        commentSelection: {
+          id: "older-copy",
+          path: "file1.py",
+          start_index: 6,
+          end_index: 11,
+          anchor_content: "world",
+          text: "hello world",
+          madeAt: Date.now(),
+        },
+      };
+      const { rerender } = renderViewer(props);
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalled();
+      expect(screen.queryByTestId("comments-panel")).toBeNull();
+      mockFile.mockReturnValue(file("hello world", Date.now()));
+      rerender(viewerTree(props));
+      expect(screen.getByTestId("comments-panel")).toHaveAttribute(
+        "data-selection",
+        JSON.stringify({ start_index: 6, end_index: 11, anchor_content: "world" }),
+      );
+      // Taken, it's done with: a later older copy, as on reopening the tab, rereads nothing.
+      mockFile.mockReturnValue(file("hello", Date.now() - 60_000));
+      rerender(viewerTree(props));
+      expect(refetch).toHaveBeenCalledTimes(1);
+      expect(toast.error).not.toHaveBeenCalled();
     } finally {
       mockFile.mockReset();
     }

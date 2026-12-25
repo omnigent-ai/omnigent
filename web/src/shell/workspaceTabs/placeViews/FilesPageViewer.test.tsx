@@ -673,6 +673,7 @@ describe("FilesPageViewer", () => {
       end_index: 5,
       anchor_content: "const",
       text: "const a = 1;\n",
+      madeAt: 0,
     };
     const { rerender, onClose, unmount } = renderViewer(
       "src/app.ts",
@@ -722,6 +723,7 @@ describe("FilesPageViewer", () => {
       end_index: 7,
       anchor_content: "a",
       text: "const a = 1;\n",
+      madeAt: 0,
     };
     sessionComments.data = undefined;
     const { rerender, onClose } = renderViewer(
@@ -773,6 +775,7 @@ describe("FilesPageViewer", () => {
           end_index: 5,
           anchor_content: "const",
           text: "const a = 1;\n",
+          madeAt: 0,
         },
       },
     );
@@ -793,6 +796,7 @@ describe("FilesPageViewer", () => {
           end_index: 5,
           anchor_content: "const",
           text: "const a = 1;\n",
+          madeAt: 0,
         },
       },
     );
@@ -813,6 +817,7 @@ describe("FilesPageViewer", () => {
           end_index: 5,
           anchor_content: "const",
           text: "const a = 1;\n",
+          madeAt: 0,
         },
       },
     );
@@ -889,6 +894,7 @@ describe("FilesPageViewer", () => {
           end_index: 5,
           anchor_content: "const",
           text: "const a = 1;\n",
+          madeAt: 0,
         },
       },
     );

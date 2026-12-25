@@ -368,6 +368,7 @@ describe("ChangesReview", () => {
     expect(body.comments).toMatchObject({ storedComments: false, currentComments: [] });
     expect(body.comments!.canCommentOn("src/app.ts")).toBe(true);
     const selection = { start_index: 2, end_index: 7, anchor_content: "hello" };
+    const clickedAt = Date.now();
     body.comments!.onAddComment!("src/app.ts", selection, "# hello\n");
     body.comments!.onAddComment!("src/app.ts", selection, "# hello\n");
     expect(onCommentOnFile).toHaveBeenCalledTimes(2);
@@ -377,7 +378,10 @@ describe("ChangesReview", () => {
       path: "src/app.ts",
       ...selection,
       text: "# hello\n",
+      madeAt: expect.any(Number),
     });
+    // Stamped at the click, so the file's tab knows which of its reads may be older.
+    expect(first.madeAt).toBeGreaterThanOrEqual(clickedAt);
     expect(second.id).not.toBe(first.id);
     rerender(<ChangesReview {...props} active={false} />);
     const inactive = mocks.body.mock.calls.at(-1)![0] as WorkingCopyDiffReviewBodyProps;
