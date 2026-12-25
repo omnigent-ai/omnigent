@@ -185,8 +185,8 @@ def require_owned_session(
                     not project_input_checked and project_input_check(user_id, current)
                 ):
                     raise OmnigentError(
-                        "Sessions shared with edit access cannot send messages, launch "
-                        "independent sessions or organize other sessions and projects",
+                        "Sessions shared with edit access or comment access cannot send messages, "
+                        "launch independent sessions or organize other sessions and projects",
                         code=ErrorCode.FORBIDDEN,
                     )
             # Same-project messages record their author here. Grants still gate access.
