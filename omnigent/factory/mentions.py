@@ -9,7 +9,9 @@ _NAME_SPLIT = re.compile(r"[._\-+]+")
 _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
-_AGENT_NON_MENTIONS = re.compile(r"https?://[^\s`]+|@[\w.+-]+@[\w.-]+", re.IGNORECASE)
+_AGENT_NON_MENTIONS = re.compile(
+    r"https?://[^\s`,;)@]+(?:@[^\s`,;)@]*)?|@[\w.+-]+@[\w.-]+", re.IGNORECASE
+)
 _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
 
 

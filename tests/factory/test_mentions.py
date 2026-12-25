@@ -61,6 +61,13 @@ def test_role_mentions_keep_indented_list_continuations_routable() -> None:
     ) == ["reviewer"]
 
 
+@pytest.mark.parametrize("separator", [",", ";", ")", " ", "`", ""])
+def test_strict_role_mentions_after_url(separator: str) -> None:
+    """A path mention stays inside the URL while the following role remains addressable."""
+    roles = {"reviewer": "Reviewer", "qa": "QA"}
+    assert mentioned_roles(f"https://x.io/@Reviewer{separator}@QA", roles, strict=True) == ["qa"]
+
+
 # The text the board's Wake button posts: the router's name alone on its line, then the note.
 _WAKE = "@{}\nWake from the board: this ticket has had no one on it for 2h. Please look."
 

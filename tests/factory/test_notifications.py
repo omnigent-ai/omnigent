@@ -2760,7 +2760,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("@Lead @QA pushed 4f9c2ab", "live", ["Reviewer", "QA"]),
         ("@QA @Design @Docs pushed 4f9c2ab", "live", ["Reviewer", "QA", "Design"]),
         ("@Reliability Reviewer @QA @Design @Docs", "offline", ["QA", "Design"]),
-        ("See ``@Reviewer``", "live", []),
+        ("See ``@Reviewer``", "live", ["Reviewer"]),
         ("Example:\n\n    @Reviewer", "live", ["Reviewer"]),
         pytest.param(
             "- Gates\n    - @Reliability Reviewer please gate-ok",
@@ -2786,10 +2786,12 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
             [],
             id="fenced-bullet",
         ),
-        ("Example:\n```text\n@Reviewer", "live", []),
-        ("See https://x/@Reviewer", "live", []),
-        ("See @Reviewer@example.com", "live", []),
-        ("``@Reviewer`` @QA check the logs.", "live", ["QA"]),
+        ("Example:\n```text\n@Reviewer", "live", ["Reviewer"]),
+        ("Log:\n```\ntrace\nDone. @Reviewer can you check @QA", "live", ["Reviewer"]),
+        ("See https://x/@Reviewer", "live", ["Reviewer"]),
+        ("See @Reviewer@example.com", "live", ["Reviewer"]),
+        ("``@Reviewer`` @QA check the logs.", "live", ["Reviewer", "QA"]),
+        ("https://x.io/@Reviewer,@QA", "live", ["Reviewer", "QA"]),
         (
             "@Engineer @QA @qa @Design @Docs @Reliability Reviewer",
             "live",
@@ -2905,11 +2907,14 @@ def test_agent_mentions_disabled_read_only_existing_roles(board: _Board, in_revi
     [
         (False, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (False, "@Lead @Tester check the logs.", NOTIFICATION_DIGEST_PENDING),
+        (False, "See https://x/@Lead @Tester", NOTIFICATION_DIGEST_PENDING),
+        (True, "See ``@Lead`` @Tester", NOTIFICATION_DIGEST_PENDING),
         (True, "@Tester check the logs.", NOTIFICATION_SKIPPED),
         (True, "@Tester pushed 4f9c2ab.", NOTIFICATION_QUEUED),
         (True, "See https://x/@Reviewer", NOTIFICATION_QUEUED),
         (True, "See @Reviewer@example.com", NOTIFICATION_QUEUED),
         (True, "See ``@Reviewer``", NOTIFICATION_QUEUED),
+        (True, "Log:\n```\ntrace\nDone. @Reviewer can you check @Tester", NOTIFICATION_QUEUED),
     ],
 )
 @pytest.mark.asyncio
@@ -2958,7 +2963,9 @@ async def _assert_review_digest(board: _Board, escalation: str) -> None:
     board.sent.turns.clear()
     # Delivery can see a ticket back in review after a final update was written.
     payload: dict[str, Any] = {"text": "@Tester the logs are attached."}
-    if escalation == "router":
+    if escalation == "router-url":
+        payload["text"] = "See https://x/@Lead @Tester"
+    elif escalation == "router":
         payload["text"] = "@Lead @Tester the logs are attached."
     else:
         payload[escalation] = True
@@ -2982,7 +2989,7 @@ async def test_agent_mentions_disabled_review_digest(board: _Board, reason: str)
     await _assert_review_digest(board, reason)
 
 
-@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router"])
+@pytest.mark.parametrize("reason", ["ask", "final", "cleared_needs_human", "router", "router-url"])
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_preserve_review_digest(board: _Board, reason: str) -> None:
@@ -2990,7 +2997,7 @@ async def test_agent_mentions_preserve_review_digest(board: _Board, reason: str)
     await _assert_review_digest(board, reason)
 
 
-@pytest.mark.parametrize("escalation", ["ask", "router"])
+@pytest.mark.parametrize("escalation", ["ask", "router", "router-url", "router-code"])
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: str) -> None:
@@ -3009,7 +3016,8 @@ async def test_agent_mentions_preserve_router_digest(board: _Board, escalation: 
             comment="@Tester which release window should we use?",
         )
     else:
-        board.comment(project, ticket, "@Lead @Tester check the logs.", by=author)
+        router = {"router": "@Lead", "router-url": "https://x/@Lead", "router-code": "``@Lead``"}
+        board.comment(project, ticket, f"{router[escalation]} @Tester check the logs.", by=author)
     await board.worker.run_pass()
     assert board.sent.to() == []
     assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
@@ -3073,6 +3081,118 @@ async def test_agent_mentions_stop_ping_pong(
         await board.worker.run_pass()
     assert board.sent.to() == [tester, engineer, tester]
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3 + [NOTIFICATION_SKIPPED] * 3
+
+
+@pytest.mark.parametrize("reserved", [False, True], ids=["replanned", "reserved"])
+@pytest.mark.asyncio
+async def test_partial_agent_fanouts_share_one_ceiling(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, reserved: bool
+) -> None:
+    """Several partial fan-outs share the same two remaining turns across retries."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 3)
+    board.worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        agent_role_mentions_enabled=lambda: True,
+        batch_writes_enabled=lambda: reserved,
+    )
+    project = board.project()
+    author = board.session(project)
+    first = board.role(project, "Tester").active_session_id
+    second = board.role(project, "Designer").active_session_id
+    third = board.role(project, "Writer").active_session_id
+    assert first and second and third
+    ticket = board.ticket(project, author)
+    board.sent.deferred.update([second, third])
+    for i in range(3):
+        board.comment(project, ticket, f"Check {i} @Tester @Designer @Writer", by=author)
+    await board.worker.run_pass()
+    assert board.sent.to() == [first] * 3
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING] * 3
+    if reserved:
+        events = board.factory.tickets.list_events(project.id, ticket).items
+        for event in events:
+            if event.kind == "comment":
+                route = event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+                assert route["current"]["relay"] and route["done"] == {first: True}
+
+    board.sent.deferred.remove(second)
+    await board.worker.run_pass()
+    assert len(board.worker._relays[(0, project.id, ticket)]) == 5
+    assert board.states(project, ticket).count(NOTIFICATION_QUEUED) == 2
+    board.sent.deferred.clear()
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3
+    assert len(board.worker._relays[(0, project.id, ticket)]) == 5
+    assert len({turn.stable_id for turn in board.sent.turns}) == 5
+    assert board.sent.to().count(second) == 2
+    assert third not in board.sent.to()
+
+
+@pytest.mark.parametrize(
+    ("text", "fallback"),
+    [
+        ("@Tester please check.", NOTIFICATION_SKIPPED),
+        ("@Lead pushed 4f9c2ab.", NOTIFICATION_DIGEST_PENDING),
+    ],
+)
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_reserved_relay_without_acceptance_keeps_its_fallback(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, text: str, fallback: int
+) -> None:
+    """A reservation alone cannot spend the extra turns for partially accepted events."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    project = board.project()
+    board.lead(project)
+    author = board.session(project)
+    reviewer = board.role(project, "Reviewer")
+    tester = board.role(project, "Tester").active_session_id
+    designer = board.role(project, "Designer").active_session_id
+    assert tester and designer and reviewer.active_session_id
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    ticket = board.ticket(project, author)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    board.sent.deferred.update([tester, reviewer.active_session_id])
+    board.comment(project, ticket, text, by=author)
+    board.comment(project, ticket, "@Designer please check.", by=author)
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING, NOTIFICATION_QUEUED]
+    board.sent.deferred.clear()
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [fallback, NOTIFICATION_QUEUED]
+    assert board.sent.to() == [designer]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_agent_fanouts_share_the_last_turn(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Overlapping push and poll deliveries can start only one three-way fan-out."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    project = board.project()
+    author = board.session(project)
+    for name in ("Tester", "Designer", "Writer"):
+        board.role(project, name)
+    ticket = board.ticket(project, author)
+    for i in range(2):
+        board.comment(project, ticket, f"Check {i} @Tester @Designer @Writer", by=author)
+    worker = FactoryNotifications(
+        board.factory, board.sent, agent_role_mentions_enabled=lambda: True
+    )
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    results = await asyncio.gather(
+        *(worker._event(project, event) for event in events if event.kind == "comment")
+    )
+    assert {result[1] for result in results if result} == {
+        NOTIFICATION_QUEUED,
+        NOTIFICATION_SKIPPED,
+    }
+    assert len(board.sent.turns) == len(worker._relays[(0, project.id, ticket)]) == 3
 
 
 @pytest.mark.asyncio

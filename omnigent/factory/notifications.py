@@ -54,6 +54,7 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
+from weakref import WeakValueDictionary
 
 from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import SQLAlchemyError
@@ -242,8 +243,8 @@ def _delivery_deadline() -> float:
     return DELIVERY_TIMEOUT_SECONDS if deadline is None else deadline
 
 
-#: Limit delivered turns per ticket per window. Finishing one admitted fan-out
-#: can exceed the limit by at most AGENT_MENTION_LIMIT - 1 turns.
+#: Partially delivered fan-outs share a hard ceiling of RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
+#: turns per ticket per window per notifier instance.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 # Allow a few specialist gates without letting one relay wake the whole project.
@@ -611,6 +612,9 @@ class FactoryNotifications:
         # Delivery ids a held event already handed off, so its retries skip them.
         self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, str, float]]] = {}
+        self._relay_locks: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = (
+            WeakValueDictionary()
+        )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -1828,6 +1832,16 @@ class FactoryNotifications:
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
         """Return the latest observed event and its settlement, if still ours to settle."""
+        if event.kind == "comment" and event.actor.session_id is not None:
+            # Push and poll must not spend the same remaining turn during a delivery await.
+            key = (event.workspace_id, event.project_id, event.ticket_id)
+            async with self._relay_locks.setdefault(key, asyncio.Lock()):
+                return await self._deliver_event(project, event, load_roles)
+        return await self._deliver_event(project, event, load_roles)
+
+    async def _deliver_event(
+        self, project: Project, event: TicketEvent, load_roles: _HopRoles | None
+    ) -> tuple[TicketEvent, int] | None:
         writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
         route = (
             event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
@@ -1855,10 +1869,23 @@ class FactoryNotifications:
                     "Ticket event %s skipped after receipt admission deadline", event.id
                 )
             return (event, state) if state is not None else None
+        current = route.get("current")
+        if current and current["relay"] and not self._relay_allowed(event):
+            if any(route.get("done", {}).values()) or self._relay_started(event):
+                return event, NOTIFICATION_QUEUED
+            fallback = await asyncio.to_thread(
+                self._agent_comment,
+                project,
+                None,
+                event,
+                load_roles or self._pass_roles_for(project),
+            )
+            assert isinstance(fallback, int)
+            return event, fallback
         now = self._clock()
         unfinished = [
             item["session"]
-            for item in (route.get("current") or {}).get("deliveries", [])
+            for item in (current or {}).get("deliveries", [])
             if item["session"] not in route.get("done", {})
             and now < recipient_deadline(item["session"])
         ]
@@ -1891,7 +1918,9 @@ class FactoryNotifications:
         else:
             plan = await asyncio.to_thread(self._plan, project, event, roles)
         if isinstance(plan, int):
-            return event, NOTIFICATION_QUEUED if any(route.get("done", {}).values()) else plan
+            if any(route.get("done", {}).values()) or self._relay_started(event):
+                return event, NOTIFICATION_QUEUED
+            return event, plan
         actor = TurnActor(event.actor.user_id)
         if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
             _logger.warning(
@@ -1995,6 +2024,8 @@ class FactoryNotifications:
             ambiguous_recipients: set[str] = set()
             capacity_deferrals: dict[str, tuple[int, int]] = {}
             for delivery in tier:
+                if current["relay"] and not self._relay_allowed(event):
+                    break
                 if self._clock() >= recipient_deadline(delivery.session.id):
                     continue
                 stable_id = delivery_id(event, delivery.session.id)
@@ -2099,6 +2130,9 @@ class FactoryNotifications:
                     )
                     for item in current["deliveries"]
                 )
+            # A full window leaves no budget to retry the remaining peers of this fan-out.
+            if current["relay"] and taken and not self._relay_allowed(event):
+                return event, NOTIFICATION_QUEUED
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
             if pending or current["hold"]:
@@ -2376,22 +2410,17 @@ class FactoryNotifications:
         if not _agent_authored(event):
             return NOTIFICATION_DIGEST_PENDING
         if event.kind == "comment":
-            return self._agent_comment(
-                project, ticket, event, load_roles, outside_review=plan is None
-            )
+            if plan is not None:
+                return plan
+            return self._agent_comment(project, ticket, event, load_roles)
         if self._routine_agent_update(project, event):
             return NOTIFICATION_SKIPPED
         return NOTIFICATION_DIGEST_PENDING
 
     def _agent_comment(
-        self,
-        project: Project,
-        ticket: Ticket,
-        event: TicketEvent,
-        load_roles: _HopRoles,
-        *,
-        outside_review: bool,
+        self, project: Project, ticket: Ticket | None, event: TicketEvent, load_roles: _HopRoles
     ) -> _Plan | int:
+        """Without a ticket, only resolve the fallback for an exhausted reservation."""
         if _comment_escalates(event):
             return NOTIFICATION_DIGEST_PENDING
         text = str(event.payload.get("text") or "")
@@ -2399,15 +2428,14 @@ class FactoryNotifications:
             return NOTIFICATION_SKIPPED
         roles = load_roles()
         router_id = effective_router(factory_settings(project.config), list(roles))
-        enabled = self._agent_role_mentions_enabled()
-        mentions = mentioned_roles(
-            text, {role.id: role.name for role in roles.values()}, strict=enabled
-        )
-        if router_id in mentions:
+        names = {role.id: role.name for role in roles.values()}
+        if router_id in mentioned_roles(text, names):
             return NOTIFICATION_DIGEST_PENDING
-        if not outside_review or not enabled:
+        if ticket is None or not self._agent_role_mentions_enabled():
             return NOTIFICATION_SKIPPED
-        targets = self._mention_targets(roles, mentions, event, router_id)
+        targets = self._mention_targets(
+            roles, mentioned_roles(text, names, strict=True), event, router_id
+        )
         if not targets or not self._relay_allowed(event):
             return NOTIFICATION_SKIPPED
         sessions = self._role_sessions(project, targets, load_roles)
@@ -2838,7 +2866,7 @@ class FactoryNotifications:
     def _review(
         self, project: Project, ticket: Ticket, event: TicketEvent, load_roles: _HopRoles
     ) -> _Plan | int | None:
-        """Return None outside review, or a review handoff, relay or digest decision."""
+        """Return None outside review, or a review handoff, relay or settlement decision."""
         settings = factory_settings(project.config)
         stage = review_stage(settings, project_stages(settings))
         reviewer_ids = reviewer_identities(settings)
@@ -2886,14 +2914,17 @@ class FactoryNotifications:
         text = str(event.payload.get("text") or "")
         names = {role.id: role.name for role in roles.values()}
         router_id = effective_router(settings, list(roles))
+        # Stricter matching for extra recipients must not suppress a review or router digest.
+        mentions = mentioned_roles(text, names)
+        fallback = (
+            NOTIFICATION_DIGEST_PENDING
+            if _comment_escalates(event) or router_id in mentions
+            else NOTIFICATION_SKIPPED
+        )
         from_reviewer = author in also_reviewing or (
             reviewer is not None and author == reviewer.id
         )
         if not from_reviewer:
-            enabled = (
-                "@" in text and _agent_authored(event) and self._agent_role_mentions_enabled()
-            )
-            mentions = mentioned_roles(text, names, strict=enabled)
             kind = _relay_author(roles, author, router_id)
             signed = label_values(ticket.labels)
             reviewed = [signed.get(key, "") for key in _REVIEWED_LABELS]
@@ -2905,21 +2936,21 @@ class FactoryNotifications:
             )
             # Asking another role for help doesn't turn a status update into a review ask.
             informational = kind in ("worker", "reviewer") and ask == "info"
-            if informational and (_comment_escalates(event) or router_id in mentions):
-                return NOTIFICATION_DIGEST_PENDING
+            if informational and fallback == NOTIFICATION_DIGEST_PENDING:
+                return fallback
             targets = (
                 self._mention_targets(
                     roles,
-                    mentions,
+                    mentioned_roles(text, names, strict=True),
                     event,
                     router_id,
                     included_reviewer=reviewer_ids[0] if reviewer and not informational else None,
                 )
-                if enabled
+                if "@" in text and _agent_authored(event) and self._agent_role_mentions_enabled()
                 else []
             )
             if (informational and not targets) or not self._relay_allowed(event):
-                return NOTIFICATION_DIGEST_PENDING
+                return fallback
             tier = []
             if not informational and reviewer is not None:
                 turn = relay_turn(ticket, author, text, author=kind, ask=ask)
@@ -2939,16 +2970,15 @@ class FactoryNotifications:
                     )
                     tier.append(_Delivery(session, turn))
             if informational and not tier:
-                return NOTIFICATION_DIGEST_PENDING
+                return fallback
             return _Plan([tier] if tier else [], relay=True, skip_on_refusal=informational)
         if not self._relay_allowed(event):
-            return NOTIFICATION_DIGEST_PENDING
+            return fallback
         comments = self._runtime.tickets.recent_events(
             project.id, ticket.id, "comment", before=event.position, limit=_RECENT_COMMENTS
         )
         kind = "co_reviewer" if author in also_reviewing else "the_reviewer"
         assignee = _assigned_identity_id(ticket)
-        mentions = mentioned_roles(text, names)
         if kind == "co_reviewer" and router_id in mentions:
             # Another reviewer's mention of the router goes to the router's digest.
             return NOTIFICATION_DIGEST_PENDING
@@ -2986,6 +3016,10 @@ class FactoryNotifications:
         ]
         return {session.id: session for session in sessions if session is not None}
 
+    def _relay_started(self, event: TicketEvent) -> bool:
+        relays = self._relays.get((event.workspace_id, event.project_id, event.ticket_id), ())
+        return any(event_id == event.id for event_id, _, _ in relays)
+
     def _relay_allowed(self, event: TicketEvent) -> bool:
         now = self._clock()
         relays = self._relays.setdefault(
@@ -2993,7 +3027,9 @@ class FactoryNotifications:
         )
         while relays and now - relays[0][2] >= RELAY_WINDOW_SECONDS:
             relays.popleft()
-        return len(relays) < RELAY_LIMIT or any(event_id == event.id for event_id, _, _ in relays)
+        return len(relays) < RELAY_LIMIT or (
+            len(relays) < RELAY_LIMIT + AGENT_MENTION_LIMIT - 1 and self._relay_started(event)
+        )
 
     def _record_relay(self, event: TicketEvent, session_id: str) -> None:
         """A retry after a failed outbox update must not charge the same recipient twice."""
