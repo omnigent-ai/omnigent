@@ -49,7 +49,6 @@ from omnigent.runner.identity import (
 from omnigent.runner.mcp_execution_registry import (
     MCP_LOCAL_EXECUTE_PARAM,
     MCP_LOCAL_EXECUTE_RESULT_TYPE,
-    MCP_LOCAL_RESULT_PARAM,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
@@ -569,7 +568,6 @@ class ProxyMcpManager:
             }
 
         reattaching = False
-        executed_locally = False
 
         async def _wait_to_reattach(
             request_generation: int,
@@ -686,12 +684,7 @@ class ProxyMcpManager:
                 )
                 # Only a first send's refusal proves the tool didn't run; a reattach
                 # follows a send whose outcome is unknown.
-                if (
-                    resp is not None
-                    and resp.status_code == 429
-                    and not reattaching
-                    and not executed_locally
-                ):
+                if resp is not None and resp.status_code == 429 and not reattaching:
                     raise RuntimeError(
                         f"Tool {tool_name!r} wasn't run: the server is rate limiting this "
                         "session. Try again shortly."
@@ -803,29 +796,13 @@ class ProxyMcpManager:
                 and result.get("resultType") == MCP_LOCAL_EXECUTE_RESULT_TYPE
                 and MCP_LOCAL_EXECUTE_PARAM in cast("_JsonObject", payload["params"])
             ):
-                local_output = await self._execute_locally(local_executor, result, tool_name)
-                if isinstance(local_output, str):
-                    return local_output
-                executed_locally = True
-                request_id += 1
-                payload = {
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "method": "tools/call",
-                    "params": {
-                        "name": wire_name,
-                        "arguments": result.get("arguments", arguments),
-                        MCP_OPERATION_ID_PARAM: operation_id,
-                        MCP_LOCAL_RESULT_PARAM: local_output,
-                    },
-                }
-                continue
+                return await self._execute_locally(local_executor, result, tool_name)
 
             return _tool_result_text(result)
 
     async def _execute_locally(
         self, local_executor: _LocalExecutor, directive: _JsonObject, tool_name: str
-    ) -> str | _JsonObject:
+    ) -> str:
         """
         Run a tool the server's policy gate returned for execution on this runner.
 
@@ -834,8 +811,7 @@ class ProxyMcpManager:
         :param local_executor: Runs the ``/mcp/execute`` body in process.
         :param directive: The server's ``local_execute`` result.
         :param tool_name: Tool name as seen by the LLM, e.g. ``"sys_os_read"``.
-        :returns: The tool output string, or the execution result object when a
-            TOOL_RESULT policy may apply and the server must review it.
+        :returns: The tool output string.
         """
         body = _json_object(directive.get("execute"))
         if body is None:
@@ -863,8 +839,6 @@ class ProxyMcpManager:
             return json.dumps({"error": message})
         result = _json_object(execution.content.get("result")) or {}
         output = result.get("output", "")
-        if directive.get("toolResultPolicy") is True:
-            return {"output": output}
         return _tool_result_text({"content": [{"type": "text", "text": output}]})
 
     async def prewarm(self, spec: AgentSpec) -> None:

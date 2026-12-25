@@ -22,10 +22,7 @@ import pytest
 
 from omnigent.entities.conversation import Conversation
 from omnigent.policies.types import EvaluationContext, PolicyResult
-from omnigent.runner.mcp_execution_registry import (
-    MCP_LOCAL_EXECUTE_PARAM,
-    MCP_LOCAL_EXECUTE_RESULT_TYPE,
-)
+from omnigent.runner.mcp_execution_registry import MCP_LOCAL_EXECUTE_PARAM
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server import mcp_identity
 from omnigent.server.routes import sessions as sessions_mod
@@ -987,18 +984,12 @@ async def test_retry_dispatches_policy_owned_arguments(
             else:
                 assert "error" not in result
                 expected = retry_transform if retry_transform is not None else original_arguments
-                if local:
-                    assert not dispatched
-                    assert result["result"]["resultType"] == MCP_LOCAL_EXECUTE_RESULT_TYPE
-                    assert result["result"]["execute"]["params"]["arguments"] == expected
-                    assert result["result"]["arguments"] == expected
-                else:
-                    assert len(dispatched) == 1
-                    assert dispatched[0]["params"]["arguments"] == expected
-                    assert evaluations[-1].request_data == {
-                        "name": "example__lookup",
-                        "arguments": expected,
-                    }
+                assert len(dispatched) == 1
+                assert dispatched[0]["params"]["arguments"] == expected
+                assert evaluations[-1].request_data == {
+                    "name": "example__lookup",
+                    "arguments": expected,
+                }
                 assert execution_actors == ([approved_actor] if execution == "callback" else [])
                 if retry_action == PolicyAction.ASK:
                     assert store.get_conversation(_SESSION_ID).labels == {"review": "accepted"}

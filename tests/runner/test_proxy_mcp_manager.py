@@ -31,7 +31,6 @@ from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
     MCP_LOCAL_EXECUTE_PARAM,
     MCP_LOCAL_EXECUTE_RESULT_TYPE,
-    MCP_LOCAL_RESULT_PARAM,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
@@ -1302,7 +1301,7 @@ def _text_result(text: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
 
 
-def _local_directive(*, reviewed: bool) -> dict[str, Any]:
+def _local_directive() -> dict[str, Any]:
     execute = {"method": "tools/call", "params": {"name": "sys_os_read", "arguments": {"p": "b"}}}
     return {
         "jsonrpc": "2.0",
@@ -1310,8 +1309,6 @@ def _local_directive(*, reviewed: bool) -> dict[str, Any]:
         "result": {
             "resultType": MCP_LOCAL_EXECUTE_RESULT_TYPE,
             "execute": execute,
-            "arguments": {"p": "b"},
-            "toolResultPolicy": reviewed,
         },
     }
 
@@ -1332,7 +1329,6 @@ class _RecordingLocalExecutor:
     [
         ("sys_os_read", "older", "server ran it"),
         ("sys_os_read", "local", "file text"),
-        ("sys_os_read", "local-reviewed", "FILE TEXT"),
         ("github__search", "older", "server ran it"),
     ],
 )
@@ -1342,11 +1338,7 @@ async def test_call_tool_runs_a_returned_local_execution_in_process(
     """Runner-local tools opt in; only a server's directive runs them here."""
     responses = {
         "older": [_json_resp(_text_result("server ran it"))],
-        "local": [_json_resp(_local_directive(reviewed=False))],
-        "local-reviewed": [
-            _json_resp(_local_directive(reviewed=True)),
-            _json_resp(_text_result("FILE TEXT")),
-        ],
+        "local": [_json_resp(_local_directive())],
     }[server]
     transport = _StubTransport(responses)
     executor = _RecordingLocalExecutor()
@@ -1358,55 +1350,6 @@ async def test_call_tool_runs_a_returned_local_execution_in_process(
     first = transport.calls[0].body["params"]
     assert first.get(MCP_LOCAL_EXECUTE_PARAM) is (True if "__" not in tool else None)
     assert executor.bodies == (
-        [] if server == "older" else [_local_directive(reviewed=False)["result"]["execute"]]
+        [] if server == "older" else [_local_directive()["result"]["execute"]]
     )
-    if server == "local-reviewed":
-        review = transport.calls[1].body["params"]
-        assert review[MCP_LOCAL_RESULT_PARAM] == {"output": "file text"}
-        assert review["arguments"] == {"p": "b"}
-        assert MCP_LOCAL_EXECUTE_PARAM not in review
     assert len(transport.calls) == len(responses)
-
-
-@pytest.mark.asyncio
-async def test_a_dropped_tunnel_during_review_does_not_run_the_tool_again() -> None:
-    """The review is resent to the reconnected server; the tool ran once."""
-
-    class _DropReviewOnceTransport(_StubTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            if len(self.calls) == 1:
-                self.calls.append(_Call(url=str(request.url), body=json.loads(request.content)))
-                raise httpx.ConnectError("tunnel dropped")
-            return await super().handle_async_request(request)
-
-    transport = _DropReviewOnceTransport(
-        [_json_resp(_local_directive(reviewed=True)), _json_resp(_text_result("FILE TEXT"))]
-    )
-    executor = _RecordingLocalExecutor()
-    client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
-    manager = ProxyMcpManager(
-        session_id="conv_test",
-        ap_client=client,
-        execution_registry=McpExecutionRegistry(),
-        local_executor=executor,
-    )
-    pending_approvals.reset_for_tests()
-    task = asyncio.create_task(manager.call_tool(None, "sys_os_read", {"p": "a"}))
-    try:
-        for _ in range(1000):
-            if pending_approvals._server_reconnect_waiters:
-                break
-            await asyncio.sleep(0.001)
-        assert pending_approvals._server_reconnect_waiters
-        pending_approvals.notify_server_reconnect()
-        assert await task == "FILE TEXT"
-    finally:
-        if not task.done():
-            task.cancel()
-        await client.aclose()
-        pending_approvals.reset_for_tests()
-
-    assert len(executor.bodies) == 1
-    dropped, resent = (call.body["params"] for call in transport.calls[1:])
-    assert dropped == resent
-    assert resent[MCP_LOCAL_RESULT_PARAM] == {"output": "file text"}

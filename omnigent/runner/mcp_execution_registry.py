@@ -30,7 +30,6 @@ _executing_operation: ContextVar[tuple[str, str] | None] = ContextVar(
 # when the caller can prove it still owns the matching operation locally.
 MCP_OPERATION_ID_PARAM = "_omnigent_operation_id"
 MCP_LOCAL_EXECUTE_PARAM = "_omnigent_local_execute"
-MCP_LOCAL_RESULT_PARAM = "_omnigent_local_result"
 MCP_LOCAL_EXECUTE_RESULT_TYPE = "local_execute"
 RUNNER_MCP_EXECUTION_DETACHED_CODE = -32098
 RUNNER_MCP_EXECUTION_DETACHED_MESSAGE = "Runner MCP execution detached."

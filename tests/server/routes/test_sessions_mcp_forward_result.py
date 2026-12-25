@@ -31,7 +31,6 @@ from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runner.mcp_execution_registry import (
     MCP_LOCAL_EXECUTE_PARAM,
     MCP_LOCAL_EXECUTE_RESULT_TYPE,
-    MCP_LOCAL_RESULT_PARAM,
 )
 from omnigent.runtime import _globals, telemetry
 from omnigent.runtime.caps import RuntimeCaps
@@ -233,62 +232,43 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
     [(_spec(), False), (_spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, _TOOL)])), True)],
     ids=["no-tool-result-policy", "tool-result-policy"],
 )
-async def test_a_local_execution_returns_for_review_only_when_a_policy_can_see_it(
+async def test_the_bound_runner_executes_locally_only_when_no_result_policy_can_see_it(
     monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec, reviewed: bool
 ) -> None:
-    """The bound runner runs the tool itself; its output comes back only for review."""
+    """A result a policy may read still executes through the server, which reviews it."""
     call = _Call(monkeypatch, db_uri, spec)
     monkeypatch.setattr(mcp_identity, "runner_authorized", lambda *args, **kwargs: True)
     runner_request = SimpleNamespace(
         headers={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace())
     )
 
-    async def handle(**extra: object) -> dict[str, Any]:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=_runner_reply(_OUTPUT))
+        ),
+        base_url="http://runner.test",
+    ) as client:
+
+        async def get_runner(*args: object) -> httpx.AsyncClient:
+            return client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
         response = await _handle_mcp_tools_call(
             rpc_id=7,
             session_id=call.session_id,
-            params={"name": _TOOL, "arguments": dict(_ARGUMENTS), **extra},
+            params={"name": _TOOL, "arguments": dict(_ARGUMENTS), MCP_LOCAL_EXECUTE_PARAM: True},
             conversation_store=call.store,
             agent_store=object(),  # type: ignore[arg-type]
             runner_router=None,
             request=runner_request,  # type: ignore[arg-type]
         )
-        return json.loads(bytes(response.body))
+    result = json.loads(bytes(response.body))["result"]
 
-    directive = (await handle(**{MCP_LOCAL_EXECUTE_PARAM: True}))["result"]
-    reviewed_payload = await handle(**{MCP_LOCAL_RESULT_PARAM: {"output": _OUTPUT}})
-
-    assert directive["resultType"] == MCP_LOCAL_EXECUTE_RESULT_TYPE
-    assert directive["execute"]["params"] == {"name": _TOOL, "arguments": _ARGUMENTS}
-    assert directive["toolResultPolicy"] is reviewed
-    assert reviewed_payload["result"]["content"][0]["text"] == (
-        _OUTPUT.upper() if reviewed else _OUTPUT
-    )
-
-
-async def test_a_local_result_from_a_caller_other_than_the_bound_runner_is_refused(
-    monkeypatch: pytest.MonkeyPatch, db_uri: str
-) -> None:
-    """Only the session's bound runner can return a locally executed tool's output."""
-    call = _Call(monkeypatch, db_uri, _spec())
-    monkeypatch.setattr(mcp_identity, "runner_authorized", lambda *args, **kwargs: False)
-    response = await _handle_mcp_tools_call(
-        rpc_id=7,
-        session_id=call.session_id,
-        params={
-            "name": _TOOL,
-            "arguments": dict(_ARGUMENTS),
-            MCP_LOCAL_RESULT_PARAM: {"output": _OUTPUT},
-        },
-        conversation_store=call.store,
-        agent_store=object(),  # type: ignore[arg-type]
-        runner_router=None,
-        request=SimpleNamespace(headers={}, state=SimpleNamespace()),  # type: ignore[arg-type]
-    )
-
-    assert json.loads(bytes(response.body))["error"]["message"] == (
-        "Local tool results require the session's bound runner"
-    )
+    if reviewed:
+        assert result["content"][0]["text"] == _OUTPUT.upper()
+    else:
+        assert result["resultType"] == MCP_LOCAL_EXECUTE_RESULT_TYPE
+        assert result["execute"]["params"] == {"name": _TOOL, "arguments": _ARGUMENTS}
 
 
 async def test_large_result_streams_after_policy_transformation(
