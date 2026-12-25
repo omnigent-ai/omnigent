@@ -118,6 +118,8 @@ const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  createOmnigentPortsReader,
+  createOwnAddressesReader,
   isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
@@ -1658,6 +1660,16 @@ function applyDockIcon() {
  * @type {Map<BrowserWindow, WindowState>}
  */
 const windows = new Map();
+// Agent browser views could load the desktop's own Omnigent servers over loopback. Loopback URLs
+// on those servers' ports are refused under each loopback name in embedded views; other loopback ports stay open.
+const omnigentPorts = createOmnigentPortsReader({
+  // Only windows pinned to a server; one sent back to setup no longer holds its URLs.
+  serverUrls: () =>
+    [...windows.values()].filter((state) => state?.origin).map((state) => state.serverUrl),
+  readPidfile: () => omnigentCli.readLocalServerPidfile(),
+});
+// This machine's non-loopback interface addresses, which agent browser views refuse like internal ones.
+const ownAddresses = createOwnAddressesReader();
 
 /**
  * Live OAuth popup child windows (see hardenOauthPopup). Tracked apart
@@ -4955,6 +4967,10 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
+    omnigentPorts,
+    ownAddresses,
+    onRefusedOmnigentPort: (port, source) =>
+      console.log(`[omnigent] browser view refused loopback port ${port} (${source})`),
     allowsLocalhost: (context) => {
       if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
       const target = windowArcaServerUrl(win);

@@ -1,11 +1,11 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { createPortal } from "react-dom";
 import { useTheme } from "next-themes";
 import { useResolvedThemeMode } from "./components/theme/useResolvedThemeMode";
 import { MemoryRouter } from "react-router-dom";
 import { transform } from "lightningcss";
-import { parse, type Rule } from "postcss";
+import { parse, type AtRule, type Rule } from "postcss";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { scopeCss } from "../vite.embed.config";
 import { OmnigentApp } from "./embed";
@@ -322,21 +322,158 @@ describe("scopeCss highlight selectors", () => {
     return (parse(scopeCss(`${selector} { color: red; }`)).nodes[0] as Rule).selectors;
   }
 
-  it("leaves every highlight rule in index.css unscoped", () => {
-    // A highlight added to index.css without updating the allowlist would be scoped again.
-    const highlights = new Set<string>();
+  function highlightSelectors(pseudo: string): string[] {
+    const found = new Set<string>();
     css.walkRules((rule) => {
-      for (const selector of rule.selectors)
-        if (selector.includes("::highlight(")) highlights.add(selector);
+      for (const selector of rule.selectors) if (selector.includes(pseudo)) found.add(selector);
     });
-    expect([...highlights].sort()).toEqual([
-      "::highlight(diff-review-find-current)",
-      "::highlight(md-preview-comment)",
-      "::highlight(md-preview-comment-active)",
-      "::highlight(md-preview-comment-pending)",
-      "::highlight(md-preview-search)",
-      "::highlight(md-preview-search-current)",
+    return [...found].sort();
+  }
+
+  // The theme roots, the per-element rule for pages where highlight inheritance can't be relied
+  // on, and for ::selection the blocks that set its tokens inline (terminal surfaces).
+  function highlightRootForms(pseudo: string, markedBlocks = false): string[] {
+    return [
+      `.omnigent-app${pseudo}`,
+      `.omnigent-app .dark${pseudo}`,
+      ...(markedBlocks ? [`.omnigent-app [data-highlight-root]${pseudo}`] : []),
+      `.omnigent-app:where([data-no-highlight-inheritance]) ${pseudo}`,
+    ];
+  }
+
+  it("styles the app's highlights and ::selection on the highlight roots", () => {
+    const names = [
+      "diff-review-find-current",
+      "md-preview-comment",
+      "md-preview-comment-active",
+      "md-preview-comment-pending",
+      "md-preview-search",
+      "md-preview-search-current",
+    ];
+    expect(highlightSelectors("::highlight(")).toEqual(
+      names.flatMap((name) => highlightRootForms(`::highlight(${name})`)).sort(),
+    );
+    expect(highlightSelectors("::selection")).toEqual(
+      [".omnigent-app ::selection", ...highlightRootForms("::selection", true)].sort(),
+    );
+  });
+
+  it("keeps a per-element ::selection rule in the embed, so a page's tag rules don't win", () => {
+    // A host's `strong::selection` (0,0,2) beats an inherited selection style, but not a rule
+    // that matches the element itself at the old embed rule's specificity, (0,1,1).
+    const specificity = (selector: string) => {
+      const bare = selector.replace(/:where\([^)]*\)/g, "");
+      return [
+        (bare.match(/#[\w-]+/g) ?? []).length,
+        (bare.match(/\.[\w-]+|\[[^\]]*\]|(?<!:):(?!:)[\w-]+/g) ?? []).length,
+        (bare.match(/(?:^|[\s>+~])[a-z][\w-]*|::[\w-]+/g) ?? []).length,
+      ];
+    };
+    const atLeastOldRule = ([ids, classes, types]: number[]) =>
+      ids > 0 || classes > 1 || (classes === 1 && types >= 1);
+    const { container } = render(
+      <div className="omnigent-app">
+        <p>
+          <strong>bold</strong>
+        </p>
+      </div>,
+    );
+    const strong = container.querySelector("strong")!;
+    const perElement = highlightSelectors("::selection").filter(
+      (selector) =>
+        strong.matches(selector.replace(/::selection$/, "").replace(/\s$/, " *")) &&
+        atLeastOldRule(specificity(selector)),
+    );
+    expect(perElement).toEqual([".omnigent-app ::selection"]);
+  });
+
+  it("makes every element that sets a token those rules read a highlight root", () => {
+    // Descendants inherit highlight styles from the nearest element these rules match, so an
+    // element that sets one of their tokens must match them itself.
+    const read = new Map<string, Set<string>>();
+    const marked = new Set<string>();
+    css.walkRules((rule) => {
+      if (!rule.selectors.some((selector) => /::(?:highlight\(|selection)/.test(selector))) return;
+      if (rule.selectors.some((selector) => selector.includes("[data-highlight-root]")))
+        marked.add(rule.selector);
+      rule.walkDecls((declaration) => {
+        for (const [, token] of declaration.value.matchAll(/var\((--[\w-]+)/g))
+          read.set(token, (read.get(token) ?? new Set()).add(rule.selector));
+      });
+    });
+    const tokens = [...read.keys()].sort();
+    expect(tokens).toEqual([
+      "--primary",
+      "--selection-background",
+      "--selection-foreground",
+      "--warning",
     ]);
+
+    // Stylesheets may set them only on the theme roots (Tailwind emits `@theme` on :root).
+    const isThemeRoot = (selector: string) =>
+      /^(?::root|html|\.dark)(?![\w-])/.test(selector) &&
+      !/[\s>+~]/.test(selector.replace(/\([^)]*\)|\[[^\]]*\]/g, ""));
+    const sources = readdirSync("src", { recursive: true, encoding: "utf8" })
+      .map((file) => file.replaceAll("\\", "/"))
+      .filter((file) => !/\.(?:test|stories)\./.test(file));
+    const misplaced: string[] = [];
+    for (const file of sources.filter((source) => source.endsWith(".css"))) {
+      parse(readFileSync(`src/${file}`, "utf8")).walkDecls((declaration) => {
+        if (!read.has(declaration.prop)) return;
+        const parent = declaration.parent;
+        const selectors =
+          parent?.type === "rule"
+            ? (parent as Rule).selectors
+            : [(parent as AtRule).name === "theme" ? ":root" : `@${(parent as AtRule).name}`];
+        for (const selector of selectors)
+          if (!isThemeRoot(selector))
+            misplaced.push(`${file}: ${selector} { ${declaration.prop} }`);
+      });
+    }
+    // Script may set them only as an inline style through terminalSurfaceProps(), which also marks
+    // the block [data-highlight-root]; every rule reading a token set that way must match the mark.
+    // Only literal names are seen; the setters that build a name at runtime set layout properties.
+    const names = tokens.join("|");
+    const stylesheetText = new RegExp(`(?<!["'\`\\w-])(?:${names})\\s*:`);
+    const inlineStyle = new RegExp(
+      `(?:setProperty\\(\\s*["'\`](${names})["'\`]|["'\`](${names})["'\`]\\s*:)`,
+      "g",
+    );
+    const inlineTokens = new Set<string>();
+    for (const file of sources.filter((source) => /\.[cm]?[jt]sx?$/.test(source))) {
+      readFileSync(`src/${file}`, "utf8")
+        .split("\n")
+        .forEach((line, index) => {
+          if (stylesheetText.test(line)) misplaced.push(`${file}:${index + 1}: ${line.trim()}`);
+          for (const [, property, key] of line.matchAll(inlineStyle)) {
+            if (file !== "lib/terminalPalette.ts")
+              misplaced.push(`${file}:${index + 1}: sets ${property ?? key} without the mark`);
+            inlineTokens.add(property ?? key);
+          }
+        });
+    }
+    expect(misplaced).toEqual([]);
+    expect([...inlineTokens].sort()).toEqual(["--selection-background", "--selection-foreground"]);
+    const unmarked = [...inlineTokens].flatMap((token) =>
+      [...(read.get(token) ?? [])]
+        .filter((selector) => !marked.has(selector))
+        .map((selector) => `${selector}: ${token}`),
+    );
+    expect(unmarked).toEqual([]);
+  });
+
+  it("marks the scope root where highlight inheritance is missing", () => {
+    // jsdom has no highlight inheritance, so the scope root opts into the per-element rules.
+    const { container } = render(
+      <MemoryRouter>
+        <OmnigentApp fetcher={fetcher} />
+      </MemoryRouter>,
+    );
+    expect(container.querySelector(".omnigent-app")).toHaveAttribute(
+      "data-no-highlight-inheritance",
+      "true",
+    );
+    expect(document.documentElement).not.toHaveAttribute("data-no-highlight-inheritance");
   });
 
   it("keeps other highlight names and ::selection scoped to the embed", () => {

@@ -1,8 +1,11 @@
+import { projectAfterCreateConflict } from "@/lib/projectsApi";
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { CheckIcon, FolderIcon, PlusIcon, SearchIcon } from "lucide-react";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
-import { useProjects } from "@/hooks/useConversations";
+import { useProjects, useCreateProject } from "@/hooks/useConversations";
 import { cn } from "@/lib/utils";
+import { showToast } from "@/components/ui/toast";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 
 /**
@@ -40,8 +43,7 @@ export function ProjectRowIcon({ icon, className }: { icon?: string | null; clas
  * Searchable list of projects to file a session into, rendered inside a
  * dropdown/submenu. Selecting a project calls `onSelect(name)`; the "Remove
  * from …" row (shown only when already filed) calls `onSelect("")` to unfile.
- * A typed name with no exact match offers a "+ Create <name>" row — the move
- * itself creates the project on demand (see `moveConversationToProject`).
+ * A typed name with no exact match explicitly creates a project before selection.
  *
  * Shared by the desktop title folder-tag shortcut (HeaderProjectTag) and the
  * mobile session menu's in-place project view (HeaderConversationMenu).
@@ -49,11 +51,16 @@ export function ProjectRowIcon({ icon, className }: { icon?: string | null; clas
 export function ProjectPicker({
   currentProject,
   onSelect,
+  onCreate,
 }: {
   currentProject: string | null;
-  onSelect: (project: string) => void;
+  onSelect: (project: string, projectId?: string) => void;
+  /** Forms can defer their explicit creation until the user submits. */
+  onCreate?: (name: string) => void;
 }) {
   const { data: projects = [] } = useProjects();
+  const createProject = useCreateProject({ retryRateLimited: false });
+  const createQueryClient = useQueryClient();
   const [search, setSearch] = useState("");
   const trimmed = search.trim();
   const filtered = projectsMatching(projects, search);
@@ -95,7 +102,30 @@ export function ProjectPicker({
       </div>
       {canCreate && (
         <div className="border-t pt-1">
-          <DropdownMenuItem className="px-2 py-1" onSelect={() => onSelect(trimmed)}>
+          <DropdownMenuItem
+            className="px-2 py-1"
+            disabled={createProject.isPending}
+            onSelect={async () => {
+              if (onCreate) {
+                onCreate(trimmed);
+                return;
+              }
+              try {
+                const project = await createProject
+                  .mutateAsync({ name: trimmed })
+                  .catch(async (error: unknown) => {
+                    const recovered = await projectAfterCreateConflict(trimmed, error);
+                    void createQueryClient.invalidateQueries({ queryKey: ["projects"] });
+                    return recovered;
+                  });
+                onSelect(project.name, project.id);
+              } catch (error) {
+                showToast(
+                  `Couldn't create the project: ${error instanceof Error ? error.message : String(error)}`,
+                );
+              }
+            }}
+          >
             <PlusIcon className="size-3.5 shrink-0 text-muted-foreground" />
             Create{" "}
             <span className="truncate rounded bg-muted px-1 py-0.5 font-mono text-[0.95em]">

@@ -38,7 +38,7 @@ _MIN_SERVER_VERSION = "0.26.0"
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 # omnigent/server/auth.py LEVEL_EDIT, mirrored so a renumbering trips this test. Browsing a
-# shared workspace takes edit access unless the owner enables file sharing.
+# shared workspace takes comment access unless the owner enables file sharing.
 _LEVEL_EDIT = 2
 _COLLABORATOR = "collaborator@example.test"
 

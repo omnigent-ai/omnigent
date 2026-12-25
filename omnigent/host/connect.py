@@ -855,6 +855,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
         "OMNIGENT_CLAUDE_LAUNCHER",
+        # Claude native project .mcp.json consent switch (decline); not a secret.
+        "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS",
         # claude-sdk executor reads this and forwards it as CLAUDE_CODE_ENTRYPOINT;
         # the daemon→runner strip would otherwise drop it. Not a secret.
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",
@@ -1024,6 +1026,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Non-secret boolean kill switch read by the runner's sys_terminal tools,
         # so it must survive both hops.
         "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
@@ -1900,7 +1905,7 @@ class HostProcess:
     def _orphan_child_pids() -> list[int]:
         """Snapshot direct children without consuming any exit status."""
         try:
-            return [child.pid for child in psutil.Process().children()]
+            return _proc.direct_child_pids()
         except psutil.Error:
             _logger.debug("Could not enumerate host children", exc_info=True)
             return []

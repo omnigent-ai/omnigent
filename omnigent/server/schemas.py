@@ -22,11 +22,12 @@ from pydantic import (
     RootModel,
     SerializerFunctionWrapHandler,
     Strict,
+    field_serializer,
     field_validator,
     model_serializer,
     model_validator,
 )
-from pydantic.json_schema import SkipJsonSchema
+from pydantic.json_schema import JsonValue, SkipJsonSchema
 
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
@@ -45,6 +46,8 @@ from omnigent.entities import (
 from omnigent.entities.conversation import StartupInputOptions
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.client_capabilities import client_permission_level
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -1559,6 +1562,15 @@ class ElicitationResult(BaseModel):
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
+class ChildQuestionWake(BaseModel):
+    """The parent reservation and deadline a runner is trying to announce."""
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    elicitation_id: str = Field(min_length=1, max_length=256)
+    generation: str = Field(min_length=1, max_length=128)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class SessionEventInput(BaseModel):
     """
     A single client-submitted event/input item for a session.
@@ -1592,6 +1604,7 @@ class SessionEventInput(BaseModel):
         originated events that are triggered by a prior human turn.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param question_wake: Optional identity limiting a runner wake to a live child question.
     """
 
     type: str
@@ -1603,6 +1616,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod
@@ -2489,6 +2505,10 @@ class SessionResponse(BaseModel):
         still reads ``"running"`` then, so older clients keep treating the run
         as unfinished; clients that know this field show the session as
         waiting, with its composer free. ``None`` otherwise.
+    :param waiting: ``True`` while the session's turn has ended but it waits on
+        background work, such as sub-agents or workers it started. :attr:`status`
+        still reads ``"running"`` then; clients that know this field treat the
+        turn as finished, so the composer is free. ``False`` otherwise.
     :param background_task_count: Background shells (claude-native) still
         running as of the last status edge, so a reload re-shows "N shells
         still running" even though the session has settled to ``"idle"``.
@@ -2556,7 +2576,7 @@ class SessionResponse(BaseModel):
         ``root_conversation_id`` column (not expected post-migration).
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled (single-user mode without a permission store).
     :param llm_model: The model this session is actually on. When the
         harness has reported one (``reported_model``, written by
@@ -2758,6 +2778,7 @@ class SessionResponse(BaseModel):
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
+    waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
     created_at: int
@@ -2774,6 +2795,11 @@ class SessionResponse(BaseModel):
     reasoning_effort: str | None = None
     items: list[ConversationItem] = Field(default_factory=list)
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     sub_agent_name: str | None = None
     kind: str = "default"
     parent_session_id: str | None = None
@@ -2823,8 +2849,7 @@ class SessionResponse(BaseModel):
     mcp_startup: dict[str, McpServerStartup] | None = None
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
-    # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
-    # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
+    # unfiled. Set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     # The session whose Workspace rail lists this one as a side chat; ``None``
@@ -2905,11 +2930,11 @@ class UpdateSessionRequest(BaseModel):
         it can be changed at any point in a session.
     :param share_workspace_files: Opt-in that lets people with *view*
         (read-only) access browse the session's workspace files. ``True``
-        turns sharing on, ``False`` turns it off (back to edit-only, the
-        default), ``None`` leaves it unchanged. Manage-gated — it sits with
-        the grant/revoke and public-access controls that decide who can see
-        the session. Never widens absolute-path browsing, which stays
-        owner-only.
+        turns sharing on, ``False`` turns it off (back to the default, where
+        browsing needs comment access), ``None`` leaves it unchanged.
+        Manage-gated — it sits with the grant/revoke and public-access
+        controls that decide who can see the session. Never widens
+        absolute-path browsing, which stays owner-only.
     :param external_session_id: Runtime-native session id captured
         by a wrapper bridge (e.g. Claude Code's session uuid for
         ``omnigent claude`` sessions). Idempotent on same-value
@@ -2948,8 +2973,7 @@ class UpdateSessionRequest(BaseModel):
         field leaves membership unchanged; an explicit ``null`` is rejected
         (400) so it can't silently unfile. Owner-only: because projects are
         owner-private, only the session owner may file it, and only into a
-        project they own — the server verifies both. Independent of the
-        legacy ``omni_project`` label, which is set via ``labels``.
+        project they own — the server verifies both.
     """
 
     runner_id: str | None = None
@@ -3228,6 +3252,17 @@ class SessionForkRequest(_SandboxProfileSelection):
         capability gate, label and ``409`` as a managed create's ``host_id``.
         ``None`` lets the server mint one. Only valid with
         ``host_type: "managed"``.
+    :param continuation: The fork carries the source's conversation on rather
+        than starting a new one, as a rewind does. It is shared as the source is
+        (the source's grants, and its public access only where still allowed)
+        instead of with the creation defaults, and only the source's owner may ask.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items, or a source with more
+        than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
+        part, and so is the field while ``GET /v1/info`` does not report
+        ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
+    :param empty: With ``continuation``, the fork copies none of the source's items, as a
+        rewind to before the first prompt does; it is still shared as the source is.
+        Mutually exclusive with ``up_to_response_id``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3261,8 +3296,19 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    continuation: bool = False
+    empty: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_empty_continuation(self) -> Self:
+        """Require ``empty`` to be a continuation with no response cutoff to name."""
+        if self.empty and not self.continuation:
+            raise ValueError("empty is only valid with continuation")
+        if self.empty and self.up_to_response_id is not None:
+            raise ValueError("empty cannot be combined with up_to_response_id")
+        return self
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:
@@ -3340,11 +3386,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -4068,7 +4121,7 @@ class SessionListItem(BaseModel):
     :param reasoning_effort: Per-session reasoning-effort hint.
     :param permission_level: The requesting user's numeric
         permission level on this session: ``1`` = read, ``2`` =
-        edit, ``3`` = manage. ``None`` when permissions are
+        edit, ``3`` = manage, ``4`` = owner, ``5`` = comment. ``None`` when permissions are
         disabled.
     :param owner: The user_id of the session owner, or ``None``
         when permissions are disabled. Included so the sidebar
@@ -4158,6 +4211,8 @@ class SessionListItem(BaseModel):
         when only the title matched.
     :param pull_request: The session's first linked pull request, or
         ``None`` when it has none.
+    :param additional_pull_request_numbers: Numbers of the other linked pull
+        requests, in display order, for finding sessions by PR number.
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
@@ -4179,6 +4234,11 @@ class SessionListItem(BaseModel):
     host_online: bool | None = None
     reasoning_effort: str | None = None
     permission_level: int | None = None
+
+    @field_serializer("permission_level")
+    def _serialize_permission_level(self, level: int | None) -> int | None:
+        return client_permission_level(level)
+
     owner: str | None = None
     external_session_id: str | None = None
     shared_with_others: bool | None = None
@@ -4201,9 +4261,10 @@ class SessionListItem(BaseModel):
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Lets the sidebar group sessions by project without a follow-up
-    # GET. Distinct from the legacy ``omni_project`` label in ``labels``.
+    # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
+    additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
 
 
@@ -4563,6 +4624,17 @@ class UsageReport(BaseModel):
 # ── Permissions ────────────────────────────────────────────────────
 
 
+#: Levels a grant request may set. Owner (4) comes only from creating the session.
+GRANTABLE_PERMISSION_LEVELS: tuple[int, ...] = (
+    LEVEL_READ,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_COMMENT,
+)
+#: The same levels, typed for the grant request's JSON schema ``enum``.
+_GRANTABLE_PERMISSION_LEVELS_JSON: list[JsonValue] = [*GRANTABLE_PERMISSION_LEVELS]
+
+
 class GrantPermissionRequest(BaseModel):
     """
     Request body for ``PUT /v1/sessions/{id}/permissions``.
@@ -4571,13 +4643,21 @@ class GrantPermissionRequest(BaseModel):
         ``"alice@example.com"`` or ``"__public__"`` for public
         access subject to the server's public permission ceiling.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage.
+        ``2`` = edit, ``3`` = manage, ``5`` = comment.
     :param ensure_minimum: Preserve a stronger existing grant atomically.
     """
 
     user_id: str
-    level: int = Field(ge=1, le=3)
+    # A plain int, not a Literal, so a numeric string such as "2" coerces.
+    level: int = Field(json_schema_extra={"enum": _GRANTABLE_PERMISSION_LEVELS_JSON})
     ensure_minimum: bool = False
+
+    @field_validator("level")
+    @classmethod
+    def _require_grantable_level(cls, level: int) -> int:
+        if level not in GRANTABLE_PERMISSION_LEVELS:
+            raise ValueError(f"level must be one of {list(GRANTABLE_PERMISSION_LEVELS)}")
+        return level
 
 
 class PermissionObject(BaseModel):
@@ -4588,12 +4668,17 @@ class PermissionObject(BaseModel):
     :param conversation_id: The session, e.g.
         ``"conv_abc123"``.
     :param level: Numeric permission level (1=read, 2=edit,
-        3=manage).
+        3=manage, 4=owner, 5=comment). A comment grant reads as 1 to
+        clients that don't advertise the comment level.
     """
 
     user_id: str
     conversation_id: str
     level: int
+
+    @field_serializer("level")
+    def _serialize_level(self, level: int) -> int:
+        return client_permission_level(level)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -5566,10 +5651,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):
@@ -6788,25 +6877,20 @@ class ProjectList(BaseModel):
 
 
 class SessionProjectSummary(BaseModel):
-    """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
+    """A first-class project folder in ``GET /v1/sessions/projects``.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
-
-    :param id: First-class project id when one exists, or ``None`` for a
-        label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
-    :param icon: The project's chosen emoji icon (a unicode grapheme), read
-        from its ``config``; ``None`` when unset or for a label-only folder,
-        so the sidebar falls back to the default folder glyph.
-    :param muted: Whether the owner muted notifications for every session in
-        the project, read from its ``config``; ``False`` for a label-only folder.
+    :param id: Required project id.
+    :param name: Project display name.
+    :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
+    :param muted: Whether the owner muted the project's notifications.
+    :param factory_enabled: Whether the project's config enables Factory.
     """
 
-    id: str | None = None
+    id: str
     name: str
     icon: str | None = None
     muted: bool = False
+    factory_enabled: bool = False
 
 
 class CreateProjectRequest(BaseModel):

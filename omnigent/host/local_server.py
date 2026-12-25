@@ -22,10 +22,12 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -110,6 +112,16 @@ def _local_data_dir() -> Path:
 # Read back by the CLI to discover the daemon-started server's URL.
 _LOCAL_SERVER_PID_PATH = _local_data_dir() / "local_server.pid"
 
+# One ``<pid>.json`` (``{"pid": ..., "port": ...}``) per running dedicated
+# loopback server (explicit --port, --database-uri or --artifact-location).
+# Those stay out of the pidfile, so the daemon never reuses them, but the
+# desktop shell reads these records to keep agent browser views off their ports.
+_DEDICATED_SERVERS_DIR = _local_data_dir() / "dedicated_servers"
+
+# Set on the server the daemon spawns: it passes explicit --port/--database-uri/
+# --artifact-location but is tracked by the pidfile, so it writes no record.
+DAEMON_SPAWNED_SERVER_ENV = "OMNIGENT_DAEMON_SPAWNED_SERVER"
+
 # Sidecar carrying the config signature (resolved auth source) the
 # running local server was spawned under. Reuse is gated on this so a
 # config change (e.g. flipping OMNIGENT_AUTH_ENABLED) respawns the
@@ -165,7 +177,46 @@ def _resolve_effective_base_path() -> str:
     return _read_local_server_base_path()
 
 
-def server_config_signature(*, include_features: bool = True, two_process: bool = False) -> str:
+# Sidecar carrying the ``OMNIGENT_FRAME_ANCESTORS`` value the running local server was spawned
+# with. Read back when a later invocation leaves the variable unset, so that invocation does not
+# look like a change and respawn the server (see :func:`_resolve_effective_frame_ancestors`).
+_LOCAL_SERVER_FRAME_ANCESTORS_PATH = _local_data_dir() / "local_server.frame_ancestors"
+
+
+def _read_local_server_frame_ancestors() -> str:
+    """Last resolved frame-ancestors value the running local server was spawned with.
+
+    :returns: The stripped value, e.g. ``"https://*.github.dev"``, or ``""`` if the sidecar is
+        absent (legacy server or no server), unreadable, or not valid UTF-8.
+    """
+    try:
+        return _LOCAL_SERVER_FRAME_ANCESTORS_PATH.read_text().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def _resolve_effective_frame_ancestors() -> str:
+    """Resolve the frame-ancestors value this invocation implies.
+
+    An explicitly set ``OMNIGENT_FRAME_ANCESTORS``, including an empty one, is the invocation's
+    choice. Unset means no opinion, so it falls back to what the running server carries, the same
+    way :func:`_resolve_effective_base_path` treats the base path.
+
+    :returns: The stripped frame-ancestors value, e.g. ``"https://*.github.dev"``.
+    """
+    raw = os.environ.get("OMNIGENT_FRAME_ANCESTORS")
+    if raw is not None:
+        # Stripped like the stored copy, so surrounding whitespace alone never reads as a change.
+        return raw.strip()
+    return _read_local_server_frame_ancestors()
+
+
+def server_config_signature(
+    *,
+    include_features: bool = True,
+    frame_ancestors: str | None = None,
+    two_process: bool = False,
+) -> str:
     """
     Compute a signature of the server-affecting config for one invocation.
 
@@ -197,7 +248,11 @@ def server_config_signature(*, include_features: bool = True, two_process: bool 
       whatever the running server currently carries rather than root — see
       :func:`_resolve_effective_base_path` — so an unrelated command (a plain
       ``omnigent run``, ``connect``, ...) never looks like drift back to the
-      origin root and silently drops a configured subpath.
+      origin root and silently drops a configured subpath; and
+    * the web UI framing setting (``OMNIGENT_FRAME_ANCESTORS``): the server reads
+      it at boot and sends it with every web UI HTML response, so a change must
+      respawn to take effect. An invocation that leaves it unset falls back to
+      the running server's sidecar, as the base path does.
 
     Deliberately narrow otherwise, so unrelated env churn does not force
     needless restarts.
@@ -205,6 +260,9 @@ def server_config_signature(*, include_features: bool = True, two_process: bool 
     :param include_features: Include server release features. Remote host
         daemons connect to a separately managed server, so their signatures
         exclude local server features.
+    :param frame_ancestors: Frame-ancestors value to sign instead of
+        :func:`_resolve_effective_frame_ancestors`, for a server describing the value it
+        booted with, e.g. ``"https://*.github.dev"``.
     :returns: A short hex digest, e.g. ``"3f9a1c2b4d5e6f70"``.
     """
     import hashlib
@@ -228,12 +286,15 @@ def server_config_signature(*, include_features: bool = True, two_process: bool 
         version = ""
 
     base_path = _resolve_effective_base_path()
+    if frame_ancestors is None:
+        frame_ancestors = _resolve_effective_frame_ancestors()
 
     payload = json.dumps(
         {
             "auth": resolve_auth_source(),
             "base_path": base_path,
             "features": (resolve_feature_flags().enabled_names() if include_features else ()),
+            "frame_ancestors": frame_ancestors,
             "session_title_instructions": title_instructions,
             "version": version,
         },
@@ -679,7 +740,12 @@ def local_server_base_path(server_url: str) -> str:
 
 
 def _write_local_server_record(
-    pid: int, port: int, sig: str, base_path: str, log_path: Path | None = None
+    pid: int,
+    port: int,
+    sig: str,
+    base_path: str,
+    frame_ancestors: str = "",
+    log_path: Path | None = None,
 ) -> None:
     """Write the pidfile + config-signature sidecars for the canonical server.
 
@@ -697,6 +763,9 @@ def _write_local_server_record(
         :func:`_resolve_effective_base_path`), persisted so a later
         invocation with no opinion of its own falls back to it instead of
         assuming root.
+    :param frame_ancestors: Frame-ancestors value this spawn resolved to (from
+        :func:`_resolve_effective_frame_ancestors`), persisted for the same reason as
+        ``base_path``.
     :param log_path: Absolute path of the spawned server's captured log file,
         e.g. ``Path("/Users/alice/.omnigent/logs/server/server-ab12cd.log")``.
         ``None`` for a foreground server whose logs stream to the terminal —
@@ -711,6 +780,7 @@ def _write_local_server_record(
     # keys on) appears, its sig is already fully in place.
     _atomic_write(_LOCAL_SERVER_SIG_PATH, f"{sig}\n")
     _atomic_write(_LOCAL_SERVER_BASE_PATH_PATH, f"{base_path}\n")
+    _atomic_write(_LOCAL_SERVER_FRAME_ANCESTORS_PATH, f"{frame_ancestors}\n")
     if log_path is not None:
         _atomic_write(_LOCAL_SERVER_LOG_REF_PATH, f"{log_path}\n")
     else:
@@ -862,6 +932,8 @@ def stop_local_omnigent_server() -> None:
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_BASE_PATH_PATH.unlink()
     with contextlib.suppress(OSError):
+        _LOCAL_SERVER_FRAME_ANCESTORS_PATH.unlink()
+    with contextlib.suppress(OSError):
         _LOCAL_SERVER_LOG_REF_PATH.unlink()
 
 
@@ -975,6 +1047,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     """
     desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
+    desired_frame_ancestors = _resolve_effective_frame_ancestors()
     reused = local_server_url_if_healthy()
     if reused is not None:
         current_sig = _read_local_server_sig()
@@ -1026,7 +1099,9 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     port = pick_local_port()
     retried = False
     while True:
-        spawned = _spawn_local_server(port, desired_base_path, two_process=two_process)
+        spawned = _spawn_local_server(
+            port, desired_base_path, desired_frame_ancestors, two_process=two_process
+        )
         port = spawned.port
         startup_error: click.ClickException | None = None
         try:
@@ -1053,6 +1128,7 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
                 port,
                 desired_sig,
                 desired_base_path,
+                desired_frame_ancestors,
                 log_path=spawned.log_path,
             )
             return LocalServerStartup(
@@ -1197,7 +1273,7 @@ def reserve_local_server_port() -> tuple[int, socket.socket | None]:
 
 
 def _spawn_local_server(
-    port: int, base_path: str, *, two_process: bool = False
+    port: int, base_path: str, frame_ancestors: str = "", *, two_process: bool = False
 ) -> _SpawnedLocalServer:
     """Spawn the detached background server subprocess on *port*.
 
@@ -1214,6 +1290,9 @@ def _spawn_local_server(
         ``OMNIGENT_WEB_BASE_PATH`` opinion of its own; without this, the
         child would boot at root while the sidecar record (stamped from the
         same resolution) claims the configured prefix.
+    :param frame_ancestors: Resolved frame-ancestors value from
+        :func:`_resolve_effective_frame_ancestors`, injected into the child for the same
+        reason as ``base_path``; empty leaves the child's inherited environment alone.
     :returns: The spawned subprocess plus its log path and base URL; the
         caller awaits readiness via :func:`_wait_for_local_omnigent_server`.
     """
@@ -1263,6 +1342,10 @@ def _spawn_local_server(
         PROCESS_LOG_FILE_ENV_VAR: str(log_path),
         "OMNIGENT_WEB_BASE_PATH": base_path,
     }
+    if frame_ancestors:
+        # Injected like the base path: an invocation that spawns may have no framing opinion of its
+        # own, so an unset parent env must not boot the server with the default policy.
+        child_env["OMNIGENT_FRAME_ANCESTORS"] = frame_ancestors
     if two_process:
         child_env["OMNIGENT_PLANE_LOCAL_PAIR"] = "1"
     # Mirror create_auth_provider's resolution via the shared helper so the
@@ -1278,6 +1361,7 @@ def _spawn_local_server(
     # (header↔accounts changes the owner). Deployed multi-user servers never
     # set this, preserving the W2-class host-hijack boundary.
     child_env["OMNIGENT_LOCAL_SINGLE_USER"] = "1"
+    child_env[DAEMON_SPAWNED_SERVER_ENV] = "1"
     _accounts_mode = resolve_auth_source() == "accounts"
     if _accounts_mode:
         if "OMNIGENT_ACCOUNTS_COOKIE_SECRET" not in os.environ:
@@ -1504,12 +1588,72 @@ def register_local_server(port: int, *, two_process: bool = False) -> None:
 
     :param port: The port this server bound, e.g. ``6767``.
     """
+    # This server serves its own environment's value, so record that rather than falling back to
+    # a sidecar a crashed server may have left behind.
+    frame_ancestors = os.environ.get("OMNIGENT_FRAME_ANCESTORS", "").strip()
     _write_local_server_record(
         os.getpid(),
         port,
-        server_config_signature(two_process=two_process),
+        server_config_signature(frame_ancestors=frame_ancestors, two_process=two_process),
         _resolve_effective_base_path(),
+        frame_ancestors,
     )
+
+
+def register_dedicated_server(port: int) -> None:
+    """Record THIS process as a dedicated loopback server listening on ``port``.
+
+    Skipped for the daemon-spawned server, which the pidfile tracks. Records of
+    servers that died without clearing theirs (SIGKILL, Windows termination) are
+    removed first, and a SIGTERM handler clears this one: uvicorn re-raises
+    SIGTERM after shutdown, which would end the process before any ``finally``.
+
+    Best-effort: a failed write only means the desktop shell doesn't learn of
+    this server.
+
+    :param port: The port this server bound, e.g. ``8123``.
+    """
+    if os.environ.get(DAEMON_SPAWNED_SERVER_ENV) == "1":
+        return
+    path = _DEDICATED_SERVERS_DIR / f"{os.getpid()}.json"
+    with contextlib.suppress(OSError):
+        _DEDICATED_SERVERS_DIR.mkdir(parents=True, exist_ok=True)
+        _remove_dead_dedicated_server_records()
+        tmp = path.with_name(f"{path.name}.tmp")
+        tmp.write_text(json.dumps({"pid": os.getpid(), "port": port}))
+        os.replace(tmp, path)
+    _clear_dedicated_server_record_on_sigterm()
+
+
+def _remove_dead_dedicated_server_records() -> None:
+    for record in _DEDICATED_SERVERS_DIR.glob("*.json"):
+        try:
+            pid = int(record.stem)
+        except ValueError:
+            continue
+        if pid != os.getpid() and not _pid_alive(pid):
+            with contextlib.suppress(OSError):
+                record.unlink()
+
+
+def _clear_dedicated_server_record_on_sigterm() -> None:
+    if threading.current_thread() is not threading.main_thread():
+        return
+    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        return
+
+    def _clear_then_terminate(signum: int, _frame: object) -> None:
+        clear_dedicated_server_record()
+        signal.signal(signum, signal.SIG_DFL)
+        signal.raise_signal(signum)
+
+    signal.signal(signal.SIGTERM, _clear_then_terminate)
+
+
+def clear_dedicated_server_record() -> None:
+    """Remove THIS process's dedicated-server record, if any."""
+    with contextlib.suppress(OSError):
+        (_DEDICATED_SERVERS_DIR / f"{os.getpid()}.json").unlink()
 
 
 def clear_local_server_record() -> None:
@@ -1519,7 +1663,7 @@ def clear_local_server_record() -> None:
     leave a stale record. Guarded on the recorded pid matching ours so
     we never delete a daemon-spawned server's record. The pidfile, sig,
     base-path, and log-path sidecars are written together by
-    :func:`_write_local_server_record`, so they must be cleared together
+    :func:`_write_local_server_record` (frame-ancestors included), so they must be cleared together
     too — leaving one behind would contradict its meaning ("state of the
     running server").
     """
@@ -1531,6 +1675,8 @@ def clear_local_server_record() -> None:
             _LOCAL_SERVER_SIG_PATH.unlink()
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_BASE_PATH_PATH.unlink()
+        with contextlib.suppress(OSError):
+            _LOCAL_SERVER_FRAME_ANCESTORS_PATH.unlink()
         with contextlib.suppress(OSError):
             _LOCAL_SERVER_LOG_REF_PATH.unlink()
 
@@ -1648,6 +1794,8 @@ def _raise_local_server_failed(base_url: str, log_path: Path) -> None:
         _LOCAL_SERVER_SIG_PATH.unlink()
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_BASE_PATH_PATH.unlink()
+    with contextlib.suppress(OSError):
+        _LOCAL_SERVER_FRAME_ANCESTORS_PATH.unlink()
     raise LocalServerStartupError(
         f"Background local server failed to start ({base_url}).\n"
         f"  Server log: {log_path}\n"
