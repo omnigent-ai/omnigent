@@ -21,7 +21,7 @@ import json
 import threading
 import time
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -70,8 +70,8 @@ def _write_agent(tmp_path: Path) -> Path:
 
 
 def _rule_due_next_minute(now: datetime) -> str:
-    """Every ten minutes, from the next whole minute: the schedule's minimum interval."""
-    first_minute = (now.minute + 1) % 60
+    """Every ten minutes, from the next whole minute at least ten seconds away."""
+    first_minute = ((now + timedelta(seconds=10)).minute + 1) % 60
     minutes = sorted({(first_minute + 10 * step) % 60 for step in range(6)})
     return f"FREQ=HOURLY;BYMINUTE={','.join(str(minute) for minute in minutes)}"
 
