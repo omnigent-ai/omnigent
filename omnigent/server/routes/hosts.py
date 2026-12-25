@@ -22,6 +22,7 @@ import logging
 import secrets
 import time
 import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -106,7 +107,6 @@ from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -971,7 +971,7 @@ def create_hosts_router(
     agent_cache: AgentCache | None = None,
     feature_flags: FeatureFlags | None = None,
     harness_install: HarnessInstallGate | None = None,
-    scheduled_task_store: ScheduledTaskStore | None = None,
+    on_host_forgotten: Callable[[str, str | None], Awaitable[None]] | None = None,
 ) -> APIRouter:
     """Build the router for host REST endpoints.
 
@@ -996,11 +996,8 @@ def create_hosts_router(
         When omitted, resolves ``OMNIGENT_FEATURES`` at router construction.
     :param harness_install: Optional static or per-request harness-install gate.
         When omitted, the feature snapshot decides.
-    :param scheduled_task_store: Store backing recurring tasks, read by
-        host deregistration to refuse deleting a host that tasks still
-        pin. ``None`` (deployments without the scheduler, and minimal
-        test wirings) skips that check — no task can be pinned when no
-        task can exist.
+    :param on_host_forgotten: Optional async callback fired after a host is
+        forgotten, with its id and the caller's user id.
     :returns: A FastAPI router with host endpoints.
     """
     flags = feature_flags or resolve_feature_flags()
@@ -1209,76 +1206,53 @@ def create_hosts_router(
                 result["sandbox_profile_error"] = exc.detail
         return result
 
-    @router.delete("/hosts/{host_id}", status_code=204)
-    async def delete_host(request: Request, host_id: str) -> Response:
-        """Deregister (delete) a host the caller owns.
+    @router.delete(
+        "/hosts/{host_id}",
+        status_code=204,
+        responses={
+            403: {"description": "The caller doesn't own the host."},
+            404: {"description": "No such host, including one already forgotten."},
+            409: {
+                "description": "The host is online, server-managed, or used by a scheduled task."
+            },
+        },
+    )
+    async def forget_host(request: Request, host_id: str) -> Response:
+        """Forget a retired host the caller owns.
 
-        Removes a retired self-registered host so it stops appearing in
-        session-creation pickers. Any session still bound to it is fully
-        unbound by the store — ``host_id``, ``runner_id``, ``workspace``,
-        and ``git_branch`` are nulled together, leaving a session that
-        can be rebound to another host rather than one wedged against a
-        row that no longer exists.
+        Removes an offline, self-registered host from the host list and
+        pickers. Its sessions keep their history and can be continued on
+        another host: each loses its host, runner, workspace and git branch,
+        which all named that machine.
 
-        Deregistration is not permanent on its own: an external host
-        keeps its ``host_id`` in its local config and no server-side
-        credential is destroyed here (only server-managed hosts ever
-        hold a launch token, and those are refused below), so a daemon
-        that dials again simply recreates the row. Stop the daemon
-        first.
+        Refuses with 409, changing nothing, when the host is online, when it is
+        a sandbox the server manages (delete its sessions instead), or when an
+        active or paused scheduled task uses it. The error names those tasks so
+        they can be moved to another host or deleted. Completed tasks don't
+        count.
 
-        Refuses a host that is currently online (409): retire it after it
-        goes offline so an active machine is not pulled out from under
-        running work. Server-managed sandbox hosts are likewise refused
-        (409) — their lifecycle belongs to the server that created them,
-        and deleting only the row would orphan the live sandbox. A host
-        that scheduled tasks pin is refused too (409): the pin is a soft
-        reference, so deleting the host would leave each task failing on
-        every fire. Re-point those tasks at another host (or delete
-        them) first.
+        Forgetting is cleanup, not a block: if Omnigent runs on that machine
+        again, the host registers again without its former sessions. Forgetting
+        a host twice returns 404 the second time.
 
         :param request: The incoming request (for auth).
         :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
         :returns: 204 No Content on success.
-        :raises HTTPException: 404 if the host does not exist, 403 if the
-            caller is not the owner, 409 if the host is online,
-            server-managed, or pinned by a scheduled task.
         """
-        # Same auth shape as get_host: require_user 401s unauthenticated
-        # callers when auth is configured; a None user_id means auth is
-        # disabled entirely (single-user server, reserved "local" owner).
+        # require_user: see get_host. A None user_id means auth is disabled.
         user_id = require_user(request, auth_provider)
-        host = await asyncio.to_thread(host_store.get_host, host_id)
-        if host is None:
-            raise HTTPException(status_code=404, detail="host not found")
-        if user_id is not None and host.user_id != user_id:
-            raise HTTPException(status_code=403, detail="not your host")
-        if host.sandbox_provider is not None:
-            raise HTTPException(
-                status_code=409,
-                detail="server-managed host cannot be deregistered manually",
-            )
-        if host_is_live(host):
-            raise HTTPException(
-                status_code=409,
-                detail="host is online; retire it after it goes offline",
-            )
-        if scheduled_task_store is not None:
-            pinned = await asyncio.to_thread(scheduled_task_store.list_by_host_id, host_id)
-            if pinned:
-                # Refuse rather than silently unpin: an unpinned task falls
-                # back to whichever host of the owner's is online at fire
-                # time, so clearing the pin here would relocate the work
-                # instead of surfacing the choice. PATCH can re-point a task
-                # at another host, which is the repair.
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"{len(pinned)} scheduled task(s) are pinned to this host; "
-                        "re-point or delete them first: " + ", ".join(task.id for task in pinned)
-                    ),
-                )
-        await asyncio.to_thread(host_store.delete_host, host_id)
+        await asyncio.to_thread(
+            host_store.forget_host,
+            host_id,
+            user_id=user_id,
+            connected=host_registry.get(host_id) is not None,
+            liveness_ttl_s=resolve_host_liveness_window_s(
+                getattr(request.app.state, "host_liveness_ttl_s", None)
+            ),
+        )
+        add_audit_attrs(host_id=host_id)
+        if on_host_forgotten is not None:
+            await on_host_forgotten(host_id, user_id)
         return Response(status_code=204)
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")

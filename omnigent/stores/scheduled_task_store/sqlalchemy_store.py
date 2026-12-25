@@ -112,7 +112,7 @@ from omnigent.server.scheduled.schedule import (
     trigger_kind,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import _bulk_insert_max_rows
-from omnigent.stores.host_store import delete_unused_host_in_session
+from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_pin
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AdoptOutcome,
@@ -1362,6 +1362,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         kind: str = "automation",
         schedule_anchor: int | None = None,
         trigger_config: dict[str, Any] | None = None,
+        require_host: bool = False,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``.
 
@@ -1394,6 +1395,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         def write(session: Session) -> ScheduledTask:
             generation = require_active_account(session, user_id)
+            if require_host and host_id is not None:
+                lock_host_for_pin(session, host_id)
             row = SqlScheduledTask(
                 account_generation=generation,
                 id=scheduled_task_id,
@@ -1496,18 +1499,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         sorted(encode_scheduled_task_kind(kind) for kind in kinds)
                     )
                 )
-            rows = session.execute(stmt).scalars().all()
-            return [_to_entity(r) for r in rows]
-
-    def list_by_host_id(self, host_id: str) -> builtins.list[ScheduledTask]:
-        """List every task pinned to *host_id*, in any state."""
-        with self._session("list_tasks_by_host_id") as session:
-            stmt = (
-                select(SqlScheduledTask)
-                .where(SqlScheduledTask.workspace_id == current_workspace_id())
-                .where(SqlScheduledTask.host_id == host_id)
-                .order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id))
-            )
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
 
@@ -1646,6 +1637,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         trigger_config: dict[str, Any] | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
         guard: Callable[[ScheduledTask], None] | None = None,
+        require_host: bool = False,
     ) -> ScheduledTask | None:
         """Update mutable fields.
 
@@ -1711,6 +1703,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     require_active_account(
                         session, checked_owner.user_id, generation=checked_owner.account_generation
                     )
+            if require_host and host_id is not _UNSET and host_id is not None:
+                # Host before task, the order delete and session cleanup lock them in.
+                lock_host_for_pin(session, host_id)
             row = session.get(
                 SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
             )

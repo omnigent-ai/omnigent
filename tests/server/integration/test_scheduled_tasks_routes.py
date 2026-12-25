@@ -3879,6 +3879,39 @@ async def test_patch_add_host_without_workspace_authorizes_owner(
     assert denied.status_code == 403, denied.text
 
 
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_pin_refused_when_host_is_forgotten_after_validation(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """A host forgotten between the owner check and the save can't be pinned."""
+    host_id = "aaaa1111bbbb2222cccc3333dddd4444"
+    _register_host(auth_app, host_id, "alice@example.com")
+    auth_app.state.host_store.set_offline(host_id)
+    body = _create_body()
+    del body["workspace"]
+    del body["host_id"]
+    url, send, payload = "/v1/scheduled-tasks", auth_client.post, body | {"host_id": host_id}
+    if operation == "update":
+        created = (await auth_client.post(url, json=body, headers=_headers())).json()
+        url, send, payload = f"{url}/{created['id']}", auth_client.patch, {"host_id": host_id}
+    save = getattr(SqlAlchemyScheduledTaskStore, operation)
+
+    def forget_then_save(*args: Any, **kwargs: Any) -> Any:
+        auth_app.state.host_store.forget_host(host_id, user_id="alice@example.com")
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, operation, forget_then_save)
+    refused = await send(url, json=payload, headers=_headers())
+
+    assert refused.status_code == 404, refused.text
+    saved = SqlAlchemyScheduledTaskStore(db_uri).list(owner_user_id="alice@example.com")
+    assert [task.host_id for task in saved] == ([None] if operation == "update" else [])
+
+
 @pytest.mark.parametrize("method", ["create", "patch"])
 @pytest.mark.parametrize("workspace", [None, "/repo"])
 @pytest.mark.parametrize("detached", [False, True])
