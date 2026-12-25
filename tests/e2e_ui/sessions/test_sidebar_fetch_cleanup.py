@@ -55,7 +55,8 @@ def test_scope_requests_and_bounded_automatic_pagination(
                     "created_at": 1,
                     "updated_at": 10000 - after - i,
                     "permission_level": None,
-                    "labels": {"omni_project": "Filed sessions"},
+                    "labels": {},
+                    "project_id": "filed-project",
                 }
                 for i in range(1, int(params.get("limit", ["30"])[0]) + 1)
             ]
@@ -83,7 +84,7 @@ def test_scope_requests_and_bounded_automatic_pagination(
     page.route("**/v1/sessions?*", sessions)
     page.route(
         "**/v1/sessions/projects",
-        lambda route: route.fulfill(json=[{"id": None, "name": "Filed sessions"}]),
+        lambda route: route.fulfill(json=[{"id": "filed-project", "name": "Filed sessions"}]),
     )
     page.clock.install()
     page.goto(base_url)
@@ -247,7 +248,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
         }
 
     pinned = row(1, "Stable pinned session", {"omnigent.pinned": "1"})
-    filed = row(2, "Stable project session", {"omni_project": "Stable project"})
+    filed = {**row(2, "Stable project session", {}), "project_id": "stable-project"}
     shared = row(3, "New shared session", {}, 1)
 
     def respond(route: Route) -> None:
@@ -275,7 +276,7 @@ def test_shared_loading_keeps_pins_and_projects_mounted(
     page.route("**/v1/sessions?*", respond)
     page.route(
         "**/v1/sessions/projects",
-        lambda route: route.fulfill(json=[{"id": None, "name": "Stable project"}]),
+        lambda route: route.fulfill(json=[{"id": "stable-project", "name": "Stable project"}]),
     )
     page.goto(base_url, wait_until="domcontentloaded")
     pin = page.get_by_text("Stable pinned session", exact=True)

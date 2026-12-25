@@ -284,7 +284,7 @@ export function HomeProjectNote({
       >
         <CircleAlertIcon className="size-4 shrink-0" aria-hidden="true" />
         <span>
-          {error.message} Your prompt is kept.
+          {error.message}
           {error.retryable && (
             <button
               type="button"

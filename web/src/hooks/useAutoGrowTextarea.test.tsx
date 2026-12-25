@@ -153,6 +153,69 @@ describe("useAutoGrowTextarea", () => {
     expect(growth).toHaveLength(2);
   });
 
+  it("re-measures only a box the last measure did not size", () => {
+    // Every measure collapses and re-sizes the textarea, three layouts each. The
+    // observer's first report after observe() and the report of the measure's own
+    // height write show the box it just sized, which would measure the same.
+    const growth: number[] = [];
+    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const ta = getByTestId("ta") as HTMLTextAreaElement;
+    // jsdom has no layout, so an inline width stands in for the laid-out one.
+    ta.style.width = "300px";
+    stubScrollHeight(ta, 40);
+    const report = () => roCallback?.([], {} as ResizeObserver);
+
+    // The mount measure found no layout, so the first box is measured.
+    report();
+    expect(ta.style.height).toBe("40px");
+    expect(growth).toEqual([0, 20]);
+
+    // The measure's own height write comes back unchanged: nothing to redo. The
+    // content height changes too, so a measure here would have resized the box.
+    stubScrollHeight(ta, 52);
+    report();
+    expect(ta.style.height).toBe("40px");
+    expect(growth).toEqual([0, 20]);
+
+    // A narrower box re-wraps the draft, so it is measured again.
+    ta.style.width = "280px";
+    stubScrollHeight(ta, 60);
+    report();
+    expect(ta.style.height).toBe("60px");
+    expect(growth).toEqual([0, 20, 40]);
+
+    // So does more padding at the same border box: the content box narrowed.
+    ta.style.paddingLeft = "8px";
+    stubScrollHeight(ta, 80);
+    report();
+    expect(ta.style.height).toBe("80px");
+    expect(growth).toEqual([0, 20, 40, 60]);
+  });
+
+  it("skips the box it sized under a scaled ancestor", () => {
+    // An opening dialog scales its content in, which shrinks the client rect but not the
+    // laid-out box the observer reports. jsdom can't transform, so the rect is stubbed.
+    const growth: number[] = [];
+    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const ta = getByTestId("ta") as HTMLTextAreaElement;
+    ta.style.width = "300px";
+    ta.getBoundingClientRect = () => ({ width: 285, height: 38 }) as DOMRect;
+    stubScrollHeight(ta, 40);
+    roCallback?.([], {} as ResizeObserver);
+    expect(growth).toEqual([0, 20]);
+
+    // The scale-in moves on before the measure's own height write comes back, so the
+    // client rect no longer matches the one at measure time. A measure would resize to 52px.
+    ta.getBoundingClientRect = () => ({ width: 294, height: 39.2 }) as DOMRect;
+    stubScrollHeight(ta, 52);
+    roCallback?.(
+      [{ borderBoxSize: [{ inlineSize: 300, blockSize: 40 }] } as unknown as ResizeObserverEntry],
+      {} as ResizeObserver,
+    );
+    expect(ta.style.height).toBe("40px");
+    expect(growth).toEqual([0, 20]);
+  });
+
   it("reports no growth while the element has no layout", () => {
     // Mid route swap scrollHeight reads 0 and the height is left alone. The
     // growth has to be published anyway: a caller offsetting its layout by the
@@ -166,7 +229,8 @@ describe("useAutoGrowTextarea", () => {
     // Callers use this to react to the textarea's capped growth without
     // remeasuring its content independently.
     const growth: number[] = [];
-    const { getByTestId } = render(<Harness value="x" onGrowth={(px) => growth.push(px)} />);
+    const onGrowth = (px: number) => growth.push(px);
+    const { getByTestId, rerender } = render(<Harness value="x" onGrowth={onGrowth} />);
     const ta = getByTestId("ta") as HTMLTextAreaElement;
 
     // One 20px row: resting height, nothing to float.
@@ -176,13 +240,20 @@ describe("useAutoGrowTextarea", () => {
 
     // Four rows: three of them past resting.
     stubScrollHeight(ta, 80);
+    rerender(<Harness value={"x\n\n\n"} onGrowth={onGrowth} />);
+    expect(growth.at(-1)).toBe(60);
+
+    // That measure's own height write comes back: it is the box the draft change sized,
+    // so it is skipped even though a measure would now find more content.
+    stubScrollHeight(ta, 100);
     roCallback?.([], {} as ResizeObserver);
+    expect(ta.style.height).toBe("80px");
     expect(growth.at(-1)).toBe(60);
 
     // Past the 10-row cap the box scrolls instead of growing, so the reported
     // growth caps with it rather than tracking the content.
     stubScrollHeight(ta, 800);
-    roCallback?.([], {} as ResizeObserver);
+    rerender(<Harness value={"y\n".repeat(40)} onGrowth={onGrowth} />);
     expect(growth.at(-1)).toBe(180);
   });
 

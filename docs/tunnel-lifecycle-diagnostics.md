@@ -36,9 +36,10 @@ closure. Retirement is captured before disconnect cleanup, so cleanup itself
 does not become the explanation.
 
 `host_ping_timeout` is emitted by the server's `_ping_loop` in
-`omnigent/server/routes/host_tunnel.py` when no host frame has arrived for more
-than `PING_INTERVAL_S * PING_MISS_THRESHOLD` (currently 90 seconds). Any host
-frame counts as liveness, not just pongs. It records the silence, actual
+`omnigent/server/routes/host_tunnel.py` when no host frame has arrived for longer
+than the intervals of the host's last `PING_MISS_THRESHOLD` pings add up to:
+`PING_INTERVAL_S * PING_MISS_THRESHOLD` (90 seconds) at the default cadence. Any
+host frame counts as liveness, not just pongs. It records the silence, actual
 application keepalive budget, pending sends/queue, last ping/pong observations,
 and requested `4003 / ping timeout`. The host handles application pings in
 `HostProcess._handle_raw_message`; protocol keepalives run separately inside

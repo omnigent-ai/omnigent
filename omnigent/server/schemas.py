@@ -149,6 +149,21 @@ def _mcp_url_origin(url: str | None) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def _hidden_mcp_url(server: MCPServerConfig) -> str | None:
+    """
+    The URL shown to a caller who may not see the endpoint.
+
+    An origin taken from an operator ``${VAR}`` is server configuration, so it is
+    not shown at all. Other URLs show their origin.
+
+    :param server: Parsed MCP server config.
+    :returns: The URL origin, or ``None``.
+    """
+    if server.url_host_from_env:
+        return None
+    return _mcp_url_origin(server.url)
+
+
 def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCPServerSummary:
     """
     Build the API summary of one MCP server.
@@ -156,7 +171,8 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
     Header values are always masked and ``env`` is never included. The URL and
     ``args`` can carry credentials, or operator ``${VAR}`` values the server
     expanded, so only callers who may edit this agent's MCP configuration see
-    them; everyone else gets the URL origin and no args.
+    them; everyone else gets the URL origin (none when the host came from the
+    server environment) and no args.
 
     :param server: Parsed MCP server config.
     :param reveal_endpoint: Whether the caller may see the full URL and args.
@@ -166,7 +182,7 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
         name=server.name,
         transport=server.transport,
         description=server.description,
-        url=server.url if reveal_endpoint else _mcp_url_origin(server.url),
+        url=server.url if reveal_endpoint else _hidden_mcp_url(server),
         headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
         command=server.command,
         args=list(server.args or []) if reveal_endpoint else [],
@@ -1548,6 +1564,15 @@ class ElicitationResult(BaseModel):
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
+class ChildQuestionWake(BaseModel):
+    """The parent reservation and deadline a runner is trying to announce."""
+
+    conversation_id: str = Field(min_length=1, max_length=128)
+    elicitation_id: str = Field(min_length=1, max_length=256)
+    generation: str = Field(min_length=1, max_length=128)
+    expires_at: float = Field(allow_inf_nan=False)
+
+
 class SessionEventInput(BaseModel):
     """
     A single client-submitted event/input item for a session.
@@ -1581,6 +1606,7 @@ class SessionEventInput(BaseModel):
         originated events that are triggered by a prior human turn.
     :param workflow_run_id: Optional plan-entry ID limiting a user message to
         that workflow run. A superseded run is rejected with HTTP 409.
+    :param question_wake: Optional identity limiting a runner wake to a live child question.
     """
 
     type: str
@@ -1592,6 +1618,9 @@ class SessionEventInput(BaseModel):
     tools: list[dict[str, Any]] | None = None
     created_by: str | None = None
     workflow_run_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    question_wake: ChildQuestionWake | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @field_validator("data")
     @classmethod
@@ -2478,6 +2507,10 @@ class SessionResponse(BaseModel):
         still reads ``"running"`` then, so older clients keep treating the run
         as unfinished; clients that know this field show the session as
         waiting, with its composer free. ``None`` otherwise.
+    :param waiting: ``True`` while the session's turn has ended but it waits on
+        background work, such as sub-agents or workers it started. :attr:`status`
+        still reads ``"running"`` then; clients that know this field treat the
+        turn as finished, so the composer is free. ``False`` otherwise.
     :param background_task_count: Background shells (claude-native) still
         running as of the last status edge, so a reload re-shows "N shells
         still running" even though the session has settled to ``"idle"``.
@@ -2747,6 +2780,7 @@ class SessionResponse(BaseModel):
     agent_name: str | None = None
     status: Literal["idle", "running", "waiting", "failed"]
     background_agents: list[BackgroundTaskInfo] | None = None
+    waiting: bool = False
     background_task_count: int | None = None
     background_tasks: list[BackgroundTaskInfo] | None = None
     created_at: int
@@ -2812,8 +2846,7 @@ class SessionResponse(BaseModel):
     mcp_startup: dict[str, McpServerStartup] | None = None
     active_response_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
-    # unfiled. Distinct from the legacy ``omni_project`` label (surfaced in
-    # ``labels``); set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
+    # unfiled. Set/cleared via ``PATCH /v1/sessions/{id}`` and filtered on
     # ``GET /v1/sessions?project=``.
     project_id: str | None = None
     # The session whose Workspace rail lists this one as a side chat; ``None``
@@ -2937,8 +2970,7 @@ class UpdateSessionRequest(BaseModel):
         field leaves membership unchanged; an explicit ``null`` is rejected
         (400) so it can't silently unfile. Owner-only: because projects are
         owner-private, only the session owner may file it, and only into a
-        project they own — the server verifies both. Independent of the
-        legacy ``omni_project`` label, which is set via ``labels``.
+        project they own — the server verifies both.
     """
 
     runner_id: str | None = None
@@ -3217,6 +3249,17 @@ class SessionForkRequest(_SandboxProfileSelection):
         capability gate, label and ``409`` as a managed create's ``host_id``.
         ``None`` lets the server mint one. Only valid with
         ``host_type: "managed"``.
+    :param continuation: The fork carries the source's conversation on rather
+        than starting a new one, as a rewind does. It is shared as the source is
+        (the source's grants, and its public access only where still allowed)
+        instead of with the creation defaults, and only the source's owner may ask.
+        A history of more than ``FORK_CONTINUATION_MAX_ITEMS`` items, or a source with more
+        than ``CONTINUATION_MAX_GRANTS`` grants, is refused with a 400 rather than copied in
+        part, and so is the field while ``GET /v1/info`` does not report
+        ``session_fork_continuation``. Mutually exclusive with ``side_chat``.
+    :param empty: With ``continuation``, the fork copies none of the source's items, as a
+        rewind to before the first prompt does; it is still shared as the source is.
+        Mutually exclusive with ``up_to_response_id``.
     :param workspace: Git repository URL (optionally ``#<branch>``) the
         server clones into the fork's sandbox as its working directory,
         e.g. ``"https://github.com/org/repo#release-1.2"``. **Omitting**
@@ -3250,8 +3293,19 @@ class SessionForkRequest(_SandboxProfileSelection):
     # it is hidden from the left sidebar (it surfaces only as a Workspace-rail
     # side-chat tab). It may share its parent's runner.
     side_chat: bool = False
+    continuation: bool = False
+    empty: bool = False
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _check_empty_continuation(self) -> Self:
+        """Require ``empty`` to be a continuation with no response cutoff to name."""
+        if self.empty and not self.continuation:
+            raise ValueError("empty is only valid with continuation")
+        if self.empty and self.up_to_response_id is not None:
+            raise ValueError("empty cannot be combined with up_to_response_id")
+        return self
 
     @model_validator(mode="after")
     def _check_managed_fork_fields(self) -> Self:
@@ -3329,11 +3383,18 @@ class SessionManagedHostRequest(BaseModel):
         into the sandbox as the session's working directory, e.g.
         ``"https://github.com/org/repo#main"``; ``None`` gives the session
         an empty sandbox.
+    :param sandbox_profile_id: Sandbox profile for a session with no host and no
+        saved profile, such as an import; ``None`` takes the provider's default.
+        Only when ``GET /v1/info`` reports ``managed_host_sandbox_profile``.
+    :param sandbox_profile_revision: Revision the caller saw for
+        ``sandbox_profile_id``; a changed profile is refused with 409.
     """
 
     sandbox_provider: str | None = None
     host_id: str | None = None
     workspace: str | None = None
+    sandbox_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    sandbox_profile_revision: str | None = Field(default=None, min_length=1, max_length=64)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -4147,6 +4208,8 @@ class SessionListItem(BaseModel):
         when only the title matched.
     :param pull_request: The session's first linked pull request, or
         ``None`` when it has none.
+    :param additional_pull_request_numbers: Numbers of the other linked pull
+        requests, in display order, for finding sessions by PR number.
     :param pull_requests_synced: Whether the server has imported the session's
         PRs from its host, so a missing ``pull_request`` means "none" rather than
         "not known yet". ``None`` on servers without PR storage.
@@ -4190,9 +4253,10 @@ class SessionListItem(BaseModel):
     parent_session_id: str | None = None
     # First-class project this session is filed under, or ``None`` when
     # unfiled. Lets the sidebar group sessions by project without a follow-up
-    # GET. Distinct from the legacy ``omni_project`` label in ``labels``.
+    # GET.
     project_id: str | None = None
     pull_request: SessionPullRequestSummary | None = None
+    additional_pull_request_numbers: tuple[int, ...] | None = None
     pull_requests_synced: bool | None = None
 
 
@@ -5245,8 +5309,9 @@ class SessionInterruptedPayload(BaseModel):
 
     :param requested_at: Unix epoch seconds when the interrupt
         request reached the server, e.g. ``1704067200``.
-    :param response_id: Optional active response id for terminal-backed
-        integrations, e.g. ``"codex_turn_abc123"``.
+    :param response_id: Id of the turn the Stop targeted, when the server
+        knew it, e.g. ``"resp_abc123"`` or ``"codex_turn_abc123"``. Clients
+        ignore the event for display when it names a different active turn.
     """
 
     requested_at: int
@@ -5554,10 +5619,14 @@ class InjectionConsumedEvent(_SSEEventBase):
     :param injection_id: Correlation id the runner stamped on the
         forwarded injection, e.g. ``"inj_ab12cd34ef56"``. Matches the
         ``injection_id`` on the buffered message the runner drops.
+    :param delivery_unconfirmed: ``True`` when the harness may hold the
+        message but could not confirm it, so the runner tells the person to
+        check the native terminal instead of resending it.
     """
 
     type: Literal["injection.consumed"]
     injection_id: str
+    delivery_unconfirmed: bool = False
 
 
 class OutputFileDoneEvent(_SSEEventBase):
@@ -6776,25 +6845,20 @@ class ProjectList(BaseModel):
 
 
 class SessionProjectSummary(BaseModel):
-    """One entry of ``GET /v1/sessions/projects`` — a sidebar project folder.
+    """A first-class project folder in ``GET /v1/sessions/projects``.
 
-    Dual-read union of first-class projects and legacy ``omni_project``
-    label-projects, keyed by name.
-
-    :param id: First-class project id when one exists, or ``None`` for a
-        label-only project not yet promoted to the ``projects`` table.
-    :param name: Project name (the folder's display name and union key).
-    :param icon: The project's chosen emoji icon (a unicode grapheme), read
-        from its ``config``; ``None`` when unset or for a label-only folder,
-        so the sidebar falls back to the default folder glyph.
-    :param muted: Whether the owner muted notifications for every session in
-        the project, read from its ``config``; ``False`` for a label-only folder.
+    :param id: Required project id.
+    :param name: Project display name.
+    :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
+    :param muted: Whether the owner muted the project's notifications.
+    :param factory_enabled: Whether the project's config enables Factory.
     """
 
-    id: str | None = None
+    id: str
     name: str
     icon: str | None = None
     muted: bool = False
+    factory_enabled: bool = False
 
 
 class CreateProjectRequest(BaseModel):

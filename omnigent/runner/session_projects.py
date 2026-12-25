@@ -8,10 +8,10 @@ from typing import Any
 import httpx
 
 from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.session_host import normalize_session_id
-from omnigent.stores.conversation_store import PINNED_LABEL_KEY, PROJECT_LABEL_KEY
+from omnigent.stores.conversation_store import PINNED_LABEL_KEY, RETIRED_PROJECT_LABEL_KEY
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
     MAX_PROJECT_ICON_LENGTH,
@@ -44,7 +44,11 @@ _ARCHIVE_RUNNER_CHECKS = "session_archive_runner_checks"
 
 
 async def resolve_project_id(
-    client: httpx.AsyncClient, name: str, *, headers: dict[str, str] | None = None
+    client: httpx.AsyncClient,
+    name: str,
+    *,
+    headers: dict[str, str] | None = None,
+    move_session_id: str | None = None,
 ) -> tuple[str, bool]:
     """
     Return the id of the caller's project named *name* and whether it was created.
@@ -56,6 +60,7 @@ async def resolve_project_id(
     :param client: HTTP client pointed at the Omnigent server.
     :param name: The project name, e.g. ``"nightly triage"``.
     :param headers: Extra headers for the create request, e.g. the orchestration source.
+    :param move_session_id: Session whose placement is checked before its project is created.
     :returns: ``(project_id, created)``.
     :raises ValueError: If the name is blank or the project can't be resolved.
     """
@@ -70,8 +75,11 @@ async def resolve_project_id(
     existing = await find()
     if existing is not None:
         return existing, False
+    creation_headers = dict(headers or {})
+    if move_session_id is not None:
+        creation_headers[PROJECT_MOVE_TARGET_HEADER] = move_session_id
     created = await client.post(
-        "/v1/projects", json={"name": trimmed}, headers=headers, timeout=30.0
+        "/v1/projects", json={"name": trimmed}, headers=creation_headers, timeout=30.0
     )
     if created.status_code < 400:
         return str(created.json()["id"]), True
@@ -101,81 +109,6 @@ async def _find_project(client: httpx.AsyncClient, name: str) -> dict[str, Any] 
         if not page.get("has_more") or not after:
             return None
     raise ValueError("could not list projects: too many to search")
-
-
-async def _project_members(
-    client: httpx.AsyncClient, name: str
-) -> tuple[list[dict[str, Any]], bool]:
-    """
-    Return the owner's sessions filed under *name*, archived included, and whether
-    the walk finished.
-
-    The sessions route drops rows (side chats) after paging, so an empty page
-    with ``has_more`` proves nothing; the walk follows the cursor to the end.
-    """
-    members: dict[str, dict[str, Any]] = {}
-    after: str | None = None
-    for _ in range(_MAX_LOOKUP_PAGES):
-        params: dict[str, str | int] = {
-            "visibility": "mine",
-            "include_archived": "true",
-            "project": name,
-            "limit": MAX_LISTED_SESSIONS,
-        }
-        if after:
-            params["after"] = after
-        resp = await client.get("/v1/sessions", params=params, timeout=30.0)
-        if resp.is_error:
-            raise ValueError(f"could not list the project's sessions: HTTP {resp.status_code}")
-        page = resp.json()
-        for row in page.get("data", []):
-            if isinstance(row.get("id"), str):
-                members[row["id"]] = row
-        after = page.get("last_id")
-        if not page.get("has_more") or not after:
-            return list(members.values()), True
-    return list(members.values()), False
-
-
-async def _refile_members(
-    client: httpx.AsyncClient,
-    members: list[dict[str, Any]],
-    *,
-    project_id: str,
-    headers: dict[str, str],
-) -> tuple[int, list[str]]:
-    """
-    File each member into *project_id* (``""`` unfiles) and clear its legacy label.
-
-    Matches the sidebar's rename and delete sweeps: only family representatives
-    are patched, since the rest of a family follows them.
-
-    :returns: ``(moved, failed)``: how many sessions were patched, and the ids
-        that could not be.
-    """
-    moved = 0
-    failed: list[str] = []
-    for member in members:
-        representative = (member.get("family") or {}).get("representative_id")
-        if representative and representative != member["id"]:
-            continue
-        labels = member.get("labels") or {}
-        if (member.get("project_id") or "") == project_id and not labels.get(PROJECT_LABEL_KEY):
-            continue
-        try:
-            response = await client.patch(
-                f"/v1/sessions/{member['id']}",
-                json={"project_id": project_id, "labels": {PROJECT_LABEL_KEY: ""}},
-                headers=headers,
-                timeout=30.0,
-            )
-            if response.is_error:
-                failed.append(member["id"])
-            else:
-                moved += 1
-        except httpx.HTTPError:
-            failed.append(member["id"])
-    return moved, failed
 
 
 def _same_session(left: str | None, right: str | None) -> bool:
@@ -208,8 +141,7 @@ def _project_name(session: dict[str, Any], names_by_id: dict[str, str]) -> str |
     project_id = session.get("project_id")
     if isinstance(project_id, str) and project_id:
         return names_by_id.get(project_id, project_id)
-    label = (session.get("labels") or {}).get(PROJECT_LABEL_KEY)
-    return label if isinstance(label, str) and label else None
+    return None
 
 
 def _http_error(tool_name: str, response: httpx.Response) -> str:
@@ -347,7 +279,12 @@ def _refusal(response: httpx.Response) -> str:
 
 
 async def _updatable_snapshot(
-    client: httpx.AsyncClient, session_id: str, *, set_project: bool, archive_only: bool
+    client: httpx.AsyncClient,
+    session_id: str,
+    source_id: str | None,
+    *,
+    set_project: bool,
+    archive_only: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Return ``(snapshot, None)`` for a session this tool may update, else ``(None, error)``.
@@ -358,7 +295,10 @@ async def _updatable_snapshot(
     """
     try:
         snapshot = await client.get(
-            f"/v1/sessions/{session_id}", params=_SNAPSHOT_PARAMS, timeout=30.0
+            f"/v1/sessions/{session_id}",
+            params=_SNAPSHOT_PARAMS,
+            headers={ORCHESTRATION_SOURCE_HEADER: source_id} if source_id else None,
+            timeout=30.0,
         )
         if snapshot.is_error:
             return None, _refusal(snapshot)
@@ -396,10 +336,11 @@ def _session_changes(
     payload: dict[str, Any] = {}
     patch_labels: dict[str, str] = {}
     if project_id is not None and (
-        (current.get("project_id") or "") != project_id or labels.get(PROJECT_LABEL_KEY)
+        (current.get("project_id") or "") != project_id or labels.get(RETIRED_PROJECT_LABEL_KEY)
     ):
         payload["project_id"] = project_id
-        patch_labels[PROJECT_LABEL_KEY] = ""
+        # A server older than 0.27.0 still files by this label; clear it until 0.29.0.
+        patch_labels[RETIRED_PROJECT_LABEL_KEY] = ""
     if "title" in changes and current.get("title") != changes["title"]:
         payload["title"] = changes["title"]
     if "pinned" in changes and bool(labels.get(PINNED_LABEL_KEY)) != changes["pinned"]:
@@ -589,6 +530,7 @@ async def execute_session_update(
     current, error = await _updatable_snapshot(
         client,
         canonical,
+        source_id,
         set_project=set_project,
         archive_only=not set_project and changes == {"archived": True},
     )
@@ -653,7 +595,9 @@ async def execute_session_update(
             project_id = str(existing["id"])
         elif name:
             try:
-                project_id, created = await resolve_project_id(client, name, headers=headers)
+                project_id, created = await resolve_project_id(
+                    client, name, headers=headers, move_session_id=canonical
+                )
             except (httpx.HTTPError, ValueError) as exc:
                 return json.dumps(
                     {"session_id": session_id, "error": f"sys_session_update: {exc}"}
@@ -703,34 +647,6 @@ def _project_refusal(response: httpx.Response, name: str | None) -> str:
     except (ValueError, AttributeError):
         detail = None
     return f"HTTP {response.status_code}: {detail or response.text[:300]}"
-
-
-async def _promote_label_folder(
-    client: httpx.AsyncClient,
-    name: str,
-    config: dict[str, Any],
-    *,
-    reuse_existing: bool,
-    headers: dict[str, str],
-) -> tuple[dict[str, Any] | None, str | None]:
-    """
-    Create the project row a label-only folder becomes, or return the error.
-
-    A 409 means the name is taken. Without a rename that is a concurrent
-    promotion of this same folder, whose row is reused; with one, the name
-    belongs to another project, and reusing it would merge the two folders.
-    """
-    created = await client.post(
-        "/v1/projects", json={"name": name, "config": config}, headers=headers, timeout=30.0
-    )
-    if created.status_code < 400:
-        return created.json(), None
-    if created.status_code == 409:
-        existing = await _find_project(client, name) if reuse_existing else None
-        if existing is not None:
-            return existing, None
-        return None, f"a project named {name!r} already exists"
-    return None, _project_refusal(created, name)
 
 
 _NO_SUCH_PROJECT = "no project named {name!r}; sys_project_list shows the user's projects"
@@ -788,31 +704,11 @@ async def execute_project_update(
     try:
         project = await _find_project(client, current_name)
     except (httpx.HTTPError, ValueError) as exc:
-        # Only a lookup that finished may conclude the project is missing; a
-        # failed one must not promote a label folder over a real project.
         return json.dumps({"project": current_name, "error": f"sys_project_update: {exc}"})
-    error = _NO_SUCH_PROJECT.format(name=current_name)
-    promoted = False
     if project is None:
-        # A folder can exist only through its sessions' legacy label. Like the
-        # sidebar, promote it by creating the row under its final name and icon,
-        # so a refused create leaves nothing behind.
-        try:
-            members, _ = await _project_members(client, current_name)
-            if not members:
-                return json.dumps({"project": current_name, "error": error})
-            project, error = await _promote_label_folder(
-                client,
-                new_name or current_name,
-                {"icon": icon} if icon else {},
-                reuse_existing=new_name is None or new_name == current_name,
-                headers=headers,
-            )
-        except (httpx.HTTPError, ValueError) as exc:
-            return json.dumps({"project": current_name, "error": f"sys_project_update: {exc}"})
-        if project is None:
-            return json.dumps({"project": current_name, "error": error})
-        promoted = True
+        return json.dumps(
+            {"project": current_name, "error": _NO_SUCH_PROJECT.format(name=current_name)}
+        )
     payload: dict[str, Any] = {}
     if new_name is not None and new_name != project.get("name"):
         payload["name"] = new_name
@@ -823,7 +719,7 @@ async def execute_project_update(
             config["icon"] = icon
         if config != stored:
             payload["config"] = config
-    status = "updated" if promoted else "unchanged"
+    status = "unchanged"
     if payload:
         try:
             response = await client.patch(
@@ -841,49 +737,7 @@ async def execute_project_update(
                 {"project": current_name, "error": _project_refusal(response, new_name)}
             )
         status = "updated"
-    renamed = new_name is not None and new_name != current_name
-    if not (renamed or promoted):
-        # The name is unchanged, so label members still match this folder.
-        result: dict[str, Any] = {"project": current_name, "status": status}
-        if "icon" in args:
-            result["icon"] = icon or None
-        return json.dumps(result)
-    # Sessions that still belong through the legacy label would stay behind in a
-    # folder under the old name, so file them into this project's row.
-    project_id = str(project["id"])
-    try:
-        listed, complete = await _project_members(client, current_name)
-    except (httpx.HTTPError, ValueError) as exc:
-        return json.dumps(
-            {
-                "project": new_name or current_name,
-                "status": "partial",
-                "error": f"project updated, but its sessions could not be checked: {exc}",
-            }
-        )
-    # The old name can already belong to another project, whose sessions the
-    # listing also returns; only label members not filed elsewhere move.
-    stragglers = [
-        member
-        for member in listed
-        if (member.get("labels") or {}).get(PROJECT_LABEL_KEY) == current_name
-        and (member.get("project_id") or "") in ("", project_id)
-    ]
-    moved, not_moved = await _refile_members(
-        client, stragglers, project_id=project_id, headers=headers
-    )
-    if moved:
-        status = "updated"
-    if not_moved or not complete:
-        status = "partial"
-    result = {"project": new_name or current_name, "status": status}
-    if not_moved:
-        result["sessions_not_moved"] = not_moved
-    if not complete:
-        result["warning"] = (
-            "the project has too many sessions to check them all; list the rest with "
-            f"sys_project_list project={current_name!r} and move each with sys_session_update"
-        )
+    result: dict[str, Any] = {"project": new_name or current_name, "status": status}
     if new_name is not None and new_name != current_name:
         result["previous_name"] = current_name
     if "icon" in args:

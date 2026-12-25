@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import json
 import logging
 import math
 import os
@@ -21,12 +22,12 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -35,13 +36,14 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     agent_owner,
-    find_agent,
     require_agent_keeps_approval,
     resolved_agent,
+    usable_by_identities,
 )
 from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
@@ -64,6 +66,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, identity_launch_labels
 from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
+from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TicketWrites, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
@@ -108,6 +111,7 @@ if TYPE_CHECKING:
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
     from omnigent.stores.permission_store import PermissionStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -274,12 +278,36 @@ class TicketActivityHint:
 
 def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
     with runtime._lock:
-        listeners = tuple(runtime._activity_listeners)
+        listeners = tuple(runtime._activity_listeners) + tuple(
+            runtime._activity_by_project.get((hint.workspace_id, hint.project_id), ())
+        )
     for listener in listeners:
         try:
             listener(hint)
         except Exception:
             _logger.exception("A Factory ticket activity listener failed")
+
+
+@dataclass(frozen=True)
+class SettingsHint:
+    """Post-commit hint that a project's Factory settings were written on this server.
+
+    :param workspace_id: The workspace the write ran in.
+    :param project_id: The project whose settings may have changed.
+    """
+
+    workspace_id: int
+    project_id: str
+
+
+def _tell_settings(runtime: Any, hint: SettingsHint) -> None:
+    with runtime._lock:
+        listeners = tuple(runtime._settings_listeners)
+    for listener in listeners:
+        try:
+            listener(hint)
+        except Exception:
+            _logger.exception("A Factory settings listener failed")
 
 
 @dataclass(frozen=True)
@@ -290,11 +318,15 @@ class IdentityStart:
     :param fields: The create fields its overrides set.
     :param active_session_id: Its active session when this was read, so binding the
         new session can check that no other start bound one meanwhile.
+    :param project_agent_harness: Project harness resolved during unlocked preflight.
+    :param project_agents: Project-agent lookups already resolved, including misses.
     """
 
     identity_id: str
     fields: dict[str, Any]
     active_session_id: str | None
+    project_agent_harness: str | None = None
+    project_agents: dict[str, Agent | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -358,6 +390,21 @@ class _ProjectReader:
             row = session.get(SqlProject, (current_workspace_id(), parsed))
             return project_entity(row) if row is not None else None
 
+    def get_many(self, project_ids: Iterable[str]) -> dict[str, Project]:
+        """Read distinct project primary keys in the current workspace for any owner."""
+        from sqlalchemy import select
+
+        parsed = {value for project_id in project_ids if (value := parse_id(project_id))}
+        if not parsed:
+            return {}
+        with self._session("select_factory_projects") as session:
+            rows = session.scalars(
+                select(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(), SqlProject.id.in_(parsed)
+                )
+            )
+            return {row.id: project_entity(row) for row in rows}
+
 
 IDENTITY_START_TIMEOUT_SECONDS = 300
 
@@ -366,7 +413,7 @@ def _session_ended(project_id: str, identity_id: str, session: Conversation) -> 
     """Whether *session* is archived or closed, left the project, or lost its identity label."""
     return (
         session.archived
-        or is_session_closed(session.labels, session.title)
+        or is_session_closed(session.labels, session.title, conversation_id=session.id)
         or session.project_id != project_id
         or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
     )
@@ -383,6 +430,46 @@ def _start_lapsed(session: Conversation, now: int) -> bool:
 def _live_for(project_id: str, identity_id: str, session: Conversation, now: int) -> bool:
     """The read-only rule: whether *session* still works as *identity_id* in *project_id*."""
     return not _session_ended(project_id, identity_id, session) and not _start_lapsed(session, now)
+
+
+@dataclass(eq=False)
+class RoleStartReport:
+    """What a late start has reported, shared by the attempts that joined it."""
+
+    succeeded: bool = False
+    failed: bool = False
+
+
+def role_session_event(
+    event_name: str,
+    *,
+    project_id: str,
+    identity_id: str,
+    session_id: str | None = None,
+    trigger: str,
+    error: Exception | None = None,
+    **attributes: str,
+) -> dict[str, object]:
+    """Name a role lifecycle event using only ids and bounded categories."""
+    if error is not None:
+        attributes["error_class"] = (
+            str(error.code)
+            if isinstance(error, OmnigentError)
+            else "timeout"
+            if isinstance(error, TimeoutError)
+            else "unexpected"
+        )
+    normalized_identity_id = identity_key(identity_id)
+    if normalized_identity_id is not None:
+        attributes["identity_id"] = normalized_identity_id
+    return debug_event(
+        event_name,
+        session_id=session_id,
+        project_id=project_id,
+        role_kind="lead" if normalized_identity_id == LEAD_IDENTITY_UUID else "role",
+        trigger=trigger,
+        **attributes,
+    )
 
 
 class FactoryRuntime:
@@ -436,6 +523,7 @@ class FactoryRuntime:
         project_store: ProjectStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        scheduled_task_store: ScheduledTaskStore | None = None,
         artifact_store: ArtifactStore | None = None,
         file_store: FileStore | None = None,
         comment_store: CommentStore | None = None,
@@ -491,6 +579,7 @@ class FactoryRuntime:
         )
         self.agent_store = agent_store
         self.agent_cache = agent_cache
+        self.scheduled_task_store = scheduled_task_store
         self.identity_spec_failures: dict[tuple[int, str], tuple[int, str]] = {}
         self.artifact_store = artifact_store
         self.file_store = file_store
@@ -498,6 +587,9 @@ class FactoryRuntime:
         self._enabled_for = enabled_for
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
+        from omnigent.factory.backlog import RoleBacklog
+
+        self.backlog = RoleBacklog()
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
@@ -515,6 +607,14 @@ class FactoryRuntime:
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._activity_listeners: list[Callable[[TicketActivityHint], None]] = []
+        self._settings_listeners: list[Callable[[SettingsHint], None]] = []
+        # (workspace, project) -> the project-scoped listeners watching it, in insertion order.
+        self._activity_by_project: dict[
+            tuple[int, str], dict[Callable[[TicketActivityHint], None], None]
+        ] = {}
+        self._activity_projects_of: dict[
+            Callable[[TicketActivityHint], None], frozenset[tuple[int, str]]
+        ] = {}
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
@@ -529,6 +629,8 @@ class FactoryRuntime:
         self._session_event_sender: SessionEventSender | None = None
         self._role_finishers: dict[tuple[Any, ...], asyncio.Task[None]] = {}
         self._role_finishers_closed = False
+        # Loop-owned, like the finisher tasks: read and claimed only on the event loop.
+        self._role_start_reports: dict[tuple[Any, ...], RoleStartReport] = {}
         self._unregister_delete = (
             conversation_store.on_delete(self._sessions_deleted)
             if register_session_delete_hook
@@ -537,36 +639,126 @@ class FactoryRuntime:
             else None
         )
 
+    def record_identity_session_started(
+        self,
+        *,
+        project_id: str,
+        user_id: str | None,
+        identity_id: str,
+        session_id: str,
+        created: bool,
+        trigger: str,
+    ) -> None:
+        _logger.info(
+            "Factory role session started",
+            extra=role_session_event(
+                "factory_role_session_started" if created else "factory_role_session_resumed",
+                project_id=project_id,
+                identity_id=identity_id,
+                session_id=session_id,
+                trigger=trigger,
+            ),
+        )
+        self.queue_usage(
+            "session.started",
+            project_id=project_id,
+            user_id=user_id,
+            session_id=session_id,
+            subject_id=identity_key(identity_id) or identity_id,
+        )
+
+    def role_start_report(self, key: tuple[Any, ...]) -> RoleStartReport | None:
+        """The report shared with the late finisher that owns *key*, if one runs."""
+        return self._role_start_reports.get(key)
+
+    def claim_role_start_report(self, report: RoleStartReport | None, *, succeeded: bool) -> bool:
+        """Whether to report this outcome of a late start its finisher and retries share.
+
+        A success reports once, even after the finisher failed; a failure only before one.
+        """
+        if report is None:
+            return True
+        if report.succeeded:
+            return False
+        if succeeded:
+            report.succeeded = True
+            return True
+        if report.failed:
+            return False
+        report.failed = True
+        return True
+
     def finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
-    ) -> bool:
-        """Own one late adoption per scoped start key for at most the join window."""
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
+        report: RoleStartReport | None = None,
+    ) -> Literal["finishing", "owned", "unavailable"]:
+        """Own one late adoption per scoped start key for at most the join window.
+
+        ``owned`` means an earlier attempt's finisher already owns the key and reports it.
+        A supplied report keeps a replacement finisher's outcomes shared with earlier attempts.
+        """
         with self._lock:
             if key in self._role_finishers:
-                return False
+                return "owned"
             if not self._role_finishers_closed and len(self._role_finishers) < _ROLE_FINISH_LIMIT:
+                report = self._role_start_reports[key] = report or RoleStartReport()
                 self._role_finishers[key] = asyncio.create_task(
-                    self._finish_role_start(key, finish)
+                    self._finish_role_start(key, finish, trigger=trigger, report=report)
                 )
-                return True
+                return "finishing"
         _record_kept_role_session()
         _logger.warning("Role-start finisher unavailable for %s", key[-1])
-        return False
+        return "unavailable"
 
     async def _finish_role_start(
-        self, key: tuple[Any, ...], finish: Callable[[], Awaitable[None]]
+        self,
+        key: tuple[Any, ...],
+        finish: Callable[[], Awaitable[None]],
+        *,
+        trigger: str = "automatic",
+        report: RoleStartReport | None = None,
     ) -> None:
         try:
             async with asyncio.timeout(_ROLE_FINISH_TTL):
                 await finish()
-        except TimeoutError:
+        except TimeoutError as exc:
             _record_kept_role_session()
-            _logger.warning("Role-start finisher expired for %s", key[-1])
-        except Exception:
-            _logger.warning("Late role start failed for %s", key[-1], exc_info=True)
+            _logger.warning(
+                "Role-start finisher expired for %s",
+                key[-1],
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                )
+                if self.claim_role_start_report(report, succeeded=False)
+                else None,
+            )
+        except Exception as exc:
+            _logger.warning(
+                "Late role start failed for %s",
+                key[-1],
+                exc_info=True,
+                extra=role_session_event(
+                    "factory_role_session_start_failed",
+                    project_id=key[1],
+                    identity_id=key[2],
+                    trigger=trigger,
+                    error=exc,
+                )
+                if self.claim_role_start_report(report, succeeded=False)
+                else None,
+            )
         finally:
             with self._lock:
                 self._role_finishers.pop(key, None)
+                self._role_start_reports.pop(key, None)
 
     async def stop_role_starts(self) -> None:
         """Cancel and join late adoptions before closing the session receiver."""
@@ -739,15 +931,22 @@ class FactoryRuntime:
         user_id: str | None = None,
         session_id: str | None = None,
         subject_id: str | None = None,
+        props: dict[str, Any] | None = None,
     ) -> None:
-        """Queue optional usage without waiting for beta storage on the request path."""
+        """Queue optional usage and its debug mirror without waiting for beta storage."""
         try:
             if not self.may_be_enabled() or not self.beta_ready():
                 return
-            from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
+            from omnigent.factory.beta.usage import (
+                EVENT_PROPERTIES,
+                UsageDelivery,
+                clean_properties,
+                count_dropped,
+            )
 
             if name not in EVENT_PROPERTIES:
                 return
+            properties = clean_properties(name, props)
             created_at = int(time.time())
             if not self._lock.acquire(blocking=False):
                 count_dropped("busy_lock")
@@ -766,6 +965,7 @@ class FactoryRuntime:
                         user_id=user_id,
                         session_id=session_id,
                         subject_id=subject_id,
+                        props=properties,
                         created_at=created_at,
                     )
                 )
@@ -1216,6 +1416,40 @@ class FactoryRuntime:
 
         return remove
 
+    def watch_ticket_activity(
+        self,
+        listener: Callable[[TicketActivityHint], None],
+        projects: Iterable[tuple[int, str]],
+    ) -> None:
+        """Call *listener* only for hints on these (workspace, project) keys, replacing its
+        earlier keys; no keys stops it. Unlike :meth:`on_ticket_activity`, a hint reaches
+        only the listeners indexed under its own project, so one hint costs its project's
+        watchers, not every listener."""
+        keys = frozenset(projects)
+        with self._lock:
+            old = self._activity_projects_of.pop(listener, frozenset())
+            for key in old - keys:
+                members = self._activity_by_project.get(key)
+                if members is not None:
+                    members.pop(listener, None)
+                    if not members:
+                        del self._activity_by_project[key]
+            for key in keys - old:
+                self._activity_by_project.setdefault(key, {})[listener] = None
+            if keys:
+                self._activity_projects_of[listener] = keys
+
+    def forward_ticket_activity(self, forwarder: TicketActivityForwarder) -> Callable[[], None]:
+        """Send each local activity hint through *forwarder*; remote hints never are.
+        Returns the function that stops forwarding and closes the forwarder."""
+        remove_listener = self.on_ticket_activity(forwarder.offer)
+
+        def stop() -> None:
+            remove_listener()
+            forwarder.close()
+
+        return stop
+
     def ticket_activity_hinted(
         self, project_id: str, ticket_ids: Iterable[str] | None = None
     ) -> None:
@@ -1225,6 +1459,27 @@ class FactoryRuntime:
         if ids is not None and not ids:
             return
         _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
+
+    def on_settings_changed(self, listener: Callable[[SettingsHint], None]) -> Callable[[], None]:
+        """Call *listener* with a hint after each committed settings write on this server.
+
+        It runs on the writer's thread, so it must be quick. Writes on other servers are
+        not reported; the board's timed re-read covers them only while no Home space is
+        linked, and otherwise they show on its next settings read.
+        """
+        with self._lock:
+            self._settings_listeners.append(listener)
+
+        def remove() -> None:
+            with self._lock:
+                if listener in self._settings_listeners:
+                    self._settings_listeners.remove(listener)
+
+        return remove
+
+    def settings_hinted(self, project_id: str) -> None:
+        """Tell settings listeners *project_id*'s settings were written. Runs no query."""
+        _tell_settings(self, SettingsHint(current_workspace_id(), project_id))
 
     def ticket_activity_received(
         self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
@@ -1302,7 +1557,11 @@ class FactoryRuntime:
                 _logger.exception("A Factory session hook failed")
 
     def live_router_session(
-        self, project: Project, *, conversation: Conversation | None = None
+        self,
+        project: Project,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
     ) -> Conversation | None:
         """Resolve manager placement through keyed identity/session reads, without writes.
 
@@ -1325,7 +1584,38 @@ class FactoryRuntime:
         known = (
             conversation if conversation and conversation.id == router.active_session_id else None
         )
-        return self.live_identity_session(project, router, read_only=True, conversation=known)
+        return self.read_live_identity_session(
+            project, router, conversation=known, label_keys=label_keys
+        )
+
+    def read_live_identity_session(
+        self,
+        project: Project,
+        identity: ProjectIdentity,
+        *,
+        conversation: Conversation | None = None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+    ) -> Conversation | None:
+        """Read a live role binding without repairing labels or archiving stalled starts."""
+        session = self._active_identity_session(identity, conversation, label_keys)
+        return (
+            session
+            if session and _live_for(project.id, identity.id, session, now_epoch())
+            else None
+        )
+
+    def _active_identity_session(
+        self,
+        identity: ProjectIdentity,
+        conversation: Conversation | None,
+        label_keys: tuple[str, ...] = LIVE_IDENTITY_LABEL_KEYS,
+    ) -> Conversation | None:
+        if identity.active_session_id is None or self._sessions is None:
+            return None
+        session = conversation or self._sessions.get_conversation(
+            identity.active_session_id, label_keys=label_keys
+        )
+        return session if session and session.id == identity.active_session_id else None
 
     def live_identity_session(
         self,
@@ -1341,21 +1631,15 @@ class FactoryRuntime:
         A supplied conversation must include at least :data:`LIVE_IDENTITY_LABEL_KEYS`.
         Otherwise, read only those labels; other labels need a separate read.
         """
-        if identity.active_session_id is None or self._sessions is None:
-            return None
-        session = conversation or self._sessions.get_conversation(
-            identity.active_session_id, label_keys=LIVE_IDENTITY_LABEL_KEYS
-        )
-        if session is None or session.id != identity.active_session_id:
+        if read_only:
+            return self.read_live_identity_session(project, identity, conversation=conversation)
+        session = self._active_identity_session(identity, conversation)
+        if session is None or self._sessions is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
         if _session_ended(project.id, identity.id, session):
-            if (
-                not read_only
-                and pending == "1"
-                and not self._sessions.replace_label_if(
-                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
-                )
+            if pending == "1" and not self._sessions.replace_label_if(
+                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
@@ -1363,8 +1647,6 @@ class FactoryRuntime:
                 )
             return None
         if _start_lapsed(session, now_epoch()):
-            if read_only:
-                return None
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
@@ -1396,7 +1678,11 @@ class FactoryRuntime:
         self, project: Project, session: Conversation | None
     ) -> Conversation | None:
         """Check a loaded destination whose labels include the closed-session marker."""
-        if session is None or session.archived or is_session_closed(session.labels, session.title):
+        if (
+            session is None
+            or session.archived
+            or is_session_closed(session.labels, session.title, conversation_id=session.id)
+        ):
             return None
         owner = self.owner_of_session(session) if self._session_owner is not None else None
         if parse_id(session.project_id) != parse_id(project.id) or (
@@ -1448,7 +1734,7 @@ class FactoryRuntime:
             if (
                 session is None
                 or session.archived
-                or is_session_closed(session.labels, session.title)
+                or is_session_closed(session.labels, session.title, conversation_id=session.id)
             ):
                 break
             if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1458,7 +1744,7 @@ class FactoryRuntime:
                 if (
                     session is None
                     or session.archived
-                    or is_session_closed(session.labels, session.title)
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 ):
                     break
                 if PROJECT_IDENTITY_PENDING_LABEL_KEY not in session.labels:
@@ -1614,6 +1900,7 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
@@ -1630,12 +1917,14 @@ class FactoryRuntime:
             project,
             identity_id,
             explicit=explicit,
+            request_fields=request_fields,
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,
             identity=identity,
             check_live=check_live,
             project_checked=True,
+            validate_own_agent=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1647,14 +1936,17 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
         project_checked: bool = False,
+        validate_own_agent: bool = False,
+        prepared: IdentityStart | None = None,
     ) -> tuple[IdentityStart, Agent | None]:
-        """Return the identity's create fields and agent without loading the agent artifact.
+        """Read agent rows and merge launch fields using cached specs outside preflight.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -1664,6 +1956,7 @@ class FactoryRuntime:
 
         :param explicit: The create fields the request sets; the identity's overrides
             apply to the rest.
+        :param request_fields: Explicit launch values used to check inherited model compatibility.
         :param source_session_id: The verified agent session the start route passes
             for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
@@ -1672,6 +1965,9 @@ class FactoryRuntime:
         :param identity: A snapshot already read under the role's row lock.
         :param check_live: Whether to reject a live binding here. The role claim
             checks it while holding its own lock.
+        :param validate_own_agent: Run the start's approval check before merging an own
+            agent's launch defaults. Locked revalidation uses only the warmed cache.
+        :param prepared: Reuse project metadata from earlier unlocked preparation.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, or the overrides can't apply;
             ``FORBIDDEN`` for a start the
@@ -1695,19 +1991,80 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.factory.identities import identity_launch_settings
+        from omnigent.factory.identities import (
+            _RoleAgents,
+            agent_is_role_copy,
+            identity_launch_settings,
+        )
+        from omnigent.factory.role_agents import native_role_copy_source
 
-        launch_settings = identity_launch_settings(project, identity, managed=managed)
-        fields = identity_create_fields(launch_settings, explicit=explicit)
-        fields["labels"] = identity_launch_labels(launch_settings)
+        role_agents = _RoleAgents(self, project, None)
+        if prepared is not None and validate_own_agent:
+            # Copy claims reuse the source; locked validation rereads the launch agent.
+            role_agents.agents.update(prepared.project_agents)
+        configured = project.config.get("agent_id")
+        configured = parse_id(configured) if isinstance(configured, str) else None
         agent = None
         if "agent_id" not in explicit:
             agent = resolved_agent(self, project, identity.agent_id)
             if agent is not None:
-                fields["agent_id"] = agent.id
-            elif isinstance(project_agent := project.config.get("agent_id"), str):
-                agent = find_agent(self, project_agent)
-        return IdentityStart(identity.id, fields, identity.active_session_id), agent
+                role_agents.agents[agent.id] = agent
+            if configured is not None and (
+                agent is None
+                or native_role_copy_source(project, identity.id, identity.agent_id) is not None
+            ):
+                default = role_agents.get(configured)
+                if agent is None or (
+                    default is not None and usable_by_identities(default, project)
+                ):
+                    agent = default
+        if (
+            validate_own_agent
+            and agent is not None
+            and identity.agent_id is not None
+            and not agent_is_role_copy(project, identity)
+        ):
+            require_agent_keeps_approval(self, agent, identity.name)
+        if prepared is not None:
+            project_agent_harness = prepared.project_agent_harness
+        else:
+            project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
+        spec = role_agents.specs.get(agent.id) if agent is not None else None
+        if spec is None and agent is not None:
+            if validate_own_agent:
+                try:
+                    spec = role_agents.spec(agent, quiet=True)
+                except OmnigentError:
+                    # An unreadable bundle keeps the name-based harness.
+                    spec = None
+            elif self.agent_cache is not None:
+                spec = self.agent_cache.peek_spec(agent.id, agent.bundle_location)
+        project_agents = (
+            {configured: role_agents.agents[configured]}
+            if configured is not None and configured in role_agents.agents
+            else {}
+        )
+        launch_settings = identity_launch_settings(
+            project,
+            identity,
+            managed=managed,
+            agent=agent,
+            spec=spec,
+            project_agent_harness=project_agent_harness,
+            request_fields=request_fields,
+        )
+        fields = identity_create_fields(launch_settings, explicit=explicit)
+        fields["labels"] = identity_launch_labels(launch_settings)
+        from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
+        fields["labels"][ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
+            {"configured_mode": launch_settings.get("permission_mode")}
+        )
+        if agent is not None and identity.agent_id == agent.id:
+            fields["agent_id"] = agent.id
+        return IdentityStart(
+            identity.id, fields, identity.active_session_id, project_agent_harness, project_agents
+        ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""
@@ -1773,8 +2130,13 @@ class FactoryRuntime:
         if owners is not None:
             owners.update((project.id, project.user_id) for project in projects.values())
         levels: dict[str, int] = {}
+        sessions_by_id = {session.id: session for session in sessions}
         for chunk in batched(projects, MAX_LEVELS_BATCH):
-            answer = self._access_provider.session_levels(user_id, chunk)
+            answer = self._access_provider.session_levels(
+                user_id,
+                chunk,
+                sessions={session_id: sessions_by_id[session_id] for session_id in chunk},
+            )
             levels.update(
                 (session_id, answer[session_id])
                 for session_id in chunk
@@ -1782,9 +2144,13 @@ class FactoryRuntime:
             )
         return levels
 
+    def session_input_project(self, user_id: str, session: Conversation) -> Project | None:
+        """The active project whose shares can add input to this top-level session."""
+        return self._session_projects(user_id, [session]).get(session.id)
+
     def shares_input(self, user_id: str, session: Conversation) -> bool:
         """Whether *session*'s Factory project lets anyone but *user_id* add input to it."""
-        project = self._session_projects(user_id, [session]).get(session.id)
+        project = self.session_input_project(user_id, session)
         if project is None:
             return False
         if project.user_id != user_id:
@@ -1957,7 +2323,9 @@ class FactoryRuntime:
         if (
             identity_id is None
             or conversation.archived
-            or is_session_closed(conversation.labels, conversation.title)
+            or is_session_closed(
+                conversation.labels, conversation.title, conversation_id=conversation.id
+            )
         ):
             return None
         identity = self.identities.get_identity(
@@ -2054,12 +2422,20 @@ class FactoryRuntime:
             self.refresh_project_gate(project_id, project)
         return project
 
+    def projects(self, project_ids: Iterable[str]) -> dict[str, Project]:
+        """Read distinct projects for any owner in one query."""
+        reader = self._store("projects", lambda: _ProjectReader(self._storage_location))
+        return reader.get_many(project_ids)
+
     @property
     def settings(self) -> SqlAlchemyFactorySettingsStore:
         return self._store(
             "settings",
             lambda: SqlAlchemyFactorySettingsStore(
-                self._storage_location, session_ids=self._session_ids()
+                self._storage_location,
+                session_ids=self._session_ids(),
+                uses_sql_sharing=self.uses_sql_sharing,
+                on_committed=self.settings_hinted,
             ),
         )
 
@@ -2236,14 +2612,18 @@ class FactoryRuntime:
 
     def _notify_project_deleted(self, project: Project, *, tables_ready: bool) -> None:
         """Notify external providers even when SQL cleanup is unavailable."""
+        if tables_ready or not self.uses_sql_sharing():
+            self._access_provider.on_project_deleted(project)
+
+    def uses_sql_sharing(self) -> bool:
+        """Whether membership changes participate in the project's SQL transaction."""
         from omnigent.factory.share_provider import SqlProjectShareProvider
         from omnigent.factory.sharing_policy import SharingPolicyProvider
 
         provider = self._access_provider
         while isinstance(provider, SharingPolicyProvider):
             provider = provider.inner
-        if tables_ready or not isinstance(provider, SqlProjectShareProvider):
-            self._access_provider.on_project_deleted(project)
+        return isinstance(provider, SqlProjectShareProvider)
 
     def _delete_project_files(self, project_id: str) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
