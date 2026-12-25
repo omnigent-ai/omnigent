@@ -242,7 +242,8 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
             "created_at": 100 - index,
             "updated_at": 100 - index,
             "status": "idle",
-            "labels": {"omni_project": project} if in_project else {},
+            "project_id": "example-project" if in_project else None,
+            "labels": {},
             "permission_level": None,
             "family": family,
         }
@@ -267,7 +268,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
         }
 
     browser_contract.json("/v1/sessions", session_list)
-    browser_contract.json("/v1/sessions/projects", [{"id": None, "name": project}])
+    browser_contract.json("/v1/sessions/projects", [{"id": "example-project", "name": project}])
     page.goto(appearance_url)
     if phone:
         page.get_by_role("button", name="Open sidebar").tap()

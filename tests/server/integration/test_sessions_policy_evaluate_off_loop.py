@@ -21,6 +21,7 @@ import pytest
 
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes.sessions import routes_hooks
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from tests._helpers.polling import poll_until_async
@@ -124,13 +125,13 @@ async def test_no_policy_check_runs_off_the_event_loop(
     session_id = resp.json()["id"]
 
     check_threads: list[threading.Thread] = []
-    real_check = routes_hooks.any_policies_apply
+    real_check = routes_hooks.policy_build_needed
 
-    def recording_check(**kwargs: Any) -> bool:
+    def recording_check(**kwargs: Any) -> PolicyBuild:
         check_threads.append(threading.current_thread())
         return real_check(**kwargs)
 
-    monkeypatch.setattr(routes_hooks, "any_policies_apply", recording_check)
+    monkeypatch.setattr(routes_hooks, "policy_build_needed", recording_check)
 
     resp = await auth_client.post(
         f"/v1/sessions/{session_id}/policies/evaluate",
@@ -181,7 +182,7 @@ class _GatedBuilds:
     def __init__(self, real_build: Any, real_lock_factory: Any) -> None:
         self._real_build = real_build
         self._real_lock_factory = real_lock_factory
-        self._entered = threading.Condition()
+        self._entered = threading.Lock()
         self.releases: list[threading.Event] = []
         self.lock_requests = 0
         self.lock_grants = 0
@@ -193,7 +194,6 @@ class _GatedBuilds:
         release = threading.Event()
         with self._entered:
             self.releases.append(release)
-            self._entered.notify_all()
         if not release.wait(timeout=10):
             raise TimeoutError("test never released this build")
         return self._real_build(*args, **kwargs)
@@ -201,11 +201,12 @@ class _GatedBuilds:
     async def wait_for_started(self, count: int) -> None:
         """Wait (bounded) until ``count`` builds have started."""
 
-        def wait() -> bool:
+        def started() -> bool:
             with self._entered:
-                return self._entered.wait_for(lambda: len(self.releases) >= count, timeout=5)
+                return len(self.releases) >= count
 
-        assert await asyncio.to_thread(wait), f"expected {count} builds to start"
+        # Leave the executor's workers free for the builds being awaited.
+        await poll_until_async(started, timeout_s=5)
 
     async def assert_blocked_behind(self, started: int) -> None:
         """Wait until a competing request is blocked on the build lock, with ``started`` builds."""

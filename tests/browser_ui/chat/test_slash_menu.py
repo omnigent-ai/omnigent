@@ -20,7 +20,7 @@ def _composer(page: Page):
     [
         ("none", "enter"),
         ("id", "tab-enter"),
-        ("legacy", "click"),
+        ("id", "click"),
         ("snapshot", "enter"),
         ("partial", "enter"),
     ],
@@ -35,10 +35,7 @@ def test_new_command_opens_landing_in_current_project(
     if project_kind != "none":
         handle.contract.json("/v1/projects", {"object": "list", "data": [project]})
         handle.contract.json("/v1/projects/project-new", project)
-        if project_kind == "legacy":
-            handle.update_session(labels={"omni_project": project_name})
-        else:
-            handle.update_session(project_id=project["id"])
+        handle.update_session(project_id=project["id"])
         if project_kind == "snapshot":
             handle.contract.json("/v1/sessions", {"object": "list", "data": []})
         if project_kind == "partial":

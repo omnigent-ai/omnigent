@@ -49,6 +49,14 @@ const COUNT_FENCES = {
 };
 
 /**
+ * Whether a node from a parser using {@link remarkFindUnclosedFences} is a fenced code block
+ * that never closed. Indented code has no fences; a fenced block that never closed has one.
+ */
+export function isUnclosedFence(node: MdastNode): boolean {
+  return node.type === "code" && node.data?.fences === 1;
+}
+
+/**
  * Remark plugin that records where each fenced code block whose closing fence
  * the parser never found starts, for {@link rehypeMarkUnclosedFences}. It takes
  * CommonMark's verdict, so list items, blockquotes, tabs and indentation follow
@@ -64,10 +72,7 @@ export function remarkFindUnclosedFences(this: { data: () => object }) {
     while (pending.length > 0) {
       const node = pending.pop()!;
       const start = node.position?.start.offset;
-      // Indented code has no fences; a fenced block that never closed has one.
-      if (node.type === "code" && node.data?.fences === 1 && start !== undefined) {
-        starts.add(start);
-      }
+      if (isUnclosedFence(node) && start !== undefined) starts.add(start);
       for (const child of node.children ?? []) pending.push(child);
     }
     file.data[UNCLOSED_FENCE_STARTS] = starts;

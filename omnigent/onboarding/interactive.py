@@ -608,7 +608,8 @@ def prompt_text(
                 prompt_label,
                 default=default,
                 hide_input=False,
-                show_default=default is not None,
+                # An empty default ("Enter to skip") would print as "[]".
+                show_default=bool(default),
             )
         )
 

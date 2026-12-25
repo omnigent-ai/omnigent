@@ -9,7 +9,7 @@ const useConversations = vi.fn();
 const useSessionSearch = vi.fn();
 const useProjects = vi.fn();
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ session_search_scope: true }),
+  useServerInfo: () => ({ session_search_scope: true, session_pull_requests: true }),
 }));
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: (...args: unknown[]) => useConversations(...args),
@@ -105,6 +105,38 @@ describe("usePaletteSessionSearch", () => {
   });
 
   it.each([false, true])(
+    "checks older PR links one page at a time on demand (matchLoaded=%s)",
+    (matchLoaded) => {
+      const fetchNextPage = vi.fn();
+      const pages = [{ data: [conv("c1", "Recent")] }];
+      useConversations.mockReturnValue({ data: { pages }, hasNextPage: true, fetchNextPage });
+      const props = { open: true, sessionsOnly: false, matchLoaded };
+      const { result, rerender } = renderSearch(props);
+      act(() => result.current.setQuery("PR 42"));
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(result.current.visibleSessions).toEqual([]);
+      expect(result.current.olderSessionsAvailable).toBe(true);
+      expect(result.current.searching).toBe(false);
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      act(() => result.current.searchOlderSessions());
+      expect(fetchNextPage).toHaveBeenCalledTimes(1);
+
+      const older = { ...conv("c2", "Older"), additional_pull_request_numbers: [42] };
+      useConversations.mockReturnValue({
+        data: { pages: [...pages, { data: [older] }] },
+        hasNextPage: false,
+      });
+      rerender(props);
+      expect(result.current.visibleSessions.map((row) => row.id)).toEqual(["c2"]);
+      expect(result.current.olderSessionsAvailable).toBe(false);
+      act(() => result.current.setQuery("notes"));
+      expect(result.current.searching).toBe(false);
+    },
+  );
+
+  it.each([false, true])(
     "does not rescan the projects as the user types in the session switcher (matchLoaded=%s)",
     (matchLoaded) => {
       let projectIdReads = 0;
@@ -149,7 +181,7 @@ describe("usePaletteSessionSearch", () => {
     const filed = {
       ...conv("title", "Planning"),
       project_id: "p",
-      labels: { omni_project: "Old" },
+      labels: {},
     };
     const unfiled = { ...conv("unfiled", "Planning later"), project_id: null };
     const message = { ...conv("message", "Notes"), project_id: "p", search_snippet: "Planning" };
@@ -168,15 +200,15 @@ describe("usePaletteSessionSearch", () => {
       [...result.current.visibleSessions, ...result.current.contentSessions].map(
         (row) => row.project,
       );
-    expect(names()).toEqual(["Old", null, null]);
+    expect(names()).toEqual([null, null, null]);
     for (const name of ["Roadmap", "Release"]) {
       useProjects.mockReturnValue({ data: [{ id: "p", name }] });
       rerender(props);
       expect(names()).toEqual([name, null, name]);
     }
-    useProjects.mockReturnValue({ data: [{ id: null, name: "Legacy" }] });
+    useProjects.mockReturnValue({ data: [{ id: "Legacy", name: "Legacy" }] });
     rerender(props);
-    expect(names()).toEqual(["Old", null, null]);
+    expect(names()).toEqual([null, null, null]);
   });
 
   it.each([false, true])(

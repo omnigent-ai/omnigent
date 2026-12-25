@@ -47,7 +47,7 @@ const bubbles = (session: string) =>
     content: [{ type: "input_text", text: `${session} message ${index}` }],
   }));
 
-function makeScroller() {
+function makeScroller(height = rowHeight) {
   const scrollEl = document.createElement("div");
   scrollEl.dataset.testScroller = "";
   document.body.append(scrollEl);
@@ -65,7 +65,7 @@ function makeScroller() {
           viewport,
           parseFloat(wrapper.style.paddingTop) +
             parseFloat(wrapper.style.paddingBottom) +
-            count * rowHeight +
+            count * height +
             Math.max(0, count - 1) * gap,
         );
       },
@@ -91,12 +91,12 @@ function makeScroller() {
   return scrollEl;
 }
 
-function stubRowRects() {
+function stubRowRects(height = rowHeight) {
   const originalRect = HTMLElement.prototype.getBoundingClientRect;
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
     this: HTMLElement,
   ) {
-    if (this.hasAttribute("data-bubble-key")) return { height: rowHeight } as DOMRect;
+    if (this.hasAttribute("data-bubble-key")) return { height } as DOMRect;
     if (this.parentElement?.hasAttribute("data-test-scroller"))
       return { top: -this.parentElement.scrollTop } as DOMRect;
     return originalRect.call(this);
@@ -243,6 +243,17 @@ it("mounts the incoming bottom first, and returns to a saved middle anchor", asy
   expect(topVisibleRow(scrollEl)).toEqual(beforePrepend);
 });
 
+it("mounts every row of a conversation that measures shorter than its viewport", async () => {
+  const shortRow = 40;
+  stubRowRects(shortRow);
+  const scrollEl = makeScroller(shortRow);
+  const items = bubbles("short").slice(0, 4);
+  useChatStore.setState({ conversationId: "short" });
+  render(transcript(scrollEl, "short", items), { container: scrollEl });
+  await act(async () => {});
+  expect(scrollEl.querySelectorAll("[data-bubble-key]")).toHaveLength(items.length);
+});
+
 it("mounts the bottom when a scroll element attaches after an empty initial render", () => {
   stubRowRects();
   const scrollEl = makeScroller();
@@ -273,6 +284,9 @@ it("waits for rows before restoring an initially empty conversation", async () =
   const keys = mounts();
   expect(keys.length).toBeGreaterThan(0);
   expect(keys.every((key) => Number(key.split("-").at(-1)) > 85)).toBe(true);
+  // Only two rows mount past the viewport.
+  expect(new Set(keys).size).toBeLessThanOrEqual(Math.ceil(viewport / (rowHeight + gap)) + 2);
+  expect(keys).toContain("user:hydrating-99");
   expect(scrollEl.scrollHeight - viewport - scrollEl.scrollTop).toBeLessThanOrEqual(2);
 
   act(() => {

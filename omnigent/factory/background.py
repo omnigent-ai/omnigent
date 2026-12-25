@@ -148,18 +148,39 @@ def background_scope(workspace_id: int) -> Iterator[None]:
             scope.__exit__(None, None, None)
 
 
+async def project_owner_scope(
+    runtime: FactoryRuntime,
+    project: Project | None,
+    owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
+) -> AbstractContextManager[object]:
+    """The scope background work enters to act as *project*'s owner.
+
+    A deployment's owner hook binds the owner when it supplies one. Otherwise the owner's
+    account is bound at the generation the tickets store reads now, without a
+    request-scoped identity lookup; a deleted or unknown owner gets no generation.
+    """
+    owner_id = project.user_id if project is not None else None
+    if owner_scope is not None and project is not None:
+        return await asyncio.to_thread(owner_scope, owner_id)
+    generation = (
+        await asyncio.to_thread(runtime.tickets.notification_owner_generation, owner_id)
+        if owner_id is not None
+        else None
+    )
+    return account_authority_scope(owner_id, generation)
+
+
 @asynccontextmanager
 async def project_background_scope(
-    runtime: FactoryRuntime, workspace_id: int, project_id: str
+    runtime: FactoryRuntime,
+    workspace_id: int,
+    project_id: str,
+    *,
+    owner_scope: Callable[[str | None], AbstractContextManager[object]] | None = None,
 ) -> AsyncIterator[Project | None]:
     """Refresh the project gate under the workspace principal, then bind its owner."""
     with background_scope(workspace_id):
         project = await asyncio.to_thread(runtime.project, project_id)
-        owner_id = project.user_id if project is not None else None
-        generation = (
-            await asyncio.to_thread(runtime.tickets.notification_owner_generation, owner_id)
-            if owner_id is not None
-            else None
-        )
-        with account_authority_scope(owner_id, generation):
+        scope = await project_owner_scope(runtime, project, owner_scope)
+        with scope:
             yield project
