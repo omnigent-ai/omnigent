@@ -1985,6 +1985,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
         if stage == "in_progress":
             # Source-stage Technical review stays owed in the recorded ask after the move.
             assert ask["reason"] == "approved" and set(ask["responders"]) == {ALICE, BOB}
+            assert ask["deciders"] == [ALICE]
             replied = await client.post(
                 ticket + "/comments",
                 headers=AS_BOB,
@@ -1998,6 +1999,7 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
             persisted = await client.get(ticket, headers=AS_ALICE)
             assert persisted.status_code == 200, persisted.text
             assert persisted.json()["ask"]["reason"] == "approved"
+            assert persisted.json()["ask"]["deciders"] == [ALICE]
             unrelated = await client.patch(
                 ticket,
                 headers=AS_ALICE,

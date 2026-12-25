@@ -9578,6 +9578,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -17275,6 +17276,18 @@ def _hook_relay(tmp_path, monkeypatch, client):
     return relay, bridge_dir
 
 
+def _name_hook_relay_session(bridge_dir: Path) -> None:
+    """
+    Name the hook relay's session in ``bridge.json``, as a Claude launch does.
+
+    The autouse fixture makes ``tmp_path`` the Claude-native root, where a relay
+    refuses tool calls from a bridge that names no session.
+    """
+    (bridge_dir / claude_native_bridge._CONFIG_FILE).write_text(
+        json.dumps({"active_session_id": "conv_hook_eval"}), encoding="utf-8"
+    )
+
+
 def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
     """POST to the relay and return the raw response body text."""
     import urllib.request
@@ -17300,6 +17313,7 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
     policy_client = _ScriptedPolicyClient(verdict)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    _name_hook_relay_session(bridge_dir)
     relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
     initial = json.loads(relay_file.read_text())
     calls: list[str] = []
@@ -17406,6 +17420,45 @@ async def test_tool_relay_runs_only_advertised_tools(
 
 
 @pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
+
+
+@pytest.mark.asyncio
 async def test_hook_evaluate_endpoint_allows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -17466,6 +17519,7 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
     """
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         args = augment_claude_args((), bridge_dir=bridge_dir, ap_server_url="http://127.0.0.1:9")
         settings = _load_invocation_settings(args)
@@ -17544,6 +17598,7 @@ async def test_late_no_policy_allow_cannot_reopen_window_after_sys_add_policy(
     """
     client = _HeldPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         pending = asyncio.ensure_future(
             asyncio.to_thread(

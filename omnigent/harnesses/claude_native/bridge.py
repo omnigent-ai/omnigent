@@ -106,6 +106,10 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.util.json_serialization import (
+    json_value_is_unencodable,
+    json_value_transport_safe,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -349,6 +353,10 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # If that timeout changes, use this same constant for it and the deadline.
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
+# A new session's relay is advertised only after its MCP tools are listed, which the
+# runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
+_RELAY_SESSION_SETTLE_TIMEOUT_S = TOOLS_CHANGED_READY_TIMEOUT_S
+_RELAY_SESSION_SETTLE_POLL_S = 0.1
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
@@ -361,6 +369,10 @@ _TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
+)
+# Codex thread that made the relayed call, from the MCP request's ``_meta.threadId``.
+_RELAY_CALLER_THREAD_ID: ContextVar[str | None] = ContextVar(
+    "relay_caller_thread_id", default=None
 )
 # Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
 # the relay separately enforces active execution time and cancels disconnected calls.
@@ -910,6 +922,18 @@ def _absolute_syntactic_path(path: Path) -> Path:
     :returns: Absolute path with syntactic normalization applied.
     """
     return Path(os.path.abspath(os.fspath(path.expanduser())))
+
+
+def _under_claude_native_root(bridge_dir: Path) -> bool:
+    """
+    Whether a bridge directory lies under the Claude-native bridge root.
+
+    :param bridge_dir: Bridge directory path, e.g. ``Path("/tmp/omnigent-501/claude-native/abc")``.
+    :returns: ``True`` for a directory below ``_BRIDGE_ROOT``.
+    """
+    return _absolute_syntactic_path(bridge_dir).is_relative_to(
+        _absolute_syntactic_path(_BRIDGE_ROOT)
+    )
 
 
 def _trusted_parent_for_bridge_dir(target: Path) -> Path:
@@ -9991,6 +10015,35 @@ def _tool_relay_handler_factory(
             """
             del format, args
 
+        def _bridge_left_relay_session(self) -> bool:
+            """
+            Whether this relay must not act for the bridge's current session.
+
+            A relay without a session id has nothing to compare. An unreadable active
+            session also refuses under the Claude-native root, whose bridge configs
+            always name one; other roots' bridge configs can be token-only, so their
+            relays serve as before.
+
+            :returns: ``True`` when the bridge serves another session, or when it
+                cannot be read under the Claude-native root.
+            """
+            if session_id is None or bridge_dir is None:
+                return False
+            active_session_id = read_active_session_id(bridge_dir)
+            if active_session_id == session_id:
+                return False
+            if active_session_id is None and not _under_claude_native_root(bridge_dir):
+                return False
+            _logger.info(
+                "Claude relay refused %s for a session the bridge left or cannot name: "
+                "relay_session=%s active_session=%s",
+                self.path,
+                session_id,
+                active_session_id,
+                extra={"session_id": session_id},
+            )
+            return True
+
         def do_POST(self) -> None:
             """
             Accept one MCP tool call or policy evaluation from the Claude helper process.
@@ -10024,7 +10077,9 @@ def _tool_relay_handler_factory(
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
 
-                if session_id is not None:
+                # After /clear the bridge serves another session; recording its
+                # tool calls here would file them under the session it left.
+                if session_id is not None and not self._bridge_left_relay_session():
                     observe_hook(session_id, payload)
                     if file_change_observer is not None:
                         # Wait so the record lands before the hook returns and
@@ -10052,8 +10107,19 @@ def _tool_relay_handler_factory(
                 return
             name = payload.get("name")
             arguments = payload.get("arguments")
+            caller_thread_id = payload.get("caller_thread_id")
             if not isinstance(name, str) or not name:
                 self._send_json(_mcp_error("tool relay request missing name"))
+                return
+            # This relay's executor runs tools as its own session, under that
+            # session's policies, so a call after the bridge left it must not run here.
+            if self._bridge_left_relay_session():
+                self._send_json(
+                    _mcp_error(
+                        "tool relay serves a previous session; retry once the "
+                        "current session's relay is ready"
+                    )
+                )
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
@@ -10093,6 +10159,9 @@ def _tool_relay_handler_factory(
                     name,
                     arguments,
                     keep_alive=keep_alive,
+                    caller_thread_id=caller_thread_id
+                    if isinstance(caller_thread_id, str) and caller_thread_id
+                    else None,
                     ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
@@ -10157,6 +10226,7 @@ def _tool_relay_handler_factory(
                 _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
+                fail_closed_hook_output,
                 hook_payload_to_evaluation_request,
                 policy_hook_deadline,
             )
@@ -10195,6 +10265,34 @@ def _tool_relay_handler_factory(
                 **eval_request,
                 "_omnigent_elicitation_id": f"elicit_evaluate_{secrets.token_hex(16)}",
             }
+            # Pre-execution input that cannot be sent as it is is denied unsent, since asking
+            # falls back to Claude Code's terminal prompt. Judged on the request, not the hook
+            # payload: string arguments are decoded into it, and it drops fields such as
+            # transcript_path.
+            if hook_event in ("PreToolUse", "UserPromptSubmit") and json_value_is_unencodable(
+                request_body
+            ):
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+                )
+                return
+            try:
+                # Once, not per attempt: a lone surrogate in a tool result becomes U+FFFD.
+                request_body = json_value_transport_safe(request_body)
+            except (RecursionError, TypeError, ValueError) as exc:
+                # e.g. a non-finite number, or keys a replacement would merge: the same
+                # outcome as the Python hook's encoding failure.
+                _logger.warning(
+                    "policy_eval_relay_unencodable: session=%s hook_event=%s error=%s",
+                    session_id,
+                    hook_event,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "policy request could not be encoded")
+                )
+                return
             import urllib.parse as _up
 
             url = f"/v1/sessions/{_up.quote(session_id, safe='')}/policies/evaluate"
@@ -10332,7 +10430,22 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            from omnigent.native.native_policy_hook import evaluation_request_carries_tool_result
+
+            # Only a tool result has its lone surrogates replaced; anything else that
+            # cannot be sent as it is is refused unsent. 400 is final, unlike a 502:
+            # resending the same body cannot succeed.
+            body: object = payload
+            if evaluation_request_carries_tool_result(payload):
+                try:
+                    body = json_value_transport_safe(payload)
+                except (RecursionError, TypeError, ValueError):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                    return
+            elif json_value_is_unencodable(payload):
+                self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                return
+            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=body), loop)
             try:
                 if watch_disconnect and self._client_left_before(future):
                     return
@@ -10474,6 +10587,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    caller_thread_id: str | None = None,
     ask_only: bool = False,
 ) -> _JsonObject:
     """
@@ -10485,6 +10599,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param caller_thread_id: Harness thread that made the call, exposed to the
+        executor through :func:`relay_caller_thread_id`.
     :param ask_only: Send the call to the server's ask-only MCP path, which runs it
         only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
@@ -10496,6 +10612,7 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
+        _RELAY_CALLER_THREAD_ID.set(caller_thread_id)
         with (
             bind_tool_call_deadline(deadline),
             ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
@@ -10530,6 +10647,11 @@ def _run_relay_tool(
         if not future.done():
             future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+def relay_caller_thread_id() -> str | None:
+    """The Codex thread id of the relayed tool call being executed, if it sent one."""
+    return _RELAY_CALLER_THREAD_ID.get()
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:
@@ -10979,7 +11101,14 @@ def _call_mcp_tool(
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
+    meta = params.get("_meta")
+    thread_id = meta.get("threadId") if isinstance(meta, dict) else None
+    return _call_relay_tool(
+        bridge_dir,
+        name,
+        arguments,
+        caller_thread_id=thread_id if isinstance(thread_id, str) and thread_id else None,
+    )
 
 
 def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
@@ -11016,10 +11145,74 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     return [tool for tool in raw_tools if isinstance(tool, dict)]
 
 
+def tool_relay_session_id(bridge_dir: Path) -> str | None:
+    """
+    Return the session id that ``tool_relay.json`` advertises.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when the relay
+        file is absent or names no session.
+    """
+    return _relay_advertised_session_id(_read_json_file(bridge_dir / _TOOL_RELAY_FILE))
+
+
+def _relay_advertised_session_id(relay: _JsonObject) -> str | None:
+    """
+    Return the session id named by one ``tool_relay.json`` advertisement.
+
+    :param relay: Parsed ``tool_relay.json`` contents.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when it names none.
+    """
+    session_id = relay.get("session_id")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
+def _await_relay_serving_bridge_session(
+    bridge_dir: Path, cancelled: threading.Event | None
+) -> _JsonObject | None:
+    """
+    Return the advertised relay once it serves the bridge's active session.
+
+    A relay that names a session is used only when the bridge names the same
+    session, or, outside the Claude-native root, when the bridge names none,
+    which is what the relay itself accepts. Both files are re-read until they
+    agree, the settle timeout passes, or the call is cancelled.
+
+    :param bridge_dir: Bridge directory path used to read ``tool_relay.json``
+        and ``bridge.json``.
+    :param cancelled: The call's cancel event, or ``None`` when it has none.
+    :returns: The ``tool_relay.json`` contents, or ``None`` when the relay
+        still serves another session after the timeout or the call was cancelled.
+    """
+    deadline = time.monotonic() + _RELAY_SESSION_SETTLE_TIMEOUT_S
+    while True:
+        if cancelled is not None and cancelled.is_set():
+            return None
+        # Check the session of the same advertisement that is returned, so a relay
+        # replaced between two reads cannot pair one relay's URL with another's session.
+        relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+        relay_session_id = _relay_advertised_session_id(relay)
+        active_session_id = read_active_session_id(bridge_dir)
+        if relay_session_id is None or active_session_id == relay_session_id:
+            return relay
+        # Outside the Claude-native root a bridge.json names no session (token-only),
+        # and the relay serves such calls, so there is nothing to wait for.
+        if active_session_id is None and not _under_claude_native_root(bridge_dir):
+            return relay
+        if time.monotonic() >= deadline:
+            return None
+        if cancelled is not None:
+            cancelled.wait(_RELAY_SESSION_SETTLE_POLL_S)
+        else:
+            time.sleep(_RELAY_SESSION_SETTLE_POLL_S)
+
+
 def _call_relay_tool(
     bridge_dir: Path,
     name: str,
     arguments: _JsonObject,
+    *,
+    caller_thread_id: str | None = None,
 ) -> _JsonObject:
     """
     Call the active harness turn's tool relay.
@@ -11028,14 +11221,26 @@ def _call_relay_tool(
         ``tool_relay.json``.
     :param name: Tool name, e.g. ``"sys_terminal_launch"``.
     :param arguments: Decoded tool arguments.
+    :param caller_thread_id: Codex thread that made the call, e.g. a side
+        chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    cancelled = _MCP_CALL_CANCEL_EVENT.get()
+    relay = _await_relay_serving_bridge_session(bridge_dir, cancelled)
+    if relay is None:
+        if cancelled is not None and cancelled.is_set():
+            return _mcp_error("Omnigent tool call cancelled before dispatch")
+        return _mcp_error(
+            "active Omnigent tool relay does not serve the current session yet; retry shortly"
+        )
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
         return _mcp_error(_LOST_CONNECTION_MESSAGE)
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
+    body: _JsonObject = {"name": name, "arguments": arguments}
+    if caller_thread_id is not None:
+        body["caller_thread_id"] = caller_thread_id
+    payload = json.dumps(body).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
         data=payload,

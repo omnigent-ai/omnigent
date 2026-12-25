@@ -21,10 +21,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
+from omnigent.debug_logging import debug_event
 from omnigent.entities import Conversation, Project
 from omnigent.factory.asks import Ask, is_merge_ask_for
 from omnigent.factory.assignees import Roles, project_roles
-from omnigent.factory.background import OwnedProjects, ResolveProjects, background_scope
+from omnigent.factory.background import (
+    OwnedProjects,
+    ResolveProjects,
+    background_scope,
+    project_owner_scope,
+)
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -234,7 +240,7 @@ class BoardScan:
     def __init__(
         self,
         runtime: FactoryRuntime,
-        owner_scope: Callable[[str | None], AbstractContextManager[object]],
+        owner_scope: Callable[[str | None], AbstractContextManager[object]] | None,
         digest_writes: Callable[[], bool],
         router: Callable[[Project], Conversation | None],
         *,
@@ -363,11 +369,16 @@ class BoardScan:
                         project_id,
                         type(exc).__name__,
                         exc_info=self._delivery is None,
+                        extra=debug_event("factory_stall_scan_deferred", project_id=project_id),
                     )
             if len(keys) <= 4:
                 self._project_after = None
         except (SQLAlchemyError, ValueError, EnvelopeCipherUnavailableError):
-            _logger.warning("Board stall scan unavailable", exc_info=True)
+            _logger.warning(
+                "Board stall scan unavailable",
+                exc_info=True,
+                extra=debug_event("factory_stall_scan_unavailable"),
+            )
 
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
@@ -377,7 +388,8 @@ class BoardScan:
             self._cycles.pop((workspace, project_id), None)
             self._finished_after.pop((workspace, project_id), None)
             return
-        scope = await asyncio.to_thread(self._owner_scope, project.user_id)
+        # The owner hook if supplied, else the owner's tickets-store generation, as the outbox.
+        scope = await project_owner_scope(self._runtime, project, self._owner_scope)
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
