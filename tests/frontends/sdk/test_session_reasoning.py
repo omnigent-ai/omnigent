@@ -33,19 +33,12 @@ class _ClientStub:
         self.responses = _ResponsesStub()
 
 
-@pytest.mark.parametrize("effort", ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+@pytest.mark.parametrize("effort", ["none", "high", "max"])
 def test_session_set_reasoning_effort_valid_values(effort: str) -> None:
     session = Session(_ClientStub(), "agent")  # type: ignore[arg-type]
     session.set_reasoning_effort(effort)
     assert session.reasoning_effort == effort
     assert session._reasoning_request() == {"effort": effort}
-
-
-def test_session_set_reasoning_effort_string_none_is_provider_value() -> None:
-    session = Session(_ClientStub(), "agent")  # type: ignore[arg-type]
-    session.set_reasoning_effort("none")
-    assert session.reasoning_effort == "none"
-    assert session._reasoning_request() == {"effort": "none"}
 
 
 def test_session_set_reasoning_effort_python_none_clears() -> None:

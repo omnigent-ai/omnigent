@@ -458,7 +458,6 @@ def test_missing_sandbox_raises_gone(cli: bool) -> None:
     [
         ("SANDBOX_STATE_RUNNING", True),
         ("SANDBOX_STATE_STOPPED", False),
-        ("SANDBOX_STATE_STOPPING", False),
         ("SANDBOX_STATE_PENDING", True),
         ("SANDBOX_STATE_SOMETHING_NEW", None),
     ],

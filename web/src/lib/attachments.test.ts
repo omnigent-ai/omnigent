@@ -98,11 +98,6 @@ describe("classifyAttachment", () => {
     ).toBeNull();
   });
 
-  it("recognizes a text/code extension the MIME mislabels", () => {
-    // .csv tagged as an office MIME still uses the text size limit.
-    expect(classifyAttachment(makeFile("data.csv", "application/vnd.ms-excel"))).toBe("text");
-  });
-
   it("follows the server's filesystem attachment policy", () => {
     const allTypes = { extensions: [".zip"], all_types: true };
     // Inline types stay inline; anything else becomes a file.

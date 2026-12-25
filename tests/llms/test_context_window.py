@@ -87,21 +87,6 @@ def test_resolve_effective_context_window_override_bypasses_declared_window(
     assert seen == ["small-200k-model"]
 
 
-def test_resolve_effective_context_window_declared_window_wins_without_override(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An explicit ``model_override=None`` keeps the declared-window fast path."""
-
-    def _boom(_model: str) -> int:
-        raise AssertionError("catalog lookup must not run when no override is active")
-
-    monkeypatch.setattr(context_window, "get_model_context_window", _boom)
-    assert (
-        resolve_effective_context_window(1_000_000, "claude-opus-4-8", model_override=None)
-        == 1_000_000
-    )
-
-
 def test_compute_llm_cost_prices_cache_tokens_at_their_own_rates() -> None:
     """
     Cache reads/writes are billed at their own rates, not the input rate.

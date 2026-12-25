@@ -2140,14 +2140,6 @@ def test_host_status_plain_output_has_no_escape_sequences() -> None:
     assert _LONG_SERVER_URL in rendered
 
 
-def test_host_sessions_subcommand_is_removed() -> None:
-    """``host sessions`` is not a separate inspection surface."""
-    result = CliRunner().invoke(cli_group, ["host", "sessions"])
-
-    assert result.exit_code != 0
-    assert "No such command 'sessions'" in result.output
-
-
 def test_host_stop_stops_sessions_before_daemon(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

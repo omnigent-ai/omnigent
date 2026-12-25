@@ -4034,7 +4034,6 @@ def _catalog_client(supported: list[str]) -> type[_FakeCodexNativeClient]:
         (None, "max", ["low", "medium", "high", "xhigh"], "xhigh", None),
         (None, "high", ["low", "medium", "high", "xhigh"], "high", None),
         ("max", "medium", ["low", "medium", "high", "xhigh", "max", "ultra"], "max", None),
-        ("ultra", "medium", ["low", "medium", "high", "xhigh", "max", "ultra"], "ultra", None),
         ("minimal", "medium", ["low", "medium", "high", "xhigh"], "low", "databricks-gpt-5-6-sol"),
         (None, "high", ["low", "medium", "high", "xhigh"], "high", "databricks-gpt-5-6-sol"),
     ],

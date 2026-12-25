@@ -117,19 +117,6 @@ def test_unknown_scope_rejected() -> None:
 # than failing validation on the way back in.
 
 
-@pytest.mark.parametrize("source", ["databricks-aigw", "oss-llm", "some-future-router"])
-def test_any_router_source_round_trips(source: str) -> None:
-    original = RoutingDecisionData(
-        model="databricks-claude-sonnet-5",
-        applied=True,
-        rationale="ok",
-        router_source=source,
-    )
-    dumped = original.model_dump()
-    assert dumped["router_source"] == source
-    assert RoutingDecisionData(**dumped) == original
-
-
 def test_an_omitted_router_source_parses_as_none() -> None:
     data = parse_item_data("routing_decision", dict(_LEGACY_ROW))
     assert isinstance(data, RoutingDecisionData)

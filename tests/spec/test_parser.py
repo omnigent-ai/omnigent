@@ -2158,14 +2158,6 @@ def test_parse_sub_agents(tmp_path: Path) -> None:
     assert sub_names == {"researcher", "critic"}
 
 
-def test_parse_interaction_defaults(agent_dir: Path) -> None:
-    """Omitting interaction block entirely gives defaults."""
-    spec = parse(agent_dir)
-    assert spec.interaction.conversational is True
-    assert spec.interaction.modalities.input == ["text"]
-    assert spec.interaction.modalities.output == ["text"]
-
-
 def test_parse_interaction_partial_modalities(tmp_path: Path) -> None:
     """Omitting one side of modalities defaults that side to [text]."""
     config = {

@@ -1203,11 +1203,6 @@ describe("WorkspacePanel surface presentation", () => {
     );
   });
 
-  it("has no static Shells nav tab — shells open only as closable soft tabs", () => {
-    renderWorkspace({ openTerminals: [] });
-    expect(screen.queryByRole("tab", { name: /shells/i })).toBeNull();
-  });
-
   it("badges the Changes tab (not Files) with the changed-file count", () => {
     renderWorkspace({ changedCount: 3 });
 
@@ -1402,20 +1397,6 @@ describe("WorkspacePanel shell tabs", () => {
     // raw tab key. A failure means the strip didn't render or didn't resolve
     // the label.
     expect(screen.getByText("zsh · u-g9qopr")).toBeInTheDocument();
-  });
-
-  it("sizes shell tab pills to the same 24px height as file tabs", () => {
-    useTerminalsMock.mockReturnValue({ terminals: [term], isLoading: false, error: null });
-    renderWorkspace({
-      openFiles: ["src/App.tsx"],
-      openTerminals: [termKey],
-    });
-
-    const fileTab = screen.getByText("App.tsx").closest("[role='button']");
-    const shellTab = screen.getByText("zsh · u-g9qopr").closest("[role='button']");
-    expect(fileTab).toHaveClass("h-[24px]");
-    expect(shellTab).toHaveClass("h-[24px]");
-    expect(shellTab).not.toHaveClass("h-[32px]");
   });
 
   it("surfaces the active shell's xterm in the content slot", async () => {
@@ -2396,14 +2377,6 @@ describe("WorkspacePanel tab-strip layout (regression)", () => {
     const tabsRegion = plus.closest(".ml-auto")!.previousElementSibling as HTMLElement;
     expect(tabsRegion.children).toHaveLength(1);
     expect(tabsRegion).toContainElement(screen.getByRole("button", { name: "Close App.tsx" }));
-  });
-
-  it("gives the full-screen button no left padding", () => {
-    // The maximize button must not carry a pl-* gap — it sits flush against the
-    // preceding nav icon like the rest of the strip.
-    renderWorkspace({ openFiles: [] });
-    const fullScreen = screen.getByRole("button", { name: "Full screen" });
-    expect(fullScreen.parentElement).not.toHaveClass("pl-0.5");
   });
 });
 

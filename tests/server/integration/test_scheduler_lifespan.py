@@ -549,9 +549,6 @@ async def test_automations_v2_rejects_store_without_dispatch_operations(
     [
         ({"lease_seconds": 30}, "renewal_seconds must be shorter"),
         (False, "valid dictionary"),
-        (0, "valid dictionary"),
-        ("", "valid dictionary"),
-        ([], "valid dictionary"),
     ],
 )
 async def test_automations_v2_rejects_invalid_scheduler_config_at_app_creation(

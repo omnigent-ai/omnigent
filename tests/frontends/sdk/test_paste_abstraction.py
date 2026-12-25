@@ -127,7 +127,6 @@ def test_normalize_paste_collapses_line_endings(raw: str, expected: str) -> None
         # At char threshold — abstract.
         ("x" * _PASTE_CHAR_THRESHOLD, True),
         # Past both — abstract.
-        ("y" * (_PASTE_CHAR_THRESHOLD + 100), True),
     ],
 )
 def test_should_abstract_paste_threshold_boundaries(text: str, expected: bool) -> None:

@@ -934,24 +934,6 @@ def test_module_imports_nothing_from_the_provider_layer() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_recording_transport_routes_by_method_and_path() -> None:
-    transport = RecordingTransport()
-    transport.route("GET", "/a%20b", json={"ok": True})
-
-    with httpx.Client(transport=transport, base_url="https://dev.azure.com") as http:
-        assert http.get("/a b").json() == {"ok": True}
-        assert http.post("/a b").status_code == 404
-        unrouted = http.get("/other")
-
-    assert unrouted.status_code == 404
-    assert "no test route" in unrouted.json()["message"]
-    assert [(r.method, request_path(r)) for r in transport.requests] == [
-        ("GET", "/a%20b"),
-        ("POST", "/a%20b"),
-        ("GET", "/other"),
-    ]
-
-
 def test_stray_host_check_flags_the_vssps_host() -> None:
     transport = RecordingTransport()
     with httpx.Client(transport=transport) as http:

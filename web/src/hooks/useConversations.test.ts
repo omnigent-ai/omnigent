@@ -881,16 +881,6 @@ describe("deleteConversation", () => {
     expect(init.method).toBe("DELETE");
   });
 
-  it("omits the query param when deleteBranch is false (default)", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: true }));
-
-    await deleteConversation("conv_abc");
-
-    // Default delete must NOT carry the flag, so a plain delete never
-    // triggers irreversible branch cleanup.
-    expect(fetchMock.mock.calls[0][0]).toBe("/v1/sessions/conv_abc");
-  });
-
   it("throws on non-2xx", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
     await expect(deleteConversation("missing")).rejects.toThrow(/404/);

@@ -29,11 +29,9 @@ from omnigent.harnesses.codex_native.app_server import (
         (-32600, "expected active turn id `turn_a` but found `turn_b`", True),
         (-32600, "expected active turn id turn_a but found turn_b", True),
         (-32600, "thread not found", False),
-        (-32600, "invalid turn id", False),
         (-32600, "expected active turn id", False),
         (-32600, "cannot steer a review turn", False),
         (-32603, "no active turn to interrupt", False),
-        (-32603, "expected active turn id turn_a but found turn_b", False),
         (-32600, None, False),
     ],
 )

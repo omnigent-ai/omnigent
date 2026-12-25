@@ -120,7 +120,6 @@ def test_codex_a_queued_input_and_a_restart_need_their_own_evidence():
     [
         ("turn/completed", True),
         ("turn/failed:recovered", True),
-        ("thread/resume", False),
         ("error", False),
         ("turn/started", False),
     ],

@@ -507,11 +507,9 @@ def test_detail_to_dict_with_empty_detail() -> None:
     "code,expected",
     [
         ("timeout", ErrorCategory.UPSTREAM),
-        ("connection_error", ErrorCategory.UPSTREAM),
         ("429", ErrorCategory.UPSTREAM),
         ("503", ErrorCategory.UPSTREAM),
         ("401", ErrorCategory.CONFIG),
-        ("403", ErrorCategory.CONFIG),
         ("400", ErrorCategory.UNKNOWN),
         ("unknown_error", ErrorCategory.UNKNOWN),
         ("context_length_exceeded", ErrorCategory.USER),

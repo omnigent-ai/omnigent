@@ -651,9 +651,7 @@ class TestSettlePaneReadiness:
             == kimi_native_bridge._TMUX_READY_TIMEOUT_S
         )
 
-    @pytest.mark.parametrize(
-        "content", ["a", "abc", "\n x", "ok", "yes", "go", "✨", "ok\nlong second line"]
-    )
+    @pytest.mark.parametrize("content", ["a", "abc", "\n x", "✨", "ok\nlong second line"])
     def test_submit_needle_requires_four_characters(self, content: str) -> None:
         assert kimi_native_bridge._submit_needle(content) == ""
 

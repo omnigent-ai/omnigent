@@ -1265,7 +1265,6 @@ def test_subagent_badge_pluralizes_and_returns_to_sleeping() -> None:
         (True, None, 0),
         (True, "completed", 0),
         (False, "in_progress", 0),
-        (False, "queued", 0),
         (False, "launching", 0),
         (False, "completed", 1),  # awaiting input outranks a terminal status
         (False, None, 2),

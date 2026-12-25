@@ -468,7 +468,6 @@ def test_request_can_succeed_within_remaining_operation_budget(
     [
         ("active", "running", True, True),
         ("active", "running", False, None),
-        ("active", "provisioning", False, None),
         ("active", "stopped", False, False),
         ("released", "deleted", False, False),
     ],

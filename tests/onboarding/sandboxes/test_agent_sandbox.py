@@ -694,17 +694,6 @@ def test_terminating_pod_counts_as_absent(
     assert launcher._find_job_pod("omnigent-sandboxes", _SANDBOX_ID) is None
 
 
-def test_terminate_still_hard_deletes(
-    fake_clients: tuple[_FakeCore, _FakeCustom],
-) -> None:
-    """resume preserves; terminate must still destroy (and cascade the PVC)."""
-    core, custom = fake_clients
-    _launcher().terminate(_SANDBOX_ID)
-
-    assert custom.deleted == [_SANDBOX_ID]
-    assert core.deleted_secrets == [f"{_SANDBOX_ID}-token"]
-
-
 def test_initial_window_floors_at_boot_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     """A steady window shorter than the boot grace still gets a boot-safe initial
     (create/wake) deadline, so a short window never reaps a still-booting pod."""

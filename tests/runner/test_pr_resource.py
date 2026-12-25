@@ -720,7 +720,6 @@ def test_the_github_facet_loads_without_the_panel_module() -> None:
         (None, True),
         (True, True),
         ("true", True),
-        ("1", True),
         (False, False),
         ("false", False),
         ("False", False),

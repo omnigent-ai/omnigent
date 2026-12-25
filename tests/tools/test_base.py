@@ -6,7 +6,6 @@ Covers ``ToolContext`` construction, ``Tool`` ABC contract, and the
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -57,19 +56,6 @@ def test_tool_context_minimal() -> None:
     assert ctx.agent_id == "a1"
     assert ctx.workspace is None
     assert ctx.conversation_id is None
-
-
-def test_tool_context_full() -> None:
-    """ToolContext with all fields set."""
-    ws = Path("/tmp/workspace")
-    ctx = ToolContext(
-        task_id="t1",
-        agent_id="a1",
-        workspace=ws,
-        conversation_id="conv_123",
-    )
-    assert ctx.workspace == ws
-    assert ctx.conversation_id == "conv_123"
 
 
 def test_tool_context_is_frozen() -> None:

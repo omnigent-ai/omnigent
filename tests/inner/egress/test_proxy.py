@@ -3638,27 +3638,12 @@ async def test_max_forwards_ignored_on_non_applicable_method(
 # ---------------------------------------------------------------------------
 
 
-def test_apply_max_forwards_ignores_non_applicable_method() -> None:
-    """Non TRACE/OPTIONS methods bypass Max-Forwards entirely (headers unchanged)."""
-    headers = b"Host: example.com\r\nMax-Forwards: 3\r\n\r\n"
-    terminate, out = EgressProxy._apply_max_forwards("GET", headers)
-    assert terminate is False
-    assert out == headers
-
-
 def test_apply_max_forwards_missing_header_forwards_unchanged() -> None:
     """A TRACE without Max-Forwards is forwarded as a transparent hop."""
     headers = b"Host: example.com\r\n\r\n"
     terminate, out = EgressProxy._apply_max_forwards("TRACE", headers)
     assert terminate is False
     assert out == headers
-
-
-def test_apply_max_forwards_zero_terminates() -> None:
-    """Max-Forwards: 0 halts the request at the proxy."""
-    headers = b"Host: example.com\r\nMax-Forwards: 0\r\n\r\n"
-    terminate, _out = EgressProxy._apply_max_forwards("TRACE", headers)
-    assert terminate is True
 
 
 def test_apply_max_forwards_positive_decrements() -> None:

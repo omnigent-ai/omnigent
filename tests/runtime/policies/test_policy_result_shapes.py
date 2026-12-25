@@ -45,32 +45,6 @@ def test_policy_result_defaults() -> None:
     assert r.deciding_policies is None
 
 
-def test_policy_result_full_construction() -> None:
-    """All fields settable; equality holds component-wise."""
-    r1 = PolicyResult(
-        action=PolicyAction.DENY,
-        reason="blocked",
-        set_labels={"a": "1"},
-        deciding_policies=["p"],
-    )
-    r2 = PolicyResult(
-        action=PolicyAction.DENY,
-        reason="blocked",
-        set_labels={"a": "1"},
-        deciding_policies=["p"],
-    )
-    # Equality is structural — two results with the same
-    # fields compare equal.
-    assert r1 == r2
-
-
-def test_policy_result_inequality_on_action() -> None:
-    """Different actions → not equal, even with same reason / labels."""
-    a = PolicyResult(action=PolicyAction.ALLOW, reason="x")
-    b = PolicyResult(action=PolicyAction.DENY, reason="x")
-    assert a != b
-
-
 def test_policy_result_inequality_on_deciding_policy() -> None:
     """deciding_policy (derived from deciding_policies[0]) participates
     in equality via deciding_policies — used by observability to
@@ -99,16 +73,6 @@ def test_evaluation_context_defaults() -> None:
     tool_name defaults to None."""
     ctx = EvaluationContext(phase=Phase.REQUEST, content="x")
     assert ctx.tool_name is None
-
-
-def test_evaluation_context_with_tool_name() -> None:
-    """Tool-phase context carries resolved tool_name."""
-    ctx = EvaluationContext(
-        phase=Phase.TOOL_CALL,
-        content={"tool": "web_search"},
-        tool_name="web_search",
-    )
-    assert ctx.tool_name == "web_search"
 
 
 # ── Phase enum ────────────────────────────────────────

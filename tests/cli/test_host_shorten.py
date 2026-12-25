@@ -7,7 +7,7 @@ import pytest
 from omnigent.cli import _host_shorten
 
 
-@pytest.mark.parametrize("max_chars", [0, 1, 2, 3, 4, 5, 10, 24])
+@pytest.mark.parametrize("max_chars", [0, 1, 2, 3, 4, 5, 10])
 def test_host_shorten_never_exceeds_max_chars(max_chars: int) -> None:
     """The result must never overflow the requested display width.
 

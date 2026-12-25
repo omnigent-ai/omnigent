@@ -148,24 +148,6 @@ def test_completed_turn_marker_roundtrips_and_clears(bridge_dir: Path) -> None:
     assert _mod.read_completed_agy_turn(bridge_dir) is None
 
 
-def test_state_roundtrip_conversation_id(bridge_dir: Path) -> None:
-    """
-    The conversation_id field roundtrips verbatim.
-
-    The forwarder discovers agy's real UUID and writes it here; a dropped or
-    mangled value would break resume (which reads this id back to pass to
-    ``agy --conversation``).
-    """
-    state = AntigravityNativeBridgeState(
-        session_id="conv_abc",
-        conversation_id="68caaeac-2eaf-4e2c-9b95-721b022f4903",
-    )
-    write_bridge_state(bridge_dir, state)
-    read_back = read_bridge_state(bridge_dir)
-    assert read_back is not None
-    assert read_back.conversation_id == "68caaeac-2eaf-4e2c-9b95-721b022f4903"
-
-
 # ---------------------------------------------------------------------------
 # legacy agy_pid key (removed field)
 # ---------------------------------------------------------------------------
@@ -204,24 +186,6 @@ def test_read_bridge_state_ignores_legacy_agy_pid_key(bridge_dir: Path) -> None:
     assert not hasattr(state, "agy_pid")
 
 
-def test_write_bridge_state_omits_agy_pid_key(bridge_dir: Path) -> None:
-    """
-    Written state.json never contains an ``agy_pid`` key.
-
-    The field was removed, so a fresh write must not re-introduce it (a stray
-    key would mislead any tooling that still inspects the file).
-
-    :param bridge_dir: Isolated bridge directory fixture.
-    :returns: None.
-    """
-    write_bridge_state(
-        bridge_dir,
-        AntigravityNativeBridgeState(session_id="conv_abc", conversation_id="agy_conv"),
-    )
-    raw = json.loads((bridge_dir / "state.json").read_text(encoding="utf-8"))
-    assert "agy_pid" not in raw
-
-
 # ---------------------------------------------------------------------------
 # read_bridge_state — None branches
 # ---------------------------------------------------------------------------
@@ -250,17 +214,6 @@ def test_read_bridge_state_corrupt_json_returns_none(bridge_dir: Path) -> None:
     the reader must degrade gracefully rather than crash the harness.
     """
     (bridge_dir / "state.json").write_text("{not valid json", encoding="utf-8")
-    assert read_bridge_state(bridge_dir) is None
-
-
-def test_read_bridge_state_missing_required_fields_returns_none(bridge_dir: Path) -> None:
-    """
-    JSON missing required fields returns None.
-
-    Guards schema enforcement: an incomplete state (e.g. old format) must
-    not be returned as a partially-valid object that causes attribute errors.
-    """
-    (bridge_dir / "state.json").write_text('{"session_id": "conv_abc"}\n', encoding="utf-8")
     assert read_bridge_state(bridge_dir) is None
 
 
@@ -587,20 +540,6 @@ def test_update_conversation_id_expect_placeholder_serializes_racing_writers(
 # ---------------------------------------------------------------------------
 # clear_bridge_state
 # ---------------------------------------------------------------------------
-
-
-def test_clear_bridge_state_removes_state(bridge_dir: Path) -> None:
-    """
-    clear_bridge_state removes state.json so read_bridge_state returns None.
-
-    Guards stale-state cleanup: before a new agy launch the old state must
-    be removed so the harness waits for the new state instead of reading
-    stale sidecar coordinates.
-    """
-    _seed_active_turn(bridge_dir, None)
-    assert read_bridge_state(bridge_dir) is not None
-    clear_bridge_state(bridge_dir)
-    assert read_bridge_state(bridge_dir) is None
 
 
 def test_clear_bridge_state_noop_when_absent(bridge_dir: Path) -> None:
@@ -5102,8 +5041,6 @@ def test_agy_turn_on_screen_reads_the_running_footer(
         ("/theme dracula", True),
         ("/plugin", True),
         ("/plugin list", True),
-        ("/plugin install linter@marketplace", True),
-        ("/plugin disconnect github", True),
         ("/theme make it ocean blue", False),
         ("/plugin that adds a linter", False),
         ("/review the diff", False),

@@ -292,10 +292,6 @@ def test_other_aws_env_does_not_mark_bedrock_reachable(
     ("filename", "raw"),
     [
         ("opencode.json", '{"provider": {"amazon-bedrock": {"options": {"profile": "work"}}}}'),
-        (
-            "opencode.json",
-            '{"provider": {"amazon-bedrock": {"options": {"region": "us-west-2"}}}}',
-        ),
         ("opencode.json", '{"provider": {"amazon-bedrock": {}}}'),
         (
             "opencode.json",

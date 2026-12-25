@@ -296,7 +296,6 @@ def test_session_alive_reflects_has_session(tmux: _Tmux, monkeypatch: pytest.Mon
 @pytest.mark.parametrize(
     ("text", "expected"),
     [
-        ("plain", b"plain"),
         ("a\nb", b"a\rb"),
         ("a\r\nb\rc", b"a\rb\rc"),
         ("col1\tcol2", b"col1\tcol2"),

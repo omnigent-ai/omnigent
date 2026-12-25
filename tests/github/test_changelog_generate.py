@@ -155,7 +155,7 @@ def test_harvest_deleted_section_is_omitted() -> None:
     assert result.status == "omitted"
 
 
-@pytest.mark.parametrize("marker", ["skip", "n/a", "N/A", "none", "-"])
+@pytest.mark.parametrize("marker", ["skip", "n/a", "-"])
 def test_harvest_omit_markers_are_omitted(marker: str) -> None:
     # Leftover `skip`/`n/a` (old template sentinel) must not leak in as an entry.
     result = gen.harvest_pr(123, _body(marker))

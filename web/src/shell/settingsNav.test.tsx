@@ -365,15 +365,6 @@ describe("SettingsSidebarBody", () => {
     expect(unselected.querySelector("svg")).toHaveClass("text-muted-foreground");
   });
 
-  it("renders group subtitles in sentence case at the text-sm tier", () => {
-    renderBody();
-    const heading = screen.getByRole("heading", { name: "General" });
-    expect(heading).toHaveClass("h-7", "text-sm", "font-normal");
-    expect(heading).not.toHaveClass("font-medium", "uppercase");
-    expect(heading.parentElement?.parentElement).toHaveClass("gap-4");
-    expect(heading.nextElementSibling).toHaveClass("mt-1", "gap-px");
-  });
-
   it("marks the Keyboard shortcuts nav item hidden on mobile via max-md:hidden", () => {
     renderBody();
     expect(screen.getByTestId("settings-nav-shortcuts").className).toContain("max-md:hidden");

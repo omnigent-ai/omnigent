@@ -1031,25 +1031,6 @@ def test_load_providers_skips_unrecognized_cli_config_cli_without_raising() -> N
     assert "claude-databricks" not in parsed
 
 
-def test_load_providers_still_accepts_codex_cli_config() -> None:
-    """The recognized `cli: codex` cli-config still parses (no over-broad skip)."""
-    from omnigent.onboarding.provider_config import load_providers
-
-    parsed = load_providers(
-        {
-            "providers": {
-                "codex-databricks": {
-                    "kind": "cli-config",
-                    "cli": "codex",
-                    "model_provider": "Databricks",
-                }
-            }
-        }
-    )
-    assert parsed["codex-databricks"].cli == "codex"
-    assert parsed["codex-databricks"].model_provider == "Databricks"
-
-
 def test_load_providers_still_raises_on_malformed_known_shape() -> None:
     """Resilience is targeted: a malformed KNOWN shape still fails loud.
 

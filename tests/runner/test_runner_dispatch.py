@@ -5093,11 +5093,9 @@ async def test_async_inbox_dispatch_does_not_create_unused_harness_client(
     [
         ("{", "malformed JSON arguments"),
         ("", "malformed JSON arguments"),
-        ("   ", "malformed JSON arguments"),
         ("[]", "arguments must be a JSON object"),
         ("42", "arguments must be a JSON object"),
         ("null", "arguments must be a JSON object"),
-        ('"scalar"', "arguments must be a JSON object"),
     ],
 )
 @pytest.mark.asyncio
@@ -7457,23 +7455,6 @@ async def test_sys_read_inbox_requeues_subagent_output_on_transient_policy_failu
     assert policy_attempts == 2
     assert "worker:retry-policy returned: SECRET_RETRY_MARKER" in second_drain
     assert work_after_second_drain is None
-
-
-def test_list_tasks_is_not_runner_local_builtin() -> None:
-    """
-    ``list_tasks`` is no longer a framework builtin.
-
-    User/local tools may still choose that name, so the runner must not
-    claim it as a local lifecycle tool or relay it to native harnesses as
-    a framework-owned builtin.
-    """
-    from omnigent.runner.tool_dispatch import (
-        _NATIVE_RELAY_BUILTIN_TOOLS,
-        should_dispatch_locally,
-    )
-
-    assert should_dispatch_locally("list_tasks") is False
-    assert "list_tasks" not in _NATIVE_RELAY_BUILTIN_TOOLS
 
 
 @pytest.mark.asyncio

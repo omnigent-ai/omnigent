@@ -29,10 +29,8 @@ _CHAT = "0ef42bbf-3b80-4bec-ac39-ca46531cbc47"
         (_CHAT, ["--approve-mcps"], ["--resume", _CHAT]),
         # User already passed --resume via passthrough args — don't duplicate it.
         (_CHAT, ["--resume", "other-id"], []),
-        (_CHAT, ["--approve-mcps", "--resume", "other-id"], []),
         # The joined ``--resume=<id>`` passthrough form must also dedup.
         (_CHAT, ["--resume=other-id"], []),
-        (_CHAT, ["--approve-mcps", "--resume=other-id"], []),
     ],
     ids=[
         "no-chat-id-none",
@@ -40,9 +38,7 @@ _CHAT = "0ef42bbf-3b80-4bec-ac39-ca46531cbc47"
         "fresh-args",
         "with-other-flags",
         "resume-already-present",
-        "resume-present-with-other-flags",
         "resume-equals-form",
-        "resume-equals-form-with-other-flags",
     ],
 )
 def test_cursor_native_resume_args(

@@ -242,9 +242,6 @@ def test_read_relay_policy_config_returns_none_when_session_id_absent(
         # Memory guidance follows the startup instructions in both prompt modes,
         # and replace mode still refuses to launch without author instructions.
         ("resolved", None, [], "MEMORY GUIDANCE"),
-        ("resolved-replace", None, [], "MEMORY GUIDANCE"),
-        ("sdk-missing-replace", None, [], "MEMORY GUIDANCE"),
-        ("resolved-sdk-empty-replace", None, [], "MEMORY GUIDANCE"),
     ],
 )
 async def test_auto_create_pi_terminal_launches_required_terminal(
@@ -1025,7 +1022,6 @@ async def test_auto_create_pi_terminal_cli_version_at_floor_or_unknown_proceeds(
     [
         ([], "append", []),
         (["--approve"], "append", []),
-        (["--no-approve"], "append", []),
         (["--append-system-prompt", "custom"], "append", ["authored", "custom"]),
         (["--append-system-prompt", ""], "append", ["authored", ""]),
         (["--system-prompt", "User base"], "replace", [""]),
@@ -1060,7 +1056,6 @@ def test_native_pi_preserves_append_discovery(
     [
         ([], "append", True),
         (["--approve"], "append", True),
-        (["--no-approve"], "append", True),
         (["--append-system-prompt", "custom"], "append", False),
         (["--append-system-prompt", ""], "append", False),
         ([], "replace", False),

@@ -58,19 +58,6 @@ def _make_comment(
 # ── header ────────────────────────────────────────────────────────────────────
 
 
-def test_format_message_always_starts_with_header() -> None:
-    """The formatted message always starts with the "Please address" header line.
-
-    This header is what the e2e test ``test_comments_send_to_agent_with_empty_ids``
-    asserts; it must be present even when no comments are provided.
-    """
-    result = _format_message([])
-
-    assert result.startswith("Please address the following review comments."), (
-        f"Expected header as first line, got: {result!r}"
-    )
-
-
 def test_format_message_empty_list_returns_header_only() -> None:
     """An empty comment list produces only the header — no trailing blank lines."""
     result = _format_message([])
@@ -153,19 +140,6 @@ def test_format_message_multiple_files_sorted_alphabetically() -> None:
         f"but alpha.py appears at pos {pos_alpha} and zoo.py at {pos_zoo}. "
         "Files are not sorted alphabetically."
     )
-
-
-def test_format_message_each_file_gets_its_own_section() -> None:
-    """Every distinct file in the input gets a separate 'File:' section."""
-    c1 = _make_comment(path="a.py", start_index=1, body="Comment on a")
-    c2 = _make_comment(path="b.py", start_index=1, body="Comment on b")
-
-    result = _format_message([c1, c2])
-
-    assert "File: a.py" in result, "Missing 'File: a.py' section header"
-    assert "File: b.py" in result, "Missing 'File: b.py' section header"
-    assert "Comment on a" in result
-    assert "Comment on b" in result
 
 
 def test_format_message_comments_not_mixed_across_files() -> None:

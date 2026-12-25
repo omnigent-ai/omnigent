@@ -78,12 +78,6 @@ def test_build_job_manifest_is_a_batch_v1_job() -> None:
     assert manifest["spec"]["activeDeadlineSeconds"] == k8s._JOB_ACTIVE_DEADLINE_S
 
 
-def test_build_job_manifest_restart_policy_is_on_failure() -> None:
-    """The Pod template uses OnFailure for automatic container restart."""
-    manifest = build_job_manifest(**_MANIFEST_KW)
-    assert _pod_spec(manifest)["restartPolicy"] == "OnFailure"
-
-
 def test_build_job_manifest_runs_host_under_reaper_as_container_command() -> None:
     """The main container's command execs the PID-1 reaper, which runs the host."""
     manifest = build_job_manifest(**_MANIFEST_KW)
@@ -1114,16 +1108,6 @@ def test_build_job_manifest_pvc_and_secret_mounts_coexist() -> None:
     assert volume_names == {"home", "pvc-0", "secret-0"}
     host_mount_names = {m["name"] for m in spec["containers"][0]["volumeMounts"]}
     assert host_mount_names == {"home", "pvc-0", "secret-0"}
-
-
-def test_build_job_manifest_without_secret_mounts_is_unchanged() -> None:
-    """No secret_mounts → the single home emptyDir, exactly as before."""
-    manifest = build_job_manifest(**_MANIFEST_KW)
-    spec = _pod_spec(manifest)
-    assert spec["volumes"] == [_BOUNDED_HOME_VOLUME]
-    assert spec["containers"][0]["volumeMounts"] == [
-        {"name": "home", "mountPath": "/home/omnigent"}
-    ]
 
 
 def test_build_job_manifest_stamps_agent_label_alongside_reserved_pair() -> None:

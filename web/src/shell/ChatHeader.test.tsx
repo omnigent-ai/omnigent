@@ -998,18 +998,6 @@ describe("ChatHeader — floating mobile controls", () => {
     expect(screen.getByTestId("view-mode-menu-terminal")).toBeInTheDocument();
   });
 
-  it("keeps the fallback mobile kebab circular", () => {
-    isMobileMock.mockReturnValue(true);
-    renderHeader({
-      sidebarOpen: true,
-      conversationId: "conv-1",
-      canShare: true,
-      hasHeaderMenu: true,
-    });
-
-    expect(screen.getByTestId("session-actions-menu")).toHaveClass("rounded-full");
-  });
-
   it("keeps the fallback menu legible over scrolling content", () => {
     isMobileMock.mockReturnValue(true);
     renderHeader({

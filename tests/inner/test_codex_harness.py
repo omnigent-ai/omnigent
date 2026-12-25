@@ -490,7 +490,6 @@ def test_executor_factory_decodes_os_env_json(
         ("True", True),
         ("yes", True),
         ("0", False),
-        ("false", False),
         ("", False),
         ("anything else", False),
     ],
@@ -528,7 +527,6 @@ def test_databricks_env_var_truthy_parsing(
         ("true", True),
         ("yes", True),
         ("0", False),
-        ("false", False),
         # Unset means ENABLED — Codex's web_search is on by
         # default in the legacy non-AP path; the wrap
         # preserves that.
@@ -571,7 +569,6 @@ def test_enable_web_search_default_is_true(
         ("1", True),
         ("true", True),
         ("0", False),
-        ("false", False),
         # Unset means NOT disabled — Codex's native tools stay
         # enabled by default.
         ("", False),

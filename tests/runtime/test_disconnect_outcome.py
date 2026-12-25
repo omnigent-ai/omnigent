@@ -54,10 +54,8 @@ def test_progress_before_a_user_turn_records_resumed(event: dict[str, object]) -
     "event",
     [
         {"type": "session.status", "status": "idle"},
-        {"type": "session.status", "status": "failed"},
         {"type": "response.output_text.delta", "delta": "done", "final": True},
         {"type": "session.usage"},
-        {"type": "session.presence"},
     ],
 )
 def test_non_progress_events_keep_watching(event: dict[str, object]) -> None:

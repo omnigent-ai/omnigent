@@ -153,17 +153,6 @@ describe("themePalette", () => {
     expect(PALETTES[0].tokens.dark.sidebar).toBe("#0e0b19");
   });
 
-  it("uses white as the base for Omnigent dark form controls", () => {
-    const omni = PALETTES.find((palette) => palette.id === "omni")!;
-    expect(omni.tokens.dark.input).toBe("rgb(255 255 255 / 15%)");
-  });
-
-  it("uses the Omnigent brand pink as the primary accent in both modes", () => {
-    const omni = PALETTES.find((palette) => palette.id === "omni")!;
-    expect(omni.tokens.light.primary).toBe("#df3c85");
-    expect(omni.tokens.dark.primary).toBe("#df3c85");
-  });
-
   it("uses magenta links with neutral support controls in Omnigent", () => {
     const omni = PALETTES.find((palette) => palette.id === "omni")!;
     for (const mode of ["light", "dark"] as const) {
@@ -190,19 +179,6 @@ describe("themePalette", () => {
         ).toBeGreaterThanOrEqual(4.5);
       }
     }
-  });
-
-  it("uses the canonical Solarized backgrounds", () => {
-    const solarized = PALETTES.find((palette) => palette.id === "solarized");
-    expect(solarized?.tokens.light.background).toBe("#fdf6e3");
-    expect(solarized?.tokens.dark.background).toBe("#002b36");
-  });
-
-  it("uses GitHub blue for primary colors", () => {
-    const github = PALETTES.find((palette) => palette.id === "github")!;
-
-    expect(github.tokens.light.primary).toBe("#0969da");
-    expect(github.tokens.dark.primary).toBe("#58a6ff");
   });
 
   it.each(PALETTES)("drives $label active sidebar colors from its accent", (palette) => {

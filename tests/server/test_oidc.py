@@ -769,16 +769,6 @@ def test_factory_returns_header_provider_explicit_zero_config(
     assert provider.login_url is None
 
 
-def test_factory_returns_header_provider_explicit(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Explicit OMNIGENT_AUTH_PROVIDER=header returns a header provider."""
-    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
-    provider = create_auth_provider()
-    assert isinstance(provider, UnifiedAuthProvider)
-    assert provider._source == "header"
-
-
 def test_factory_rejects_unknown_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

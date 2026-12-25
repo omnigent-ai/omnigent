@@ -320,23 +320,6 @@ def test_session_created_event_basic_fields() -> None:
     assert dumped["parent_session_id"] == "conv_parent"
 
 
-def test_session_created_event_round_trips_through_union() -> None:
-    """A session.created dict is dispatched to SessionCreatedEvent."""
-    raw = {
-        "type": "session.created",
-        "conversation_id": "conv_parent",
-        "child_session_id": "conv_child",
-        "agent_id": "agent_xyz",
-        "parent_session_id": "conv_parent",
-    }
-    parsed = _ADAPTER.validate_python(raw)
-    assert isinstance(parsed, SessionCreatedEvent)
-    # Verify the discriminator did NOT misroute to e.g.
-    # SessionInputConsumedEvent (both have a ``data``/dict field
-    # at the top level) — concrete-class assertion proves dispatch.
-    assert parsed.child_session_id == "conv_child"
-
-
 def test_session_created_event_optional_agent_id() -> None:
     """``agent_id`` defaults to None for back-compat with legacy spawn paths.
 

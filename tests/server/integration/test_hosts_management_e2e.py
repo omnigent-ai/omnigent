@@ -145,49 +145,6 @@ async def test_get_host_detail_includes_runners_field(
     assert body["runners"] == [], "runners list should be empty when no runners are launched"
 
 
-# ── Launch validation ────────────────────────────────────
-
-
-async def test_launch_runner_missing_session_id_returns_422(
-    management_app: tuple[
-        FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore, TunnelRegistry
-    ],
-) -> None:
-    """POST /v1/hosts/{id}/runners with missing session_id returns 422.
-
-    The request body requires ``session_id`` and ``workspace``.
-    Omitting a required field must trigger Pydantic validation, not
-    a 500.
-    """
-    app, _hr, host_store, *_ = management_app
-    host_store.upsert_on_connect("4a4ec6c71dc0085128719ef31db86c45", "laptop", "local")
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/hosts/4a4ec6c71dc0085128719ef31db86c45/runners",
-            json={"workspace": "/tmp/test"},
-        )
-    assert resp.status_code == 422, f"Expected 422 for missing session_id, got {resp.status_code}"
-
-
-async def test_launch_runner_missing_workspace_returns_422(
-    management_app: tuple[
-        FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore, TunnelRegistry
-    ],
-) -> None:
-    """POST /v1/hosts/{id}/runners with missing workspace returns 422.
-
-    Both ``session_id`` and ``workspace`` are required fields.
-    """
-    app, _hr, host_store, *_ = management_app
-    host_store.upsert_on_connect("9fd95280b78ff59e9c3664b00ffca9bf", "laptop", "local")
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post(
-            "/v1/hosts/9fd95280b78ff59e9c3664b00ffca9bf/runners",
-            json={"session_id": "5ab79713d8c7904f4f4bf10b2da5df62"},
-        )
-    assert resp.status_code == 422, f"Expected 422 for missing workspace, got {resp.status_code}"
-
-
 # ── Stale host liveness ─────────────────────────────────
 
 

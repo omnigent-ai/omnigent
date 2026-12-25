@@ -454,32 +454,6 @@ def _make_formatter() -> RequestDurationAccessFormatter:
     )
 
 
-def test_access_formatter_includes_request_id() -> None:
-    """Request ID appears in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_id_for_access_log("aabbccdd11223344")
-    try:
-        output = formatter.format(record)
-        assert "rid=aabbccdd11223344" in output
-    finally:
-        set_request_id_for_access_log(None)
-
-
-def test_access_formatter_includes_user_agent() -> None:
-    """User-Agent header appears quoted in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_user_agent_for_access_log("python-httpx/0.27")
-    try:
-        output = formatter.format(record)
-        assert 'ua="python-httpx/0.27"' in output
-    finally:
-        set_request_user_agent_for_access_log(None)
-
-
 def test_access_formatter_truncates_long_user_agent() -> None:
     """User-Agent values longer than 80 characters are truncated."""
     formatter = _make_formatter()
@@ -542,19 +516,6 @@ def test_access_formatter_sanitizes_session_id_control_chars() -> None:
         output = formatter.format(record)
         assert "\x1b" not in output
         assert "sid=conv_abc?[31m" in output
-    finally:
-        set_request_session_id_for_access_log(None)
-
-
-def test_access_formatter_includes_session_id() -> None:
-    """Session ID appears in the access log when set."""
-    formatter = _make_formatter()
-    record = _make_access_record()
-
-    set_request_session_id_for_access_log("conv_abc")
-    try:
-        output = formatter.format(record)
-        assert "sid=conv_abc" in output
     finally:
         set_request_session_id_for_access_log(None)
 

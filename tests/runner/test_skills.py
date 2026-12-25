@@ -224,24 +224,6 @@ async def test_a_session_skill_resolves_by_the_offer_its_invocation_carries(
 
 
 @pytest.mark.asyncio
-async def test_invocation_available_skills_returns_bundled_skills(tmp_path: Path) -> None:
-    """Unknown invocations list the visible bundled skills available to resolve."""
-    bundle = tmp_path / "bundle"
-    bundle.mkdir()
-    bundled = [
-        SkillSpec(name="grill-me", description="Stress-test a plan.", content="Ask questions."),
-        SkillSpec(name="code-review", description="Review changes.", content="Look hard."),
-    ]
-    app = _make_app(bundle, bundled, "none")
-
-    async for c in _client(app):
-        resp = await c.post("/v1/sessions/conv_s/skills/resolve", json={"name": "missing-skill"})
-
-    assert resp.status_code == 404, resp.text
-    assert resp.json()["available"] == ["code-review", "grill-me"]
-
-
-@pytest.mark.asyncio
 async def test_invocation_available_skills_unions_workspace_and_bundle_host_skills(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

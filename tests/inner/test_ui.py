@@ -7,12 +7,6 @@ import pytest
 from omnigent.inner import ui
 
 
-def test_accent_is_brand_magenta() -> None:
-    """The shared accent is the Omnigent brand magenta."""
-
-    assert ui.ACCENT == "#F43BA6"
-
-
 def test_show_banner_requires_a_tty() -> None:
     """The banner is decoration — never drawn off a TTY."""
 

@@ -470,15 +470,6 @@ def _pick_workspace_panel_default(page: Page, value: str) -> None:
     expect(card).to_have_attribute("aria-checked", "true")
 
 
-def test_sidebar_font_size_card_is_removed(page: Page, appearance_url: str) -> None:
-    """The dedicated Sidebar font size card is no longer rendered."""
-    base_url = appearance_url
-    _open_appearance(page, base_url)
-
-    expect(page.get_by_role("group", name="Sidebar settings", exact=True)).to_have_count(0)
-    expect(page.get_by_test_id("sidebar-font-size-input")).to_have_count(0)
-
-
 def test_appearance_reset_restores_defaults(page: Page, appearance_url: str) -> None:
     """Clicking Reset → confirm resets UI font size and terminal theme back to defaults."""
     base_url = appearance_url

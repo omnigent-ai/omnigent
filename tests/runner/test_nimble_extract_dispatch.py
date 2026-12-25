@@ -45,12 +45,6 @@ def test_nimble_extract_not_relayed_to_native_harnesses() -> None:
     assert "nimble_extract" not in _NATIVE_RELAY_BUILTIN_TOOLS
 
 
-def test_retired_nimble_agent_name_not_runner_local() -> None:
-    """The retired predecessor name has no dispatch route at all."""
-    assert "nimble_agent" not in _ALL_LOCAL_TOOLS
-    assert should_dispatch_locally("nimble_agent") is False
-
-
 def test_config_from_spec_reads_config() -> None:
     """The config helper returns the ``nimble_extract`` builtin's config dict."""
     config = {"api_key": "k", "template": "google_search"}

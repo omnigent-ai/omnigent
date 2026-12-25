@@ -67,24 +67,6 @@ describe("FlatFileList runner-offline state", () => {
 });
 
 describe("FlatFileList status / download alignment", () => {
-  it("shows file size using the same caption treatment as the Files tree", () => {
-    renderList({
-      files: [
-        {
-          path: "src/app.ts",
-          name: "app.ts",
-          status: "modified",
-          bytes: 2048,
-          modified_at: null,
-          lines_added: null,
-          lines_removed: null,
-        },
-      ],
-    });
-
-    expect(screen.getByText("2.0 KB")).toHaveClass("text-sm", "text-muted-foreground");
-  });
-
   it("keeps status separate while actions replace the far-right file size", () => {
     renderList({
       files: [

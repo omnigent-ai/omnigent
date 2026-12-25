@@ -20,7 +20,6 @@ from __future__ import annotations
 import contextlib
 import os
 import re
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -269,24 +268,3 @@ def test_repl_run_routes_harness_through_new_harness_contract(
     # event mapper changing) might still leave the marker
     # visible elsewhere (a debug line, etc.).
     assert marker in plain, f"marker {marker!r} not found in REPL output (post-strip)"
-
-
-def test_repl_pexpect_dependencies_are_present() -> None:
-    """
-    Sanity check that :mod:`pexpect` is importable.
-
-    Acts as a guard rail — if the prior ``importorskip`` at
-    module load skipped the whole file, this test would also
-    skip. Useful diagnostic for "the REPL test isn't running"
-    cases on CI: the file collected, this test ran, but the
-    real one was skipped due to ``--profile`` being absent.
-    """
-    # Trivially true; the load-time import-or-skip is what
-    # matters.
-    assert pexpect is not None
-    # Sanity that ``omnigent`` is importable from this
-    # worktree — if it isn't, the REPL spawn would fail with
-    # a confusing ``ModuleNotFoundError`` instead of a clean
-    # skip on missing fixtures. ``shutil.which`` is irrelevant
-    # because we invoke the module directly via ``-m``.
-    assert shutil.which(sys.executable) is not None

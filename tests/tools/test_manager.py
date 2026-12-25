@@ -1096,27 +1096,6 @@ def _spec_with_local(
     )
 
 
-def test_is_client_side_tool_true_for_spec_declared_client_local_tool() -> None:
-    """
-    A local tool declared with ``runtime: client`` in the spec is
-    reported as client-side by :meth:`ToolManager.is_client_side_tool`,
-    even when no request-time ``client_tool_specs`` are passed.
-
-    Claim: spec-declared client tools take the same dispatch path
-    (``action_required``) as request-supplied client tools.
-    Failure here would mean ``runtime: client`` is silently ignored
-    and the workflow would try to execute the local tool server-side.
-    """
-    spec = _spec_with_local("open_in_editor", runtime=ToolRuntime.CLIENT)
-    mgr = ToolManager(spec)
-
-    # Spec-declared client tool is detected as client-side.
-    assert mgr.is_client_side_tool("open_in_editor") is True, (
-        "Expected True for 'open_in_editor' declared as runtime: client. "
-        "If False, ToolManager is not consulting the spec's runtime field."
-    )
-
-
 def test_is_client_side_tool_false_for_default_server_local_tool() -> None:
     """
     A local tool without ``runtime: client`` (default

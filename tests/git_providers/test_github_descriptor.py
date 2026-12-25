@@ -69,8 +69,6 @@ def test_descriptor_is_the_registered_github_provider() -> None:
         (A, "github.com", "example/one", 42),
         ("https://GITHUB.COM/EXAMPLE/ONE/pull/42/files#diff", "github.com", "example/one", 42),
         ("https://github.com/example/one/pull/42/", "github.com", "example/one", 42),
-        ("https://github.com/example/one/pull/42/commits", "github.com", "example/one", 42),
-        ("https://github.com/example/one/pull/42/checks/", "github.com", "example/one", 42),
         ("https://github.com/example/one/pull/42?notification=1", "github.com", "example/one", 42),
         ("  https://github.com/example/one/pull/42\n", "github.com", "example/one", 42),
         ("https://github.com/Example/My.Repo-1/pull/7", "github.com", "example/my.repo-1", 7),

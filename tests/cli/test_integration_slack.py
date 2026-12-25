@@ -186,18 +186,6 @@ def test_slack_foreground_runs_subprocess(data_dir: Path) -> None:
     assert argv[1:] == ["-P", "-m", "omnigent_slack"]
 
 
-def test_slack_start_subcommand_removed(data_dir: Path) -> None:
-    """The old ``start`` subcommand is gone — ``--background`` replaces it.
-
-    Guards the migration: a lingering ``start`` would be treated by Click as an
-    unknown subcommand (usage error), so this asserts the flag is the only way
-    in and the subcommand isn't silently re-added."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["integration", "slack", "start"])
-    assert result.exit_code != 0
-    assert "No such command 'start'" in result.output
-
-
 def test_slack_foreground_refuses_when_daemon_running(data_dir: Path) -> None:
     """Bare (foreground) run refuses if a background daemon holds the socket."""
     IntegrationDaemon("slack", data_dir)._write_record(

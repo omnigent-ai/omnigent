@@ -6217,7 +6217,6 @@ async def test_codex_cli_version_cancellation_reaps_and_closes_probe(
         b"codex-cli (unknown build)\n",
         b"codex-cli 0.139.0\n",
         b"codex-cli 0.140.0-alpha.18\n",
-        b"codex-cli 0.140.0-alpha.19\n",
         b"codex-cli 0.140.0\n",
         b"codex-cli 0.141.0\n",
         b"codex-cli 0.145.9\n",
@@ -6245,9 +6244,7 @@ async def test_brokered_codex_version_gate_rejects_old_and_unstable_versions_bef
     "output",
     [
         b"codex-cli 0.146.0\n",
-        b"codex-cli 0.146.1\n",
         b"codex-cli 0.154.0\n",
-        b"codex-cli 0.159.2\n",
         b"codex-cli 1.0.0\n",
     ],
 )

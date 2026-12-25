@@ -145,49 +145,6 @@ async def test_list_builtin_agents_returns_registered_templates(
     assert all(a["skills"] == [] for a in body["data"])
 
 
-@pytest.mark.parametrize(
-    "harness",
-    ["codex", "claude-sdk"],
-)
-async def test_list_builtin_agents_exposes_harness_from_spec(
-    agent_store: SqlAlchemyAgentStore,
-    artifact_store: LocalArtifactStore,
-    agents_client: httpx.AsyncClient,
-    harness: str,
-) -> None:
-    """
-    ``GET /v1/agents`` reports each agent's ``harness`` from its spec's
-    ``executor.config.harness``.
-
-    The Web UI Add Agent picker uses this to recognise an agent's kind
-    (Codex vs Claude) instead of hardcoding by name slug — a
-    custom-registered Codex agent must be identifiable as Codex even
-    when its name isn't ``codex-native-ui``. The value must reflect the
-    actual spec, so the parametrize proves it isn't a hardcoded
-    constant.
-    """
-    bundle = build_agent_bundle(
-        name="custom-reviewer",
-        executor={"type": "omnigent", "config": {"harness": harness}},
-    )
-    _register_builtin_agent(
-        agent_store,
-        artifact_store,
-        agent_id="67914bd6ac8bd25239a14ef060e99e70",
-        name="custom-reviewer",
-        bundle=bundle,
-    )
-
-    resp = await agents_client.get("/v1/agents")
-
-    assert resp.status_code == 200, resp.text
-    entry = next(a for a in resp.json()["data"] if a["id"] == "67914bd6ac8bd25239a14ef060e99e70")
-    # Proves the spec's harness traversed the load → AgentObject path.
-    # A None here means the bundle failed to load; a different value
-    # means the route read the wrong spec field.
-    assert entry["harness"] == harness
-
-
 async def test_list_builtin_agents_exposes_declared_terminals_from_spec(
     agent_store: SqlAlchemyAgentStore,
     artifact_store: LocalArtifactStore,

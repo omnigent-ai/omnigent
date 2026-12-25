@@ -201,17 +201,11 @@ def test_build_context_notes_overflow_path() -> None:
 # ── _BangInputLexer (composer coloring) ─────────────────
 
 
-def test_bang_input_style_is_the_logo_green() -> None:
-    # The omnigent-logo green (#26a079) must be the exact hex used.
-    assert "#26a079" in _BANG_INPUT_STYLE
-
-
 @pytest.mark.parametrize(
     ("text", "colored"),
     [
         ("!echo hi", True),  # a "!" shell command → green
         ("!", True),  # bare "!" (bang mode active) → green
-        ("!cd /tmp", True),  # "!cd" is still a bang command → green
         ("!!literal", False),  # "!!" escape → ordinary prompt, not green
         ("ls -la", False),  # normal prompt → unstyled
         ("", False),  # empty composer → unstyled

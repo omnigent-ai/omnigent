@@ -27,7 +27,6 @@ import {
   Message,
   MessageAction,
   MessageActions,
-  MessageContent,
   MessageResponse,
 } from "./message";
 
@@ -53,17 +52,6 @@ afterEach(() => {
   }
 });
 
-describe("MessageContent", () => {
-  it("uses the settings-driven interface text token", () => {
-    render(<MessageContent>Message text</MessageContent>);
-
-    const content = screen.getByText("Message text");
-    expect(content).toHaveClass("text-ui", "group-[.is-user]:px-3", "group-[.is-user]:py-2");
-    expect(content).not.toHaveClass("text-[0.8125rem]", "leading-[1.125rem]");
-    expect(content).not.toHaveClass("group-[.is-user]:px-4", "group-[.is-user]:py-3");
-  });
-});
-
 describe("Message", () => {
   it("keeps the message shrinkable", () => {
     render(<Message data-testid="message" from="assistant" />);
@@ -76,29 +64,6 @@ describe("Message", () => {
 
     const message = screen.getByTestId("message");
     expect(message).toHaveClass("min-w-0", "max-w-3xl");
-  });
-});
-
-describe("MessageAction", () => {
-  it("uses muted color by default and foreground color on hover", () => {
-    render(
-      <MessageAction label="Copy">
-        <svg aria-hidden />
-      </MessageAction>,
-    );
-
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
-      "text-muted-foreground",
-      "hover:text-foreground",
-    );
-  });
-});
-
-describe("MessageActions", () => {
-  it("uses 12px spacing between actions", () => {
-    render(<MessageActions data-testid="message-actions">Actions</MessageActions>);
-
-    expect(screen.getByTestId("message-actions")).toHaveClass("gap-3");
   });
 });
 

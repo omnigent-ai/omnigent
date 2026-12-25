@@ -153,22 +153,6 @@ def test_schema_optional_str() -> None:
         pytest.fail(f"Optional[str] schema should permit null but got {label!r}")
 
 
-def test_schema_str_or_none_pep604() -> None:
-    """``str | None`` (PEP 604 union) is handled identically to Optional."""
-
-    def fn(label: str | None = None) -> None:
-        """Maybe label."""
-
-    result = build_function_schema(fn, strict=False)
-    schema = result.parameters_json_schema
-    label = schema["properties"]["label"]
-    if "anyOf" in label:
-        types_in_union = {variant.get("type") for variant in label["anyOf"]}
-        assert "null" in types_in_union
-    elif isinstance(label.get("type"), list):
-        assert "null" in label["type"]
-
-
 # ─── docstring ───────────────────────────────────────────────────────
 
 

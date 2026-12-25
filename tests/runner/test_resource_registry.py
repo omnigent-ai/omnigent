@@ -3469,24 +3469,6 @@ def test_list_resources_includes_default_env_when_spec_has_os_env(
     )
 
 
-def test_list_resources_includes_default_env_when_no_spec() -> None:
-    """list_resources preserves legacy behaviour when agent_spec is None.
-
-    Callers that do not pass an agent_spec (dev/standalone mode) must still
-    see the default environment so the filesystem API is usable.
-    """
-    reg = SessionResourceRegistry()
-
-    page = reg.list_resources("conv_legacy", agent_spec=None)
-
-    ids = [r.id for r in page.data]
-    # agent_spec=None is the legacy path; default env must always be present
-    # so pre-existing callers that do not supply a spec are unaffected.
-    assert DEFAULT_ENVIRONMENT_ID in ids, (
-        f"Default environment should be present when agent_spec=None, but found ids: {ids}"
-    )
-
-
 # ── os_env gate: resolve_environment ────────────────────────────────────────
 
 

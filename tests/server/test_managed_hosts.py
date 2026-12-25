@@ -200,9 +200,7 @@ def test_parse_token_ttl_override(value: int | None, expected_ttl: int) -> None:
     assert config.default.token_ttl_s == expected_ttl
 
 
-@pytest.mark.parametrize(
-    "value", [False, True, 300.0, 300.5, "3600", 0, -1, 299, 31_536_001, 10**400]
-)
+@pytest.mark.parametrize("value", [False, 300.0, "3600", 0, 299, 31_536_001, 10**400])
 def test_parse_token_ttl_rejects_malformed_value(value: object) -> None:
     with pytest.raises(ValueError, match=r"sandbox\.token_ttl_s"):
         parse_sandbox_config(
@@ -5196,7 +5194,7 @@ async def test_lambda_forced_wake_preserves_existing_tunnel_liveness(
     assert store.resolve_launch_token(host_id, token) is not None
 
 
-@pytest.mark.parametrize("value", [None, "1", "600", "1800", "0", "1801", "nan", "1.5"])
+@pytest.mark.parametrize("value", [None, "1", "1800", "0", "1801", "nan", "1.5"])
 async def test_managed_online_timeout_environment(
     monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:

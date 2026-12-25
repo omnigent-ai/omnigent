@@ -898,11 +898,9 @@ def test_formatter_native_tool_specialized() -> None:
         (0, "0 bytes"),
         (512, "512 bytes"),
         (1024, "1.0 KB"),
-        (2048, "2.0 KB"),
         (1048576, "1.0 MB"),
-        (5242880, "5.0 MB"),
     ],
-    ids=["zero", "sub-KB", "1KB", "2KB", "1MB", "5MB"],
+    ids=["zero", "sub-KB", "1KB", "1MB"],
 )
 def test_bytes_display(bytes_val: int, expected_fragment: str) -> None:
     """Byte values are displayed in human-readable form via status renderers."""

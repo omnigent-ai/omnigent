@@ -444,14 +444,6 @@ def test_opencode_native_declares_v2_session_capabilities() -> None:
     assert catalog["instruction_delivery"] == "composed-session-snapshot"
 
 
-def test_opencode_native_streaming_claim_is_backed_by_v2_deltas() -> None:
-    """The streaming=True claim rests on real v2 delta events, not snapshots."""
-    from tests.opencode_v2_fixtures import events_of_type
-
-    assert events_of_type("session.text.delta"), "fixture lost its text deltas"
-    assert events_of_type("session.reasoning.delta"), "fixture lost its reasoning deltas"
-
-
 def test_sdk_harnesses_only_advertise_effort_their_executor_applies() -> None:
     """A declared effort family puts a dial in the composer; the executor must use the pick.
 

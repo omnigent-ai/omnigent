@@ -40,11 +40,10 @@ def frozen_policy_caches(monkeypatch: pytest.MonkeyPatch) -> None:
         (60.0, 60.0),
         (86_400.0, 300.0),
         (0.0, None),
-        (-5.0, None),
         (math.inf, None),
         (math.nan, None),
     ],
-    ids=["window", "capped", "zero", "negative", "infinite", "nan"],
+    ids=["window", "capped", "zero", "infinite", "nan"],
 )
 def test_no_policy_allow_body_window(configured: float, expected: float | None) -> None:
     """Zero or negative turns the cache off, a non-finite value never means

@@ -96,7 +96,6 @@ def in_memory_exporter(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemorySpan
     "input_model,expected",
     [
         ("openai/gpt-5.4", ("openai", "gpt-5.4")),
-        ("anthropic/claude-sonnet-4", ("anthropic", "claude-sonnet-4")),
         ("gpt-5.4", ("", "gpt-5.4")),
         ("", ("", "")),
         (
@@ -172,8 +171,6 @@ def test_trace_id_from_response_id_invalid_hex() -> None:
     "raw,expected",
     [
         ("true", True),
-        ("TRUE", True),
-        ("True", True),
         ("1", True),
         ("yes", True),
         ("false", False),

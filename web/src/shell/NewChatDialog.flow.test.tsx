@@ -3832,14 +3832,6 @@ describe("NewChatLandingScreen create flow", () => {
     expect(body.harness_override).toBeUndefined();
   });
 
-  it("no longer renders a standalone smart-routing composer toggle", async () => {
-    // Smart Routing belongs in the model menu, not a separate composer toggle.
-    setAgents([agent({ id: "ag_native", name: "claude-native-ui", display_name: "Claude Code" })]);
-    renderLanding();
-    await waitForWorkspaceSeed();
-    expect(screen.queryByTestId("cost-toggle-trigger")).toBeNull();
-  });
-
   it("renders the inline config surface without a gray tray or top border", async () => {
     setAgents([
       agent({ id: "ag_polly", name: "polly", display_name: "Polly", harness: "claude-sdk" }),

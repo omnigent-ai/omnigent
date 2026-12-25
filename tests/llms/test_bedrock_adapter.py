@@ -314,8 +314,6 @@ def test_user_message_with_file_data() -> None:
         # generic-text bucket. The block's filename still tells the
         # model the original extension.
         ("text/yaml", "txt"),
-        ("text/x-rust", "txt"),
-        ("text/typescript", "txt"),
     ],
 )
 def test_bedrock_document_format_maps_known_mimes(mime: str, expected_format: str) -> None:

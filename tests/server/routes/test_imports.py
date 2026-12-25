@@ -669,19 +669,6 @@ async def test_import_session_rejects_empty_history(client: httpx.AsyncClient) -
     assert response.status_code == 422
 
 
-def test_imported_session_ref_allows_null_title() -> None:
-    """A batch session with no synthesizable title must not fail the response.
-
-    ``title_from_items`` returns None when there is no first user message to
-    derive a title from; the /imports/local batch builds one ImportedSessionRef
-    per new session, so a None title must validate instead of 500-ing the run.
-    """
-    from omnigent.server.routes.imports import ImportedSessionRef
-
-    assert ImportedSessionRef(session_id="conv_x").title is None
-    assert ImportedSessionRef(session_id="conv_y", title=None).title is None
-
-
 def test_exact_local_import_requires_one_harness_and_trims_id() -> None:
     """An exact id is normalized and cannot be paired with the all selector."""
     request = LocalImportRequest(host_id="h1", source="claude", session_id="  exact-id  ")

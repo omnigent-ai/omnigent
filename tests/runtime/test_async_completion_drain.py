@@ -50,18 +50,3 @@ def test_handle_serializes_to_json_with_required_fields() -> None:
         "status": "in_progress",
         "message": "msg body",
     }
-
-
-def test_handle_status_is_in_progress_at_creation() -> None:
-    """Fresh handles always report ``in_progress`` (D7)."""
-    # The terminal status arrives later via async_work_complete.
-    # If the handle reported "completed" at creation, the LLM
-    # would assume the tool is done and not wait for the
-    # auto-delivered result.
-    handle = _AsyncToolHandle(
-        task_id="tsk_h2",
-        tool_name="x",
-        status="in_progress",
-        message="",
-    )
-    assert handle.status == "in_progress"

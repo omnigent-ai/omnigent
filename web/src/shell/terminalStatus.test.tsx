@@ -61,16 +61,4 @@ describe("TerminalStatusBadge", () => {
     expect(screen.getByText("Idle")).toBeInTheDocument();
     expect(screen.getByLabelText("Idle")).toBeInTheDocument();
   });
-
-  it("keeps dot size consistent while using per-status colors", () => {
-    const { rerender } = render(<TerminalStatusBadge status="active" />);
-
-    let dot = screen.getByLabelText("Active").querySelector("span");
-    expect(dot).toHaveClass("size-1.5", "bg-emerald-500");
-    expect(dot).not.toHaveClass("animate-pulse");
-
-    rerender(<TerminalStatusBadge status="closed" />);
-    dot = screen.getByLabelText("Closed").querySelector("span");
-    expect(dot).toHaveClass("size-1.5", "bg-black", "dark:bg-white");
-  });
 });

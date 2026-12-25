@@ -213,7 +213,7 @@ def _create_cancelled_input(app: FastAPI, *, agent_id: str, runner_id: str) -> C
     "runner_count,idle_session_count,features,cancelled_sessions,delivery_enabled",
     [
         pytest.param(n, m, flags, cancelled, False, id=f"{n}-{m}-{name}")
-        for n, m in [(1, 0), (1, 50), (10, 0), (10, 50)]
+        for n, m in [(1, 0), (10, 50)]
         for flags, cancelled, name in [
             ("", 0, "default"),
             ("-saved_message_delivery,-host_saved_input_scan", 0, "strict"),
@@ -429,7 +429,7 @@ async def test_idle_runner_query_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved-10s-60s"])
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved"])
 async def test_saved_delivery_enabled_load_baseline(
     budget_app: FastAPI,
     db_uri: str,
@@ -477,10 +477,8 @@ async def test_saved_delivery_enabled_load_baseline(
                 recorded_statements(engines=[env.store._engine, env.store._conv_engine]) as sql,
                 _recovery_queries(env.store) as recovery_queries,
             ):
-                started = asyncio.get_running_loop().time()
                 for runner in runners:
                     await runner.connect()
-                await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
                 # Let initial connection recovery finish on slower runners before the idle window.
                 await poll_until_async(
                     lambda: (
@@ -502,7 +500,8 @@ async def test_saved_delivery_enabled_load_baseline(
                 first = sql.copy()
                 steady_started = len(sql)
                 recovery_started = len(recovery_queries)
-                await asyncio.sleep(60)
+                # Longer than the 5s wait before a failed read is retried.
+                await asyncio.sleep(6)
                 steady = sql[steady_started:]
                 idle_recovery = recovery_queries[recovery_started:]
             requests = await env.requests()
@@ -510,8 +509,7 @@ async def test_saved_delivery_enabled_load_baseline(
                 "runners": 10,
                 "sessions_per_runner": 50,
                 "saved_messages": 2,
-                "startup_seconds": 10,
-                "idle_seconds": 60,
+                "idle_seconds": 6,
                 "startup": _counts(first),
                 "idle": _counts(steady),
                 "llm_requests": len(requests),

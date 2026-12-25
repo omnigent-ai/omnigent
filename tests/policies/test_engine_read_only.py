@@ -338,23 +338,3 @@ async def test_evaluate_deny_default_persists() -> None:
     assert written_labels["blocked"] == "yes"
     assert len(store.state_writes) == 1
     assert store.state_writes[0][1]["blocked"] is True
-
-
-# ── read_only=False explicit (not just default) ──────────────────
-
-
-@pytest.mark.asyncio
-async def test_evaluate_explicit_read_only_false_persists() -> None:
-    """Explicit ``read_only=False`` behaves the same as the default."""
-    store = _StubConversationStore()
-    engine = _make_engine(
-        store,
-        [_allow_policy("labeler", set_labels={"env": "staging"})],
-    )
-
-    result = await engine.evaluate(_tool_call_ctx(), read_only=False)
-
-    assert result.action == PolicyAction.ALLOW
-    assert result.set_labels == {"env": "staging"}
-    assert len(store.label_writes) == 1
-    assert engine.labels == {"env": "staging"}

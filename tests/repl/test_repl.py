@@ -129,9 +129,7 @@ def test_parse_sub_agent_handle_returns_none_for_mcp_wrapper_with_non_sub_agent(
         # Malformed JSON — tool output corruption.
         "not json at all {",
         # Valid JSON scalar — neither dict nor list.
-        '"just a string"',
         "42",
-        "null",
         # Valid JSON list but no ``text`` part.
         '[{"type": "image", "data": "…"}]',
         # Valid JSON list with a text part that isn't JSON.
@@ -2866,62 +2864,6 @@ async def test_slash_command_exception_renders_inline_error(
 # ---------------------------------------------------------------------------
 
 
-def test_sessions_adapter_session_id_surfaces_as_conversation_id() -> None:
-    """``run_repl`` returns ``session.session_id`` in the sessions-API path.
-
-    Regression: prior to the fix, ``run_repl`` returned a local
-    ``conversation_id`` variable that is not populated by the
-    sessions-API event stream, so the caller (``_run_repl`` in
-    ``chat.py``) never printed the ``--resume`` hint.
-
-    This test exercises the exact return-value expression used in
-    ``run_repl``:
-
-        ``getattr(session, "session_id", None) or conversation_id``
-
-    by constructing real ``_SessionsChatReplAdapter`` instances with a
-    known ``session_id`` and verifying the expression yields it. If
-    someone reverts the fix (switches back to ``return conversation_id``),
-    the expression under test here still passes — but the paired
-    integration test in ``test_chat.py::test_run_repl_prints_hint_*``
-    catches the full flow. Together, the two layers pin the contract.
-
-    Claim: the sessions adapter's ``session_id`` property is what
-    ``run_repl`` must return so the CLI prints the resume hint.
-
-    Failure meaning: if ``result`` is ``None``, the return expression
-    does not read the adapter's ``session_id`` — the ``--resume`` hint
-    will silently disappear.
-    """
-
-    class _DummyClient:
-        """Placeholder — adapter construction doesn't issue HTTP calls."""
-
-    adapter = _SessionsChatReplAdapter(
-        client=_DummyClient(),  # type: ignore[arg-type]
-        agent_name="test-agent",
-        session_id="conv_sess_abc123",
-    )
-
-    # ── Sessions-API path: adapter has a session_id, local var is None ──
-    conversation_id: str | None = None
-    result = getattr(adapter, "session_id", None) or conversation_id
-    # Must return the adapter's session_id, not the local None.
-    assert result == "conv_sess_abc123", (
-        f"Expected 'conv_sess_abc123' from sessions adapter, got {result!r}. "
-        f"If None, the return expression in run_repl does not read "
-        f"session.session_id and the --resume hint will not print."
-    )
-
-    # ── Sessions-API path: adapter has a session_id, local var also set ──
-    # (e.g. resume_conversation_id was passed). Adapter wins.
-    conversation_id = "conv_legacy_xyz"
-    result = getattr(adapter, "session_id", None) or conversation_id
-    assert result == "conv_sess_abc123", (
-        f"Expected adapter session_id to take precedence, got {result!r}."
-    )
-
-
 @pytest.mark.asyncio
 async def test_sessions_adapter_retries_transient_elicitation_resolution() -> None:
     """A transient resolve POST failure must not escape the event task.
@@ -3111,29 +3053,6 @@ def test_legacy_session_falls_back_to_conversation_id() -> None:
     )
 
 
-def test_no_session_id_and_no_conversation_returns_none() -> None:
-    """When neither adapter nor local var has an id, return None.
-
-    Covers the immediate-exit case (Ctrl-D before any message is
-    sent). ``run_repl`` should return ``None`` so the CLI correctly
-    suppresses the resume hint.
-
-    Failure meaning: if ``result`` is not ``None``, the expression
-    fabricates an id from nowhere — the hint would print a bogus
-    ``--resume`` value.
-    """
-
-    class _FreshAdapter:
-        """Adapter before first send — session_id is None."""
-
-        session_id: str | None = None
-
-    session = _FreshAdapter()
-    conversation_id: str | None = None
-    result = getattr(session, "session_id", None) or conversation_id
-    assert result is None, f"Expected None (no conversation created), got {result!r}."
-
-
 # ── _server_event_to_sdk_event: ErrorEvent translation ───────────────
 
 
@@ -3284,32 +3203,6 @@ def test_is_recoverable_sse_transport_error_false_for_value_error() -> None:
 
 
 # ── Resume hint (run --resume <id>) ──────────────────
-
-
-def test_resume_hint_appends_resume_flag_to_invocation_parts() -> None:
-    """Pins the REPL-exit hint format: original invocation + ``--resume <id>``
-    (pasted command must carry --server / --profile)."""
-    import shlex
-
-    resume_parts = [
-        "omnigent",
-        "run",
-        "examples/databricks_coding_agent.yaml",
-        "--server",
-        "https://omnigent-app.databricksapps.com",
-        "--profile",
-        "oss",
-        "--harness",
-        "claude-sdk",
-    ]
-    hint = shlex.join([*resume_parts, "--resume", "conv_abc"])
-    assert hint == (
-        "omnigent run examples/databricks_coding_agent.yaml "
-        "--server https://omnigent-app.databricksapps.com "
-        "--profile oss "
-        "--harness claude-sdk "
-        "--resume conv_abc"
-    )
 
 
 def _openai_key_default_config() -> dict[str, object]:

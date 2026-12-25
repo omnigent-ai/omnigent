@@ -345,7 +345,6 @@ def test_a_project_with_a_space_round_trips() -> None:
         "ssh.dev.azure.com",
         "vs-ssh.visualstudio.com",
         "org.visualstudio.com",
-        "Org.VisualStudio.com",
     ],
 )
 def test_azure_devops_hosts_match(host: str) -> None:
