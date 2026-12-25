@@ -162,6 +162,7 @@ export interface AutomationListHandlers {
 }
 
 function runAction(handlers: AutomationListHandlers, action: AutomationListAction): void {
+  if (!action.availability.available) return;
   switch (action.id) {
     case "run-now":
       return handlers.runNow(action.task);

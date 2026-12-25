@@ -3889,10 +3889,13 @@ it.each([
           (command) => command.label === "Edit “Slack manager”…",
         );
         expect(edit).toBeDefined();
+        expect(edit!.availability?.available).toBe(false);
         act(() => edit!.run());
-      } else {
-        fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
+        expect(screen.queryByTestId("task-name-input")).toBeNull();
+        expect(screen.queryByTestId("task-detail-page")).toBeNull();
+        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
       }
+      fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
       await screen.findByTestId("task-detail-page");
       expect(screen.getByTestId("task-detail-edit")).toBeDisabled();
       expect(screen.getByTestId("task-detail-delete")).toBeDisabled();
@@ -4330,11 +4333,11 @@ it.each([
     ],
   });
   server.permissionLevel = owner ? LEVEL_MANAGE : LEVEL_READ;
-  if (provider !== "slack")
-    server.ruleRows = [
-      connectionRule(provider, owner, "other-connection"),
-      connectionRule(provider, owner),
-    ];
+  if (provider !== "slack") {
+    const otherRule = connectionRule(provider, owner, "other-connection");
+    if (otherRule.can_manage) otherRule.health = { state: "healthy", action: null, reason: null };
+    server.ruleRows = [otherRule, connectionRule(provider, owner)];
+  }
   const target = {
     ...managedWatcherRow(provider),
     prompt:
@@ -4374,9 +4377,14 @@ it.each([
     const current = selected.closest("li")!;
     expect(within(current).queryByRole("button")).toBeNull();
     if (owner) {
+      expect(within(other.closest("li")!).getByText("Health: Healthy")).toBeVisible();
       expect(within(current).getByText(`Connected by: ${OWNER}`)).toBeVisible();
       expect(within(current).getByText("The watcher is missing.")).toBeVisible();
-      expect(within(current).getByText("Connect a host, then repair the watcher.")).toBeVisible();
+      expect(
+        within(current).getByText(
+          "Connect a host, then repair the watcher. Repair keeps it paused or active.",
+        ),
+      ).toBeVisible();
       expect(within(current).queryByText("repair_watcher")).toBeNull();
     } else {
       expect(screen.queryByText("The watcher is missing.")).toBeNull();

@@ -56,11 +56,7 @@ import {
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
 import { useNow } from "@/hooks/useNow";
-import {
-  canRunManagedFactoryWatcher,
-  useRunNowErrorMessage,
-  showScheduledTaskActionFailed,
-} from "@/hooks/useFactoryWatcher";
+import { useRunNowErrorMessage, showScheduledTaskActionFailed } from "@/hooks/useFactoryWatcher";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
   automationShareDisabledReason,
@@ -321,56 +317,34 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             ? cloneMutation.variables?.id
             : undefined;
 
-  function withWatcherCheck(task: ScheduledTask, ordinaryAction: () => void, runNow = false) {
-    const openWatcher = () => navigate(`/tasks/${encodeURIComponent(task.id)}`);
-    if (task.managedBy != null) {
-      if (info !== "loading" && runNow && canRunManagedFactoryWatcher(task)) ordinaryAction();
-      else openWatcher();
-      return;
-    }
-    ordinaryAction();
-  }
-
   function handlePauseToggle(task: ScheduledTask) {
     const resume = task.state === "paused";
-    withWatcherCheck(task, () =>
-      updateMutation.mutate(
-        { id: task.id, input: { state: resume ? "active" : "paused" } },
-        {
-          onError: (err) =>
-            showScheduledTaskActionFailed(
-              resume ? "resume the automation" : "pause the automation",
-              err,
-            ),
-        },
-      ),
+    updateMutation.mutate(
+      { id: task.id, input: { state: resume ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showScheduledTaskActionFailed(
+            resume ? "resume the automation" : "pause the automation",
+            err,
+          ),
+      },
     );
   }
 
   function handleDelete(task: ScheduledTask) {
-    withWatcherCheck(task, () =>
-      deleteMutation.mutate(task.id, {
-        onError: (err) => showScheduledTaskActionFailed("delete the automation", err),
-      }),
-    );
+    deleteMutation.mutate(task.id, {
+      onError: (err) => showScheduledTaskActionFailed("delete the automation", err),
+    });
   }
 
   function handleRunNow(task: ScheduledTask) {
-    withWatcherCheck(
-      task,
-      () =>
-        runNowMutation.mutate(task.id, {
-          onSuccess: () => {
-            showToast(
-              "Run triggered, it will start shortly. Open automation details to check run history.",
-            );
-          },
-          onError: (err) => {
-            showToast(runNowErrorMessage(task, err));
-          },
-        }),
-      true,
-    );
+    runNowMutation.mutate(task.id, {
+      onSuccess: () =>
+        showToast(
+          "Run triggered, it will start shortly. Open automation details to check run history.",
+        ),
+      onError: (err) => showToast(runNowErrorMessage(task, err)),
+    });
   }
 
   const cloneAvailable = info !== "loading" && info.scheduled_task_clone === true;
@@ -389,11 +363,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handleEdit(task: ScheduledTask) {
-    withWatcherCheck(task, () => {
-      setTemplateId(null);
-      setEditingTask(task);
-      setManualOpen(true);
-    });
+    setTemplateId(null);
+    setEditingTask(task);
+    setManualOpen(true);
   }
 
   function handleShare(task: ScheduledTask) {

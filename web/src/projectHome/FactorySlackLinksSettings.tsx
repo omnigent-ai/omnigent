@@ -17,6 +17,7 @@ import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   factoryKeys,
   WATCHER_STATE_LABELS,
+  watcherActionLabel,
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
@@ -363,8 +364,7 @@ function EnabledSlackLinksSettings({
                 )}
                 {canManage && current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
-                    Connect a host, then use Repair. Repair preserves the link's paused or active
-                    state.
+                    {watcherActionLabel("repair_watcher")}
                   </p>
                 )}
               </div>

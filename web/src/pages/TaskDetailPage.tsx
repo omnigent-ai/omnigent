@@ -139,6 +139,7 @@ import {
   useRunNowErrorMessage,
   showScheduledTaskActionFailed,
 } from "@/hooks/useFactoryWatcher";
+import { isCommandListed } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
 
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
@@ -436,7 +437,7 @@ function TaskDetailContent({
     ? describeOmnigentEventTrigger(task.triggerConfig)
     : describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
-  const canShare = !watcher.restricted && canShareAutomation(info, viewerId, task.ownerUserId);
+  const canShare = canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
   const shareDisabledReason = automationShareDisabledReason(info, task);
   const nextRun = formatNextRunAt(task.nextRunAt, now);
@@ -458,7 +459,7 @@ function TaskDetailContent({
     automationDetailActionAvailable(actions, id);
 
   function handlePauseToggle() {
-    if (watcher.restricted) return;
+    if (!actionAvailable(paused ? "resume" : "pause")) return;
     updateMutation.mutate(
       { id: task!.id, input: { state: paused ? "active" : "paused" } },
       {
@@ -472,7 +473,7 @@ function TaskDetailContent({
   }
 
   function handleRunNow() {
-    if (!watcher.canRun) return;
+    if (!actionAvailable("run-now")) return;
     pendingRunHighlightRef.current = null;
     // Snapshot the pre-fire newest run id so the awaiting effect knows what
     // "a new row appeared" means.
@@ -517,7 +518,7 @@ function TaskDetailContent({
   }
 
   function handleDelete() {
-    if (watcher.restricted) return;
+    if (!actionAvailable("delete")) return;
     // Optimistic navigation: on success return to the list (the row is already
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
@@ -673,7 +674,9 @@ function TaskDetailContent({
               <Trash2Icon className="size-4" />
             </Button>
           </OwnerOnly>
-          {(!triggerMode || watcher.restricted) && (
+          {isCommandListed(
+            actions.find((candidate) => candidate.id === "run-now")!.availability,
+          ) && (
             <OwnerOnly
               readOnly={readOnly}
               watcherRestricted={watcher.restricted && !watcher.canRun}
@@ -933,7 +936,7 @@ function TaskDetailContent({
           sessionLink={sessionLink}
         />
       )}
-      {canShare && !shareDisabledReason && (
+      {actionAvailable("share") && (
         <PermissionsModal
           automation={task}
           open={shareOpen || shareRequested}

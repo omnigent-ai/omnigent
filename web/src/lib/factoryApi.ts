@@ -631,6 +631,7 @@ export interface ProjectConnections {
 
 export const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
   ["active", "Active"],
+  ["healthy", "Healthy"],
   ["paused", "Paused"],
   ["starting", "Starting"],
   ["needs_repair", "Needs repair"],
@@ -640,7 +641,7 @@ export const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
 export function watcherActionLabel(action: string | null): string | undefined {
   switch (action) {
     case "repair_watcher":
-      return "Connect a host, then repair the watcher.";
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
     case "reconnect_account":
       return "Reconnect the account that set up this connection.";
     case "delivery_recovery":

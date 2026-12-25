@@ -68,10 +68,12 @@ describe("AutomationPaletteCommands", () => {
   });
 
   it("greys what the header greys, saying why", () => {
-    renderCommands({ ...FACTS, readOnly: true, paused: true });
+    const run = renderCommands({ ...FACTS, readOnly: true, paused: true });
     const resume = command("Resume automation");
     expect(isCommandAvailable(resume.availability)).toBe(false);
     expect(resume.availability).toMatchObject({ reason: OWNER_ONLY_REASONS.resume });
+    act(() => resume.run());
+    expect(run.resume).not.toHaveBeenCalled();
   });
 
   it("offers nothing with the flag off", () => {

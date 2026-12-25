@@ -59,6 +59,7 @@ import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
+import { isCommandListed } from "@/store/paletteCommands";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 
 import {
@@ -193,6 +194,7 @@ function ScheduledTaskRowContent({
     triggerMode,
     readOnly,
     watcherRestricted: watcher.restricted,
+    busy,
     onOpenWatcher: () => navigate(`/tasks/${encodeURIComponent(task.id)}`),
     onEdit,
     onPauseToggle,
@@ -319,7 +321,6 @@ interface TaskMenuItemProps {
   "data-testid"?: string;
 }
 
-// Keep the wrapper and Item mounted while the binding loads so focus survives.
 // Restricted watcher actions stay focusable so keyboard users can read why.
 function TaskMenuItem({
   Item,
@@ -364,6 +365,7 @@ function TaskMenuItems({
   triggerMode,
   readOnly,
   watcherRestricted,
+  busy,
   onOpenWatcher,
   onEdit,
   onPauseToggle,
@@ -380,6 +382,7 @@ function TaskMenuItems({
   /** The automation is shared with the viewer, so every action is the owner's. */
   readOnly: boolean;
   watcherRestricted: boolean;
+  busy: boolean;
   onOpenWatcher: () => void;
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
@@ -394,7 +397,7 @@ function TaskMenuItems({
   const { trackClick } = useOmnigentAnalytics();
   const facts = {
     readOnly,
-    busy: false,
+    busy,
     triggerMode,
     runStarting: false,
     paused,
@@ -454,7 +457,7 @@ function TaskMenuItems({
           <Item onSelect={onOpenWatcher}>Open watcher</Item>
         </>
       )}
-      {(!triggerMode || watcher.restricted) &&
+      {isCommandListed(actions.find((candidate) => candidate.id === "run-now")!.availability) &&
         action(
           "task-run-now",
           OWNER_ONLY_REASONS.runNow,
