@@ -4536,6 +4536,14 @@ async def launch_managed_host(
         )
 
 
+def _lifecycle_lease_live(lease: str) -> bool:
+    """Whether a lease of kind *lease* may still be claimed or renewed, right now.
+
+    A resume lease follows ``managed_resume_single_flight`` live; a relaunch lease always may.
+    """
+    return lease != MANAGED_RESUME_LEASE or managed_resume_single_flight_enabled()
+
+
 @asynccontextmanager
 async def _held_lifecycle_lease(
     host_store: HostStore, host_id: str, token: str, *, lease: str
@@ -4549,6 +4557,9 @@ async def _held_lifecycle_lease(
     async def renew() -> None:
         while True:
             await asyncio.sleep(_MANAGED_RECOVERY_HEARTBEAT_S)
+            # Turned off, a resume lease stops renewing and expires; the finish still runs.
+            if not _lifecycle_lease_live(lease):
+                return
             try:
                 if not await asyncio.to_thread(
                     host_store.update_managed_recovery, host_id, token, lease=lease
@@ -5366,7 +5377,9 @@ async def resume_managed_host(
     registration wait, so a wake can outlast the deadline: for example, 120 s of
     losing waits, a 30 s resume and a 120 s registration wait take about 270 s. A
     cancelled winner keeps its lease until its resume, host start and
-    registration wait finish.
+    registration wait finish. Turning the flag off stops the lease's renewals and
+    any further claims: a losing caller then resumes as a flag-off wake does, and
+    provider work already started drains before the lease is finished.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
     + workspace are the user's and must survive for a retry.
@@ -5451,6 +5464,12 @@ async def resume_managed_host(
             elif host_is_live(host) and host.updated_at > observed_after:
                 # The winner's host registered just after this wake's online wait gave up.
                 return
+            elif not _lifecycle_lease_live(MANAGED_RESUME_LEASE):
+                # Turned off while this wake waited: it resumes from here as an off wake does.
+                if not force and await asyncio.to_thread(host_store.is_online, host_id):
+                    return
+                await wake(launcher, host, sandbox_id=sandbox_id)
+                return
             lease_token = secrets.token_urlsafe(32)
             try:
                 claimed = await _claim_resume_lease(host_store, host, lease_token)
@@ -5531,7 +5550,7 @@ async def _claim_resume_lease(host_store: HostStore, host: Host, token: str) -> 
         )
     except asyncio.CancelledError:
         # The claim has finished; finishing its token is a no-op unless it committed.
-        with suppress(Exception):
+        try:
             await to_thread_joined(
                 host_store.update_managed_recovery,
                 host.host_id,
@@ -5539,6 +5558,8 @@ async def _claim_resume_lease(host_store: HostStore, host: Host, token: str) -> 
                 finished=True,
                 lease=MANAGED_RESUME_LEASE,
             )
+        except Exception:
+            _logger.warning("Failed to finish a cancelled resume claim", exc_info=True)
         raise
 
 

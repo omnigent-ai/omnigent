@@ -5105,6 +5105,70 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert first_store.is_online(host.host_id) is True
 
 
+async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_claims(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, resume_single_flight: set[Feature]
+) -> None:
+    """Off mid-resume, the winner stops renewing but drains; a waiting wake resumes unleased."""
+    import omnigent.server.managed_hosts as managed
+
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.05)
+    monkeypatch.setattr(managed, "_MANAGED_RECOVERY_HEARTBEAT_S", 0.05)
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "7c9e1a3b5d2f4c6e8a0b2d4f6a8c0e1b")
+    contender_waiting = threading.Event()
+    # Whether single-flight was on at each of the winner's lease renewals.
+    renewals: list[bool] = []
+    original_update = first_store.update_managed_recovery
+
+    def _update(host_id: str, token: str, **kwargs: Any) -> bool:
+        updated = original_update(host_id, token, **kwargs)
+        if not kwargs.get("finished"):
+            renewals.append(Feature.MANAGED_RESUME_SINGLE_FLIGHT in resume_single_flight)
+            if contender_waiting.is_set():
+                # Turn it off between two renewals, while the other replica waits.
+                resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+        return updated
+
+    monkeypatch.setattr(first_store, "update_managed_recovery", _update)
+    winner = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    )
+    winner.resume_gate = threading.Event()
+    loser = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(second_store), can_resume=True
+    )
+    first = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(winner), force=True)
+    )
+    assert await asyncio.to_thread(winner.resume_entered.wait, 10)
+    monkeypatch.setattr(managed, "_resume_locks", {})
+    host_reads = _record_host_reads(monkeypatch, second_store)
+    second = asyncio.create_task(
+        resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
+    )
+    await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
+    contender_waiting.set()
+    await poll_until_async(
+        lambda: Feature.MANAGED_RESUME_SINGLE_FLIGHT not in resume_single_flight, timeout_s=5
+    )
+
+    # The waiting wake resumes without the lease once its wait gives up; its host registers.
+    await asyncio.wait_for(second, 10)
+    (started,) = loser.host_starts
+    assert loser.resumed == [host.sandbox_id]
+    assert first_store.resolve_launch_token(host.host_id, started.token) is not None
+    # The winner renewed only while it was on, drains its resume, and finishes its lease.
+    winner.resume_gate.set()
+    await asyncio.wait_for(first, 10)
+    assert renewals and all(renewals)
+    assert (winner.resumed, winner.host_starts) == ([host.sandbox_id], [])
+    current = second_store.get_host(host.host_id)
+    assert current is not None
+    assert second_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE)
+
+
 @pytest.mark.usefixtures("resume_single_flight")
 async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
     db_uri: str,
