@@ -5068,6 +5068,36 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert first_store.is_online(host.host_id) is True
 
 
+async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
+    db_uri: str,
+) -> None:
+    """Another replica can't claim a resume whose provider call outlives its cancelled wake."""
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "4c6e8a0b2d4f4a6c8e0a2c4e6a8c0e2a")
+    fake = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    )
+    fake.resume_gate = threading.Event()
+    wake = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(fake), force=True)
+    )
+    assert await asyncio.to_thread(fake.resume_entered.wait, 10)
+
+    wake.cancel()
+    done, _ = await asyncio.wait({wake}, timeout=0.5)
+    assert not done
+    assert second_store.claim_managed_recovery(host, "other", lease=MANAGED_RESUME_LEASE) is False
+    fake.resume_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await wake
+
+    assert fake.resumed == [host.sandbox_id]
+    current = second_store.get_host(host.host_id)
+    assert current is not None
+    assert second_store.claim_managed_recovery(current, "other", lease=MANAGED_RESUME_LEASE)
+
+
 async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
