@@ -163,7 +163,7 @@ export function FactoryProjectHomeSpace({
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
-                  <DropdownMenuItem onSelect={onChangeSpace}>Change space…</DropdownMenuItem>
+                  <DropdownMenuItem onSelect={onChangeSpace}>Change space</DropdownMenuItem>
                   <DropdownMenuItem variant="destructive" disabled={unlinking} onSelect={onUnlink}>
                     Remove Home space
                   </DropdownMenuItem>
