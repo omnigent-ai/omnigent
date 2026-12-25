@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib as _hashlib
 import json as _json
+import logging as _logging
 import re as _re
-from typing import Literal
+from collections.abc import Callable
+from typing import Any, Literal
 
 from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
@@ -24,6 +26,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.policies.schema import (
     PolicyCallable,
     PolicyEvent,
@@ -640,21 +643,28 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
     }
 
 
-# Agent tools that create or reshape unattended work. The builder injects
+# Agent tools that change unattended work. The builder injects
 # ``ask_on_scheduled_task_change`` into every engine and exempts these names
-# from its no-policy fast path; both read this set so they cannot drift.
+# from its no-policy fast path, except delete's narrowly gated role review.
 # ``sys_trigger_subscription_update`` is excluded: the server lets it only mute and narrow
 # the calling session's own trigger.
 SCHEDULED_TASK_APPROVAL_TOOLS: frozenset[str] = frozenset(
-    {"sys_scheduled_task_create", "sys_scheduled_task_update", "sys_reminder_set", "sys_watch_set"}
+    {
+        *POLICY_REVIEWED_AUTOMATION_TOOLS,
+        "sys_reminder_set",
+        "sys_watch_set",
+    }
 )
 
 # Bridged tools a Pi session in ``ask`` mode sends only to the server's ask-only path, so
 # an older server can't run them unasked. ``sys_call_async`` is there because its inner
 # call is checked by the session's engine, which on an older server lacks the Pi guard.
 # Keep aligned with ``PI_ASK_ONLY_TOOLS`` in omnigent_pi_native_extension.js.
+# Deletes keep mandatory review but do not use Pi's ask-only path.
 PI_NATIVE_ASK_ONLY_PATH_TOOLS: frozenset[str] = (
-    PI_NATIVE_ASK_BRIDGED_TOOLS | SCHEDULED_TASK_APPROVAL_TOOLS | {"sys_call_async"}
+    PI_NATIVE_ASK_BRIDGED_TOOLS
+    | (SCHEDULED_TASK_APPROVAL_TOOLS - {"sys_scheduled_task_delete"})
+    | {"sys_call_async"}
 )
 
 
@@ -941,13 +951,12 @@ def _watch_review(args: dict[str, object], *, ask: bool) -> PolicyResponse:
 
 
 def ask_on_scheduled_task_change(event: PolicyEvent) -> PolicyResponse:
-    """ASK for user approval before an agent creates or updates a scheduled task,
+    """ASK before an agent creates or updates a scheduled task,
     or sets a reminder (a one-time task that continues the session).
 
     Matches ``event["target"]`` (the dispatched tool identity) rather than
-    ``data["name"]``, which an earlier policy may have transformed. Reads
-    and ``sys_scheduled_task_delete`` are not gated here: deleting a task
-    only removes future runs instead of scheduling new unattended work.
+    ``data["name"]``, which an earlier policy may have transformed. Reads and
+    deletes pass through; Factory role deletes use :func:`role_automation_review`.
 
     :param event: Policy event dict.
     :returns: ASK if a scheduled task is being created or updated, ALLOW
@@ -996,7 +1005,8 @@ def ask_on_scheduled_task_change_except_reminders(event: PolicyEvent) -> PolicyR
     return _scheduled_task_change_verdict(event, ask=True, ask_reminders=False)
 
 
-# Changes to services or event subscriptions still require a full review.
+# Routine-change review: a service or event-subscription change still asks. A role's own
+# Factory automation is decided by role_automation_review instead.
 _ROUTINE_TASK_UPDATE_FIELDS = frozenset(
     {
         "scheduled_task_id",
@@ -1027,6 +1037,9 @@ _TASK_AUTHORITY_FIELDS = frozenset(
         "permission_mode",
         "max_cost_usd",
     }
+)
+_STORED_SKIP_ROUTINE_UPDATE_FIELDS = frozenset(
+    {"scheduled_task_id", "state", "prompt", "name", "rrule", "timezone"}
 )
 
 
@@ -1092,12 +1105,14 @@ def _scheduled_task_change_verdict(
     if event.get("type") != "tool_call":
         return _ALLOW
     tool = event.get("target")
-    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS:
+    if tool not in SCHEDULED_TASK_APPROVAL_TOOLS and tool not in POLICY_REVIEWED_AUTOMATION_TOOLS:
         return _ALLOW
     data = event.get("data")
     args = data.get("arguments") if isinstance(data, dict) else None
     if not isinstance(args, dict):
         args = {}
+    if tool == "sys_scheduled_task_delete":
+        return _ALLOW
     if tool == "sys_reminder_set":
         return _reminder_review(args, ask=ask and ask_reminders)
     if tool == "sys_watch_set":
@@ -1149,6 +1164,198 @@ def _scheduled_task_change_verdict(
         "result": "ASK",
         "reason": review,
     }
+
+
+def role_automation_review(
+    *,
+    source: Any,
+    spec: Any,
+    factory: Any,
+    conversations: Any,
+    owner: str | None,
+    fallback: Callable[[PolicyEvent], PolicyResponse],
+    stored_task: Any = None,
+    automation_delete_review: bool = False,
+) -> PolicyCallable:
+    """Combine live Factory role authorization with requested delete consent."""
+    from omnigent.automation_permissions import (
+        APPROVAL_SKIP_ERROR,
+        active_automation_project,
+        automation_target,
+        is_plain_automation_pause,
+        may_manage_automation,
+        resolve_automation_input,
+    )
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+    from omnigent.server.routes.scheduled_task_permissions import (
+        owns_scheduled_task,
+        scheduled_task_owner_id,
+    )
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.tools.builtins.scheduled_tasks import canonical_scheduled_task_id
+
+    delete_review: PolicyResponse = {
+        "result": "ASK",
+        "reason": "Approve deleting this scheduled task?",
+    }
+
+    def fallback_review(event: PolicyEvent) -> PolicyResponse:
+        if (
+            automation_delete_review
+            and event.get("type") == "tool_call"
+            and event.get("target") == "sys_scheduled_task_delete"
+        ):
+            return delete_review
+        return fallback(event)
+
+    def load_spec(agent_id: str) -> Any:
+        agent = factory.agent_store.get(agent_id) if factory.agent_store is not None else None
+        if agent is None or factory.agent_cache is None:
+            raise LookupError("Automation agent is unavailable")
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    def review(event: PolicyEvent) -> PolicyResponse:
+        tool = event.get("target")
+        if (
+            event.get("type") != "tool_call"
+            or tool not in POLICY_REVIEWED_AUTOMATION_TOOLS
+            or not source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            or factory is None
+            or not factory.enabled_for(owner)
+        ):
+            return fallback_review(event)
+        try:
+            project = active_automation_project(factory, source)
+            if project is None:
+                return fallback_review(event)
+            data = event.get("data")
+            args = data.get("arguments") if isinstance(data, dict) else None
+            if not isinstance(args, dict):
+                return delete_review if tool == "sys_scheduled_task_delete" else fallback(event)
+            action = (
+                "create"
+                if tool == "sys_scheduled_task_create"
+                else "delete"
+                if tool == "sys_scheduled_task_delete"
+                else "update"
+            )
+            recorded_actor = (event.get("context") or {}).get("actor")
+            actor = (
+                {"level_cap": recorded_actor["level_cap"]}
+                if recorded_actor and "level_cap" in recorded_actor
+                else None
+            )
+            if action == "delete":
+                if not canonical_scheduled_task_id(args.get("scheduled_task_id")):
+                    return delete_review
+            elif scheduled_task_review_error(args, action=action, require_complete=False):
+                return fallback(event)
+            stored = None
+            if action in {"update", "delete"}:
+                tasks = factory.scheduled_task_store
+                stored = (
+                    stored_task
+                    if stored_task is not None
+                    and stored_task.id == canonical_scheduled_task_id(args["scheduled_task_id"])
+                    else tasks.get(args["scheduled_task_id"])
+                    if tasks is not None
+                    else None
+                )
+                if stored is None or not owns_scheduled_task(
+                    stored, scheduled_task_owner_id(owner)
+                ):
+                    return (
+                        delete_review
+                        if action == "delete"
+                        else _scheduled_task_change_verdict(event, ask=True)
+                    )
+            harmless_pause = action == "update" and is_plain_automation_pause(args, stored)
+            if action == "delete" or harmless_pause:
+                assert stored is not None
+                target = automation_target(stored)
+                if (
+                    target["project_id"] is None
+                    and stored.session_mode == "continue"
+                    and stored.session_id is not None
+                ):
+                    continued = (
+                        source
+                        if stored.session_id == source.id
+                        else conversations.get_conversation(
+                            stored.session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                        )
+                    )
+                    if continued is not None:
+                        target["project_id"] = continued.project_id
+                copied_source = None
+                if (
+                    not may_manage_automation(
+                        source,
+                        target,
+                        active_project_id=project.id,
+                        verified=True,
+                        existing_target=True,
+                        actor=actor,
+                    )
+                    and stored.source_session_id
+                ):
+                    copied_source = conversations.get_conversation(
+                        stored.source_session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                    )
+                if may_manage_automation(
+                    source,
+                    target,
+                    active_project_id=project.id,
+                    verified=True,
+                    existing_target=True,
+                    copied_source=copied_source,
+                    actor=actor,
+                ):
+                    return _ALLOW
+                return delete_review if action == "delete" else fallback(event)
+            decision = resolve_automation_input(
+                source,
+                args,
+                stored=stored,
+                source_spec=spec,
+                load_session=lambda session_id: conversations.get_conversation(
+                    session_id, label_keys=AUTOMATION_SOURCE_LABEL_KEYS
+                ),
+                load_spec=load_spec,
+            )
+            current_role = False
+            if not decision.may_manage(source, project.id, actor=actor) and decision.may_manage(
+                source, project.id, current_role=True, actor=actor
+            ):
+                identity = factory.identities.get_identity(
+                    project.id, source.labels[PROJECT_IDENTITY_LABEL_KEY]
+                )
+                current_role = identity is not None and identity.active_session_id == source.id
+            if decision.may_manage(source, project.id, current_role=current_role, actor=actor):
+                if decision.refuses_mode:
+                    return {"result": "DENY", "reason": APPROVAL_SKIP_ERROR}
+                if (
+                    stored is not None
+                    and stored.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+                    and not args.keys() <= _STORED_SKIP_ROUTINE_UPDATE_FIELDS
+                ) or "project_name" in args:
+                    return _scheduled_task_change_verdict(event, ask=True)
+                return _ALLOW
+        except Exception as error:
+            # Missing or unavailable authority must retain the human review.
+            _logging.getLogger(__name__).exception(
+                "Could not resolve automation authority (%s)", type(error).__name__
+            )
+            return (
+                delete_review
+                if tool == "sys_scheduled_task_delete"
+                else _scheduled_task_change_verdict(event, ask=True)
+            )
+        return fallback(event)
+
+    return review
 
 
 # ── Skill blocking ──────────────────────────────────────────────────────────

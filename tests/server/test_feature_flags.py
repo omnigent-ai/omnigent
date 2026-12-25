@@ -28,6 +28,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
 
     assert flags.enabled_features == frozenset(
         {
+            Feature.AUTOMATION_RANDOM_MINUTE,
             Feature.AUTOMATIONS,
             Feature.AUTOMATIONS_V2,
             Feature.CLAUDE_OSC_STATUS,
@@ -62,6 +63,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "grid_sessions_display_ui": True,
         "automations_v2": True,
         "automation_run_history_chart": False,
+        "automation_random_minute": True,
         "splittable_terminal_view_ui": False,
         "sidebar_windowed_rows": True,
         "sidebar_owner_filter_all_default": False,
@@ -105,6 +107,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
     assert flags.enabled(Feature.USAGE_PAGE)
     assert flags.enabled(Feature.HARNESS_INSTALL)
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -142,6 +145,7 @@ def test_resolves_comma_separated_enabled_set() -> None:
 @pytest.mark.parametrize(
     "feature",
     [
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -167,6 +171,7 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"usage_page,{features}"})
 
     assert set(flags.enabled_names()) == {
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -197,6 +202,7 @@ def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> N
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"{feature},-{feature}"})
 
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "claude_osc_status",
@@ -268,6 +274,7 @@ def test_canvas_is_a_frontend_visible_feature() -> None:
     assert flags.enabled(Feature.CANVAS)
     assert flags.frontend_dict()["canvas"] is True
     assert flags.enabled_names() == (
+        "automation_random_minute",
         "automations",
         "automations_v2",
         "canvas",
@@ -686,6 +693,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
         Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
+        Feature.MANAGED_RESUME_SINGLE_FLIGHT: feature_flags.managed_resume_single_flight_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
