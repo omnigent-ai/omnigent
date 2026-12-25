@@ -931,3 +931,210 @@ async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypa
         assert len(built) == 3
     finally:
         mcp_registry._bundled_tls_context.cache_clear()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rpc_code", "headers", "expected_snippet"),
+    [
+        (-32020, {}, "JSON-RPC -32020"),
+        (-32021, {}, "JSON-RPC -32021"),
+        (-32021, {"x-goog-mcp-hitl-required": "true"}, "form elicitation"),
+        (-32022, {}, "JSON-RPC -32022"),
+        (-32602, {}, "JSON-RPC -32602"),
+    ],
+)
+async def test_http_400_jsonrpc_errors_are_classified_without_secrets(
+    registry, monkeypatch, caplog, rpc_code, headers, expected_snippet
+):
+    request = httpx.Request(
+        "POST", "https://example.test/private-url-secret", headers={"Authorization": "secret"}
+    )
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "error": {
+            "code": rpc_code,
+            "message": "private-upstream-error-detail",
+            # Deliberately request an unsupported capability so -32021 does not trigger
+            # form-elicitation fallback when headers lack x-goog-mcp-hitl-required.
+            "data": {"requiredCapabilities": {"sampling": {}}},
+        },
+    }
+    error = httpx.HTTPStatusError(
+        "private-exception-secret",
+        request=request,
+        response=httpx.Response(400, request=request, headers=headers, json=body),
+    )
+
+    @asynccontextmanager
+    async def failing_transport(*args, **kwargs):
+        raise ExceptionGroup("private-group", [error])
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("omnigent.server.mcp_registry.streamable_http_client", failing_transport)
+    monkeypatch.setattr(registry, "token", AsyncMock(return_value="private-token-secret"))
+    # When x-goog-mcp-hitl-required is set, the stateless fallback also fails
+    # with the same 400 so error reporting is exercised end-to-end.
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(400, headers=headers, json=body)
+            ),
+            **kwargs,
+        ),
+    )
+    with pytest.raises(McpUpstreamError) as failure:
+        await registry.execute("tracker", "alice", SimpleNamespace(), tool="read_ticket")
+    assert failure.value.kind == "http"
+    assert failure.value.status_code == 400
+    assert failure.value.rpc_code == rpc_code
+    assert expected_snippet in str(failure.value)
+    assert f"rpc_code={rpc_code}" in caplog.text
+    assert "private-" not in caplog.text + str(failure.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sse_response", [False, True])
+async def test_stateless_mrtr_fallback_on_hitl_required_and_retry(
+    registry, monkeypatch, sse_response
+):
+    registry.store.upsert(
+        "alice", "mcp:tracker", secret={"access_token": "private-test-token"}, metadata={}
+    )
+    seen_calls: list[dict[str, object]] = []
+    request_state = '{"elicitationId":"elicitations/123","requestBinding":"sig"}'
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer private-test-token"
+        if request.method == "GET":
+            return httpx.Response(405)
+        if request.method == "DELETE":
+            return httpx.Response(200)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "StatelessServer", "version": "ESF"},
+                    },
+                },
+            )
+        assert message["method"] == "tools/call"
+        params = message["params"]
+        pv = request.headers.get("mcp-protocol-version")
+        seen_calls.append({"pv": pv, "headers": dict(request.headers), "params": params})
+        # Legacy call without 2026-07-28 clientCapabilities fails with HTTP 400 -32021.
+        if pv != "2026-07-28":
+            return httpx.Response(
+                400,
+                headers={"x-goog-mcp-hitl-required": "true"},
+                json={
+                    "jsonrpc": "2.0",
+                    "id": message["id"],
+                    "error": {
+                        "code": -32021,
+                        "data": {"requiredCapabilities": {"elicitation": {"form": {}}}},
+                        "message": "Requires form elicitation",
+                    },
+                },
+            )
+        assert request.headers["mcp-method"] == "tools/call"
+        assert request.headers["mcp-name"] == "read_ticket"
+        meta = params["_meta"]
+        assert meta["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        assert meta["io.modelcontextprotocol/clientCapabilities"] == {"elicitation": {"form": {}}}
+        if "inputResponses" not in params:
+            rpc_body = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "resultType": "input_required",
+                    "requestState": request_state,
+                    "inputRequests": {
+                        "approval_choice": {
+                            "method": "elicitation/create",
+                            "params": {
+                                "mode": "form",
+                                "message": "**Confirm action**",
+                                "requestedSchema": {
+                                    "type": "object",
+                                    "required": ["approval_choice"],
+                                    "properties": {
+                                        "approval_choice": {
+                                            "type": "string",
+                                            "title": "Allow Omnigent?",
+                                            "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+                                            "enumNames": ["Allow once", "Don't allow"],
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    },
+                },
+            }
+        else:
+            assert params["requestState"] == request_state
+            assert params["inputResponses"] == {
+                "approval_choice": {
+                    "action": "accept",
+                    "content": {"approval_choice": "ALLOW_ONCE"},
+                }
+            }
+            rpc_body = {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {
+                    "resultType": "complete",
+                    "content": [{"type": "text", "text": "event created"}],
+                    "isError": False,
+                },
+            }
+        if sse_response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=f"event: message\ndata: {json.dumps(rpc_body)}\n\n",
+            )
+        return httpx.Response(200, json=rpc_body)
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+    first = await registry.execute(
+        "tracker", "alice", SimpleNamespace(), tool="read_ticket", arguments={"id": "1"}
+    )
+    assert first.model_extra["resultType"] == "input_required"
+    assert first.model_extra["requestState"] == request_state
+    assert getattr(first, "_mrtr_protocol", None) == "stateless_2026_07_28"
+
+    second = await registry.execute(
+        "tracker",
+        "alice",
+        SimpleNamespace(),
+        tool="read_ticket",
+        arguments={"id": "1"},
+        input_responses={
+            "approval_choice": {"action": "accept", "content": {"approval_choice": "ALLOW_ONCE"}}
+        },
+        request_state=request_state,
+        mrtr_protocol="stateless_2026_07_28",
+    )
+    assert second.content[0].text == "event created"
+    assert second.isError is False
+    # Call 1: legacy 2025-06-18 (400 -32021), Call 2: 2026-07-28 MRTR round 1, Call 3: MRTR retry.
+    assert [c["pv"] for c in seen_calls] == ["2025-06-18", "2026-07-28", "2026-07-28"]
