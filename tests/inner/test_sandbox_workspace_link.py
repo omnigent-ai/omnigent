@@ -266,13 +266,23 @@ def test_a_link_above_the_grant_swapped_in_session_is_refused(tmp_path: Path) ->
     [
         pytest.param([".", ".."], id="dot-and-parent"),
         pytest.param([".", "WORK"], id="dot-and-absolute-work"),
+        pytest.param([".", ".", ".."], id="duplicate-dot"),
+        pytest.param([".", "./", ".."], id="dot-slash"),
+        pytest.param([".", "WORKSPACE", ".."], id="absolute-workspace-name"),
+        pytest.param([".", "ALIAS", ".."], id="workspace-through-an-alias"),
     ],
 )
 def test_a_dot_grant_cannot_vouch_for_a_swap_inside_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grants: list[str]
 ) -> None:
     home, work = _home(tmp_path)
-    write_paths = [str(work) if grant == "WORK" else grant for grant in grants]
+    (home / "alias").symlink_to("work")
+    spellings = {
+        "WORK": str(work),
+        "WORKSPACE": str(work / "api"),
+        "ALIAS": str(home / "alias" / "api"),
+    }
+    write_paths = [spellings.get(grant, grant) for grant in grants]
     spec = _spec(work / "api", write_paths=write_paths)
     policy = _policy([work / "api", work])
     # Benign first session: the grants judge each other and the workspace launches.
@@ -291,6 +301,43 @@ def test_a_dot_grant_cannot_vouch_for_a_swap_inside_itself(
         pin_session_workspace(spec, work / "api", policy=policy)
     with pytest.raises(WorkspaceLinkRefused, match=r"(?i)refus"):
         _environment(spec, sandbox_policy=policy)
+
+
+def test_an_established_pin_is_judged_by_each_later_specs_grants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, work = _home(tmp_path)
+    _swap_workspace_for_ssh_link(home, work)
+    policy = _policy([work])
+    # A spec that grants only the workspace has no grant the link sits under, so it launches
+    # and pins the workspace.
+    permissive = _spec(work / "api", write_paths=["."])
+    assert Path(_environment(permissive, sandbox_policy=policy).cwd) == (home / ".ssh").resolve()
+    # A spec that grants work refuses the same link, with or without the pin.
+    strict = _spec(work / "api", write_paths=[str(work)])
+    with pytest.raises(WorkspaceLinkRefused, match="leaves the write grant"):
+        _environment(strict, sandbox_policy=policy)
+    _restart_runner(monkeypatch)
+    with pytest.raises(WorkspaceLinkRefused, match="leaves the write grant"):
+        _environment(strict, sandbox_policy=policy)
+
+
+def test_an_empty_hidden_allowlist_also_applies_to_the_grants_that_vouch(
+    tmp_path: Path,
+) -> None:
+    _, work = _home(tmp_path)
+    shutil.rmtree(work / "api")
+    (work / ".venv" / "project").mkdir(parents=True)
+    (work / "api").symlink_to(Path(".venv") / "project")
+    spec = _spec(work / "api", write_paths=[".", ".."])
+    hidden = replace(spec, sandbox=replace(spec.sandbox, cwd_allow_hidden=[]))
+    with pytest.raises(WorkspaceLinkRefused, match="dot-named"):
+        _environment(hidden, sandbox_policy=_policy([work]))
+    # The default allowlist leaves .venv visible, so the same layout launches.
+    assert (
+        Path(_environment(spec, sandbox_policy=_policy([work])).cwd)
+        == (work / ".venv" / "project").resolve()
+    )
 
 
 def test_benign_dot_grant_layouts_launch_in_a_later_session(

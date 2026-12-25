@@ -3552,7 +3552,7 @@ def _validate_launcher_runtime(sandbox: SandboxPolicy) -> None:
     _validate_trusted_hardlink_aliases(sandbox, set(), isolated_trees - project_roots)
 
 
-# Host-side opt-out for the session-start link check. It is read from the runner's
+# Host-side opt-out for the workspace link check. It is read from the runner's
 # own environment: the sandboxed agent gets its environment from the spawn allowlist, so it can
 # neither set this nor change the runner's environment.
 WORKSPACE_LINK_OPT_OUT_ENV = "OMNIGENT_ALLOW_WORKSPACE_LINKS"
@@ -3566,7 +3566,7 @@ class WorkspaceLinkRefused(ValueError):
 
 @dataclass(frozen=True)
 class RefusedWorkspaceLink:
-    """The first link on a workspace path that the session start refuses."""
+    """The first link on a workspace path that a sandboxed launch refuses."""
 
     link: Path
     target: Path
@@ -3769,19 +3769,32 @@ def _declared_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
     return grants
 
 
-def _session_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
+def _session_write_grants(
+    spec: OSEnvSpec, raw_cwd: Path, *, allow_hidden: Sequence[str] = DEFAULT_CWD_ALLOW_HIDDEN
+) -> list[Path]:
     """The write grants that may vouch for a link target, joined to the raw path.
 
-    Each grant is judged against the other grants, never against itself: a grant that
-    the sandbox could have re-pointed (a ``.`` grant whose workspace became a link)
-    must not vouch for its own target. Resolved policy roots are not used at all, because
-    they follow such a swap.
+    Each grant is judged against the other grants, never against itself or another
+    spelling of it: a grant that the sandbox could have re-pointed (a ``.`` grant whose
+    workspace became a link) must not vouch for its own target. Grants that resolve inside
+    the judged grant are left out too, since they follow the same link. Resolved policy
+    roots are not used at all, because they follow such a swap.
     """
     grants = _declared_write_grants(spec, raw_cwd)
+    real = [Path(os.path.realpath(grant)) for grant in grants]
     return [
         grant
-        for index, grant in enumerate(grants)
-        if find_refused_workspace_link(grant, [*grants[:index], *grants[index + 1 :]]) is None
+        for grant, own in zip(grants, real, strict=True)
+        if find_refused_workspace_link(
+            grant,
+            [
+                other
+                for other, theirs in zip(grants, real, strict=True)
+                if not _is_under(theirs, own)
+            ],
+            allow_hidden=allow_hidden,
+        )
+        is None
     ]
 
 
@@ -3836,7 +3849,7 @@ def _may_repin(spec: OSEnvSpec, workspace: Path) -> bool:
     """Whether a pinned name that now resolves elsewhere may be pinned to its new target.
 
     A link on the name's path under a declared write grant could have been re-pointed by the
-    sandbox, so it stays refused; the runner's opt-out covers only the session-start check.
+    sandbox, so it stays refused; the runner's opt-out covers only the grant check.
     A link that no grant covers is one the user re-points, and it is followed as before.
     """
     if not workspace.is_dir():
@@ -3854,10 +3867,11 @@ def pin_session_workspace(
 ) -> Path:
     """Return the directory a launch at ``raw_cwd`` binds, pinning it on first sandboxed use.
 
-    The first sandboxed launch of a workspace checks its raw path once (refusing links that
-    predate the session, unless the runner opts out) and registers the workspace's resolved
-    path. Every later launch of that workspace verifies the registration and returns the
-    pinned path, so no launch path binds a name that a sandboxed agent may have swapped. When
+    Each sandboxed launch checks the raw path against its spec's grants (refusing links that
+    predate the session, unless the runner opts out). The first one registers the workspace's
+    resolved path. Every later launch of that workspace also verifies the registration and
+    returns the pinned path, so no launch path binds a name that a sandboxed agent may have
+    swapped. When
     the name now resolves elsewhere, it is re-pinned only if ``_may_repin`` allows it.
     Sandboxes that are inactive, or whose backend does not wrap spawns, keep resolving the path.
     """
@@ -3890,16 +3904,14 @@ def pin_session_workspace(
     if pin is not None:
         try:
             verify_workspace_pin(pin, raw=absolute)
-            return Path(pin.path)
         except WorkspaceLinkRefused:
             if not _may_repin(spec, absolute):
                 raise
-    elif not _workspace_link_opt_out():
-        link = find_refused_workspace_link(
-            absolute, _session_write_grants(spec, absolute), allow_hidden=_allowed_hidden(spec)
-        )
-        if link is not None:
-            raise WorkspaceLinkRefused(_pre_session_link_message(absolute, link))
+        else:
+            # The pin shows the target has not moved; this spec's own grants still decide.
+            _refuse_pre_session_link(spec, absolute)
+            return Path(pin.path)
+    _refuse_pre_session_link(spec, absolute)
     if not absolute.is_dir():
         # Nothing to pin yet; the launch fails on the missing workspace as it always has.
         return physical
@@ -3910,6 +3922,20 @@ def pin_session_workspace(
         else:
             _WORKSPACE_PINS[key] = captured
     return Path(captured.path)
+
+
+def _refuse_pre_session_link(spec: OSEnvSpec, workspace: Path) -> None:
+    """Refuse a link on ``workspace``'s path that the spec's grants do not allow."""
+    if _workspace_link_opt_out():
+        return
+    allow_hidden = _allowed_hidden(spec)
+    link = find_refused_workspace_link(
+        workspace,
+        _session_write_grants(spec, workspace, allow_hidden=allow_hidden),
+        allow_hidden=allow_hidden,
+    )
+    if link is not None:
+        raise WorkspaceLinkRefused(_pre_session_link_message(workspace, link))
 
 
 def _allowed_hidden(spec: OSEnvSpec) -> Sequence[str]:

@@ -985,15 +985,15 @@ workspace pins the directory it resolves to. A later launch is refused if the
 workspace name now resolves elsewhere through a link under a write grant.
 A directory replaced in place keeps its path and is accepted.
 
-At session start, a link on the workspace path under a write grant is refused
+On every sandboxed launch, a link on the workspace path under a write grant is refused
 when its target leaves every grant or lands on a top-level dot-named entry that
 the sandbox hides (names in `cwd_allow_hidden`, `.venv` by default, are not
 hidden). Set `OMNIGENT_ALLOW_WORKSPACE_LINKS=1` in the runner's environment to
-skip that session-start check; pins still apply.
+skip that check; pins still apply.
 
 Pins are held by the process that launches the sandbox. A harness that runs in
 its own process, such as `claude-sdk`, starts with no pins when that process is
-replaced, so its next launch pins again after the session-start check.
+replaced, so its next launch pins again after the link check.
 
 ### Named TCP egress from a sandbox
 

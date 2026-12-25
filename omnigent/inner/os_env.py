@@ -1587,7 +1587,8 @@ def create_os_environment(
         raise NotImplementedError(f"os_env type '{spec.type}' is not implemented")
 
     raw_spec_cwd = Path(spec.cwd or os.getcwd())
-    launch_policy = sandbox_policy or resolve_sandbox(spec, raw_spec_cwd.resolve(strict=False))
+    cwd = Path(spec.cwd or os.getcwd()).resolve(strict=False)
+    launch_policy = sandbox_policy or resolve_sandbox(spec, cwd)
     # The first sandboxed launch pins the workspace; every later launch re-verifies the pin.
     # Inactive sandboxes resolve the path as they always have.
     cwd = pin_session_workspace(spec, raw_spec_cwd, policy=launch_policy)
