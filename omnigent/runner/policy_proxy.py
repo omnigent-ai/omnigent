@@ -68,9 +68,6 @@ def set_llm_policy_allow_window(conversation_id: str, seconds: str | None) -> No
     """
     Record how long a session's LLM-phase checks may allow without the server.
 
-    Called when the runner receives a message, so the window counts from the
-    server's answer rather than from when a buffered message starts its turn.
-
     :param conversation_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
     :param seconds: The server's ``X-Omnigent-LLM-Policy-Allow-Seconds`` header,
         e.g. ``"29.500"``. Anything but a finite positive number clears the window.
