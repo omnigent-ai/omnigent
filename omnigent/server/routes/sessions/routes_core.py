@@ -1845,7 +1845,13 @@ def register_core_routes(
                             workspace,
                             git_branch,
                             expected_runner_id=claim,
+                            require_host=True,
                         )
+                    except OmnigentError as exc:
+                        # The old host was forgotten meanwhile: the session stays without
+                        # one, and its labels and claim are still cleaned up below.
+                        if exc.code != ErrorCode.NOT_FOUND:
+                            raise
                     except ValueError:
                         now = await asyncio.to_thread(
                             conversation_store.get_conversation, session_id

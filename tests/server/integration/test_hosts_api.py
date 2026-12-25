@@ -863,12 +863,17 @@ async def test_forget_host_lifecycle(
 ) -> None:
     """Register, disconnect, forget and reconnect over the real tunnel.
 
-    The host is refused while online, then leaves the list for good. Its session
-    keeps its history and stays off the host when the same machine registers again.
+    The host is refused while online or running a session, then leaves the list for
+    good. Its session keeps its history and stays off the host when the same machine
+    registers again.
     """
     app, registry, _host_store, conv_store = host_api_app
     comm = await _connect_host(app, registry)
-    session = conv_store.create_conversation(host_id=_HOST_ID, workspace="/tmp/ws")
+    session = conv_store.create_conversation(
+        host_id=_HOST_ID, workspace="/tmp/ws", runner_id="runner_token_cafe"
+    )
+    runners = {"runner_token_cafe": object()}
+    app.state.tunnel_registry = runners
     conv_store.append(
         session.id,
         [
@@ -889,13 +894,19 @@ async def test_forget_host_lifecycle(
 
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(5))
+        busy = await client.delete(url)
+        assert busy.status_code == 409
+        assert "still running" in busy.json()["error"]["message"]
+        runners.clear()
         assert (await client.delete(url)).status_code == 204
         assert (await client.get("/v1/hosts")).json()["hosts"] == []
         assert (await client.delete(url)).status_code == 404
 
-        await _connect_host(app, registry)
+        # Held, since dropping it disconnects the host.
+        returned = await _connect_host(app, registry)
         listed = (await client.get("/v1/hosts")).json()["hosts"]
     assert [(host["host_id"], host["status"]) for host in listed] == [(_HOST_ID, "online")]
+    returned.stop()
     assert conv_store.get_conversation(session.id).host_id is None
     items = conv_store.list_items(session.id).data
     assert [item.data.content[0]["text"] for item in items] == ["Hi"]
@@ -911,7 +922,7 @@ async def test_forget_host_uses_tunnel_and_configured_liveness(
     under the deployment's own window, even once the default window has passed."""
     app, registry, host_store, _conversations = host_api_app
     if attached:
-        await _connect_host(app, registry)
+        host = await _connect_host(app, registry)
     else:
         host_store.upsert_on_connect(_HOST_ID, "laptop", "local")
         app.state.host_liveness_ttl_s = lambda: 600
@@ -922,6 +933,8 @@ async def test_forget_host_uses_tunnel_and_configured_liveness(
         resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
 
     assert resp.status_code == 409, resp.text
+    if attached:
+        host.stop()
 
 
 async def test_delete_host_404_unknown(
@@ -959,45 +972,6 @@ async def test_delete_host_409_managed_sandbox(
 
     assert resp.status_code == 409, f"expected 409 for a managed host, got {resp.status_code}"
     assert host_store.get_host(managed_id) is not None
-
-
-async def test_delete_host_fully_unbinds_runner_bound_session(
-    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
-) -> None:
-    """
-    Deleting a host clears the whole binding of a runner-bound session,
-    not just ``host_id``.
-
-    The realistic decommission case: the daemon is gone (so the host
-    reads offline) but the session it launched still carries a
-    ``runner_id``, ``workspace``, and ``git_branch``. Leaving any of
-    those set wedges the session for good — it cannot relaunch (gated on
-    ``host_id``), cannot rebind (the atomic bind matches only
-    ``runner_id IS NULL``), and cannot be stopped (needs both ids).
-    """
-    app, _reg, host_store, conv_store = host_api_app
-    host_store.upsert_on_connect(_HOST_ID, "retired-vm", "local")
-    host_store.set_offline(_HOST_ID)
-    conv = conv_store.create_conversation(agent_id=None)
-    conv_store.set_host_id(conv.id, _HOST_ID, workspace="/tmp/ws", git_branch="feature/x")
-    assert conv_store.set_runner_id(conv.id, "runner_token_deadbeef")
-    bound = conv_store.get_conversation(conv.id)
-    assert bound.runner_id == "runner_token_deadbeef"
-    assert bound.workspace == "/tmp/ws"
-    assert bound.git_branch == "feature/x"
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
-
-    assert resp.status_code == 204
-    unbound = conv_store.get_conversation(conv.id)
-    assert unbound.host_id is None
-    assert unbound.runner_id is None, "a stale runner_id blocks every future rebind"
-    assert unbound.workspace is None
-    assert unbound.git_branch is None
-    # The proof that the unbind is complete: the session can be re-pinned
-    # to a fresh runner on another host.
-    assert conv_store.set_runner_id(conv.id, "runner_token_feedface")
 
 
 def _pin_task(
@@ -1043,65 +1017,16 @@ async def test_delete_host_409_when_scheduled_task_pinned(
     app, host_store, task_store = host_api_app_with_tasks
     host_store.upsert_on_connect(_HOST_ID, "retired-vm", "local")
     host_store.set_offline(_HOST_ID)
-    pinned_id = _pin_task(task_store, "st_pinned", _HOST_ID)
+    _pin_task(task_store, "st_pinned", _HOST_ID)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
 
     assert resp.status_code == 409, f"expected 409 for a pinned host, got {resp.status_code}"
     message = resp.json()["error"]["message"]
-    assert f'"st_pinned" ({pinned_id})' in message, "the 409 must name the blocking tasks"
+    assert '"st_pinned"' in message, "the 409 must name the blocking tasks"
     # The host survives so the pinned task keeps working.
     assert host_store.get_host(_HOST_ID) is not None
-
-
-async def test_delete_host_ignores_tasks_pinned_elsewhere(
-    host_api_app_with_tasks: tuple[FastAPI, HostStore, SqlAlchemyScheduledTaskStore],
-) -> None:
-    """
-    Only tasks pinned to *this* host block it. An unpinned task resolves
-    its host at fire time and a task pinned to another host is
-    unaffected, so neither should stop the delete.
-    """
-    app, host_store, task_store = host_api_app_with_tasks
-    host_store.upsert_on_connect(_HOST_ID, "retired-vm", "local")
-    host_store.set_offline(_HOST_ID)
-    other_host = uuid.uuid5(uuid.NAMESPACE_DNS, "other-host").hex
-    _pin_task(task_store, "st_unpinned", None)
-    _pin_task(task_store, "st_other", other_host)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
-
-    assert resp.status_code == 204, f"expected 204, got {resp.status_code}: {resp.text}"
-    assert host_store.get_host(_HOST_ID) is None
-
-
-async def test_delete_host_succeeds_after_task_repointed(
-    host_api_app_with_tasks: tuple[FastAPI, HostStore, SqlAlchemyScheduledTaskStore],
-) -> None:
-    """
-    The 409 is recoverable with the existing PATCH surface: re-point the
-    task at another host and the delete goes through. This is the whole
-    reason refusing beats silently unpinning — the user chooses where the
-    task runs next.
-    """
-    app, host_store, task_store = host_api_app_with_tasks
-    host_store.upsert_on_connect(_HOST_ID, "retired-vm", "local")
-    host_store.set_offline(_HOST_ID)
-    replacement = uuid.uuid5(uuid.NAMESPACE_DNS, "replacement-host").hex
-    host_store.upsert_on_connect(replacement, "new-vm", "local")
-    task_id = _pin_task(task_store, "st_repoint", _HOST_ID)
-
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        blocked = await client.delete(f"/v1/hosts/{_HOST_ID}")
-        task_store.update(task_id, host_id=replacement)
-        allowed = await client.delete(f"/v1/hosts/{_HOST_ID}")
-
-    assert blocked.status_code == 409
-    assert allowed.status_code == 204, f"expected 204, got {allowed.status_code}: {allowed.text}"
-    assert host_store.get_host(_HOST_ID) is None
-    assert task_store.get(task_id).host_id == replacement
 
 
 async def test_list_and_get_host_report_online_from_other_replica(

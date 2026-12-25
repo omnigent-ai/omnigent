@@ -1212,9 +1212,7 @@ def create_hosts_router(
         responses={
             403: {"description": "The caller doesn't own the host."},
             404: {"description": "No such host, including one already forgotten."},
-            409: {
-                "description": "The host is online, server-managed, or used by a scheduled task."
-            },
+            409: {"description": "The host is online, server-managed, or in use."},
         },
     )
     async def forget_host(request: Request, host_id: str) -> Response:
@@ -1225,11 +1223,14 @@ def create_hosts_router(
         another host: each loses its host, runner, workspace and git branch,
         which all named that machine.
 
-        Refuses with 409, changing nothing, when the host is online, when it is
-        a sandbox the server manages (delete its sessions instead), or when an
-        active or paused scheduled task uses it. The error names those tasks so
-        they can be moved to another host or deleted. Completed tasks don't
-        count.
+        Refuses with 409, changing nothing, when the host is online, when a
+        session's runner there is still connected, when it is a sandbox the
+        server manages (delete its sessions instead), or when an
+        active or paused automation or reminder uses it, or a finished one still
+        has a run waiting to start. The error names them so they can be moved to
+        another host or deleted. An owner with over 10,000 scheduled tasks is
+        refused too, since they can't all be checked. Agent timers and loops
+        don't count: they follow their session to its next host.
 
         Forgetting is cleanup, not a block: if Omnigent runs on that machine
         again, the host registers again without its former sessions. Forgetting
@@ -1241,11 +1242,15 @@ def create_hosts_router(
         """
         # require_user: see get_host. A None user_id means auth is disabled.
         user_id = require_user(request, auth_provider)
+        tunnels = getattr(request.app.state, "tunnel_registry", None)
         await asyncio.to_thread(
             host_store.forget_host,
             host_id,
             user_id=user_id,
             connected=host_registry.get(host_id) is not None,
+            runner_connected=lambda runner_id: (
+                tunnels is not None and tunnels.get(runner_id) is not None
+            ),
             liveness_ttl_s=resolve_host_liveness_window_s(
                 getattr(request.app.state, "host_liveness_ttl_s", None)
             ),

@@ -3307,6 +3307,32 @@ async def test_refused_sandbox_move_restores_the_session_binding(
     assert env.app.state.managed_launches.get(session_id) is None
 
 
+async def test_refused_sandbox_move_cleans_up_when_the_old_host_was_forgotten(
+    managed_session_env: ManagedSessionEnv,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no host to return to, the session ends free of the move's claim and labels."""
+    env = managed_session_env
+    session_id = await _session_released_from_laptop(env, agent_name="move-forgotten-agent")
+    env.conv_store.set_labels(session_id, _STALE_SANDBOX_LABELS)
+    clear_host_binding = env.conv_store.clear_host_binding
+
+    def forget_then_fail(conversation_id: str, **kwargs: object) -> None:
+        clear_host_binding(conversation_id, **kwargs)
+        env.host_store.delete_host(_LAPTOP_HOST_ID)
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(env.conv_store, "clear_host_binding", forget_then_fail)
+
+    with pytest.raises(RuntimeError, match="store unavailable"):
+        await env.client.post(f"/v1/sessions/{session_id}/managed-host", json={})
+
+    conv = env.conv_store.get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.workspace, conv.runner_id) == (None, None, None)
+    assert {key: conv.labels.get(key) for key in _STALE_SANDBOX_LABELS} == _STALE_SANDBOX_LABELS
+
+
 async def test_sandbox_move_failing_partway_restores_the_session_binding(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,

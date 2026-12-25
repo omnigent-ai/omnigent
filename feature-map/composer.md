@@ -65,6 +65,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
+- `forget-hosts`: with an offline host the user connected, the same menu ends with
+  **Forget offline hosts…**. Its dialog removes the picked hosts from every host list.
+  Their sessions keep their history and can continue on another host with a newly chosen
+  working directory. A host that an automation or reminder uses, or where a session is
+  still running, stays, with the reason under its name. A forgotten machine is listed
+  again if Omnigent runs on it.
 - `pill-tooltip`: hovering the pill shows one tooltip with Harness, Model, and
   Connection rows (plus effort when the harness has it).
 - `pill-tooltip-suppressed`: the tooltip stays hidden while the model picker is
@@ -837,6 +843,9 @@ and opens the composer with its prompt`).
 - Open the host chip, expand **Offline hosts (N)**, then **Show more**. Check the
   same menu on mobile and with a managed sandbox available. Offline rows remain
   disabled; a remembered offline selection still requires an explicit switch.
+- Stop Omnigent on a test machine, then pick it under **Forget offline hosts…** in the
+  host menu. It leaves the menu, and its sessions still open. Pin an automation to it
+  first to see the refusal.
 - With the browser app focused, press ⌘+Shift+O (macOS) or
   Ctrl+Shift+O (Windows/Linux) to open and focus a clean new-session
   composer.

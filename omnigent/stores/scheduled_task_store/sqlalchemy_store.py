@@ -112,7 +112,11 @@ from omnigent.server.scheduled.schedule import (
     trigger_kind,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import _bulk_insert_max_rows
-from omnigent.stores.host_store import delete_unused_host_in_session, lock_host_for_pin
+from omnigent.stores.host_store import (
+    delete_unused_host_in_session,
+    lock_host_for_pin,
+    lock_registered_host,
+)
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AdoptOutcome,
@@ -1706,6 +1710,24 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             if require_host and host_id is not _UNSET and host_id is not None:
                 # Host before task, the order delete and session cleanup lock them in.
                 lock_host_for_pin(session, host_id)
+            # A finished task doesn't keep its host from being forgotten, so a schedule
+            # edit or resume that would run it again checks that its host still exists.
+            saved_host_id = None
+            saved_host_gone = False
+            if (
+                require_host
+                and host_id is _UNSET
+                and (rrule is not None or timezone is not None or state is not None)
+            ):
+                saved_host_id = session.scalar(
+                    select(SqlScheduledTask.host_id).where(
+                        SqlScheduledTask.workspace_id == current_workspace_id(),
+                        SqlScheduledTask.id == scheduled_task_id,
+                    )
+                )
+                saved_host_gone = saved_host_id is not None and not lock_registered_host(
+                    session, saved_host_id
+                )
             row = session.get(
                 SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
             )
@@ -1828,6 +1850,18 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             if (row.rrule, row.timezone, row.state) != schedule_before or trigger_changed:
                 self._refresh_schedule(row, updated_at)
+                if (
+                    saved_host_gone
+                    and row.host_id == saved_host_id
+                    and schedule_before[2] == encode_scheduled_task_state("completed")
+                    # Paused too, since a paused task keeps its host from being forgotten.
+                    and row.state
+                    not in {schedule_before[2], encode_scheduled_task_state("deleted")}
+                ):
+                    raise OmnigentError(
+                        "The host this automation ran on was removed. Choose another host.",
+                        code=ErrorCode.CONFLICT,
+                    )
             if (state is not None or max_retries is not None) and row.state != (
                 encode_scheduled_task_state("deleted")
             ):
@@ -1943,6 +1977,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Record the first firing's session under the task lock, unless the task changed."""
 
         def write(session: Session) -> AdoptOutcome:
+            # Host before task, the order forgetting a host locks them in.
+            host_gone = host_id is not None and not lock_registered_host(session, host_id)
             row = session.get(
                 SqlScheduledTask, (current_workspace_id(), scheduled_task_id), with_for_update=True
             )
@@ -1961,7 +1997,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             ):
                 return "stale"
             row.session_id = session_id
-            if host_id is not None and row.host_id is None:
+            if host_id is not None and row.host_id is None and not host_gone:
                 row.host_id = host_id
             row.updated_at = now_epoch()
             return "adopted"

@@ -20332,7 +20332,7 @@
     },
     "/v1/hosts/{host_id}": {
       "delete": {
-        "description": "Forget a retired host the caller owns.\n\nRemoves an offline, self-registered host from the host list and\npickers. Its sessions keep their history and can be continued on\nanother host: each loses its host, runner, workspace and git branch,\nwhich all named that machine.\n\nRefuses with 409, changing nothing, when the host is online, when it is\na sandbox the server manages (delete its sessions instead), or when an\nactive or paused scheduled task uses it. The error names those tasks so\nthey can be moved to another host or deleted. Completed tasks don't\ncount.\n\nForgetting is cleanup, not a block: if Omnigent runs on that machine\nagain, the host registers again without its former sessions. Forgetting\na host twice returns 404 the second time.\n\n**Returns:** 204 No Content on success.",
+        "description": "Forget a retired host the caller owns.\n\nRemoves an offline, self-registered host from the host list and\npickers. Its sessions keep their history and can be continued on\nanother host: each loses its host, runner, workspace and git branch,\nwhich all named that machine.\n\nRefuses with 409, changing nothing, when the host is online, when a\nsession's runner there is still connected, when it is a sandbox the\nserver manages (delete its sessions instead), or when an\nactive or paused automation or reminder uses it, or a finished one still\nhas a run waiting to start. The error names them so they can be moved to\nanother host or deleted. An owner with over 10,000 scheduled tasks is\nrefused too, since they can't all be checked. Agent timers and loops\ndon't count: they follow their session to its next host.\n\nForgetting is cleanup, not a block: if Omnigent runs on that machine\nagain, the host registers again without its former sessions. Forgetting\na host twice returns 404 the second time.\n\n**Returns:** 204 No Content on success.",
         "operationId": "forget_host_v1_hosts__host_id__delete",
         "parameters": [
           {
@@ -20357,7 +20357,7 @@
             "description": "No such host, including one already forgotten."
           },
           "409": {
-            "description": "The host is online, server-managed, or used by a scheduled task."
+            "description": "The host is online, server-managed, or in use."
           },
           "422": {
             "content": {

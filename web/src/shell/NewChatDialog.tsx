@@ -4,6 +4,7 @@ import {
   removeNestedSessionDraft,
 } from "@/lib/nestedSessionDrafts";
 import { PROMPT_APPEND_PARAM, SPACE_START_PARAM } from "@/spaces/host/spacePages";
+import { ForgetHostsDialog } from "./ForgetHostsDialog";
 import { landingDrafts } from "./landingDrafts";
 import { NewSessionFactory, NewSessionGreeting } from "./newSessionHome/NewSessionHome";
 import {
@@ -119,6 +120,7 @@ import {
   PlusIcon,
   ShuffleIcon,
   WandSparklesIcon,
+  Trash2Icon,
   TriangleAlertIcon,
   XIcon,
 } from "lucide-react";
@@ -3461,6 +3463,7 @@ function NewChatLandingContent({
   const [createError, setCreateError] = useState<string | null>(null);
   // "Connect a host" instructions modal, opened from the host dropdown.
   const [connectOpen, setConnectOpen] = useState(false);
+  const [forgetHostsOpen, setForgetHostsOpen] = useState(false);
   const [offlineHostLimit, setOfflineHostLimit] = useState(0);
   // Harness "Set up" dialog target, opened from the composer notice or a picker
   // row; null when closed. One dialog serves every entry point.
@@ -3640,6 +3643,8 @@ function NewChatLandingContent({
   const allHosts = hosts ?? [];
   const onlineHosts = allHosts.filter((h) => h.status === "online");
   const offlineHosts = allHosts.filter((h) => h.status === "offline");
+  // The server removes its own sandboxes with their sessions.
+  const forgettableHosts = offlineHosts.filter((h) => !h.sandbox_provider);
 
   // Identify this machine exactly through Electron. A standalone browser cannot
   // read local host config, so a loopback server with exactly one online host
@@ -9139,6 +9144,15 @@ function NewChatLandingContent({
                                 <PlusIcon className="size-4" />
                                 Connect new host
                               </DropdownMenuItem>
+                              {forgettableHosts.length > 0 && (
+                                <DropdownMenuItem
+                                  onSelect={() => setForgetHostsOpen(true)}
+                                  className="mobile-touch-target composer-host-connect text-muted-foreground"
+                                >
+                                  <Trash2Icon className="size-4" />
+                                  Forget offline hosts…
+                                </DropdownMenuItem>
+                              )}
                             </>
                           )}
                         </DropdownMenuContent>
@@ -9681,6 +9695,9 @@ function NewChatLandingContent({
 
       {/* Connect-host instructions, reachable from the host dropdown even when
           no hosts are online — the zero-host escape hatch. */}
+      {forgetHostsOpen && (
+        <ForgetHostsDialog hosts={forgettableHosts} onClose={() => setForgetHostsOpen(false)} />
+      )}
       <ConnectHostDialog
         open={connectOpen}
         onOpenChange={setConnectOpen}

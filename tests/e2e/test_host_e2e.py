@@ -91,6 +91,7 @@ def _spawn_host_daemon(
     executor hits the mock server.
 
     :param tmp_path: Per-test temp dir used as the daemon's ``HOME``.
+        A dir an earlier daemon used starts the same host again.
     :param live_server: Server URL the daemon registers with, e.g.
         ``"http://localhost:18501"``.
     :param mock_llm_server_url: Base URL of the mock LLM server, e.g.
@@ -101,17 +102,21 @@ def _spawn_host_daemon(
     """
     omni_dir = tmp_path / ".omnigent"
     omni_dir.mkdir(parents=True, exist_ok=True)
-    # Bare 32-char hex — host_id is a Uuid16 column, and the API returns the
-    # bare form, so _wait_for_host_online's comparison must see the same.
-    host_id = uuid.uuid4().hex
-    host_name = f"e2e-host-{uuid.uuid4().hex[:12]}"
-    (omni_dir / "config.yaml").write_text(
-        yaml.safe_dump(
-            {"host": {"host_id": host_id, "name": host_name}},
-            default_flow_style=False,
-            sort_keys=True,
+    config = omni_dir / "config.yaml"
+    if config.exists():
+        host_id = yaml.safe_load(config.read_text())["host"]["host_id"]
+    else:
+        # Bare 32-char hex — host_id is a Uuid16 column, and the API returns the
+        # bare form, so _wait_for_host_online's comparison must see the same.
+        host_id = uuid.uuid4().hex
+        host_name = f"e2e-host-{uuid.uuid4().hex[:12]}"
+        config.write_text(
+            yaml.safe_dump(
+                {"host": {"host_id": host_id, "name": host_name}},
+                default_flow_style=False,
+                sort_keys=True,
+            )
         )
-    )
     # Route process logs to a deterministic file so tests can read the
     # "Launched runner ... (pid=NNNN)" line and inspect it on failure.
     daemon_log = tmp_path / "host-daemon.log"
@@ -695,6 +700,107 @@ def test_native_terminal_start_failure_names_the_readable_runner_log(
         except subprocess.TimeoutExpired:
             host_proc.kill()
             host_proc.wait()
+
+
+def test_forgotten_host_leaves_its_session_usable_on_another_host(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+    mock_llm_server_url: str,
+) -> None:
+    """Forget a stopped host, then continue its session on a second one.
+
+    The refusals and store details are covered closer to the code; this checks
+    the parts that need real daemons: disconnect, relaunch elsewhere, and the
+    forgotten machine registering again without taking its session back.
+    """
+    # Equal lengths: the mock prefers the longest match, then the newest turn.
+    before, after = (f"FORGET_HOST_{when}_{uuid.uuid4().hex}" for when in ("OLD", "NEW"))
+    for marker in (before, after):
+        configure_mock_llm(mock_llm_server_url, [{"text": marker}], match=marker)
+    procs: list[subprocess.Popen[bytes]] = []
+
+    def start(home: Path) -> _SpawnedHostDaemon:
+        home.mkdir(exist_ok=True)
+        daemon = _spawn_host_daemon(
+            tmp_path=home, live_server=live_server, mock_llm_server_url=mock_llm_server_url
+        )
+        procs.append(daemon.proc)
+        _wait_for_host_online(http_client, daemon.host_id, timeout=30.0)
+        return daemon
+
+    def launch(host_id: str, workspace: Path) -> None:
+        launched = http_client.post(
+            f"/v1/hosts/{host_id}/runners",
+            json={"session_id": session_id, "workspace": str(workspace)},
+            timeout=60.0,
+        )
+        assert launched.status_code == 200, launched.text
+
+    def ask_for(marker: str) -> None:
+        response_id = send_user_message_to_session(
+            http_client, session_id=session_id, content=f"Reply with exactly {marker}."
+        )
+        body = poll_session_until_terminal(
+            http_client, session_id=session_id, response_id=response_id, timeout=180
+        )
+        assert marker in final_assistant_text(body)
+
+    def listed() -> dict[str, str]:
+        hosts = http_client.get("/v1/hosts").json()["hosts"]
+        return {host["host_id"]: host["status"] for host in hosts}
+
+    try:
+        retired = start(tmp_path / "retired")
+        agent_id = lookup_agent_id(
+            http_client, upload_agent(http_client, _write_smoke_agent_yaml(tmp_path))
+        )
+        created = http_client.post("/v1/sessions", json={"agent_id": agent_id})
+        created.raise_for_status()
+        session_id = created.json()["id"]
+        launch(retired.host_id, tmp_path / "retired")
+        ask_for(before)
+        online = http_client.delete(f"/v1/hosts/{retired.host_id}")
+        assert online.status_code == 409, online.text
+
+        retired.proc.send_signal(signal.SIGTERM)
+        retired.proc.wait(timeout=20)
+        deadline = time.monotonic() + 30.0
+        while listed()[retired.host_id] != "offline" and time.monotonic() < deadline:
+            time.sleep(POLL_INTERVAL_S)
+        # Refused until its runner is gone too, which can take the liveness window.
+        deadline = time.monotonic() + 120.0
+        while True:
+            forgotten = http_client.delete(f"/v1/hosts/{retired.host_id}")
+            if forgotten.status_code != 409 or time.monotonic() > deadline:
+                break
+            time.sleep(POLL_INTERVAL_S)
+        assert forgotten.status_code == 204, forgotten.text
+        assert retired.host_id not in listed()
+        assert http_client.get(f"/v1/sessions/{session_id}").json()["host_id"] is None
+
+        replacement = start(tmp_path / "replacement")
+        launch(replacement.host_id, tmp_path / "replacement")
+        ask_for(after)
+        history = http_client.get(f"/v1/sessions/{session_id}/items").text
+        assert before in history and after in history
+
+        # One machine runs one daemon per server, so stop the second host first.
+        replacement.proc.send_signal(signal.SIGTERM)
+        replacement.proc.wait(timeout=20)
+        returned = start(tmp_path / "retired")
+        assert returned.host_id == retired.host_id
+        session = http_client.get(f"/v1/sessions/{session_id}").json()
+        assert session["host_id"] == replacement.host_id
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
 
 def test_host_runner_survives_host_disconnect(

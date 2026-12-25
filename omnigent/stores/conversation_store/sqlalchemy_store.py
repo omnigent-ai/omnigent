@@ -9124,6 +9124,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        require_host: bool = False,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
@@ -9155,7 +9156,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             supplied workspace changes.
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked under the row lock.
+        :param require_host: Refuse a host that is no longer registered.
         :returns: The updated :class:`Conversation`.
+        :raises OmnigentError: ``NOT_FOUND`` if *require_host* is set and the
+            host is gone.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
         :raises ValueError: If *expected_runner_id* is set and the session
@@ -9167,7 +9171,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         def write(session: Session) -> SqlConversationMetadata:
-            lock_host_for_binding(session, host_id)
+            lock_host_for_binding(session, host_id, registered=require_host)
             meta = session.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), conversation_id),
