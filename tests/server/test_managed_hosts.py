@@ -12,7 +12,7 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -44,6 +44,7 @@ from omnigent.onboarding.sandboxes.registry import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
+from omnigent.server.feature_flags import Feature
 from omnigent.server.managed_hosts import (
     BOXLITE_MANAGED_TOKEN_TTL_S,
     DAYTONA_MANAGED_TOKEN_TTL_S,
@@ -80,7 +81,9 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -4893,11 +4896,13 @@ class _StatusIsloFake(_IsloFakeLauncher):
     def __init__(self, *, running: bool | Exception | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.running = running
+        self.status_calls = 0
         self.resume_entered = threading.Event()
         self.resume_gate: threading.Event | None = None
 
     def is_running(self, sandbox_id: str) -> bool | None:
         del sandbox_id
+        self.status_calls += 1
         if isinstance(self.running, Exception):
             raise self.running
         return self.running
@@ -4907,6 +4912,13 @@ class _StatusIsloFake(_IsloFakeLauncher):
         if self.resume_gate is not None:
             assert self.resume_gate.wait(10)
         super().resume(sandbox_id)
+
+
+@pytest.fixture
+def resume_single_flight() -> Iterator[set[Feature]]:
+    """Serve ``managed_resume_single_flight`` on; discard it from the set to turn it off live."""
+    with serving_features({Feature.MANAGED_RESUME_SINGLE_FLIGHT}) as active:
+        yield active
 
 
 def _register_sleeping_host(host_store: HostStore, host_id: str, *, online: bool = False) -> Host:
@@ -4985,6 +4997,7 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
         "lookup-error-resumes",
     ],
 )
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
     db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
 ) -> None:
@@ -5026,6 +5039,7 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     ],
     ids=["winner-wakes-request-loser-stays", "winner-fails-loser-resumes"],
 )
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_two_replicas_waking_one_host_resume_it_once(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -5091,6 +5105,7 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert first_store.is_online(host.host_id) is True
 
 
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
     db_uri: str,
 ) -> None:
@@ -5121,6 +5136,7 @@ async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
     assert second_store.claim_managed_recovery(current, "other", lease=MANAGED_RESUME_LEASE)
 
 
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5151,6 +5167,7 @@ async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     assert current is not None and current.sandbox_id == "sb-new"
 
 
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_registers(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5204,6 +5221,46 @@ async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_reg
 
     assert launch.settled.is_set() and launch.error is None
     assert fake.resumed == []
+
+
+async def test_resume_with_single_flight_off_reads_no_status_and_takes_no_lease(
+    db_uri: str,
+) -> None:
+    """Off, a request-less wake forces the resume as before, with no status call or lease."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "6e8a0c2e4a6c4e8a0c2e4a6c8e0a2c4e", online=True)
+    fake = _StatusIsloFake(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+
+    with serving_features(set()), recorded_statements(db_uri) as statements:
+        await resume_managed_host(
+            host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
+        )
+
+    assert fake.resumed == [host.sandbox_id]
+    assert fake.status_calls == 0
+    assert [sql for sql in statements if "preferences" in sql] == []
+
+
+async def test_single_flight_is_read_at_each_resume(
+    db_uri: str, resume_single_flight: set[Feature]
+) -> None:
+    """Turning ``managed_resume_single_flight`` off between two wakes changes the second."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "8a0c2e4a6c8e4a0c2e4a6c8e0a2c4e6a", online=True)
+    fake = _StatusIsloFake(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+    config = _injected_config(fake)
+
+    # On, a running sandbox whose host is live elsewhere is left alone.
+    await resume_managed_host(host.host_id, host_store, config, force=True, skip_if_running=True)
+    assert (fake.status_calls, fake.resumed) == (1, [])
+
+    resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+    await resume_managed_host(host.host_id, host_store, config, force=True, skip_if_running=True)
+    assert (fake.status_calls, fake.resumed) == (1, [host.sandbox_id])
 
 
 async def test_resume_managed_host_noops_for_non_resumable_provider(db_uri: str) -> None:

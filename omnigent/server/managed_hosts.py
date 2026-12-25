@@ -241,6 +241,7 @@ from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 # without importing omnigent.server; re-exported here (its parser is here) so
 # existing `from omnigent.server.managed_hosts import RepoWorkspace` keeps working.
 from omnigent.onboarding.sandboxes.types import GitCloneOptions, RepoWorkspace
+from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 
 # Launcher calls run on their own pool (see its module docstring) so a slow
 # provider poll cannot occupy a default-executor thread the rest of the
@@ -5354,14 +5355,14 @@ async def resume_managed_host(
     for the route path that has already proven this server process has no live
     host tunnel even though the cross-replica DB row is still fresh.
     Single-flight and idempotent: concurrent callers serialize on a per-host
-    lock, then claim the host's resume lease, which other replicas share. A
-    caller that loses the claim waits for the host to heartbeat after the wake
-    began and returns once it does, even a forced wake. If the host doesn't
-    register in time, the caller claims again, so a failed winner doesn't leave
-    the host asleep. Every wait shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`
-    deadline, and there are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A
-    cancelled winner keeps its lease until its resume, host start and
-    registration wait finish.
+    lock. With ``managed_resume_single_flight`` on, they then claim the host's
+    resume lease, which other replicas share. A caller that loses the claim
+    waits for the host to heartbeat after the wake began and returns once it
+    does, even a forced wake. If the host doesn't register in time, the caller
+    claims again, so a failed winner doesn't leave the host asleep. Every wait
+    shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S` deadline, and there
+    are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A cancelled winner keeps
+    its lease until its resume, host start and registration wait finish.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
     + workspace are the user's and must survive for a retry.
@@ -5378,7 +5379,8 @@ async def resume_managed_host(
     :param skip_if_running: For a wake no request started, leave the host alone
         when its provider reports the sandbox running and its row reads online: the
         host is then live on another replica. Every other case resumes as before,
-        including a running sandbox whose host is online nowhere.
+        including a running sandbox whose host is online nowhere. Ignored while
+        ``managed_resume_single_flight`` is off.
     :param on_stage: Progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
@@ -5411,25 +5413,35 @@ async def resume_managed_host(
         # online while we waited.
         if not force and await asyncio.to_thread(host_store.is_online, host_id):
             return
+        wake = partial(
+            _wake_dormant_host,
+            host_store=host_store,
+            config=config,
+            session_id=session_id,
+            repos=repos,
+            on_stage=on_stage,
+            agent_name=agent_name,
+            slice_key_enabled=slice_key_enabled,
+            launch_state=launch_state,
+        )
+        if not managed_resume_single_flight_enabled():
+            # Off: only this process's lock keeps the resume single-flight, as before.
+            target = await _resumable_host(host_store, host_id, config)
+            if target is not None:
+                host, launcher, sandbox_id = target
+                await wake(launcher, host, sandbox_id=sandbox_id)
+            return
         # One resume per host across replicas: a wake that loses the claim waits for the
         # host to heartbeat after the wake began, and claims again if it doesn't.
         deadline = time.monotonic() + MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
         observed_after: int | None = None
         for _attempt in range(_RESUME_CLAIM_ATTEMPTS):
-            host = await asyncio.to_thread(host_store.get_host, host_id)
-            if host is None:
+            target = await _resumable_host(host_store, host_id, config)
+            if target is None:
                 return
+            host, launcher, sandbox_id = target
             if observed_after is None:
                 observed_after = host.updated_at
-            # Provider-matched launcher (None if config dropped / provider changed).
-            # Non-resumable providers (e.g. Modal) fall through to a fresh relaunch.
-            launcher = _launcher_for_teardown(host, config)
-            if (
-                launcher is None
-                or not launcher.capabilities.resume_stopped
-                or host.sandbox_id is None
-            ):
-                return
             lease_token = secrets.token_urlsafe(32)
             try:
                 claimed = await asyncio.to_thread(
@@ -5442,9 +5454,7 @@ async def resume_managed_host(
                 # The host was deleted or its sandbox replaced since it was read: retire the
                 # sandbox this wake targeted, as a lost generation claim does.
                 try:
-                    await _settle_stale_wake(
-                        launcher, host, host_store, sandbox_id=host.sandbox_id
-                    )
+                    await _settle_stale_wake(launcher, host, host_store, sandbox_id=sandbox_id)
                 except ValueError as exc:
                     raise HTTPException(
                         status_code=502, detail=f"managed host wake failed: {exc}"
@@ -5487,7 +5497,7 @@ async def resume_managed_host(
             # The row is read only once the provider reports the sandbox running.
             if (
                 skip_if_running
-                and await _provider_reports_running(launcher, host_id, host.sandbox_id)
+                and await _provider_reports_running(launcher, host_id, sandbox_id)
                 and await asyncio.to_thread(host_store.is_online, host_id)
             ):
                 _logger.info(
@@ -5498,21 +5508,24 @@ async def resume_managed_host(
                 return
             # A cancelled wake keeps the lease until its resume, host start and registration
             # wait finish, so another replica can't resume the same sandbox meanwhile.
-            await await_joined(
-                _wake_dormant_host(
-                    launcher,
-                    host,
-                    host_store,
-                    config,
-                    sandbox_id=host.sandbox_id,
-                    session_id=session_id,
-                    repos=repos,
-                    on_stage=on_stage,
-                    agent_name=agent_name,
-                    slice_key_enabled=slice_key_enabled,
-                    launch_state=launch_state,
-                )
-            )
+            await await_joined(wake(launcher, host, sandbox_id=sandbox_id))
+
+
+async def _resumable_host(
+    host_store: HostStore, host_id: str, config: ManagedSandboxDeployment
+) -> tuple[Host, SandboxHostLauncher, str] | None:
+    """Read the host, its provider-matched launcher and sandbox, or ``None`` if it can't resume.
+
+    The launcher is missing when the config dropped or the provider changed; a
+    non-resumable provider (e.g. Modal) falls through to a fresh relaunch.
+    """
+    host = await asyncio.to_thread(host_store.get_host, host_id)
+    if host is None:
+        return None
+    launcher = _launcher_for_teardown(host, config)
+    if launcher is None or not launcher.capabilities.resume_stopped or host.sandbox_id is None:
+        return None
+    return host, launcher, host.sandbox_id
 
 
 async def _wake_dormant_host(
