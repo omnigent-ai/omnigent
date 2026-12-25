@@ -2320,6 +2320,7 @@ async def test_undelivered_inputs_name_the_transcript_items_around_them(
     assert response.json()["failed_inputs"] == [second]
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 async def test_registration_timeout_fences_prompt_before_provider_hint(
     startup_env: _Env, db_uri: str
 ) -> None:
