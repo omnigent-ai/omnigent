@@ -67,6 +67,7 @@ describe("Factory ticket references", () => {
     ["alphanumeric with ticket", `${"a".repeat(80_000)}.T-5.${"a".repeat(80_000)}`, 1],
     ["many references and URLs", "T-5 example.com/x ".repeat(20_000), 20_000],
     ["rejected hosts before a URL", `${"1.2/".repeat(20_000)}https://x.com/T-5`, 0],
+    ["a rejected host before a www URL", "ver 1.2/www.example.com/T-5", 0],
   ])("keeps the URL scan within budget for %s text", (name, value, count) => {
     const tree: Node & { children: Node[] } = { type: "root", children: [{ type: "text", value }] };
     const start = performance.now();
