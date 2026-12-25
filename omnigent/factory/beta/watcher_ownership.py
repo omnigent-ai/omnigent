@@ -22,9 +22,9 @@ from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
-    PROVIDERS,
     UNVERIFIED,
     WatcherTarget,
+    document_provider,
     managed_run_problem,
     managed_task_message,
     unverified_watchers,
@@ -132,14 +132,14 @@ def managed_tasks(
         )
         if watcher is None:
             continue
-        provider = "slack" if target.kind == "slack_binding" else payload.get("provider")
-        if provider not in PROVIDERS:
+        provider = document_provider(target.kind, payload)
+        if provider is None:
             continue
         result[task_id] = {
             "kind": target.kind,
             "project_id": target.project_id,
             "connection_id": target.connection_id,
-            "provider": provider,
+            "provider": provider.source,
             "watcher": watcher,
             "slack_channel_id": payload.get("channel_id")
             if target.kind == "slack_binding"
