@@ -498,16 +498,28 @@ def create_projects_router(
                 after = member_ids[-1]
                 continue
             break
-        # A request only mutates members whose runner can be stopped here. A
-        # refusal names the next host before any archive or placement writes.
+        from omnigent.server.project_cleanup_walks import (
+            CleanupCollectionTooLarge,
+            CleanupPending,
+            current_cleanup_budget,
+        )
+
+        # Only whole families that finished preflight may enter the apply loop.
+        preflighted: list[tuple[str, list[Conversation]]] = []
         local: dict[str, list[Conversation]] = {}
         remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
-        for session_id, members in batches:
-            local[session_id], remote[session_id] = await preflight_project_family_archive(
-                request, members, conversation_store, reconcile_archived=True
-            )
+        try:
+            for session_id, members in batches:
+                local[session_id], remote[session_id] = await preflight_project_family_archive(
+                    request, members, conversation_store, reconcile_archived=True
+                )
+                preflighted.append((session_id, members))
+        except CleanupPending:
+            # An empty prefix cannot advance on a fresh request either.
+            if not preflighted:
+                raise CleanupCollectionTooLarge from None
         can_detach = any(
-            not local[session_id] and not remote[session_id] for session_id, _ in batches
+            not local[session_id] and not remote[session_id] for session_id, _ in preflighted
         )
         first_remote = next((error for errors in remote.values() for _, error in errors), None)
         if first_remote is not None and not any(local.values()) and not can_detach:
@@ -516,11 +528,6 @@ def create_projects_router(
             raise WrongReplicaError(
                 first_remote.message, host_id=first_remote.host_id, replay_safe=True
             )
-        from omnigent.server.project_cleanup_walks import (
-            CleanupCollectionTooLarge,
-            CleanupPending,
-            current_cleanup_budget,
-        )
 
         async def read_remaining_members() -> int | None:
             if not project_uses_factory(project, getattr(request.app.state, "factory", None)):
@@ -535,7 +542,7 @@ def create_projects_router(
         progressed = False
         failure: Exception | None = None
         try:
-            for session_id, _members in batches:
+            for session_id, _members in preflighted:
                 await apply_project_family_cleanup(
                     request,
                     user_id,

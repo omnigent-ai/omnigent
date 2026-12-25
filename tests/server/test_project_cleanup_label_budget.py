@@ -1307,6 +1307,7 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "non_owner",
         "upgrade",
         "missing_runner",
+        "preflight_chains",
     ],
 )
 async def test_cleanup_recovers_exact_session_stop_status(
@@ -1437,7 +1438,11 @@ async def test_cleanup_recovers_exact_session_stop_status(
         frame = decode_host_frame(text)
         if isinstance(frame, HostSessionStopStatusFrame):
             budget = current_cleanup_budget()
-            key_limit = CLEANUP_MEMBER_TEARDOWN_KEYS if "host.stop_runner" in sent else 500
+            key_limit = (
+                CLEANUP_MEMBER_TEARDOWN_KEYS
+                if "host.stop_runner" in sent or state == "preflight_chains"
+                else 500
+            )
             assert budget is not None and budget.keys_left < key_limit
             if state == "timeout" and not recovered:
                 return
@@ -1495,6 +1500,51 @@ async def test_cleanup_recovers_exact_session_stop_status(
     try:
         async with _client(app) as client:
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            if state == "preflight_chains":
+                assert store.set_conversation_project(root, None)
+                leaves = []
+                for index in range(23):
+                    generation = f"{index + 100:032x}"
+                    ancestor = store.create_conversation(
+                        agent_id=AGENT_ID,
+                        runner_id=generation,
+                        host_id=host_id,
+                        workspace="/tmp/demo",
+                    )
+                    for depth in range(15):
+                        is_leaf = depth == 14
+                        ancestor = store.create_conversation(
+                            kind="sub_agent",
+                            agent_id=AGENT_ID,
+                            parent_conversation_id=ancestor.id,
+                            runner_id=generation,
+                            conversation_id=f"{index + 1:032x}" if is_leaf else None,
+                            project_id=project if is_leaf else None,
+                        )
+                    store.update_conversation(ancestor.id, archived=index != 21)
+                    tracking.started(ancestor.id, generation)
+                    tracking.completed(ancestor.id, generation)
+                    leaves.append(ancestor.id)
+                url = f"/v1/projects/{project}/sessions:cleanup"
+                response = await client.post(url, headers=AS_ALICE)
+                assert response.status_code == 200, response.text
+                assert response.json()["progressed"] is True
+                assert response.json()["remaining_members"] == 2
+                cutoff = store.get_conversation(leaves[21])
+                assert cutoff is not None and not cutoff.archived and cutoff.project_id == project
+                assert all(store.get_conversation(leaf).project_id is None for leaf in leaves[:21])
+                response = await client.post(url, headers=AS_ALICE)
+                assert response.status_code == 200, response.text
+                assert response.json()["remaining_members"] == 0
+                assert response.json()["remaining"] is False
+                assert all(
+                    store.get_conversation(leaf).archived
+                    and store.get_conversation(leaf).project_id is None
+                    for leaf in leaves
+                )
+                deleted = await client.delete(f"/v1/projects/{project}", headers=AS_ALICE)
+                assert deleted.status_code == 200, deleted.text
+                return
             store.set_host_id(root, host_id, workspace="/tmp/demo")
             store.set_runner_id(root, runner_id)
             store.update_conversation(

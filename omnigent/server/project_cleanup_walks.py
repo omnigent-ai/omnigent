@@ -28,7 +28,7 @@ CLEANUP_TEARDOWN_KEYS = 4584
 CLEANUP_TEARDOWN_STATEMENTS = 3916
 CLEANUP_CERTIFICATE_KEYS = 33
 CLEANUP_CERTIFICATE_STATEMENTS = 20
-# Preparation and post-stop walks share keys; each key is charged once.
+# Preparation reuses cached ancestry; post-stop revalidation charges the keys again.
 _PREPARATION_KEYS = 337
 _PREPARATION_STATEMENTS = 339
 _REVALIDATION_KEYS = 833

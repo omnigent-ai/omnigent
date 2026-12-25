@@ -444,7 +444,7 @@ def require_project_for_filing(
         return
     row = lock_project(session, project_id)
     if row is None:
-        # Inherited placement is checked against the caller's locked source session.
+        # Inherited placement permits missing projects; existing rows still take the fence.
         if inherited:
             return
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
