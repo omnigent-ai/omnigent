@@ -5324,7 +5324,7 @@ async def resume_managed_host(
     session_id: str | None = None,
     repos: Sequence[RepoWorkspace] = (),
     force: bool = False,
-    require_stopped: bool = False,
+    skip_if_running: bool = False,
     on_stage: SandboxStageObserver | None = None,
     agent_name: str | None = None,
     slice_key_enabled: bool = False,
@@ -5366,10 +5366,10 @@ async def resume_managed_host(
         recreates its Pod with ephemeral HOME. Existing clones are kept.
     :param force: Skip the DB-liveness no-op gate when the caller has local
         evidence that the tunnel is gone.
-    :param require_stopped: Resume only when the provider reports the sandbox
-        not running, for a wake no request started: a running sandbox, an
-        unknown status or a failed lookup leaves the host alone. Such a wake also
-        stops when the host row reads online.
+    :param skip_if_running: Leave the host alone when its provider reports the
+        sandbox running, for a wake no request started: nothing then proves the
+        sandbox isn't live on another replica. An unknown status or a failed lookup
+        resumes as before. Such a wake also stops when the host row reads online.
     :param on_stage: Progress observer forwarded to the launcher's
         ``start_host`` (via :func:`_start_sandbox_host`), so a wake reports the
         launch-pipeline ``"starting"`` stage to the caller's progress surface
@@ -5400,7 +5400,9 @@ async def resume_managed_host(
     async with resume_lock:
         # Re-check under the lock: a concurrent waker may have brought the host
         # online while we waited.
-        if not force and await asyncio.to_thread(host_store.is_online, host_id):
+        if (not force or skip_if_running) and await asyncio.to_thread(
+            host_store.is_online, host_id
+        ):
             return
         host = await asyncio.to_thread(host_store.get_host, host_id)
         if host is None:
@@ -5417,7 +5419,14 @@ async def resume_managed_host(
                 host_store.claim_managed_recovery, host, lease_token, lease=MANAGED_RESUME_LEASE
             )
         except ValueError:
-            # The host or its sandbox changed since it was read; there is nothing to resume.
+            # The host was deleted or its sandbox replaced since it was read: retire the
+            # sandbox this wake targeted, as a lost generation claim does.
+            try:
+                await _settle_stale_wake(launcher, host, host_store, sandbox_id=host.sandbox_id)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=502, detail=f"managed host wake failed: {exc}"
+                ) from exc
             return
         if not claimed:
             _logger.info(
@@ -5428,8 +5437,12 @@ async def resume_managed_host(
             host_store, host_id, lease_token, lease=MANAGED_RESUME_LEASE
         ):
             # Another replica may have woken the host before this claim.
-            if (not force or require_stopped) and await asyncio.to_thread(
+            if (not force or skip_if_running) and await asyncio.to_thread(
                 host_store.is_online, host_id
+            ):
+                return
+            if skip_if_running and await _provider_reports_running(
+                launcher, host_id, host.sandbox_id
             ):
                 return
             set_session_id = getattr(launcher, "set_session_id", None)
@@ -5452,10 +5465,6 @@ async def resume_managed_host(
             )
             try:
                 await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
-                if require_stopped and not await _provider_reports_stopped(
-                    launcher, host_id, sandbox_id
-                ):
-                    return
                 if launcher.capabilities.resume_preserves_host:
                     await _resume_preserving_host(
                         launcher,
@@ -5512,23 +5521,22 @@ async def resume_managed_host(
                 ) from exc
 
 
-async def _provider_reports_stopped(
+async def _provider_reports_running(
     launcher: SandboxHostLauncher, host_id: str, sandbox_id: str
 ) -> bool:
-    """Whether the provider reports the sandbox not running; a failed lookup counts as unknown."""
+    """Whether the provider reports the sandbox running. Unknown or a failed lookup is not."""
     try:
         running = await run_launcher_call(launcher.is_running, sandbox_id)
     except Exception:
         _logger.debug("Sandbox status lookup failed for host %s", host_id, exc_info=True)
-        running = None
-    if running is False:
-        return True
+        return False
+    if running is not True:
+        return False
     _logger.info(
-        "Not resuming managed host %s without a request: its provider reports it %s",
+        "Not resuming managed host %s without a request: its provider reports it running",
         host_id,
-        "running" if running else "in an unknown state",
     )
-    return False
+    return True
 
 
 async def _resume_preserving_host(

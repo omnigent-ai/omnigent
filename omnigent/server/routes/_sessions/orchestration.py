@@ -7099,6 +7099,7 @@ async def _maybe_relaunch_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     keyed_wake: bool | None = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
 ) -> bool:
@@ -7132,6 +7133,9 @@ async def _maybe_relaunch_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param keyed_wake: Whether the woken host routes by its own id, when a caller
         already decided it; ``None`` decides it from *conv* and *request*.
+    :param request_driven: Whether a client request started this wake, when a
+        caller already decided it; ``None`` decides it from *request*. A wake no
+        request started leaves a host its provider reports running alone.
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
@@ -7199,7 +7203,9 @@ async def _maybe_relaunch_managed_sandbox(
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
                 # With no request, nothing proves this replica lacks a live tunnel elsewhere.
-                require_stopped=not isinstance(request, Request),
+                skip_if_running=not (
+                    isinstance(request, Request) if request_driven is None else request_driven
+                ),
             )
         else:
             _kick_managed_relaunch(
@@ -7513,6 +7519,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         app_state=app_state,
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
+        request_driven=isinstance(request, Request),
         unattended=unattended,
         launch_wait_s=launch_wait_s,
     )
@@ -8124,7 +8131,7 @@ def _kick_managed_wake(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
-    require_stopped: bool = False,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8144,7 +8151,7 @@ def _kick_managed_wake(
         app_state=app_state,
         provider=provider,
         keyed_wake=keyed_wake,
-        require_stopped=require_stopped,
+        skip_if_running=skip_if_running,
     )
 
 
@@ -8159,7 +8166,7 @@ def _kick_managed_wake_impl(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
-    require_stopped: bool = False,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8182,8 +8189,8 @@ def _kick_managed_wake_impl(
         which the seeded launch status names.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
-    :param require_stopped: Whether the resume needs the provider to report the
-        sandbox stopped (see :func:`resume_managed_host`), as for a wake no request started.
+    :param skip_if_running: Whether the resume leaves a sandbox its provider reports
+        running alone (see :func:`resume_managed_host`), as for a wake no request started.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8217,7 +8224,7 @@ def _kick_managed_wake_impl(
             agent_id=conv.agent_id,
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
-            require_stopped=require_stopped,
+            skip_if_running=skip_if_running,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8238,7 +8245,7 @@ async def _run_managed_wake(
     agent_id: str | None = None,
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
-    require_stopped: bool = False,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8274,8 +8281,8 @@ async def _run_managed_wake(
         classifier, or ``None`` to leave it unstamped.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
-    :param require_stopped: Whether the resume needs the provider to report the
-        sandbox stopped (see :func:`resume_managed_host`).
+    :param skip_if_running: Whether the resume leaves a sandbox its provider reports
+        running alone (see :func:`resume_managed_host`).
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -8351,7 +8358,7 @@ async def _run_managed_wake(
                 session_id=session_id,
                 repos=repos,
                 force=True,
-                require_stopped=require_stopped,
+                skip_if_running=skip_if_running,
                 on_stage=_on_stage,
                 agent_name=agent_name,
                 slice_key_enabled=(

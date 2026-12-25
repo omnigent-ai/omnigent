@@ -4554,11 +4554,19 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
+@pytest.mark.parametrize("requested", [False, True], ids=["no-request", "request"])
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    requested: bool,
 ) -> None:
-    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica."""
+    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
+
+    A wake a request started keeps the forced resume; one with no request leaves a sandbox
+    its provider reports running alone.
+    """
+    from starlette.requests import Request
+
     from omnigent.server.routes import sessions as sessions_module
 
     host_store = HostStore(db_uri)
@@ -4607,8 +4615,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     host_registry_state: dict[str, object | None] = {"conn": fresh_host_conn}
 
     def _finish_wake(**kwargs: object) -> None:
-        del kwargs
-        calls.append("wake")
+        calls.append(f"wake skip_if_running={kwargs['skip_if_running']}")
         tracker.begin(conv.id)
         tracker.finish(conv.id)
 
@@ -4640,9 +4647,14 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             conv=conv,
             app_state=app_state,
             conversation_store=conv_store,
+            request=(
+                Request({"type": "http", "method": "POST", "path": "/", "headers": []})
+                if requested
+                else None
+            ),
         )
     assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == ["wake"]
+    assert calls == [f"wake skip_if_running={not requested}"]
     assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
     # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
     assert runner_deregistered == [("runner_stale_tunnel", False)]

@@ -4888,7 +4888,7 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
 class _StatusIsloFake(_IsloFakeLauncher):
     """Islo fake whose provider status is scripted, and whose resume can be held open."""
 
-    def __init__(self, *, running: bool | Exception | None, **kwargs: Any) -> None:
+    def __init__(self, *, running: bool | None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.running = running
         self.resume_entered = threading.Event()
@@ -4896,8 +4896,6 @@ class _StatusIsloFake(_IsloFakeLauncher):
 
     def is_running(self, sandbox_id: str) -> bool | None:
         del sandbox_id
-        if isinstance(self.running, Exception):
-            raise self.running
         return self.running
 
     def resume(self, sandbox_id: str) -> None:
@@ -4938,14 +4936,18 @@ def _connect_on_start(host_store: HostStore) -> Callable[[HostStartInvocation], 
 
 
 @pytest.mark.parametrize(
-    "running",
-    [True, None, click.ClickException("status lookup failed")],
-    ids=["running", "unknown", "lookup-error"],
+    ("running", "resumed"),
+    [
+        (True, False),
+        # Stands for a failed status lookup too: both resume, as before the check.
+        (None, True),
+    ],
+    ids=["running-skips", "unknown-resumes"],
 )
-async def test_requestless_resume_needs_the_provider_to_report_the_sandbox_stopped(
-    db_uri: str, running: bool | Exception | None
+async def test_requestless_resume_skips_only_a_sandbox_its_provider_reports_running(
+    db_uri: str, running: bool | None, resumed: bool
 ) -> None:
-    """A wake no request started leaves a host alone unless its provider says it stopped."""
+    """A wake no request started leaves a host alone only while its provider says it runs."""
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c")
     fake = _StatusIsloFake(
@@ -4953,11 +4955,11 @@ async def test_requestless_resume_needs_the_provider_to_report_the_sandbox_stopp
     )
 
     await resume_managed_host(
-        host.host_id, host_store, _injected_config(fake), force=True, require_stopped=True
+        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
     )
 
-    assert fake.resumed == []
-    assert fake.host_starts == []
+    assert fake.resumed == ([host.sandbox_id] if resumed else [])
+    assert len(fake.host_starts) == (1 if resumed else 0)
     # The wake finished its lease, so the next wake can claim it.
     assert host_store.claim_managed_recovery(host, "next", lease=MANAGED_RESUME_LEASE) is True
 
@@ -4978,12 +4980,12 @@ async def test_concurrent_requestless_resumes_on_two_replicas_resume_once(
     config = _injected_config(fake)
 
     first = asyncio.create_task(
-        resume_managed_host(host.host_id, first_store, config, force=True, require_stopped=True)
+        resume_managed_host(host.host_id, first_store, config, force=True, skip_if_running=True)
     )
     assert await asyncio.to_thread(fake.resume_entered.wait, 10)
     # The other replica has its own process-local resume lock.
     monkeypatch.setattr(managed, "_resume_locks", {})
-    await resume_managed_host(host.host_id, second_store, config, force=True, require_stopped=True)
+    await resume_managed_host(host.host_id, second_store, config, force=True, skip_if_running=True)
     assert fake.resumed == []
     fake.resume_gate.set()
     await first
