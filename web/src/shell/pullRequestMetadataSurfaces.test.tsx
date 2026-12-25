@@ -328,7 +328,8 @@ describe("the Pull Requests list on the catalog", () => {
     const { result } = renderList();
     await settle();
 
-    await settle(2 * 60_000);
+    // Past one 15 minute confirmation interval.
+    await settle(16 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls[0].revalidate).toBe(true);
@@ -383,7 +384,7 @@ describe("the Pull Requests list on the catalog", () => {
 
     route.decided = true;
     rerender();
-    await settle(2 * 60_000);
+    await settle(16 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls.every((call) => call.revalidate)).toBe(true);
