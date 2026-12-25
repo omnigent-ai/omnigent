@@ -168,9 +168,10 @@ _ACCESS_MAX_ANCESTORS = 32
 # Most session rows one filtered listing loads across all its checks; sessions checked after the
 # budget is spent read as unreadable.
 _LIST_FILTER_MAX_SESSION_READS = 2 * _LIST_FILTER_MAX_SESSIONS
-# Most bytes of a streamed sys_session_list result the filter reads; the runner bounds its
-# discovery output to 100,000 characters, which JSON escaping can grow.
-_LIST_FILTER_MAX_RESULT_BYTES = 2_000_000
+# Most bytes of a sys_session_list result the filter parses, streamed or not; the runner bounds
+# its discovery output to 100,000 characters, which JSON escaping can grow. A larger result is
+# refused before it is parsed.
+_LIST_FILTER_MAX_RESULT_BYTES = 400_000
 # Opt-in switch for scoping those tools; unset or any other value keeps the earlier behavior.
 MCP_PROXY_OWNER_TOOLS_OWNER_ONLY_ENV = "OMNIGENT_MCP_PROXY_OWNER_TOOLS_OWNER_ONLY"
 
@@ -255,19 +256,6 @@ def _initiator_has_access(
         return False
 
 
-def _is_owner_initiator(
-    initiator: str,
-    session_id: str,
-    permission_store: PermissionStore,
-    conversation_store: ConversationStore,
-    conv: Conversation | None,
-) -> bool:
-    """Whether the turn's initiator owns *session_id*."""
-    return _initiator_has_access(
-        initiator, session_id, LEVEL_OWNER, permission_store, conversation_store, conversation=conv
-    )
-
-
 def _owner_tool_refusal(
     tool_name: str,
     arguments: dict[str, Any],
@@ -275,8 +263,14 @@ def _owner_tool_refusal(
     initiator: str,
     permission_store: PermissionStore,
     conversation_store: ConversationStore,
+    *,
+    conversation: Conversation | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
-    """Return why a non-owner's owner-credentialed call is refused, or ``None`` when it may run."""
+    """Return why a non-owner's owner-credentialed call is refused, or ``None`` when it may run.
+
+    *conversation* is the calling session's row and *ancestry* the rows the request loaded.
+    """
     if tool_name == _ASYNC_CALL_TOOL:
         target_tool = arguments.get("tool")
         if isinstance(target_tool, str) and (
@@ -291,10 +285,101 @@ def _owner_tool_refusal(
         return "its initiator is not an owner of the session"
     target = arguments.get(argument, session_id if tool_name == "sys_session_get_info" else None)
     if not isinstance(target, str) or not _initiator_has_access(
-        initiator, target, LEVEL_READ, permission_store, conversation_store
+        initiator,
+        target,
+        LEVEL_READ,
+        permission_store,
+        conversation_store,
+        conversation=conversation if target == session_id else None,
+        ancestry=ancestry,
     ):
         return "its initiator cannot read the session it names"
     return None
+
+
+class _OwnerToolScope:
+    """Decides one owner-credentialed ``tools/call`` for the actor it runs as.
+
+    The handler calls :meth:`check` with the arguments and actor the call runs with, after
+    policy and approval, so the latest check sets :attr:`listing_reader`. Admin status,
+    ownership and verdicts are read once per request and initiator.
+    """
+
+    def __init__(
+        self,
+        tool_name: str,
+        session_id: str,
+        conversation: Conversation | None,
+        ancestry: dict[str, Conversation | None],
+        permission_store: PermissionStore,
+        conversation_store: ConversationStore,
+    ) -> None:
+        self._tool_name = tool_name
+        self._session_id = session_id
+        self._conversation = conversation
+        self._ancestry = ancestry
+        self._permission_store = permission_store
+        self._conversation_store = conversation_store
+        self._non_owner_permissions: dict[str, PermissionStore | None] = {}
+        self._verdicts: dict[tuple[str, str], str | None] = {}
+        # The initiator whose sys_session_list result is filtered, and their permission view.
+        self.listing_reader: tuple[str, PermissionStore] | None = None
+
+    def _permissions_if_not_owner(self, initiator: str) -> PermissionStore | None:
+        """The initiator's permission view when they are a non-admin non-owner, else ``None``."""
+        if initiator not in self._non_owner_permissions:
+            permissions = _initiator_permissions(initiator, self._permission_store)
+            if permissions is not None and _initiator_has_access(
+                initiator,
+                self._session_id,
+                LEVEL_OWNER,
+                permissions,
+                self._conversation_store,
+                conversation=self._conversation,
+                ancestry=self._ancestry,
+            ):
+                permissions = None
+            self._non_owner_permissions[initiator] = permissions
+        return self._non_owner_permissions[initiator]
+
+    def _decide(self, arguments: dict[str, Any], initiator: str) -> str | None:
+        permissions = self._permissions_if_not_owner(initiator)
+        if permissions is None:
+            self.listing_reader = None
+            return None
+        key = (initiator, json.dumps(arguments, sort_keys=True, default=str))
+        if key not in self._verdicts:
+            self._verdicts[key] = _owner_tool_refusal(
+                self._tool_name,
+                arguments,
+                self._session_id,
+                initiator,
+                permissions,
+                self._conversation_store,
+                conversation=self._conversation,
+                ancestry=self._ancestry,
+            )
+        refusal = self._verdicts[key]
+        self.listing_reader = (initiator, permissions) if refusal is None else None
+        return refusal
+
+    async def check(self, arguments: dict[str, Any], actor: dict[str, str] | None) -> str | None:
+        """Return a refusal message for *actor*'s call with *arguments*, or ``None`` to run it.
+
+        An actor without ``run_as`` means no authenticated user (auth off): nothing is scoped.
+        """
+        initiator = (actor or {}).get("run_as")
+        if initiator is None:
+            self.listing_reader = None
+            return None
+        refusal = await asyncio.to_thread(self._decide, arguments, initiator)
+        if refusal is None:
+            return None
+        _logger.info("Refusing %s on session %s: %s", self._tool_name, self._session_id, refusal)
+        return (
+            f"{self._tool_name} reads the session owner's sessions, agents and projects, "
+            "so only an owner of this session, or a reader of the session it names, can run it."
+        )
 
 
 def _cursor_session_positions(cursor: object) -> list[str] | None:
@@ -416,12 +501,13 @@ def _readable_sessions_only(
 
 
 async def _response_body(response: Response) -> bytes | None:
-    """The bytes of *response*, reading a streamed one up to :data:`_LIST_FILTER_MAX_RESULT_BYTES`.
+    """The bytes of *response*, reading at most :data:`_LIST_FILTER_MAX_RESULT_BYTES`.
 
-    Returns ``None`` when a streamed body is larger than that.
+    Returns ``None`` when the body, streamed or not, is larger than that.
     """
     if not isinstance(response, StreamingResponse):
-        return bytes(response.body)
+        body = bytes(response.body)
+        return body if len(body) <= _LIST_FILTER_MAX_RESULT_BYTES else None
     chunks: list[bytes] = []
     size = 0
     iterator = response.body_iterator
@@ -1248,66 +1334,22 @@ def register_agent_routes(
 
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
-            # The initiator is the turn's user for a runner's call, else the caller. A missing
-            # initiator means no authenticated user (auth off), so there is no non-owner to scope.
-            initiator = (actor or {}).get("run_as")
-            # The initiator's checks share one read of their admin status; None for an admin.
-            initiator_permissions = (
-                await asyncio.to_thread(_initiator_permissions, initiator, permission_store)
+            scope = (
+                _OwnerToolScope(
+                    tool_name, session_id, conv, ancestry, permission_store, conversation_store
+                )
                 if isinstance(tool_name, str)
                 and (tool_name in OWNER_CREDENTIALED_TOOL_NAMES or tool_name == _ASYNC_CALL_TOOL)
                 and mcp_proxy_owner_tools_owner_only()
                 and permission_store is not None
-                and initiator is not None
                 else None
             )
-            scoped = (
-                initiator_permissions is not None
-                and initiator is not None
-                and not await asyncio.to_thread(
-                    _is_owner_initiator,
-                    initiator,
-                    session_id,
-                    initiator_permissions,
-                    conversation_store,
-                    conv,
-                )
-            )
-            authorize_arguments: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None
-            if (
-                scoped
-                and isinstance(tool_name, str)
-                and initiator is not None
-                and initiator_permissions is not None
-            ):
-                scoped_tool: str = tool_name
-                scoped_initiator: str = initiator
-                scoped_permissions: PermissionStore = initiator_permissions
-
-                async def authorize_scoped_arguments(arguments: dict[str, Any]) -> str | None:
-                    refusal = await asyncio.to_thread(
-                        _owner_tool_refusal,
-                        scoped_tool,
-                        arguments,
-                        session_id,
-                        scoped_initiator,
-                        scoped_permissions,
-                        conversation_store,
-                    )
-                    if refusal is None:
-                        return None
-                    _logger.info("Refusing %s on session %s: %s", scoped_tool, session_id, refusal)
-                    return (
-                        f"{scoped_tool} reads the session owner's sessions, agents and projects, "
-                        "so only an owner of this session, or a reader of the session it names, "
-                        "can run it."
-                    )
-
-                # Checked before any approval prompt, and again on the arguments the call runs with.
-                authorize_arguments = authorize_scoped_arguments
+            if scope is not None and params.get("requestState") is None:
+                # A first call is checked before any approval prompt. A retry is checked only
+                # inside the handler, as the reviewed actor it resumes.
                 requested_arguments = params.get("arguments")
-                refusal_message = await authorize_scoped_arguments(
-                    requested_arguments if isinstance(requested_arguments, dict) else {}
+                refusal_message = await scope.check(
+                    requested_arguments if isinstance(requested_arguments, dict) else {}, actor
                 )
                 if refusal_message is not None:
                     return _mcp_error_response(rpc_id, -32000, refusal_message)
@@ -1324,14 +1366,11 @@ def register_agent_routes(
                 ancestry=ancestry,
                 authorized_caller=user_id,
                 required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
-                authorize_arguments=authorize_arguments,
+                authorize_call=scope.check if scope is not None else None,
             )
-            if (
-                scoped
-                and tool_name == _SESSION_LIST_TOOL
-                and initiator is not None
-                and initiator_permissions is not None
-            ):
+            listing_reader = scope.listing_reader if scope is not None else None
+            if tool_name == _SESSION_LIST_TOOL and listing_reader is not None:
+                initiator, initiator_permissions = listing_reader
                 return await _filtered_session_listing(
                     rpc_id, response, initiator, initiator_permissions, conversation_store
                 )

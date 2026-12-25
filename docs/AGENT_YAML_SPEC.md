@@ -1484,7 +1484,8 @@ when the turn's user doesn't own the session. With it set:
 user can read, `sys_session_list` keeps only the sessions and sub-agents they can
 read, and the share, agent and project tools are refused with an error, as is
 `sys_call_async` naming any of these tools. Calls are checked again on the
-arguments they run with, after a policy replaces them. Owners and servers with
+arguments they run with, after a policy replaces them, and an approved call is
+scoped as the user whose call was approved. Owners and servers with
 auth off are unchanged. Unset, or any value other than `1`,
 keeps the earlier behavior.
 

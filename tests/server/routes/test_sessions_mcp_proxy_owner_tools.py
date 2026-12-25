@@ -11,7 +11,7 @@ resolve reads nothing. Owners' calls and other tools are not scoped.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -23,11 +23,17 @@ from sqlalchemy import event
 
 from omnigent.db.utils import clear_engine_cache
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.policies.types import PolicyResult
 from omnigent.runner import tool_dispatch
 from omnigent.server import mcp_identity
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.routes._sessions.orchestration import _mcp_ok_text_json_response
-from omnigent.server.routes.sessions import create_sessions_router, routes_agent
+from omnigent.server.routes.sessions import (
+    _pending_policy_ask_writes,
+    create_sessions_router,
+    routes_agent,
+)
+from omnigent.spec.types import PolicyAction
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -105,7 +111,13 @@ class _Session:
 
 
 def _post(
-    stores: Any, session: _Session, caller: str, tool: str, arguments: dict[str, Any] | None = None
+    stores: Any,
+    session: _Session,
+    caller: str,
+    tool: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    retry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     conversation_store, permission_store, agent_store = stores
     app = FastAPI()
@@ -126,7 +138,7 @@ def _post(
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "tools/call",
-                "params": {"name": tool, "arguments": arguments or {}},
+                "params": {"name": tool, "arguments": arguments or {}, **(retry or {})},
             },
         )
     assert response.status_code == 200, response.text
@@ -530,6 +542,61 @@ def test_an_editor_cannot_run_an_owner_tool_in_the_background(
     assert executed == ["sys_call_async", "sys_call_async"]
 
 
+AGENT_ID = "d8bcd98f49134936af9546041ce5a555"
+ELICITATION_ID = "elicit_owner_tools"
+
+
+def _through_the_handler(
+    monkeypatch: pytest.MonkeyPatch,
+    stores: Any,
+    session: _Session,
+    tool_call_result: Callable[[], PolicyResult],
+    output: str = "ok",
+) -> list[dict[str, Any]]:
+    """Run tools/call through the real handler; returns the bodies sent to the runner.
+
+    *tool_call_result* stands in for the session's TOOL_CALL policies, and the runner answers
+    every call with *output*.
+    """
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.spec.types import Phase
+
+    dispatched: list[dict[str, Any]] = []
+    engine = PolicyEngine(
+        policies=[],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=session.shared.id,
+        initial_labels={},
+        conversation_store=stores[0],
+    )
+
+    async def evaluate(session_id: str, spec: Any, store: Any, conv: Any, ctx: Any) -> Any:
+        if ctx.phase == Phase.TOOL_CALL:
+            return engine, tool_call_result()
+        return engine, PolicyResult(action=PolicyAction.ALLOW)
+
+    async def register(*args: Any, **kwargs: Any) -> str:
+        return ELICITATION_ID
+
+    def execute(request: httpx.Request) -> httpx.Response:
+        dispatched.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": output}})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(execute), base_url="http://runner")
+
+    async def get_runner(*args: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
+    monkeypatch.setattr(orchestration, "_register_policy_elicitation", register)
+    return dispatched
+
+
 @pytest.mark.parametrize(
     ("tool", "requested", "rewritten"),
     [
@@ -550,42 +617,14 @@ def test_a_policy_rewriting_the_arguments_is_checked_on_what_runs(
 ) -> None:
     # The editor's request passes the check; a policy then replaces its arguments before the call
     # runs. The real handler checks the arguments it would run with and sends nothing.
-    from omnigent.policies.types import PolicyResult
-    from omnigent.runtime.policies.engine import PolicyEngine
-    from omnigent.server.routes import sessions as sessions_mod
-    from omnigent.server.routes._sessions import orchestration
-    from omnigent.spec.types import Phase, PolicyAction
-
-    session = _Session(stores, agent_id="d8bcd98f49134936af9546041ce5a555")
-    dispatched: list[dict[str, Any]] = []
+    session = _Session(stores, agent_id=AGENT_ID)
     replacement: dict[str, Any] = {}
-    engine = PolicyEngine(
-        policies=[],
-        label_defs={},
-        ask_timeout=30,
-        conversation_id=session.shared.id,
-        initial_labels={},
-        conversation_store=stores[0],
+    dispatched = _through_the_handler(
+        monkeypatch,
+        stores,
+        session,
+        lambda: PolicyResult(action=PolicyAction.ALLOW, data=replacement["value"]),
     )
-
-    async def evaluate(session_id: str, spec: Any, store: Any, conv: Any, ctx: Any) -> Any:
-        # Stands in for a configured policy that replaces the call's arguments.
-        if ctx.phase == Phase.TOOL_CALL:
-            return engine, PolicyResult(action=PolicyAction.ALLOW, data=replacement["value"])
-        return engine, PolicyResult(action=PolicyAction.ALLOW)
-
-    def execute(request: httpx.Request) -> httpx.Response:
-        dispatched.append(json.loads(request.content))
-        return httpx.Response(200, json={"result": {"output": "ok"}})
-
-    runner = httpx.AsyncClient(transport=httpx.MockTransport(execute), base_url="http://runner")
-
-    async def get_runner(*args: Any) -> httpx.AsyncClient:
-        return runner
-
-    monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
-    monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
-    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
 
     replacement["value"] = rewritten(session)
     refused = _post(stores, session, EDITOR, tool, requested(session))
@@ -597,6 +636,82 @@ def test_a_policy_rewriting_the_arguments_is_checked_on_what_runs(
     allowed = _post(stores, session, EDITOR, tool, requested(session))
     assert "error" not in allowed, allowed
     assert [body["params"]["arguments"] for body in dispatched] == [requested(session)]
+
+
+@pytest.mark.parametrize(
+    ("reviewed", "live", "tool"),
+    [(EDITOR, OWNER, "sys_session_list"), (OWNER, EDITOR, REFUSED_TOOL)],
+)
+def test_an_approved_retry_is_scoped_as_the_actor_it_resumes(
+    stores: Any, monkeypatch: pytest.MonkeyPatch, reviewed: str, live: str, tool: str
+) -> None:
+    # A call waits for approval, and another user's message then changes the session's live turn
+    # actor. The approved retry runs as the reviewed actor, so it is scoped as that actor too.
+    session = _Session(stores, agent_id=AGENT_ID)
+    listing = {"sub_agents": [], "sessions": [_row(session.shared.id), _row(session.private.id)]}
+    results = iter(
+        [PolicyResult(action=PolicyAction.ASK), PolicyResult(action=PolicyAction.ALLOW)]
+    )
+    dispatched = _through_the_handler(
+        monkeypatch, stores, session, lambda: next(results), output=json.dumps(listing)
+    )
+    try:
+        _turn_actor(monkeypatch, reviewed)
+        asked = _post(stores, session, OWNER, tool)
+        _turn_actor(monkeypatch, live)
+        retried = _post(
+            stores,
+            session,
+            OWNER,
+            tool,
+            retry={
+                "requestState": asked["result"]["requestState"],
+                "inputResponses": {ELICITATION_ID: {"action": "accept"}},
+            },
+        )
+    finally:
+        _pending_policy_ask_writes.pop(ELICITATION_ID, None)
+
+    assert "error" not in retried, retried
+    assert len(dispatched) == 1
+    if tool == "sys_session_list":
+        assert _listed(retried)["sessions"] == [_row(session.shared.id)]
+
+
+def test_an_editor_check_reuses_the_calling_session_row(
+    stores: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The checks reuse the calling session's row the request already loaded, before the call and
+    # again on the arguments it runs with.
+    conversation_store, _permission_store, _agent_store = stores
+    session = _Session(stores, agent_id=AGENT_ID)
+    _through_the_handler(
+        monkeypatch, stores, session, lambda: PolicyResult(action=PolicyAction.ALLOW)
+    )
+    row_reads: list[str] = []
+    _record_statements(conversation_store._conv_engine, row_reads, "FROM conversations")
+
+    def reads(caller: str) -> int:
+        row_reads.clear()
+        assert "error" not in _post(stores, session, caller, "sys_session_get_info")
+        return len(row_reads)
+
+    assert reads(EDITOR) == reads(OWNER)
+
+
+def test_a_listing_over_the_read_bound_fails_closed_without_streaming(
+    stores: Any, executed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = _Session(stores)
+    monkeypatch.setattr(routes_agent, "_LIST_FILTER_MAX_RESULT_BYTES", 1_000)
+    FAKE_RESULT["content"] = _listing(
+        rows=[{**_row(session.shared.id), "title": "x" * 2_000}], sub_agents=[]
+    )
+
+    body = _post(stores, session, EDITOR, "sys_session_list")
+
+    assert "too large" in body["error"]["message"]
+    assert "result" not in body
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "true"])
