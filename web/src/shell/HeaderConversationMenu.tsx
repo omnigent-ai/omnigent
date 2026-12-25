@@ -279,11 +279,16 @@ export function HeaderConversationMenu({
       ? unpinWithUndo(queryClient, togglePinned.mutateAsync, conversation.id, conversation)
       : togglePinned.mutate({ id: conversation.id, pinned: true });
   // Desktop Session → Pin (⌥⌘P), Archive (⇧⌘A) and Fork (⌥⌘F) act on the session shown here.
-  // Like the menu item, Pin waits out a pending pin write (from any row).
-  useDesktopCommand("toggle-pin-session", pinSaving || !canPin ? null : togglePin, {
-    active: isPinned,
+  // Like the menu item, Pin waits out a pending pin write (from any row). A role's current
+  // session leaves Pin and Archive unhandled, so the shell disables them.
+  useDesktopCommand(
+    "toggle-pin-session",
+    pinSaving || !canPin || roleActionsHidden ? null : togglePin,
+    { active: isPinned },
+  );
+  useDesktopCommand("archive-session", roleActionsHidden ? null : archiveConversation, {
+    active: isArchived,
   });
-  useDesktopCommand("archive-session", archiveConversation, { active: isArchived });
   useDesktopCommand("fork-session", canFork && !forkDisabledReason ? onFork : null);
   const desktopShortcuts = supportsDesktopCommands();
   const runOpenSessionCommand = (id: OpenSessionCommandId) => {
@@ -328,6 +333,7 @@ export function HeaderConversationMenu({
     facts: {
       canAddAgent: canAddAgent === true,
       pinnable: canPin,
+      factoryRoleCurrent: roleActionsHidden,
       pinned: isPinned,
       pinSaving,
       canShare,

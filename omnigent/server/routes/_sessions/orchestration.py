@@ -186,6 +186,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
+    level_rank,
     local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
@@ -1738,7 +1739,7 @@ def _build_session_list_item(
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
-        level = project_level if level is None else max(level, project_level)
+        level = project_level if level is None else max(level, project_level, key=level_rank)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.

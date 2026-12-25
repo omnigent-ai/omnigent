@@ -7284,6 +7284,7 @@ def create_runner_app(
             ClaudeBridgeNotReady,
             bridge_dir_for_bridge_id,
             post_tools_changed,
+            relay_caller_thread_id,
             start_tool_relay,
         )
 
@@ -7453,15 +7454,28 @@ def create_runner_app(
             name: str,
             arguments: _JsonObject,
         ) -> _JsonObject:
+            caller_session_id = _captured_session_id
+            # A Codex side chat shares its parent's relay; it messages as its own session.
+            # The lookup reads the forwarder's verified registration state only,
+            # so unmapped threads and ordinary sub-agents keep the parent here.
+            if name == "sys_session_message" and (thread_id := relay_caller_thread_id()):
+                from omnigent.harnesses.codex_native.side_chat import (
+                    side_chat_session_for_thread,
+                )
+
+                caller_session_id = (
+                    await side_chat_session_for_thread(_captured_session_id, thread_id)
+                    or caller_session_id
+                )
             result_str = await ProxyMcpManager(
-                _captured_session_id,
+                caller_session_id,
                 server_client,
                 publish_event=_publish_event,
                 execution_registry=mcp_execution_registry,
                 reattach_client_factory=mcp_reattach_client_factory,
                 local_executor=execute_mcp_locally,
-                compaction_admission_guard=_compaction_origin_guard(_captured_session_id),
-                turn_context=_live_mcp_turns.get(_captured_session_id),
+                compaction_admission_guard=_compaction_origin_guard(caller_session_id),
+                turn_context=_live_mcp_turns.get(caller_session_id),
                 factory_role_automation=_factory_role_automation(_captured_session_id),
             ).call_tool(relay_spec, name, arguments)
             try:
