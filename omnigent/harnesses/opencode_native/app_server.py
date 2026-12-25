@@ -71,6 +71,7 @@ from omnigent.harnesses.opencode_native.client import (
     opencode_version_check_skipped,
 )
 from omnigent.harnesses.opencode_native.provider import build_opencode_config_gate_content
+from omnigent.inner._proc import process_create_time
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
 
@@ -311,23 +312,15 @@ def _process_start_id(pid: int) -> str | None:
     if os.path.isdir("/proc"):
         return _linux_process_start_id(pid)
     try:
-        return f"psutil:{float(psutil.Process(pid).create_time()):.3f}"
+        stamp = process_create_time(pid)
     except (psutil.Error, OSError):
         return None
+    return None if stamp is None else f"psutil:{stamp!r}"
 
 
 def _start_id_matches(actual: str | None, expected: str) -> bool:
-    """Compare two process-generation identifiers from :func:`_process_start_id`."""
-    if actual is None:
-        return False
-    if expected.startswith("linux:"):
-        return actual == expected
-    if expected.startswith("psutil:") and actual.startswith("psutil:"):
-        try:
-            return abs(float(actual.split(":", 1)[1]) - float(expected.split(":", 1)[1])) <= 1.0
-        except ValueError:
-            return False
-    return False
+    """Compare two process-generation identifiers from :func:`_process_start_id` exactly."""
+    return actual is not None and actual == expected
 
 
 def _process_tree_listens_on(

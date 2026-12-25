@@ -2079,7 +2079,7 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
-    await asyncio.to_thread(clear_bridge_state, bridge_dir)
+    await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
     # opencode reads providers, MCP, plugins and permissions only from its config
@@ -2314,7 +2314,8 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
-        await asyncio.to_thread(
+        # Joined: a cancelled launch must not publish state after its server closes.
+        await to_thread_joined(
             write_bridge_state,
             bridge_dir,
             OpenCodeNativeBridgeState(

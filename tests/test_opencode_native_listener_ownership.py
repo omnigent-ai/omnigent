@@ -4,6 +4,7 @@ listening socket."""
 
 import asyncio
 import contextlib
+import functools
 import os
 import signal
 import socket
@@ -425,7 +426,9 @@ def test_server_and_bridge_clients_succeed_against_owned_child_http_server(
         child.wait()
 
 
-def test_lookup_rejects_mismatched_start_id_for_pid_reuse() -> None:
+def test_lookup_rejects_mismatched_start_id_for_pid_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     child = _child(
         "import socket,sys,time\n"
         "s=socket.socket();s.bind(('127.0.0.1',0));s.listen()\n"
@@ -441,6 +444,15 @@ def test_lookup_rejects_mismatched_start_id_for_pid_reuse() -> None:
         assert not app_server._process_tree_listens_on(
             child.pid, hostname=_HOST, port=port, expected_start_id=f"{real_start_id}-stale"
         )
+        # Off Linux, a generation created half a second earlier is a different process.
+        real_isdir = os.path.isdir
+        monkeypatch.setattr(os.path, "isdir", lambda path: path != "/proc" and real_isdir(path))
+        monkeypatch.setattr(app_server, "process_create_time", lambda pid: 1000.5)
+        listens = functools.partial(
+            app_server._process_tree_listens_on, child.pid, hostname=_HOST, port=port
+        )
+        assert listens(expected_start_id=app_server._process_start_id(child.pid))
+        assert not listens(expected_start_id=f"psutil:{1000.0!r}")
     finally:
         child.kill()
         child.wait()
