@@ -7102,7 +7102,7 @@ async def _maybe_relaunch_managed_sandbox(
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
-    dropped_local_tunnel: bool = False,
+    held_local_tunnel: bool = False,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7142,9 +7142,9 @@ async def _maybe_relaunch_managed_sandbox(
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
-    :param dropped_local_tunnel: Whether the caller just dropped this replica's stale
-        tunnel to the host. Its heartbeats can keep the row online, so even a wake no
-        request started then resumes a running sandbox.
+    :param held_local_tunnel: Whether this replica held a tunnel to the host when the
+        caller decided to wake it. Its heartbeats can keep the row online, so even a wake
+        no request started then resumes a running sandbox.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7209,9 +7209,9 @@ async def _maybe_relaunch_managed_sandbox(
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
                 # A wake no request started skips a running sandbox whose host is live elsewhere,
-                # unless the row may read online only through the tunnel just dropped here.
+                # unless the row may read online only through a tunnel this replica held.
                 skip_if_running=not (
-                    dropped_local_tunnel
+                    held_local_tunnel
                     or (isinstance(request, Request) if request_driven is None else request_driven)
                 ),
             )
@@ -7537,7 +7537,10 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     ):
         return False
 
-    dropped_local_tunnel = host_registry is not None and host_registry.deregister(conv.host_id)
+    removed_local_tunnel = host_registry is not None and host_registry.deregister(conv.host_id)
+    # The tunnel's own teardown may have removed it since it was read; its heartbeats
+    # can still have kept the row online until then.
+    held_local_tunnel = host_conn is not None or removed_local_tunnel
     if tunnel_registry is not None and conv.runner_id is not None:
         # A stale tunnel is torn down, not handed to another replica.
         tunnel_registry.deregister(conv.runner_id, retire=False)
@@ -7565,7 +7568,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
-        dropped_local_tunnel=dropped_local_tunnel,
+        held_local_tunnel=held_local_tunnel,
     )
 
 

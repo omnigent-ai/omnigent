@@ -5030,8 +5030,18 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
 
 @pytest.mark.parametrize(
     ("caller", "single_flight"),
-    [("request-joins-wake", True), ("timer-starts-wake", True), ("timer-starts-wake", False)],
-    ids=["request-joins-wake", "timer-starts-wake-on", "timer-starts-wake-off"],
+    [
+        ("request-joins-wake", True),
+        ("timer-starts-wake", True),
+        ("timer-starts-wake", False),
+        ("timer-after-tunnel-teardown", True),
+    ],
+    ids=[
+        "request-joins-wake",
+        "timer-starts-wake-on",
+        "timer-starts-wake-off",
+        "timer-after-tunnel-teardown",
+    ],
 )
 async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     db_uri: str,
@@ -5042,10 +5052,10 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
 ) -> None:
     """A wake resumes a running host this replica has no live tunnel to, as with the flag off.
 
-    A timer's wake that drops this replica's stale tunnel resumes it: that tunnel's heartbeats
-    kept the row online. A side chat's request that joins a timer's wake that skipped a host live
-    elsewhere still gets it resumed; recovery passes no request on, so its routing key doesn't
-    guard the source's wake.
+    A timer's wake that finds this replica's stale tunnel resumes it, even once the tunnel's
+    own teardown has removed it: that tunnel's heartbeats kept the row online. A side chat's
+    request that joins a timer's wake that skipped a host live elsewhere still gets it
+    resumed; recovery passes no request on, so its routing key doesn't guard the source's wake.
     """
     from starlette.requests import Request
 
@@ -5066,7 +5076,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     conv_store = SqlAlchemyConversationStore(db_uri)
     host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
     registry = HostRegistry()
-    if caller == "timer-starts-wake":
+    if caller != "request-joins-wake":
         # The row is still fresh, but this replica's tunnel to the host has gone silent.
         registry.register(
             host.host_id,
@@ -5102,6 +5112,22 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     )
     requestless: asyncio.Task[object] | None = None
     release = threading.Event()
+    if caller == "timer-after-tunnel-teardown":
+        loop = asyncio.get_running_loop()
+        report_running = fake.is_running
+        torn_down = threading.Event()
+
+        def _tear_down_tunnel() -> None:
+            registry.deregister(host.host_id)
+            torn_down.set()
+
+        def _status_during_teardown(sandbox_id: str) -> bool | None:
+            # The tunnel's own teardown removes it while the recovery asks the provider.
+            loop.call_soon_threadsafe(_tear_down_tunnel)
+            assert torn_down.wait(5)
+            return report_running(sandbox_id)
+
+        fake.is_running = _status_during_teardown  # type: ignore[method-assign]
     if caller == "request-joins-wake":
         status_calls = 0
         held = threading.Event()
