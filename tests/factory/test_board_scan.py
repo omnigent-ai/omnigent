@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,9 +16,15 @@ import httpx
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    account_generation,
+    current_account_user,
+)
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background, board_scan, ticket_store, tickets
 from omnigent.factory.assignees import Roles
 from omnigent.factory.board_scan import (
@@ -33,18 +40,21 @@ from omnigent.factory.notifications import FactoryNotifications
 from omnigent.factory.responder import ticket_batch_turn
 from omnigent.factory.ticket_store import NOTIFICATION_QUEUED, EventActor
 from omnigent.factory.tickets import event_view
+from omnigent.factory.work_rules import software_template, work_rules_fingerprint
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server import github_pr_status
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
-from tests.factory.test_notifications import OWNER, _Board
+from tests.factory.test_notifications import OWNER, _Board, _Lookup, _UnreadableAnswer
 
 
 @pytest.fixture
@@ -615,6 +625,87 @@ async def test_stall_reminder_reaches_the_live_role_then_one_router_follow_up(
     assert len(_turns_to(board, role_session, "stalled")) == role_stalls
     assert len(_turns_to(board, lead, "stalled")) == router_stalls
     assert len(_turns_to(board, lead, "has not acted")) == follow_ups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook_failure", "asks_per_failure"),
+    [("raised", 1), ("unreadable-answer", 2)],
+    ids=["raised", "unreadable-answer"],
+)
+async def test_a_failing_router_lookup_waits_out_its_backoff_across_board_scans(
+    scan_board, caplog, hook_failure, asks_per_failure
+):
+    # A due timed wait set by a person has no setter, so each scan asks the router. The router's
+    # lookup fails, so the scans inside its backoff do not ask the hook again. Without a delivery
+    # adapter the scan logs a traceback, which must not carry the hook's error text. An unreadable
+    # answer also costs a second ask per scan, for the id the router reads from it.
+    board, clock = scan_board
+    private_marker = "private-hook-detail-7f3a"
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    due = datetime.fromtimestamp(clock() + 60, UTC).isoformat()
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": f"{due} Check the schema"}],
+    )
+    calls: list[tuple[str, ...]] = []
+
+    def lookup(project, session_ids):
+        calls.append(tuple(session_ids))
+        if hook_failure == "raised":
+            raise TimeoutError(f"The session plane timed out: {private_marker}")
+        return _UnreadableAnswer(private_marker)
+
+    board.worker = _worker(board, clock, resolve_sessions=lookup, scan_interval=lambda: 5.0)
+    clock.now += 120
+    for _ in range(6):  # Six scans, 5 s apart, all inside the 30 s backoff of the first failure.
+        board.worker._end_pass_sessions()  # Each scan runs in a pass that starts with no answers.
+        await board.worker._board_scan.maybe_scan(leased=False)
+        clock.now += 5
+    assert "deferred project" in caplog.text
+    assert private_marker not in caplog.text
+    assert len(calls) == asks_per_failure
+    clock.now += 1  # Past the backoff, so the next scan asks again.
+    board.worker._end_pass_sessions()
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(calls) == 2 * asks_per_failure
+    assert private_marker not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_board_scan_after_a_pass_that_spent_its_budget_still_reminds_the_router(
+    scan_board, monkeypatch
+):
+    # A pass that uses the project's lookup budget must not refuse the next board scan's router.
+    monkeypatch.setattr(
+        "omnigent.factory.notifications.MAX_SESSION_LOOKUPS_PER_PROJECT_PER_PASS", 2
+    )
+    board, clock = scan_board
+    project = board.project()
+    board.lead(project)
+    role = board.role(project, "Engineer")
+    ticket = _ticket(board, project, role)
+    due = datetime.fromtimestamp(clock() + 60, UTC).isoformat()
+    tickets.update_ticket(
+        board.factory,
+        board.person(project),
+        ticket["id"],
+        add_labels=[{"key": "waiting", "value": f"{due} Check the schema"}],
+    )
+    board.worker = _worker(board, clock, resolve_sessions=_Lookup(board))
+    for _ in range(3):  # Three sessions, each a unit that needs a lookup: the third is held.
+        board.comment(project, board.ticket(project, board.session(project)), "Status?")
+    await board.worker.run_pass()
+    clock.now += 120
+    await board.worker._board_scan.maybe_scan(leased=False)
+    reminders = _reminders(board, project, ticket)
+    assert len(reminders) == 1
+    assert "is due" in reminders[0].payload["text"]
 
 
 @pytest.mark.asyncio
@@ -1426,6 +1517,67 @@ def test_reminder_identity_is_workspace_scoped():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supplied_scope", [False, True], ids=["no-owner-hook", "owner-hook"])
+async def test_scan_binds_the_project_owner_as_the_outbox_does(
+    scan_board, monkeypatch, supplied_scope
+):
+    # The default scope stands in for a deployment that reads users only inside a request.
+    # Without an owner hook the scan never calls it: it binds the owner's tickets-store
+    # generation, as the outbox's passes do. A supplied hook still binds the owner.
+    board, clock = scan_board
+    owner = SqlAlchemyAccountStore(board.db_uri).create_user_with_password(OWNER, "initial")
+    project = board.project()
+    board.lead(project)
+    ticket = _ticket(board, project, board.role(project, "Engineer"))
+    hook_owners: list[str | None] = []
+
+    def request_only_scope(_owner_id: str | None):
+        raise RuntimeError("no request is bound")
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        hook_owners.append(owner_id)
+        with account_authority_scope(owner_id, owner.account_generation):
+            yield
+
+    bound: list[tuple[str | None, str | None]] = []
+    append = board.factory.tickets.append_scan_reminder
+
+    def recorded_append(*args, **kwargs):
+        bound.append((current_account_user(), account_generation(OWNER)))
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(board.factory.tickets, "append_scan_reminder", recorded_append)
+    board.worker = _worker(
+        board,
+        clock,
+        default_owner_scope=request_only_scope,
+        owner_scope=owner_scope if supplied_scope else None,
+    )
+    clock.now += 1801
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, ticket)) == 1
+    assert bound == [(OWNER, owner.account_generation)]
+    assert hook_owners == ([OWNER] if supplied_scope else [])
+
+
+def test_scan_owner_scope_is_revoked_when_the_owner_generation_rotates(scan_board):
+    # The scope the scan binds without a hook is the outbox's: a generation rotated after it
+    # was bound fails the authority check, as test_poll_binds_owner_generation's revoke row does.
+    board, _ = scan_board
+    accounts = SqlAlchemyAccountStore(board.db_uri)
+    permissions = SqlAlchemyPermissionStore(board.db_uri)
+    accounts.create_user_with_password(OWNER, "initial")
+    project = board.project()
+    with asyncio.run(background.project_owner_scope(board.factory, project)):
+        permissions.validate_account_authority(OWNER)
+        accounts.update_password(OWNER, "rotated", revoke_sessions=True)
+        with pytest.raises(OmnigentError) as revoked:
+            permissions.validate_account_authority(OWNER)
+    assert revoked.value.code == ErrorCode.UNAUTHORIZED
+
+
+@pytest.mark.asyncio
 async def test_project_read_failure_does_not_stall_other_projects(scan_board, caplog):
     # A real connection fault must not starve later boards or prevent cursor continuation.
     board, clock = scan_board
@@ -1698,27 +1850,79 @@ def _in_review(board: _Board, project, role, numbers: list[int], stage_id: str =
 
 
 @pytest.mark.asyncio
-async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(scan_board, github):
-    # A merge on GitHub leaves no ticket event, so only the scan's read can notice it.
+@pytest.mark.parametrize(
+    ("question", "sign_off", "cleared"),
+    [
+        ("Please merge {url}", False, True),
+        ("Which release should include {url}?", False, False),
+        ("Please merge {url}", True, False),
+    ],
+    ids=[
+        "merge-url",
+        "unrelated-question",
+        "sign-off",
+    ],
+)
+async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(
+    scan_board, github, question, sign_off, cleared
+):
+    """External merges settle only their merge asks, atomically with a durable, deduped wake."""
     board, clock = scan_board
     project = board.project()
+    if sign_off:
+        project = board.factory.settings.update(
+            project.id,
+            actor_user_id=OWNER,
+            changes={"work_rules": software_template().document()},
+            expected_config='"' + work_rules_fingerprint({}) + '"',
+        )
+        assert project is not None
     role = board.role(project, "Engineer")
     ticket = _in_review(board, project, role, [7])
     fake = _GitHub({7: "merged"}, clock)
+    number = next(iter(fake.states))
+    url = _PR.format(number)
+    preserved = [
+        {"key": "approved", "value": "a" * 40},
+        {"key": "gate-ok", "value": "a" * 40},
+        {"key": "waiting", "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat()},
+    ]
+    if sign_off:
+        preserved.append({"key": "risk", "value": "Check the release"})
+    tickets.update_ticket(board.factory, board.person(project), ticket["id"], add_labels=preserved)
+    asked = tickets.update_ticket(
+        board.factory,
+        board.agent(project, role.active_session_id),
+        ticket["id"],
+        add_labels=[{"key": "needs-human", "value": "Check the published change"}],
+        comment=question.format(url=url),
+    )["ask"]
+    assert asked is not None
+    assert asked["reason"] == ("risk-ok" if sign_off else "question")
     board.worker = _scanner(board, clock, fake)
     await board.worker._board_scan.maybe_scan(leased=False)
     reminders = _reminders(board, project, ticket)
     assert len(reminders) == 1
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None
+    current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
+    assert current["ask"] == (None if cleared else asked), (
+        "merged PR left its merge ask open" if cleared else "merged PR cleared an unfinished ask"
+    )
+    assert all(label in stored.labels for label in preserved)
     # Only the ticket's own number and title, the URL and that it merged; nothing else
     # read with the owner's token reaches project members.
-    assert reminders[0].payload["text"] == (
+    expected = (
         f'{SYSTEM_MESSAGE_PREFIX}T-{stored.number} "{stored.title}": '
         f"linked PR {_PR.format(7)} merged. Verify it delivers this ticket's approved change, "
         "then finish any duties still open on the ticket. This reminder doesn't move or "
         "accept the ticket."
     )
+    if cleared:
+        expected += " The merge ask was cleared because this PR has merged."
+        assert reminders[0].payload["cleared_by"] == "merge"
+        assert reminders[0].payload["changes"]["labels"] == stored.labels
+    assert reminders[0].payload["text"] == expected
     await board.worker.run_pass()
     woken = [turn for turn in board.sent.turns if _PR.format(7) in turn.text]
     assert [turn.session_id for turn in woken] == [role.active_session_id]
@@ -1732,6 +1936,11 @@ async def test_external_merge_wakes_the_role_once_across_rescans_and_restarts(sc
     assert len([turn for turn in board.sent.turns if _PR.format(7) in turn.text]) == 1
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == "review"  # Only the role closes it.
+    current = tickets.get_ticket(board.factory, board.person(project), ticket["id"])
+    assert current["ask"] == (None if cleared else asked)
+    events = board.factory.tickets.list_events(project.id, ticket["id"]).items
+    assert sum(event.kind == "ask" for event in events) == 1
+    assert fake.pull_reads == {number: 2}  # One existing read per scanner instance.
 
 
 @pytest.mark.asyncio
@@ -1847,7 +2056,7 @@ async def test_every_active_stage_hears_its_pr_merged(
             "key": "waiting",
             "value": datetime.fromtimestamp(clock() + 86_400, UTC).isoformat() + " CI",
         },
-        "needs-human": {"key": "needs-human", "value": "question"},
+        "needs-human": {"key": "needs-human", "value": f"Please merge {_PR.format(7)}"},
     }.get(hold)
     if label:
         tickets.update_ticket(
@@ -1860,7 +2069,10 @@ async def test_every_active_stage_hears_its_pr_merged(
     assert sum(_PR.format(7) in text for text in texts) == reminded
     stored = board.factory.tickets.get_ticket(project.id, ticket["id"])
     assert stored is not None and stored.stage_id == stage_id
-    assert label is None or label in stored.labels
+    if hold == "needs-human":
+        assert all(label["key"] != "needs-human" for label in stored.labels)
+    else:
+        assert label is None or label in stored.labels
 
 
 @pytest.mark.asyncio

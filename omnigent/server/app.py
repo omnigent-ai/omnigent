@@ -85,12 +85,14 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_ids import UUID_SESSION_IDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider
+from omnigent.factory.ticket_activity_forward import TicketActivityForwarder
 from omnigent.factory.tools import FactoryTools
 from omnigent.harness_plugins import (
     NativeHarnessProvider,
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
@@ -134,6 +136,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
@@ -141,6 +144,7 @@ from omnigent.server.feature_flags import (
     FeatureFlags,
     deployment_gate_enabled,
     factory_enabled,
+    factory_ticket_activity_forward_enabled,
     harness_install_enabled,
     resolve_feature_flags,
     serve_feature_flags,
@@ -168,7 +172,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
-from omnigent.server.routes._host_launch import routed_slice_key
+from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
@@ -278,7 +282,13 @@ if TYPE_CHECKING:
     from omnigent.entities import Agent, Conversation
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
     from omnigent.onboarding.acp_auth import AcpAgentEntry
-    from omnigent.planes.api import RoleSessions, SessionEvents, TicketWrites, TurnDelivery
+    from omnigent.planes.api import (
+        RoleSessions,
+        SessionEvents,
+        TicketActivityPeer,
+        TicketWrites,
+        TurnDelivery,
+    )
 
 _logger = logging.getLogger(__name__)
 
@@ -368,6 +378,8 @@ class ServerInfoResponse(BaseModel):
     durable_initial_input: bool = False
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
+    # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
+    factory_project_settings_changes: bool = False
     sandbox_provider: str | None
     sandbox_providers: list[str]
     # UI-relevant capability flags per launchable provider, e.g.
@@ -382,6 +394,7 @@ class ServerInfoResponse(BaseModel):
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
+    comment_sharing_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -398,6 +411,10 @@ class ServerInfoResponse(BaseModel):
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
+    # Whether the same batch call takes ``dismiss: true`` and closes open
+    # (unread or read) items with the ``not_now`` resolution, atomically
+    # open-only.
+    inbox_dismiss_all: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -489,6 +506,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -507,6 +527,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/rewind and GET .../items?type=; absent on older servers,
     # which clients treat as unsupported.
     session_rewind: bool = False
+    # POST /v1/sessions/{id}/fork accepts ``continuation``; absent or false means a runner
+    # must not send it, so a terminal rewind leaves the chat where it is.
+    session_fork_continuation: bool = False
     # GET/DELETE /v1/sessions/{id}/pull-requests and SessionListItem.pull_request;
     # absent on older servers, which clients treat as unsupported.
     session_pull_requests: bool = False
@@ -2637,6 +2660,18 @@ def _runner_owner_from_bound_sessions(conversation_store: Any, runner_id: str) -
     return None
 
 
+def _forward_ticket_activity(app_inst: FastAPI) -> Callable[[], None] | None:
+    """Forward this server's ticket activity to its wired peer; returns the remover, if any."""
+    peer = app_inst.state.ticket_activity_peer
+    if peer is None or app_inst.state.factory is None:
+        return None
+    return app_inst.state.factory.forward_ticket_activity(
+        TicketActivityForwarder(
+            peer, enabled=lambda: app_inst.state.factory_ticket_activity_forward_gate()
+        )
+    )
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2673,6 +2708,7 @@ def create_app(
     ) = None,
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
+    comment_sharing: bool | Callable[[], bool] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -2693,6 +2729,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
     space_store: SpaceStore | None = None,
@@ -2706,6 +2743,7 @@ def create_app(
     factory_board_scan_delivery: BoardScanDelivery | None = None,
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
+    ticket_activity_peer: "TicketActivityPeer | None" = None,
     role_sessions: "RoleSessions | None" = None,
     ticket_writes: "TicketWrites | None" = None,
     ticket_writes_enabled: DeploymentGate = False,
@@ -2775,10 +2813,11 @@ def create_app(
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call. Project deletion also uses
         the provider's grant cleanup, even while Factory access is off.
-    :param factory_sharing_allowed: Whether a project's owner may create new project shares
-        and Slack channel links, called with the owner's id on each create. ``None`` allows
-        every owner. A call that raises or doesn't return ``True`` refuses. Existing shares
-        and links are not checked.
+    :param factory_sharing_allowed: Whether a project's owner may create Editor/Manager
+        shares and Slack channel links. Called with the owner's id on each create and when
+        listing a project's shares to report Editor/Manager grantability, so it must be cheap.
+        ``None`` allows every owner. A call that raises or doesn't return ``True`` refuses.
+        Existing access and links are not revalidated.
     :param factory_owner_scope: Owner context for Factory work; ``None`` uses account authority.
         Entered for each project on every notification page and at other per-call sites,
         so it must be cheap, work without a workspace request and accept a ``None`` owner.
@@ -2959,15 +2998,41 @@ def create_app(
         :func:`~omnigent.server.server_config.parse_filesystem_attachment_policy`).
         A callable is evaluated per request. ``None`` uses the server config
         key of the same name, read at startup.
+    :param comment_sharing: Whether comment-only (level 5) grants may be
+        created. When disabled, such grants are rejected (403) and the Share
+        modal hides the Comment option; existing comment grants keep working.
+        Accepts a static bool, a zero-arg callable resolved per request, or
+        ``None`` — which follows the ``comment_sharing`` release feature in
+        ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
+        ``comment_sharing_enabled``.
+        Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
+        build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
+    :param host_liveness_ttl_s: Freshness window (seconds) within which a stored
+        ``online`` host counts as live, for three readers only: the host list
+        and detail status, the offline-versus-wrong-replica answer for a host
+        that isn't on this replica, and the session-import offline message. A
+        float freezes it at boot; a zero-arg ``Callable`` is evaluated on each
+        use. ``None`` (default) keeps the module default
+        (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`), as does a
+        callable that raises or returns a value that isn't positive after
+        ``int()``: each reader logs a warning and uses the default. Every other
+        host liveness check, managed-host recovery included, keeps the fixed
+        ``HOST_LIVENESS_TTL_S``. The host tunnel writes a connected host's
+        heartbeat with every ping, and pings at most half this window and at most
+        that fixed window less one default interval apart
+        (:func:`~omnigent.server.routes.host_tunnel.host_ping_interval_s`), so
+        those checks stay correct at any ping cadence and any value here.
     :param base_path: Public URL prefix the server is served under by a
         reverse proxy, e.g. ``"/proxy/6767"`` (code-server port proxy).
         ``None`` reads ``OMNIGENT_WEB_BASE_PATH``; empty/``"/"`` is a normal
         root deployment.
     :param plane: Route and worker ownership: all (default), session or project.
     :param session_events: Optional receiver for batches sent by the session plane.
+    :param ticket_activity_peer: Optional peer that receives this server's ticket activity
+        hints while the forwarding gate is open. ``None`` forwards nothing.
     :param host_sharded: Whether replicas sit behind a router that keys host
         and runner tunnels by host_id. When ``True``, a host-scoped request
         for a live host whose tunnel is on another replica returns 400
@@ -2982,6 +3047,10 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
+    conversation_store.saved_message_delivery_enabled = lambda: deployment_gate_enabled(
+        lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
+        "saved_message_delivery",
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3259,6 +3328,9 @@ def create_app(
             github_credential=lambda user_id: github_pr_status.viewer_credential(
                 app.state, user_id
             ),
+            # A deployment whose background work can't read sessions looks them up through
+            # its own lookup; without one, the outbox reads sessions as it always has.
+            resolve_sessions=getattr(app.state, "factory_resolve_sessions", None),
         )
 
     @asynccontextmanager
@@ -3288,6 +3360,12 @@ def create_app(
         # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
+        from omnigent.server.child_questions import (
+            start_child_question_registrations,
+            stop_child_question_registrations,
+        )
+
+        start_child_question_registrations()
         _to_thread.current_default_thread_limiter().total_tokens = 200
 
         # Warn about dropped framing sources and log the effective policy once at startup.
@@ -3346,12 +3424,15 @@ def create_app(
             app_inst.state.factory_retention_task = None
             # The loops outlive the request that may start them, so they keep this context.
             app_inst.state.project_loop_context = contextvars.copy_context()
+            remove_ticket_activity_forwarder = _forward_ticket_activity(app_inst)
             try:
                 if await asyncio.to_thread(project_background_open):
                     ensure_project_factory_loops()
                 with monitor_event_loop():
                     yield
             finally:
+                if remove_ticket_activity_forwarder is not None:
+                    await asyncio.to_thread(remove_ticket_activity_forwarder)
                 session_triggers.configure(None)
                 metrics_publish_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -3714,10 +3795,17 @@ def create_app(
             stuck_tool_calls.start()
         # Startup is done; uvicorn starts serving once this lifespan yields.
         froze_startup_heap = _freeze_startup_heap()
+        # The session plane serves no ticket writes, so it has nothing to forward.
+        remove_ticket_activity_forwarder = (
+            _forward_ticket_activity(app) if plane != "session" else None
+        )
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if remove_ticket_activity_forwarder is not None:
+                await asyncio.to_thread(remove_ticket_activity_forwarder)
+            await stop_child_question_registrations()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
@@ -3740,6 +3828,7 @@ def create_app(
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             await stop_factory_retention()
+            await runner_session_initializer.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
@@ -3811,9 +3900,9 @@ def create_app(
         conversation_store,
         permission_store=permission_store,
         auth_provider=auth_provider,
+        project_store=project_store,
     )
-    # This runs on every route that names a session: while Factory is on, an agent can't
-    # reach sessions in another project.
+    # Apply Factory isolation to every route that names a session.
     app = FastAPI(
         title="Omnigent Server",
         lifespan=_lifespan,
@@ -4099,15 +4188,13 @@ def create_app(
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
             ticket_numbers_ready=project_store.ticket_numbers_ready,
-            approval_delegation_enabled=lambda: deployment_gate_enabled(
-                app.state.factory_approval_writers_ready, "factory_approval_writers_ready"
-            ),
             owner_handoffs_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
                 "factory_owner_handoffs",
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -4510,6 +4597,18 @@ def create_app(
             else filesystem_attachment_allowed_extensions
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
+    if comment_sharing is None:
+        # The feature provider is resolved at each use, unlike OMNIGENT_FEATURES,
+        # which is read at startup, so an embedded deployment can answer live.
+        app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
+            Feature.COMMENT_SHARING
+        )
+    elif callable(comment_sharing):
+        _comment_callable = comment_sharing
+        app.state.comment_sharing = lambda: bool(_comment_callable())
+    else:
+        _comment_static = bool(comment_sharing)
+        app.state.comment_sharing = lambda: _comment_static
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -4520,6 +4619,21 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    # Optional deployment-configured host liveness window. A zero-arg callable is
+    # evaluated on each use, so a change applies without a restart; a scalar
+    # freezes it at boot. Left unset when None so readers fall back to the module
+    # default.
+    if host_liveness_ttl_s is not None:
+        app.state.host_liveness_ttl_s = (
+            host_liveness_ttl_s
+            if callable(host_liveness_ttl_s)
+            else (lambda _v=float(host_liveness_ttl_s): _v)
+        )
+    # The "host not on this replica" classifier has no request to read app.state
+    # from, so register the same window there; reset when unset so an app built
+    # without it doesn't inherit a previous app's TTL.
+    configure_host_liveness_ttl(getattr(app.state, "host_liveness_ttl_s", None))
+
     from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
 
     app.add_middleware(
@@ -4529,6 +4643,9 @@ def create_app(
         ),
     )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
+    # Lets session responses show the comment level only to clients that
+    # advertise it (older bundles would read 5 as edit/owner).
+    app.add_middleware(ClientCapabilitiesMiddleware)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
     # outermost WS middleware — a forbidden origin is closed without even
@@ -4676,12 +4793,13 @@ def create_app(
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
-        # A rate limit says when to retry, as the server's own 429s do. It relays a
-        # limit that work for this request hit, not a server budget, so it names no
-        # ``error.limit``.
+        # Relay a rate limit's hint without claiming a server budget. Parent answers
+        # use a short retry delay while their delivery attempt finishes.
         headers = (
             {"Retry-After": str(_rate_limited_retry_after_s(exc))}
             if exc.code == ErrorCode.RATE_LIMITED
+            else {"Retry-After": "2"}
+            if exc.code == ErrorCode.PARENT_ANSWER_IN_FLIGHT
             else None
         )
         return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
@@ -5417,6 +5535,9 @@ def create_app(
         # grant is allowed. Independent of sharing_mode — drives whether the
         # Share modal shows the "Public access" toggle.
         public_sharing_enabled = app.state.public_sharing()
+        # comment_sharing_enabled: whether comment-only grants may be created —
+        # drives whether the Share modal offers the Comment level.
+        comment_sharing_enabled = app.state.comment_sharing()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5503,6 +5624,9 @@ def create_app(
                 "factory_project_updates": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_project_settings_changes": (
+                    app.state.factory is not None and app.state.factory.may_be_enabled()
+                ),
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,
                 "sandbox_provider_capabilities": sandbox_provider_capabilities,
@@ -5511,6 +5635,7 @@ def create_app(
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
+                "comment_sharing_enabled": comment_sharing_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
@@ -5536,6 +5661,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -5544,6 +5670,9 @@ def create_app(
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,
                 "session_rewind": True,
+                "session_fork_continuation": app.state.feature_flags.enabled(
+                    Feature.TERMINAL_REWIND_CONTINUATION
+                ),
                 "chrome_browser_profile_setup": frontend_features[Feature.CHROME_BROWSER.value],
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
@@ -5622,6 +5751,7 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
+                "inbox_dismiss_all": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),
@@ -5769,10 +5899,11 @@ def create_app(
             )
             if plane == "all"
             else None,
+            # The session plane serves the identity-session routes on a split deployment.
             register_role_session_stop=(
                 lambda handler: setattr(app.state, "role_session_stop", handler)
             )
-            if plane == "all"
+            if plane != "project"
             else None,
             register_session_interrupt=(
                 lambda handler: setattr(app.state, "session_interrupt", handler)
@@ -6074,12 +6205,37 @@ def create_app(
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
 
-        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+        def _home_router(
+            space_id: str,
+            project_id: str | None,
+            viewer_id: str,
+            session_id: str | None,
+            reads: HomeSpaceReads,
+        ) -> Any:
             # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
             factory_runtime = getattr(app.state, "factory", None)
-            if factory_runtime is None or not app.state.spaces_available():
+            if (
+                factory_runtime is None
+                or not app.state.spaces_available()
+                or not factory_runtime.enabled_for(viewer_id)
+            ):
                 return None
-            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+            conversation = None
+            if project_id is None:
+                if session_id is None:
+                    return None
+                conversation = reads.conversation(conversation_store, session_id)
+                if conversation is None or conversation.project_id is None:
+                    return None
+                project_id = conversation.project_id
+            return home_space_router_session(
+                factory_runtime,
+                project_id,
+                space_id,
+                viewer_id,
+                conversation=conversation,
+                reads=reads,
+            )
 
         app.include_router(
             spaces.create_spaces_router(
@@ -6151,13 +6307,14 @@ def create_app(
     app.state.factory_background_gate = lambda: factory_enabled(app.state.feature_flags)
     # The project plane's loops follow this gate. Absent or closed, it starts none.
     app.state.factory_project_background_gate = lambda: False
+    # Whether local ticket activity hints go to the ticket_activity_peer, read per hint.
+    app.state.factory_ticket_activity_forward_gate = factory_ticket_activity_forward_enabled
+    # Set by the deployment's plane wiring (see planes/listeners.py), or injected by tests.
+    app.state.ticket_activity_peer = ticket_activity_peer
     # Whether beta storage is ready, asked by every beta path on top of the caller's flag
     # and the project's opt-in. Always, by default; deployments can replace it, for
     # example while their beta tables roll out.
     app.state.factory_beta_ready = lambda: True
-    # Only a deployment enforcing compatible readers and membership writers, including
-    # rollback targets, can attest readiness. Factory opt-in alone is insufficient.
-    app.state.factory_approval_writers_ready = lambda: False
 
     if user_settings_store is not None:
         app.include_router(
@@ -6665,6 +6822,13 @@ def create_app(
 
         if app.state.factory is None or not app.state.factory.may_be_enabled():
             return
+        if (
+            event.get("type") == "response.completed"
+            and event.get("framework_context_injected") is True
+        ):
+            for attempt_id in event.get("framework_context_ids") or ():
+                if isinstance(attempt_id, str):
+                    app.state.factory.backlog.confirmed(session_id, attempt_id)
         owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
         if enabled(app, owner):
             from omnigent.server.routes._sessions.helpers import _resolve_harness

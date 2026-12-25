@@ -6,15 +6,15 @@ when a PR changes the frontend (`web/`).
 
 ## How it works
 
-1. A maintainer adds the `ui-preview` label to a PR. The label — not the PR
-   author — is the gate: the workflow deploys any labelled non-draft PR, forks
-   included, and applying the label needs Triage+ on the repo, so an outside
-   contributor can't self-label their own PR.
-2. The [UI Preview workflow](../workflows/ui-preview.yml) builds the SPA + the
-   Omnigent wheels and deploys them to an ephemeral Databricks App
-   (`omnigent-ui-preview-pr-<N>`).
-3. A comment with the preview URL is posted on the PR and updated on each push.
-4. The app is deleted automatically when the PR is closed.
+1. A maintainer requests a preview by adding the `ui-preview` label to a PR.
+   Applying the label requires Triage access or higher.
+2. For a labelled, non-draft PR, [UI Preview Build](../workflows/ui-preview-build.yml)
+   runs the security gate, builds the SPA and wheels at the PR head SHA, and
+   uploads an app artifact.
+3. [UI Preview](../workflows/ui-preview.yml) deploys that build to an ephemeral
+   Databricks App (`omnigent-ui-preview-pr-<N>`) and updates the PR comment
+   with its URL. Each push starts a new build.
+4. Closing the PR deletes the app even if the label has been removed.
 
 ## Provisioning retries
 
@@ -41,19 +41,19 @@ number and confirm the preview URL posted on the PR opens successfully.
 
 ## Fork PR safety
 
-`ui-preview.yml` runs its build/deploy on `pull_request_target`, so the label is
-a trust boundary a maintainer applies. Two guards keep a labelled fork PR from
-deploying *unreviewed* code when a later commit is pushed (a TOCTOU / "pwn
-request"):
+PR code runs under `pull_request` with a read-only token, no repository secrets
+and uv and pnpm caching disabled. GitHub scopes any cache writes from that run
+to the PR. The `pull_request_target` jobs only post status and clean up closed PRs.
 
-- **Build pins the head SHA.** The build checks out the PR's immutable head SHA,
-  not the live `refs/pull/<n>/merge` ref (which re-points to the newest push), so
-  a run only ever builds one specific, inspectable commit.
-- **Fork deploys need per-run approval.** The secret-bearing `deploy` job runs in
-  the `ui-preview-fork` Environment for fork PRs, so each new commit waits for a
-  human reviewer before it can deploy. Same-repo PRs (maintainers + the
-  resolve-agent bot, which outside contributors can't push to) are trusted and
-  skip the gate.
+After a successful build, the default branch's `workflow_run` handler looks up
+the open, labelled PR by source repository, branch and head SHA. Outside
+contributors' forks require approval in the `ui-preview-fork` environment for
+each deployment. Same-repository PRs and forks authored by owners, members or
+collaborators skip this approval.
+
+Before downloading the artifact, the deploy job checks that the PR is still
+eligible and the commit is current. It takes the artifact from that run and
+attempt only. The deploy runner never checks out or executes PR code.
 
 ## What it is
 

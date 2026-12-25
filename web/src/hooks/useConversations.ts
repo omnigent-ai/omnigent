@@ -31,6 +31,7 @@ import {
   type MutationKey,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentLivenessOrder, streamLiveness } from "@/lib/livenessLedger";
 import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { isSupersededWrite, supersededWriteLanded } from "@/lib/supersededWrite";
@@ -367,6 +368,8 @@ export interface Conversation {
    * list surfaces show it while the host is offline. Absent on older servers.
    */
   pull_request?: SessionPullRequestSummary | null;
+  /** The remaining linked PR numbers in display order. Absent on older servers. */
+  additional_pull_request_numbers?: number[] | null;
   /**
    * Whether the server has imported the session's PRs from its host, so a
    * missing `pull_request` means "none" rather than "not known yet". Absent on
@@ -755,7 +758,8 @@ export async function fetchConversationsPage({
   const readMarker = muteReadMarker();
   // Taken before the request, so a stream report that arrives while it is in flight can
   // be told apart from the state this response describes.
-  const sinceOrder = currentPendingOrder();
+  const sincePendingOrder = currentPendingOrder();
+  const sinceLivenessOrder = currentLivenessOrder();
   // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
   // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
   // hang, and a stalled backend would otherwise hold the sidebar's spinner
@@ -785,8 +789,7 @@ export async function fetchConversationsPage({
     rethrowListTimeout(error, !searchQuery);
     throw error;
   }
-  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
-  const page = keepNewerPendingState(wirePage, sinceOrder);
+  const page = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -871,6 +874,55 @@ export function keepNewerPendingState(
     };
   });
   return changed ? { ...page, data } : page;
+}
+
+/**
+ * Fill omitted `runner_online` / `host_online` fields from the updates stream's
+ * liveness ledger, and let reports arriving after the read started win over
+ * fields an HTTP response did include.
+ */
+export function keepStreamedLiveness(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const streamed = streamLiveness(row.id);
+    if (streamed === undefined) return row;
+    const newerThanRead = streamed.order > sinceOrder;
+    let nextRunner = row.runner_online;
+    if (streamed.runnerOnline !== undefined) {
+      const sameRunner =
+        streamed.runnerId === undefined || (row.runner_id ?? null) === streamed.runnerId;
+      if (newerThanRead || (row.runner_online === undefined && sameRunner)) {
+        nextRunner = streamed.runnerOnline;
+      }
+    }
+    let nextHost = row.host_online;
+    if (streamed.hasHostOnline) {
+      const sameHost = streamed.hostId === undefined || (row.host_id ?? null) === streamed.hostId;
+      if (newerThanRead || (row.host_online === undefined && sameHost)) {
+        nextHost = streamed.hostOnline;
+      }
+    }
+    if (nextRunner === row.runner_online && nextHost === row.host_online) return row;
+    changed = true;
+    return {
+      ...row,
+      ...(nextRunner !== undefined ? { runner_online: nextRunner } : {}),
+      ...(nextHost !== undefined ? { host_online: nextHost } : {}),
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
+
+/** Reconcile an HTTP list page with streamed pending and liveness state. */
+function applyStreamedListState(
+  page: ConversationsPage,
+  sincePendingOrder: number,
+  sinceLivenessOrder: number,
+): ConversationsPage {
+  return keepStreamedLiveness(keepNewerPendingState(page, sincePendingOrder), sinceLivenessOrder);
 }
 
 export async function timeInitialConversationLoad(
@@ -2127,6 +2179,8 @@ async function fetchPinnedScope(
     // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
     // pinned query.
     const readMarker = muteReadMarker();
+    const sincePendingOrder = currentPendingOrder();
+    const sinceLivenessOrder = currentLivenessOrder();
     let wirePage: ConversationsPage;
     try {
       // eslint-disable-next-line no-await-in-loop
@@ -2141,7 +2195,8 @@ async function fetchPinnedScope(
       rethrowListTimeout(error, true);
       throw error;
     }
-    const page = applySessionTombstones(wirePage, readMarker, true);
+    const reconciled = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
+    const page = applySessionTombstones(reconciled, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
     if (
       !page.has_more ||
@@ -3187,7 +3242,7 @@ export async function fetchProjectSessionIds(project: string, limit = 2): Promis
 }
 
 /** One page of the viewer's sessions in a project, newest-first. */
-async function fetchProjectSessionsPage(
+export async function fetchProjectSessionsPage(
   project: string,
   after?: string,
   limit = 20,
@@ -3209,6 +3264,8 @@ async function fetchProjectSessionsPage(
   // Requests are sequential because each page supplies the next cursor.
   for (;;) {
     const readMarker = muteReadMarker();
+    const sincePendingOrder = currentPendingOrder();
+    const sinceLivenessOrder = currentLivenessOrder();
     // eslint-disable-next-line no-await-in-loop
     const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
     // Carries the server's code, so a dead cursor stays recognizable.
@@ -3216,7 +3273,8 @@ async function fetchProjectSessionsPage(
     if (!res.ok) throw await apiErrorFromResponse(res);
     // eslint-disable-next-line no-await-in-loop
     const fetched = (await res.json()) as ConversationsPage;
-    const page = applySessionTombstones(fetched, readMarker, !archived, fetched, project);
+    const reconciled = applyStreamedListState(fetched, sincePendingOrder, sinceLivenessOrder);
+    const page = applySessionTombstones(reconciled, readMarker, !archived, reconciled, project);
     if (!archived) return page;
     const data = page.data.filter((row) => row.archived === true);
     if (data.length || !page.has_more || !page.last_id) return { ...page, data };
@@ -3352,7 +3410,7 @@ export function useDeleteProject() {
           total: ids.length,
         });
       }
-      if (deleteTickets && preview.remaining !== "unknown") {
+      if (deleteTickets && preview.remaining !== "unknown" && preview.remaining > 0) {
         await clearProjectTickets(id, onTicketProgress);
       }
       await apiDeleteProject(id);

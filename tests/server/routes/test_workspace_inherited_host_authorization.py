@@ -20,7 +20,13 @@ from omnigent.api.workspace.v1alpha1 import workspace_connect
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import CAP_WORKSPACE_API
 from omnigent.inner import sandbox
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    UnifiedAuthProvider,
+)
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.sessions import routes_resources
 from omnigent.server.workspace_api import HostTarget
@@ -182,3 +188,33 @@ def test_side_chat_refuses_a_collaborator_without_access_to_its_host_session(
         permissions.grant(COLLABORATOR, parent.id, LEVEL_EDIT)
         assert client.post(url, json={}).status_code == 200
         assert forwarded == [str(tmp_path)]
+
+
+@pytest.mark.parametrize(("level", "allowed"), [(LEVEL_COMMENT, True), (LEVEL_READ, False)])
+def test_a_sub_agents_workspace_takes_the_parents_comment_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, level: int, allowed: bool
+) -> None:
+    """A commenter on the parent keeps a sub-agent's workspace, as on the parent itself,
+    though a Comment grant ranks below Edit; a read-only viewer needs file sharing.
+
+    The sub-agent runs on its own host, so the parent chain decides alone: no host
+    session is checked again."""
+    uri = f"sqlite:///{tmp_path / 'permissions.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    HostStore(uri).upsert_on_connect(HOST_ID, HOST_ID, "local")
+    work = str(tmp_path / "work")
+    parent = conversations.create_conversation(workspace=work)
+    child = conversations.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, host_id=HOST_ID, workspace=work
+    )
+    permissions.grant(COLLABORATOR, parent.id, level)
+    _stub_host_reach(monkeypatch, weak_conversation_id=None)
+    forwarded = _record_forwarded_workspaces(monkeypatch)
+    host = SimpleNamespace(hello=SimpleNamespace(capabilities={CAP_WORKSPACE_API}))
+    app = _app_for(uri, conversations, permissions, host)
+
+    with TestClient(app, headers={"X-Forwarded-Email": COLLABORATOR}) as client:
+        response = client.post(f"/sessions/{child.id}/workspace/{READ_METHOD}", json={})
+    assert response.status_code == (200 if allowed else 403), response.text
+    assert forwarded == ([work] if allowed else [])
