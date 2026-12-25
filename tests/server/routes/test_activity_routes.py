@@ -23,10 +23,9 @@ from fastapi import FastAPI
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.registry import load_registry
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import get_runner_client, pending_elicitations, set_runner_client
 from omnigent.server.activity_reporting import ActivityReport
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._sessions import orchestration
@@ -640,7 +639,7 @@ async def test_each_status_reports_once_in_order(
     }
 
 
-# -- the app with sign-in: who acted ---------------------------------------------------
+# -- the app with sign-in ---------------------------------------------------------------
 
 
 def _alices_session(db_uri: str, *, owned: bool = True, shared: bool = False) -> str:
@@ -691,26 +690,6 @@ async def _revoke(
     return observer, session_id
 
 
-async def _interrupt_naming_another_actor(
-    app: FastAPI, client: httpx.AsyncClient, db_uri: str
-) -> tuple[RecordingObserver, str | None]:
-    conversations = SqlAlchemyConversationStore(db_uri)
-    session_id = conversations.create_conversation().id
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    for user in (_ALICE, _BOB):
-        permissions.ensure_user(user)
-        permissions.grant(user, session_id, LEVEL_EDIT)
-    assert conversations.set_runner_id(session_id, token_bound_runner_id("runner-token"))
-    observer = observe_activity()
-    # The runner bound to the session may name the actor; the report keeps the poster.
-    await client.post(
-        f"/v1/sessions/{session_id}/events",
-        json={"type": "interrupt", "created_by": _BOB, "data": {}},
-        headers={**_AS_ALICE, RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
-    )
-    return observer, session_id
-
-
 _REFUSED = functools.partial
 _GRANTED = {"grantee": _BOB, "level": LEVEL_READ}
 _REVOKED = {"grantee": _BOB, "level": None}
@@ -740,10 +719,9 @@ _REVOKED = {"grantee": _BOB, "level": None}
             _REVOKED,
             id="revoke-refused",
         ),
-        pytest.param(_interrupt_naming_another_actor, "session.input", 202, _ACCEPTED, id="input"),
     ],
 )
-async def test_an_operation_reports_who_asked_for_it(
+async def test_a_signed_in_operation_reports_once_it_ends(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
@@ -754,7 +732,7 @@ async def test_an_operation_reports_who_asked_for_it(
 ) -> None:
     observer, session_id = await run(auth_app, auth_client, db_uri)
 
-    assert _reported(observer, name, session_id, status, attributes).actor_id == _ALICE
+    _reported(observer, name, session_id, status, attributes)
 
 
 async def test_a_create_that_fails_once_its_session_stands_reports_that_session(
@@ -786,7 +764,7 @@ async def test_a_create_that_fails_once_its_session_stands_reports_that_session(
     [session_id] = refused
     assert SqlAlchemyPermissionStore(db_uri).get(_ALICE, session_id) is not None
     (failed,) = observer.named("session.created")
-    assert (failed.session_id, failed.actor_id) == (session_id, _ALICE)
+    assert failed.session_id == session_id
     assert isinstance(failed.error, sa.exc.OperationalError)
     # The error carries no status of its own; the app's handler answers 500.
     assert failed.http_status is None

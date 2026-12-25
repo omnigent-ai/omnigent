@@ -2232,7 +2232,7 @@ def register_core_routes(
         form = await request.form(max_files=21) if content_type == "multipart/form-data" else None
         if form is not None and (form.get("bundle") is not None or "initial_files" not in form):
             with activity_report(
-                "session.created", actor_id=user_id, http_status=201, request=request, bundled=True
+                "session.created", http_status=201, request=request, bundled=True
             ) as report:
                 result = await _create_bundled_session_from_multipart(request, user_id, report)
             # Surface the freshly-minted session id (the request path has no
@@ -2529,7 +2529,6 @@ def register_core_routes(
         try:
             with activity_report(
                 "session.created",
-                actor_id=user_id,
                 http_status=None if role_start else 201,
                 request=None if role_start else request,
                 body=body,
@@ -4975,7 +4974,6 @@ def register_core_routes(
         with activity_report(
             "session.updated",
             session_id=session_id,
-            actor_id=_get_user_id(request, auth_provider),
             http_status=200,
             request=request,
             body=body,
@@ -6569,7 +6567,6 @@ def register_core_routes(
         """
         with activity_report(
             "session.forked",
-            actor_id=_get_user_id(request, auth_provider),
             http_status=201,
             request=request,
             body=body,
@@ -8417,7 +8414,7 @@ def register_core_routes(
             try:
                 # A role restart has no response of its own.
                 with activity_report(
-                    "session.continued", actor_id=user_id, request=request, reason="role_restart"
+                    "session.continued", request=request, reason="role_restart"
                 ) as report:
                     if not await claim():
                         raise OmnigentError(
@@ -8535,7 +8532,6 @@ def register_core_routes(
             reason="rewind",
         ) as report:
             user_id = _get_user_id(request, auth_provider)
-            report.actor_id = user_id
             access = await _require_access_and_level(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )

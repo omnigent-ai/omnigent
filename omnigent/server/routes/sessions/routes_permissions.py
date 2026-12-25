@@ -145,7 +145,6 @@ def register_permissions_routes(
             body=body,
         ) as report:
             user_id = _require_user(request, auth_provider)
-            report.actor_id = user_id
             await _require_access(
                 user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
             )
@@ -254,9 +253,8 @@ def register_permissions_routes(
             request=request,
             grantee=target_user_id,
             level=None,
-        ) as report:
+        ):
             user_id = _require_user(request, auth_provider)
-            report.actor_id = user_id
             # Leaving needs only read access; revoking someone else needs manage.
             leaving_self = target_user_id == user_id
             await _require_access(

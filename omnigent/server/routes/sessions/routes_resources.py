@@ -2957,7 +2957,6 @@ def register_resources_routes(
         with activity_reporting.activity_report(
             "file.uploaded", session_id=session_id, http_status=201, request=request
         ) as report:
-            report.actor_id = _get_user_id(request, auth_provider)
             report.result = await _store_session_file(request, session_id, file, report=report)
         return report.result
 
@@ -4595,7 +4594,6 @@ def register_resources_routes(
         with activity_reporting.activity_report(
             "shell.run",
             session_id=session_id,
-            actor_id=_get_user_id(request, auth_provider),
             http_status=200,
             request=request,
             body=body,

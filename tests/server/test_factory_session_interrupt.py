@@ -642,10 +642,8 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         result = response.json()
                     assert turn.cancelled()
                     if state in ("lead", "remote"):
-                        # The route answers a person's stop with 202. The server submits
-                        # the tool's stop itself, on the target's server when that is
-                        # another one, so that stop has no response of its own. A
-                        # replica that refused the stop reported its error.
+                        # Tool stops have no HTTP response, including across replicas.
+                        # Ignore reports from replicas that refused routing.
                         (stop,) = [
                             r
                             for r in observer.named("session.input")

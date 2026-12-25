@@ -92,9 +92,7 @@ async def test_the_lifespan_keeps_the_observer_create_app_installed(
 def test_a_scope_reports_what_its_block_filled_in_once_it_ends() -> None:
     observer = observe_activity()
     body = object()
-    with activity_report(
-        "session.forked", actor_id="user_1", http_status=201, body=body, joined=False
-    ) as report:
+    with activity_report("session.forked", http_status=201, body=body, joined=False) as report:
         assert observer.reports == []
         report.session_id = "conv_1"
         report.result = "the fork"
@@ -103,10 +101,9 @@ def test_a_scope_reports_what_its_block_filled_in_once_it_ends() -> None:
     report_activity("session.status", session_id="conv_2", status="idle", response_id=None)
     [reported, at_once] = observer.reports
     assert reported is report
-    assert (reported.name, reported.session_id, reported.actor_id, reported.http_status) == (
+    assert (reported.name, reported.session_id, reported.http_status) == (
         "session.forked",
         "conv_1",
-        "user_1",
         201,
     )
     assert reported.body is body

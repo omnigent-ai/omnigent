@@ -1635,7 +1635,7 @@ def register_events_routes(
                                 )
                             )
                         continue
-                    run_user_id, run_conv = await _authorized_conversation(
+                    _, run_conv = await _authorized_conversation(
                         request, session_id, external_transcript=True
                     )
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
@@ -1653,7 +1653,6 @@ def register_events_routes(
                         report_activity(
                             "session.input",
                             session_id=session_id,
-                            actor_id=run_user_id,
                             http_status=http_status,
                             request=request,
                             body=event,
@@ -2364,7 +2363,7 @@ def register_events_routes(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
             )
-        report.actor_id, report.conversation = user_id, conv
+        report.conversation = conv
         if (
             body.type == "message"
             and _has_attachment_block(body.data.get("content"))

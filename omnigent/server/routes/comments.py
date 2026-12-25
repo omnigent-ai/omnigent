@@ -274,7 +274,6 @@ def create_comments_router(
             body=body,
         ) as report:
             user_id = get_user_id(request, auth_provider)
-            report.actor_id = user_id
             await _require_session_access(user_id, session_id, LEVEL_COMMENT)
             # Store writes run in a worker thread so a slow database doesn't stall the
             # event loop. Joined: a cancelled request still waits for its write to land.

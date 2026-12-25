@@ -14,9 +14,9 @@ didn't reach is absent.
     session, which has no request and an ``http_status`` of ``None``. A JSON create is
     reported from the point it starts to store its session, so a request refused before
     that isn't reported; a multipart create that uploads its agent reports every failure
-    of its request. ``bundled``: ``True`` for that multipart create. ``joined``: ``True``
-    when the create lost a race to start a project identity's session and returns the
-    session that won.
+    once its form is read. ``bundled``: ``True`` for that multipart create.
+    ``joined``: ``True`` when the create lost a race to start a project identity's
+    session and returns the session that won.
 ``session.forked``
     ``POST /v1/sessions/{id}/fork``.
 ``session.continued``
@@ -32,7 +32,9 @@ didn't reach is absent.
     steers or stops a turn. ``policy_verdict``: ``"allow"`` when the input-policy check
     let the event through, including an approved ask; its verdict when it denied the
     event. A run of transcript items an events batch stores in one call reports each
-    item once the run is stored; a run that fails reports none of its items.
+    item once the run is stored; a run that fails reports none of its items. A batch
+    entry the server handled reports ``http_status`` ``202``, even when a later entry
+    fails the request.
 ``session.status``
     A status edge a session's harness reported, reported at once rather than with the
     ``session.input`` that carried it. A trailing idle that a failed session holds back
@@ -91,7 +93,6 @@ class ActivityReport:
     :param name: The operation, e.g. ``"session.created"``; see the module docstring.
     :param session_id: The session it concerns. A create's is ``None`` until its
         session is stored, and again once a failure undoes it.
-    :param actor_id: The authenticated user, or ``None`` with auth off.
     :param http_status: The status the server answers with, or the one the error
         carries when the operation failed; ``None`` when there is none, as for an
         operation with no response of its own.
@@ -99,7 +100,9 @@ class ActivityReport:
     :param body: The request's body, the submitted event, or the event that ended a
         relayed turn.
     :param result: What the operation returns. A failed create's session that stands
-        is kept here too.
+        is kept here too. ``session.input``, ``session.status``, ``session.turn_ended``,
+        ``session.permission_changed`` and a role restart's ``session.continued`` leave
+        it ``None``.
     :param conversation: The stored session the operation worked on.
     :param error: The exception the operation raised, when it failed.
     :param attributes: The decisions it made, by name.
@@ -107,7 +110,6 @@ class ActivityReport:
 
     name: str
     session_id: str | None = None
-    actor_id: str | None = None
     http_status: int | None = None
     request: Any = None
     body: Any = None
@@ -145,7 +147,6 @@ def activity_report(
     name: str,
     *,
     session_id: str | None = None,
-    actor_id: str | None = None,
     http_status: int | None = None,
     request: Any = None,
     body: Any = None,
@@ -163,7 +164,6 @@ def activity_report(
     report = ActivityReport(
         name=name,
         session_id=session_id,
-        actor_id=actor_id,
         http_status=http_status,
         request=request,
         body=body,
