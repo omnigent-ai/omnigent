@@ -328,6 +328,29 @@ async def _control(
     return observer, session_id
 
 
+async def _transcript_items_in_a_batch(
+    app: FastAPI, client: httpx.AsyncClient, db_uri: str
+) -> tuple[RecordingObserver, str | None]:
+    session_id = await _session(client)
+    observer = observe_activity()
+    item_data = {
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Done."}],
+        "agent": "test-agent",
+    }
+    item = {
+        "type": "external_conversation_item",
+        "data": {"item_type": "message", "item_data": item_data, "response_id": "resp_1"},
+    }
+    # A run of transcript items is stored in one call, and each reports as it would alone.
+    response = await _post(client, session_id, [item])
+    assert response.status_code == 202, response.text
+    (reported,) = observer.reports
+    assert reported.body.data == item["data"]
+    assert reported.conversation is not None and reported.conversation.id == session_id
+    return observer, session_id
+
+
 async def _side_chat_control(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str, event_type: str, closed: bool = False
 ) -> tuple[RecordingObserver, str | None]:
@@ -498,6 +521,9 @@ _FILE = {"size": 4, "content_type": "text/plain"}
             202,
             _ACCEPTED,
             id="input-batch",
+        ),
+        pytest.param(
+            _transcript_items_in_a_batch, "session.input", 202, {}, id="input-transcript-batch"
         ),
         pytest.param(
             functools.partial(_side_chat_control, event_type="interrupt"),

@@ -1633,18 +1633,30 @@ def register_events_routes(
                                 )
                             )
                         continue
-                    _, run_conv = await _authorized_conversation(
+                    run_user_id, run_conv = await _authorized_conversation(
                         request, session_id, external_transcript=True
                     )
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
+                    events = list(run)
                     item_ids = await _persist_external_conversation_items(
                         session_id,
                         [
                             await _without_claimed_runtime_origin(request, run_conv, event)
-                            for event in run
+                            for event in events
                         ],
                         conversation_store,
                     )
+                    # Stored in one call, each item reports as it would posted alone.
+                    for event in events:
+                        report_activity(
+                            "session.input",
+                            session_id=session_id,
+                            actor_id=run_user_id,
+                            http_status=http_status,
+                            request=request,
+                            body=event,
+                            conversation=run_conv,
+                        )
                     acks.extend({"queued": False, "item_id": item_id} for item_id in item_ids)
                 return acks
             return await _post_event_impl(

@@ -31,6 +31,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.conversation_store import DeliveryClaim
+from tests.server.helpers import observe_activity
 
 _SESSION_ID = "conv_test"
 
@@ -312,6 +313,7 @@ def test_100_item_batch_one_append_one_auth() -> None:
     conversation_store.append call and one get_conversation call."""
     batch = [_assistant_event(response_id=f"r{i}", source_id=f"src_{i}") for i in range(50)]
     batch += [_tool_call_event(f"call_{i}", response_id=f"r{50 + i}") for i in range(50)]
+    observer = observe_activity()
     resp, store = _post(batch)
 
     assert resp.status_code == 202, resp.text
@@ -319,6 +321,9 @@ def test_100_item_batch_one_append_one_auth() -> None:
     assert len(store.get_calls) == 1, f"Expected one authorization, got {len(store.get_calls)}"
     assert len(store.append_calls) == 1, f"Expected one append call, got {len(store.append_calls)}"
     assert len(store.append_calls[0]) == 100
+    # Each item reports once, from that one authorization and append.
+    reported = observer.named("session.input")
+    assert [r.body.data["response_id"] for r in reported] == [f"r{i}" for i in range(100)]
 
 
 def test_ack_shape_matches_per_entry_contract() -> None:
