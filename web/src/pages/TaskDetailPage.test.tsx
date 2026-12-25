@@ -12,7 +12,6 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { factoryKeys } from "@/lib/factoryApi";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation, useNavigationType } from "react-router-dom";
@@ -335,20 +334,11 @@ function LocationProbe() {
   );
 }
 
-function pageTree(initialEntries?: string[], factory = false) {
+function pageTree(initialEntries?: string[]) {
   // QueryClient required by other hooks in the tree (useScheduledTask, etc.).
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
-  if (factory) {
-    queryClient.setQueryDefaults([...factoryKeys.slackLinks("1".repeat(32)), "watchers"], {
-      staleTime: Infinity,
-    });
-    queryClient.setQueryData(
-      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
-      [{ id: "2".repeat(32), manager_task_id: "st_1", desired_state: "active" }],
-    );
-  }
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider>
@@ -2652,49 +2642,6 @@ describe("run history chart", () => {
 });
 
 describe("Factory watcher detail controls", () => {
-  it.each(["task-detail-edit", "task-detail-delete", "task-detail-pause-toggle"] as const)(
-    "hands focus to %s when the binding resolves as unbound",
-    async (control) => {
-      const user = userEvent.setup();
-      let resolveBinding!: (response: Response) => void;
-      const bindingResponse = new Promise<Response>((resolve) => {
-        resolveBinding = resolve;
-      });
-      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
-      onTestFinished(() => fetchBinding.mockRestore());
-      setTask(task({ prompt: factorySlackManager.prompt }));
-      render(
-        <CapabilitiesProvider
-          info={{
-            ...SERVER_INFO_OFFLINE_FALLBACK,
-            features: { factory: true, automations_v2: true },
-          }}
-        >
-          {pageTree()}
-        </CapabilitiesProvider>,
-      );
-      const restricted = screen.getByTestId(control);
-      expect(restricted).toBeDisabled();
-      act(() => restricted.parentElement!.focus());
-      expect(restricted.parentElement).toHaveFocus();
-      await act(async () => {
-        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
-      });
-      await waitFor(() => expect(screen.getByTestId(control)).toBeEnabled());
-      expect(screen.getByTestId(control)).toHaveFocus();
-      await user.keyboard("{Enter}");
-      if (control === "task-detail-edit")
-        expect(screen.getByTestId("edit-dialog-open")).toBeInTheDocument();
-      else if (control === "task-detail-delete")
-        expect(deleteMutate).toHaveBeenCalledWith("st_1", expect.anything());
-      else
-        expect(updateMutate).toHaveBeenCalledWith(
-          { id: "st_1", input: { state: "paused" } },
-          expect.anything(),
-        );
-    },
-  );
-
   it.each(
     (
       [
@@ -2714,7 +2661,22 @@ describe("Factory watcher detail controls", () => {
     "explains $control by $interaction when $state without mutating",
     async ({ state, control, interaction }) => {
       const user = userEvent.setup({ skipHover: true });
-      setTask(task({ prompt: factorySlackManager.prompt, state }));
+      setTask(
+        task({
+          prompt: factorySlackManager.prompt,
+          viewerRole: "owner",
+          managedBy: {
+            kind: "slack_binding",
+            project_id: "1".repeat(32),
+            connection_id: "2".repeat(32),
+            provider: "slack",
+            watcher: "current",
+            slack_channel_id: "C0FACTORY",
+            run_blocked_reason: null,
+          },
+          state,
+        }),
+      );
       render(
         <CapabilitiesProvider
           info={{
@@ -2722,7 +2684,7 @@ describe("Factory watcher detail controls", () => {
             features: { factory: true, automations_v2: true },
           }}
         >
-          {pageTree(undefined, true)}
+          {pageTree()}
         </CapabilitiesProvider>,
       );
       const item = screen.getByTestId(control);
@@ -2731,7 +2693,16 @@ describe("Factory watcher detail controls", () => {
       if (interaction === "hover") await user.hover(wrapper);
       else if (interaction === "click") await user.click(wrapper);
       else {
-        act(() => wrapper.focus());
+        if (control === "task-detail-edit" && state === "active") {
+          for (let step = 0; step < 20 && document.activeElement !== wrapper; step++) {
+            await user.tab();
+            if (
+              document.activeElement !== wrapper &&
+              screen.queryByRole("dialog", { name: "Automation connection" })
+            )
+              await user.keyboard("{Escape}");
+          }
+        } else act(() => wrapper.focus());
         expect(wrapper).toHaveFocus();
         expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();
         await user.keyboard("{Enter} ");
@@ -2739,7 +2710,7 @@ describe("Factory watcher detail controls", () => {
       expect(
         await screen.findByRole("dialog", { name: "Automation connection" }, { timeout: 2000 }),
       ).toHaveTextContent(
-        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+        "This automation is managed by the project's Slack connection in Factory Connections. Go there to pause, resume, repair or disconnect it. Disconnecting unlinks the channel and removes the watcher.",
       );
       expect(item).toBeDisabled();
       fireEvent.click(item);

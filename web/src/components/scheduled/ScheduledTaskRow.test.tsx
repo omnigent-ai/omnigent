@@ -8,10 +8,9 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { factoryKeys } from "@/lib/factoryApi";
 import factorySlackManager from "./__fixtures__/factorySlackManager.json";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScheduledTaskRow } from "./ScheduledTaskRow";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -66,11 +65,7 @@ const NOW = new Date("2026-03-10T12:00:00Z");
 function renderRow(
   t: ScheduledTask,
   handlers: Partial<Parameters<typeof ScheduledTaskRow>[0]> = {},
-  {
-    detailPage = false,
-    factory = false,
-    watcherBindingCached = true,
-  }: { detailPage?: boolean; factory?: boolean; watcherBindingCached?: boolean } = {},
+  { detailPage = false, factory = false }: { detailPage?: boolean; factory?: boolean } = {},
 ) {
   const props = {
     task: t,
@@ -83,11 +78,6 @@ function renderRow(
     ...handlers,
   };
   const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-  if (watcherBindingCached)
-    queryClient.setQueryData(
-      [...factoryKeys.slackLinks("1".repeat(32)), "watchers"],
-      [{ id: "2".repeat(32), manager_task_id: t.id, desired_state: "active" }],
-    );
   render(
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider
@@ -428,9 +418,9 @@ describe("Factory watcher restrictions", () => {
       {},
       { factory: true },
     );
-    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    while (document.activeElement !== screen.getByTestId("task-row-menu")) await user.tab();
+    await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
     const item = screen.getByTestId("task-edit");
-    act(() => item.focus());
     const guidance = await screen.findByRole("dialog", { name: "Automation connection" });
     await user.tab();
     expect(within(guidance).getByRole("link", { name: "Manage in Connections" })).toHaveFocus();
@@ -443,56 +433,6 @@ describe("Factory watcher restrictions", () => {
     act(() => item.focus());
     expect(await screen.findByRole("dialog", { name: "Automation connection" })).toBeVisible();
   });
-
-  it.each(
-    (["dropdown", "context"] as const).flatMap((menu) =>
-      (
-        [
-          ["task-edit", "onEdit"],
-          ["task-delete", "onDelete"],
-          ["task-pause-toggle", "onPauseToggle"],
-        ] as const
-      ).map(([control, handler]) => ({ menu, control, handler })),
-    ),
-  )(
-    "keeps focus on $control in the $menu menu when the binding resolves as unbound",
-    async ({ menu, control, handler }) => {
-      const user = userEvent.setup();
-      let resolveBinding!: (response: Response) => void;
-      const bindingResponse = new Promise<Response>((resolve) => {
-        resolveBinding = resolve;
-      });
-      const fetchBinding = vi.spyOn(globalThis, "fetch").mockReturnValue(bindingResponse);
-      onTestFinished(() => fetchBinding.mockRestore());
-      const props = renderRow(
-        task({ prompt: factorySlackManager.prompt }),
-        {},
-        { factory: true, watcherBindingCached: false },
-      );
-      if (menu === "dropdown")
-        fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-      else fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
-      const item = screen.getByTestId(control);
-      act(() => item.focus());
-      expect(item).toHaveFocus();
-      expect(item).toHaveAttribute("aria-disabled", "true");
-      expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();
-      await user.keyboard("{Enter}");
-      expect(props[handler]).not.toHaveBeenCalled();
-      await act(async () => {
-        resolveBinding(new Response(JSON.stringify({ data: [], next_cursor: null })));
-      });
-      await waitFor(() =>
-        expect(screen.getByTestId(control)).not.toHaveAttribute("aria-disabled", "true"),
-      );
-      expect(screen.getByTestId(control)).toHaveFocus();
-      expect(screen.getByTestId(control)).toBe(item);
-      expect(screen.queryByRole("dialog", { name: "Automation connection" })).toBeNull();
-      expect(screen.getByTestId(control)).not.toHaveAttribute("aria-describedby");
-      await user.keyboard("{Enter}");
-      expect(props[handler]).toHaveBeenCalledExactlyOnceWith(props.task);
-    },
-  );
 
   it.each(
     (
@@ -517,7 +457,20 @@ describe("Factory watcher restrictions", () => {
     async ({ state, menu, control, interaction }) => {
       const user = userEvent.setup({ skipHover: true });
       const props = renderRow(
-        task({ prompt: factorySlackManager.prompt, state }),
+        task({
+          prompt: factorySlackManager.prompt,
+          viewerRole: "owner",
+          managedBy: {
+            kind: "slack_binding",
+            project_id: "1".repeat(32),
+            connection_id: "2".repeat(32),
+            provider: "slack",
+            watcher: "current",
+            slack_channel_id: "C0FACTORY",
+            run_blocked_reason: null,
+          },
+          state,
+        }),
         {},
         { factory: true },
       );
@@ -537,7 +490,7 @@ describe("Factory watcher restrictions", () => {
       expect(
         await screen.findByRole("dialog", { name: "Automation connection" }, { timeout: 2000 }),
       ).toHaveTextContent(
-        "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.",
+        "This automation is managed by the project's Slack connection in Factory Connections. Go there to pause, resume, repair or disconnect it. Disconnecting unlinks the channel and removes the watcher.",
       );
       expect(item).toHaveAttribute("aria-disabled", "true");
       fireEvent.click(item);

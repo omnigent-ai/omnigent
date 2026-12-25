@@ -1,18 +1,14 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { showActionFailed } from "@/lib/actionFailedToast";
 import { showToast } from "@/components/ui/toast";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import {
-  factoryWatcherTarget,
   ScheduledTaskApiError,
   type ScheduledTask,
   type ScheduledTaskManagedBy,
   type VerifiedScheduledTaskManagedBy,
 } from "@/lib/scheduledTasksApi";
-import { factoryKeys, listSlackLinks, type SlackLink } from "@/lib/factoryApi";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
 import {
   SCHEDULED_TASKS_KEY,
   scheduledTaskKey,
@@ -51,10 +47,10 @@ export function factoryWatcherMessage(
 /** Authoritative ownership needs no binding read, including during a repair. */
 export function canRunManagedFactoryWatcher(task: ScheduledTask): boolean {
   if (task.managedBy?.kind === "unverified") return false;
-  const reason = task.managedBy?.run_blocked_reason;
-  if (reason !== undefined) return reason === null && task.viewerRole === "owner";
   return (
-    task.managedBy?.watcher === "current" && task.state === "active" && task.viewerRole === "owner"
+    task.managedBy != null &&
+    task.managedBy.run_blocked_reason === null &&
+    task.viewerRole === "owner"
   );
 }
 
@@ -65,28 +61,19 @@ const ordinary = {
   runBlockedReason: undefined as string | undefined,
   managedBy: null as ScheduledTaskManagedBy | null,
 };
-const unavailable = { ...ordinary, restricted: true, canRun: false };
 const WatcherContext = createContext(ordinary);
 
 export function useFactoryWatcher() {
   return useContext(WatcherContext);
 }
 
-/**
- * Only marked Factory tasks need a binding read; unavailable ownership fails closed,
- * including while the project is opted out and its links can't be read.
- */
 export function FactoryWatcherProvider({
   task,
-  enabled = true,
   children,
 }: {
   task?: ScheduledTask | null;
-  enabled?: boolean;
   children: ReactNode;
 }) {
-  const info = useServerInfo();
-  const factoryOff = info !== "loading" && !isFeatureEnabled(info, "factory");
   const managedValue = useMemo(() => {
     const managedBy = task?.managedBy;
     if (managedBy?.kind === "unverified") {
@@ -101,7 +88,7 @@ export function FactoryWatcherProvider({
     return managedBy && task
       ? {
           restricted: true,
-          canRun: enabled && info !== "loading" && canRunManagedFactoryWatcher(task),
+          canRun: canRunManagedFactoryWatcher(task),
           message: factoryWatcherMessage(managedBy.provider, task.viewerRole !== "owner"),
           runBlockedReason:
             typeof managedBy.run_blocked_reason === "string"
@@ -110,80 +97,8 @@ export function FactoryWatcherProvider({
           managedBy,
         }
       : ordinary;
-  }, [task, enabled, info]);
-  const unresolvedValue = useMemo(
-    () =>
-      task?.viewerRole === "viewer"
-        ? { ...unavailable, message: factoryWatcherMessage("slack", true) }
-        : unavailable,
-    [task?.viewerRole],
-  );
-  if (task?.managedBy) {
-    return <WatcherContext.Provider value={managedValue}>{children}</WatcherContext.Provider>;
-  }
-  const target = factoryWatcherTarget(task?.prompt);
-  if (factoryOff || !target)
-    return <WatcherContext.Provider value={ordinary}>{children}</WatcherContext.Provider>;
-  if (!enabled || info === "loading" || task?.viewerRole === "viewer")
-    return <WatcherContext.Provider value={unresolvedValue}>{children}</WatcherContext.Provider>;
-  return (
-    <BindingWatcher taskId={task!.id} target={target}>
-      {children}
-    </BindingWatcher>
-  );
-}
-
-async function watcherLinks(projectId: string, after: string | null = null): Promise<SlackLink[]> {
-  const page = await listSlackLinks(projectId, after);
-  return page.next_cursor
-    ? page.data.concat(await watcherLinks(projectId, page.next_cursor))
-    : page.data;
-}
-
-/** Refresh ownership before a list action so stale markers do not replace ordinary actions. */
-export async function isRestrictedFactoryWatcher(task: ScheduledTask): Promise<boolean> {
-  if (task.managedBy) return true;
-  // Older servers omit managed_by and send null when a Slack link can't be read, so check the link's manager ids.
-  const target = factoryWatcherTarget(task.prompt);
-  if (!target) return false;
-  const binding = (await watcherLinks(target.projectId)).find(
-    (link) => link.id === target.bindingId,
-  );
-  return binding?.manager_task_id === task.id || binding?.retiring_manager_task_id === task.id;
-}
-
-function BindingWatcher({
-  taskId,
-  target,
-  children,
-}: {
-  taskId: string;
-  target: { projectId: string; bindingId: string };
-  children: ReactNode;
-}) {
-  const lookup = useQuery({
-    queryKey: [...factoryKeys.slackLinks(target.projectId), "watchers"],
-    retry: false,
-    queryFn: () => watcherLinks(target.projectId),
-  });
-  const binding = lookup.data?.find((link) => link.id === target.bindingId);
-  const current = binding?.manager_task_id === taskId;
-  const retiring = binding?.retiring_manager_task_id === taskId;
-  const unresolved = lookup.isPending || lookup.isFetching || lookup.isError;
-  const value = useMemo(
-    () => ({
-      ...ordinary,
-      restricted: unresolved || current || retiring,
-      canRun:
-        !unresolved &&
-        !retiring &&
-        current &&
-        (binding?.desired_state ?? "active") === "active" &&
-        binding?.manager_operation_pending !== true,
-    }),
-    [unresolved, current, retiring, binding],
-  );
-  return <WatcherContext.Provider value={value}>{children}</WatcherContext.Provider>;
+  }, [task]);
+  return <WatcherContext.Provider value={managedValue}>{children}</WatcherContext.Provider>;
 }
 
 /** Show the server's refusal even when connection ownership metadata is missing. */
@@ -202,17 +117,7 @@ export function useRunNowErrorMessage() {
   return (task: ScheduledTask, error: unknown, restricted = false): string => {
     if (!(error instanceof ScheduledTaskApiError) || error.status !== 409)
       return "Couldn't start the run";
-    const target = task.managedBy ? null : factoryWatcherTarget(task.prompt);
-    const binding = target
-      ? queryClient
-          .getQueryData<SlackLink[]>([...factoryKeys.slackLinks(target.projectId), "watchers"])
-          ?.find((link) => link.id === target.bindingId)
-      : undefined;
-    const managed =
-      restricted ||
-      task.managedBy != null ||
-      binding?.manager_task_id === task.id ||
-      binding?.retiring_manager_task_id === task.id;
+    const managed = restricted || task.managedBy != null;
     if (!managed) return "This run is already in progress";
     void queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
     void queryClient.invalidateQueries({ queryKey: scheduledTaskKey(task.id) });

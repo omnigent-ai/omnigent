@@ -58,7 +58,6 @@ import {
 import { useNow } from "@/hooks/useNow";
 import {
   canRunManagedFactoryWatcher,
-  isRestrictedFactoryWatcher,
   useRunNowErrorMessage,
   showScheduledTaskActionFailed,
 } from "@/hooks/useFactoryWatcher";
@@ -71,7 +70,6 @@ import {
 import {
   cloneCreatedMessage,
   cloneFailedMessage,
-  factoryWatcherTarget,
   type ScheduledTask,
 } from "@/lib/scheduledTasksApi";
 import { nextRunAtMs } from "@/lib/scheduleText";
@@ -323,26 +321,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             ? cloneMutation.variables?.id
             : undefined;
 
-  // Recheck binding ownership before intercepting an ordinary menu or palette action.
   function withWatcherCheck(task: ScheduledTask, ordinaryAction: () => void, runNow = false) {
     const openWatcher = () => navigate(`/tasks/${encodeURIComponent(task.id)}`);
     if (task.managedBy != null) {
       if (info !== "loading" && runNow && canRunManagedFactoryWatcher(task)) ordinaryAction();
       else openWatcher();
-      return;
-    }
-    if (
-      (info === "loading" || isFeatureEnabled(info, "factory")) &&
-      factoryWatcherTarget(task.prompt)
-    ) {
-      if (info === "loading") {
-        openWatcher();
-        return;
-      }
-      void isRestrictedFactoryWatcher(task).then(
-        (restricted) => (restricted ? openWatcher() : ordinaryAction()),
-        openWatcher,
-      );
       return;
     }
     ordinaryAction();

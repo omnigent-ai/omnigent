@@ -318,7 +318,7 @@ export function CreateScheduledTaskDialog(
   props: ComponentProps<typeof ScheduledTaskDialogContent>,
 ) {
   return (
-    <FactoryWatcherProvider task={props.editingTask} enabled={props.open}>
+    <FactoryWatcherProvider task={props.editingTask}>
       <ScheduledTaskDialogContent {...props} />
     </FactoryWatcherProvider>
   );
@@ -2260,7 +2260,7 @@ function ScheduledTaskDialogContent({
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
           <DialogHeader>
-            <DialogTitle>{watcher.managedBy ? "Factory watcher" : "Slack watcher"}</DialogTitle>
+            <DialogTitle>Factory watcher</DialogTitle>
             <DialogDescription>
               <FactoryWatcherGuidance />
             </DialogDescription>
