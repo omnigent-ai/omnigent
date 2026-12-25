@@ -10,7 +10,7 @@ import {
   listFactoryShares,
   type FactorySettings,
 } from "@/lib/factoryApi";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { FileTextIcon, LinkIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
@@ -20,6 +20,7 @@ import { StageIcon } from "./FactoryStageAppearance";
 import { useLocation, useRebasePath } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { FactoryBoardReadersField } from "./FactoryBoardReadersField";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
@@ -98,7 +99,8 @@ export function FactoryRulesOverview({
     initialData: null,
     gcTime: Infinity,
   });
-  const manage = settings.permission_level >= LEVEL_MANAGE;
+  // A Comment grant's raw level is above Manage's, so rank levels rather than compare them.
+  const manage = grantCovers(settings.permission_level, LEVEL_MANAGE);
   const pendingProposals = usePendingMandateProposals(
     projectId,
     active && manage && !refusal.data,
@@ -150,7 +152,8 @@ export function FactoryRulesOverview({
       <p role="status">Config is unavailable. Reload the page to check access again.</p>
     ) : null;
   const sharedPeople = shares.data?.pages.flatMap((page) => page.data) ?? [];
-  const work = settings.work_rules?.format === 2 ? settings.work_rules : undefined;
+  // Deprecated format-2 response support; remove in 0.30.0.
+  const work = [2, 3].includes(settings.work_rules?.format ?? 0) ? settings.work_rules : undefined;
   const approvals = work?.approvals;
   function copyProjectUrl() {
     const url = getShareableAppLink(
@@ -211,7 +214,7 @@ export function FactoryRulesOverview({
         <Section
           title="Stages"
           edit={
-            settings.permission_level >= LEVEL_EDIT && onStages
+            grantCovers(settings.permission_level, LEVEL_EDIT) && onStages
               ? { label: "Edit stages", open: onStages }
               : undefined
           }
@@ -275,10 +278,12 @@ export function FactoryRulesOverview({
         <Section title="Approvals">
           {work && approvals ? (
             <FactoryApprovalRules
+              stages={settings.stages.stages}
               key={projectId + String(owner)}
               projectId={projectId}
               work={work}
               rules={approvals}
+              labelFilters={settings.approval_label_filters === true}
               people={{
                 supported: settings.approval_delegation === true,
                 members:
@@ -305,7 +310,7 @@ export function FactoryRulesOverview({
             />
           ) : (
             <p className="text-muted-foreground">
-              Effective sign-off policy: Not available yet. Check the ticket for current
+              Effective approval policy: Not available yet. Check the ticket for current
               requirements.
             </p>
           )}
@@ -327,9 +332,12 @@ export function FactoryRulesOverview({
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
             {owner
               ? "Owner"
-              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-                  settings.permission_level
-                ] ?? "Not available yet")}
+              : ((
+                  { 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner", 5: "Commenter" } as Record<
+                    number,
+                    string
+                  >
+                )[settings.permission_level] ?? "Not available yet")}
             .
           </p>
           {!manage ? (
@@ -357,14 +365,15 @@ export function FactoryRulesOverview({
                   className="flex max-h-48 flex-col gap-2 overflow-y-auto rounded-lg border border-border/60 p-3"
                 >
                   {sharedPeople.map((share) => (
-                    <li
-                      key={share.user_id}
-                      className="flex items-center justify-between gap-2 text-sm"
-                    >
-                      <span className="truncate">{share.user_id}</span>
-                      <span className="shrink-0 text-muted-foreground">
-                        {FACTORY_SHARE_LEVEL_LABELS[share.level]}
-                      </span>
+                    <li key={share.user_id}>
+                      <FactoryAccessRow
+                        id={share.user_id}
+                        trailing={
+                          <span className="shrink-0 text-muted-foreground">
+                            {FACTORY_SHARE_LEVEL_LABELS[share.level]}
+                          </span>
+                        }
+                      />
                     </li>
                   ))}
                 </ul>
@@ -420,7 +429,7 @@ export function FactoryRulesOverview({
             </div>
             {onSettings && (
               <Button variant="outline" size="sm" onClick={onSettings}>
-                Session defaults…
+                Session defaults
               </Button>
             )}
           </div>

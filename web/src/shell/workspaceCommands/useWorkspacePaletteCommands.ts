@@ -15,6 +15,7 @@ import {
   MaximizeIcon,
   MessagesSquareIcon,
   MinimizeIcon,
+  MonitorPlayIcon,
   PanelRightIcon,
   PinIcon,
   PlusIcon,
@@ -63,6 +64,8 @@ export function workspaceCommandIcon(command: WorkspaceCommand): LucideIcon {
       return PANEL_ICONS[command.tab];
     case "browser":
       return GlobeIcon;
+    case "chrome-browser":
+      return MonitorPlayIcon;
     case "side-chat":
       return MessagesSquareIcon;
     case "shell":

@@ -19,6 +19,7 @@ import sqlalchemy as sa
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import session_messaging
 from omnigent.factory.beta import slack_forwarding as forwarding
@@ -43,7 +44,11 @@ from omnigent.server.sharing_settings import (
     resolve_default_public_sessions_path,
     write_default_public_sessions_override,
 )
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
@@ -858,7 +863,7 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
     spec_error: type[Exception] | None,
     at_capacity: bool,
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import AsyncMock
 
     from mcp.types import CallToolResult, TextContent
 
@@ -893,12 +898,20 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
         assert task.mcp_services == expected
         return task.session_id
 
-    cache = app.state.factory.agent_cache
-    load_spec = Mock(wraps=cache.load_spec, side_effect=spec_error)
-    with monkeypatch.context() as patch:
-        patch.setattr(cache, "load_spec", load_spec)
+    if spec_error:
+
+        def unreadable_bundle(*args: Any, **kwargs: Any) -> None:
+            raise spec_error()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app.state.factory.agent_cache, "load_spec", unreadable_bundle)
+            deferred = await _link(client, project)
+        assert deferred.is_success, deferred.text
+        assert deferred.json()["manager_state"] == "needs_repair"
+        assert not deferred.json().get("manager_task_id")
+        linked = await _repair(client, project, deferred.json())
+    else:
         linked = await _link(client, project)
-    load_spec.assert_called_once()
     assert linked.json()["manager_state"] == "active", linked.text
     first = await watcher_session(linked, "slack")
     stored = trackers if at_capacity else ("gone", *trackers)
@@ -941,9 +954,11 @@ async def test_registry_slack_watcher_forwards_a_mention_after_link_and_repair(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
+@pytest.mark.parametrize(
+    "switch_at_unlink,failed_count", [("on", 0), ("off", 0), ("on", MAX_PENDING_INPUTS)]
+)
 async def test_removing_a_link_drops_only_its_queued_forwards(
-    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str
+    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str, failed_count: int
 ) -> None:
     """A forward still queued behind a busy Lead turn must not run once its Slack link is
     removed. A claimed forward, a forward from another manager that's still linked, and an
@@ -953,6 +968,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
 
     from starlette.datastructures import Headers
 
+    from omnigent.db.db_models import SqlConversationItem, current_workspace_id
     from omnigent.factory.beta.kinds import DOC_KINDS
     from omnigent.server.factory_turn_cap import entries, terminal_input
     from omnigent.server.schemas import SessionEventInput
@@ -963,6 +979,10 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
     from tests.server.helpers import register_test_runner
 
     env = manager
+    if failed_count:
+        env.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "factory,saved_message_delivery"}
+        )
     env.app.state.factory_forwarded_caps_enabled = lambda: True
     # The second link models data from before the one-link limit.
     other_binding = uuid.uuid4().hex
@@ -1001,6 +1021,25 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         return entries(written.get(FORWARDED_INPUT_CAP_LABEL))
 
     try:
+        # Failed inputs can fill a page before the waiting forward; unlink must still reach it.
+        failed = {
+            item.id: "failed"
+            for item in env.conversations.append(
+                env.router,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="seed_history",
+                        status="failed",
+                        created_by=ALICE,
+                        data=MessageData(
+                            role="user", content=[{"type": "input_text", "text": "Earlier input"}]
+                        ),
+                    )
+                    for _ in range(failed_count)
+                ],
+            )
+        }
         busy = await forward(env.headers, "First request")
         # The Lead's current turn is this forward: claimed, and waiting for its end.
         assert env.conversations.transition_pending_input(
@@ -1030,7 +1069,19 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
             headers=Headers(),
             first=False,
         )
+        if failed:
+            with env.conversations._conv_session_immediate("seed_retained_failures") as session:
+                session.execute(
+                    sa.update(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == env.router,
+                        SqlConversationItem.id.in_(failed),
+                    )
+                    .values(response_id=PENDING_INPUT_RESPONSE_ID)
+                )
         assert queued() == {
+            **failed,
             busy: "incomplete",
             waiting: "in_progress",
             still_linked: "in_progress",
@@ -1053,6 +1104,7 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         assert all("conversation_labels.key in (" in sql for sql in label_reads), label_reads
 
         assert queued() == {
+            **failed,
             busy: "incomplete",
             still_linked: "in_progress",
             imitation.id: "in_progress",
