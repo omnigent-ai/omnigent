@@ -640,8 +640,6 @@ class TunnelRegistry:
         """
         Return when the current wait state for a runner id was created.
 
-        Intended for tests and diagnostics only.
-
         :param runner_id: Runner id to inspect, e.g.
             ``"runner_0123456789abcdef"``.
         :returns: Unix epoch float for the first active waiter, or

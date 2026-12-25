@@ -164,6 +164,7 @@ class PingFrame:
     """Either direction: tunnel-level keepalive (request half)."""
 
     ts: int
+    interval_ms: int | None = None
 
 
 @dataclass
@@ -352,7 +353,10 @@ def encode_frame(frame: Frame) -> str:
             }
         )
     if isinstance(frame, PingFrame):
-        return json.dumps({"kind": FrameKind.PING.value, "ts": frame.ts})
+        ping: dict[str, object] = {"kind": FrameKind.PING.value, "ts": frame.ts}
+        if frame.interval_ms is not None:
+            ping["interval_ms"] = frame.interval_ms
+        return json.dumps(ping)
     if isinstance(frame, PongFrame):
         pong: dict[str, object] = {"kind": FrameKind.PONG.value, "ts": frame.ts}
         if frame.keep_warm is not None:
@@ -479,7 +483,17 @@ def _decode_known_frame(kind: FrameKind, msg: _JsonObject) -> Frame:
         case FrameKind.REQUEST_CANCEL:
             return _decode_request_cancel(msg)
         case FrameKind.PING:
-            return PingFrame(ts=_required_int(msg, "ts"))
+            interval_ms = msg.get("interval_ms")
+            return PingFrame(
+                ts=_required_int(msg, "ts"),
+                interval_ms=(
+                    interval_ms
+                    if isinstance(interval_ms, int)
+                    and not isinstance(interval_ms, bool)
+                    and interval_ms > 0
+                    else None
+                ),
+            )
         case FrameKind.PONG:
             keep_warm = msg.get("keep_warm")
             return PongFrame(

@@ -459,6 +459,7 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 
 # Bounds the side-chat source walk; nested side chats rarely go past a few levels.
 _MAX_SIDE_CHAT_SOURCE_DEPTH = 16
+_HOSTLESS_RUNNER_RECONNECT_WAIT_S = 5.0
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -4788,6 +4789,21 @@ def register_events_routes(
             runner_client = await _get_runner_client(
                 session_id, runner_router, conversation=fresh_conv
             )
+            reconnect_registry = getattr(request.app.state, "tunnel_registry", None)
+            if (
+                runner_client is None
+                and fresh_conv.host_id is None
+                and fresh_conv.runner_id is not None
+                and reconnect_registry is not None
+                and reconnect_registry.connect_wait_started_at(fresh_conv.runner_id) is not None
+            ):
+                runner_client = await _wait_for_runner_client(
+                    session_id,
+                    runner_router,
+                    reconnect_registry,
+                    runner_id=fresh_conv.runner_id,
+                    timeout_s=_HOSTLESS_RUNNER_RECONNECT_WAIT_S,
+                )
             if runner_client is None:
                 await _raise_if_runner_on_another_replica(
                     fresh_conv, request.app.state, conversation_store

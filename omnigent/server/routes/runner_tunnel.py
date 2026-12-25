@@ -19,6 +19,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Mapping
@@ -62,12 +63,16 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
+from omnigent.server.websocket_protocol import RECEIVE_PROGRESS_EXTENSION
 
 _logger = logging.getLogger(__name__)
 
 SUPPORTED_FRAME_PROTOCOL_MAJOR = 1
 PING_INTERVAL_S = 30.0
+BYTE_PROGRESS_PING_INTERVAL_S = 5.0
 PING_MISS_THRESHOLD = 3
+_LOOP_STALL_TOLERANCE_S = 1.0
+_PING_TIMEOUT_CLOSE_S = 1.0
 RUNNER_ID_MISMATCH_CLOSE_CODE = 4004
 _RUNNER_RECOVERY_SLOW_SEC = 30.0
 # WebSocket close codes a runner sends on purpose: 1000 normal, 1001 going away.
@@ -632,10 +637,11 @@ def create_runner_tunnel_router(
             session = registry.register(
                 runner_id, ws, frame, owner=tunnel_owner, workspace_id=workspace_id
             )
+            ping_interval_s = _ping_interval_s(ws)
             session.diagnostics.settings.update(
                 tunnel_side="server",
-                app_ping_interval_s=PING_INTERVAL_S,
-                app_silence_timeout_s=PING_INTERVAL_S * PING_MISS_THRESHOLD,
+                app_ping_interval_s=ping_interval_s,
+                app_silence_timeout_s=ping_interval_s * PING_MISS_THRESHOLD,
                 protocol_keepalive_source="unavailable_from_asgi",
             )
             session.diagnostics.frame_received()
@@ -1118,6 +1124,21 @@ def _touch_keepalive(runner_id: str) -> bool:
         return False
 
 
+def _receive_progress(ws: WebSocket) -> Callable[[], float] | None:
+    progress = (ws.scope.get("extensions") or {}).get(RECEIVE_PROGRESS_EXTENSION)
+    return progress.get("last_received_at") if isinstance(progress, dict) else None
+
+
+def _ping_interval_s(ws: WebSocket) -> float:
+    return PING_INTERVAL_S if _receive_progress(ws) is None else BYTE_PROGRESS_PING_INTERVAL_S
+
+
+async def _sleep_reports_stall(seconds: float) -> bool:
+    started = time.monotonic()
+    await asyncio.sleep(seconds)
+    return time.monotonic() - started > seconds + _LOOP_STALL_TOLERANCE_S
+
+
 async def _ping_loop(
     ws: WebSocket,
     session: RunnerSession,
@@ -1149,14 +1170,20 @@ async def _ping_loop(
     :returns: None when the session goes stale or the runner is
         declared dead.
     """
-    if not managed_host_keepalive.is_enabled():
-        await asyncio.sleep(PING_INTERVAL_S)
+    last_received_at = _receive_progress(ws)
+    interval_s = _ping_interval_s(ws)
+    last_liveness_touch = -math.inf
+    stalled = False
+    if last_received_at is None and not managed_host_keepalive.is_enabled():
+        stalled = await _sleep_reports_stall(interval_s)
     while True:
         # Check if any frame arrived recently (not just pongs).
         elapsed = registry.seconds_since_last_frame(session)
         if elapsed is None:
             return
-        if elapsed > PING_INTERVAL_S * PING_MISS_THRESHOLD:
+        if last_received_at is not None:
+            elapsed = min(elapsed, time.monotonic() - last_received_at())
+        if not stalled and elapsed > interval_s * PING_MISS_THRESHOLD:
             # Runner tunnel went silent past the liveness window. A sleeping or
             # offline machine is the usual peer cause and reconnects on its own;
             # whether a turn was lost is logged per session by the disconnect
@@ -1186,23 +1213,31 @@ async def _ping_loop(
                 ),
             )
             registry.record_close(session, code=4003, reason="ping timeout")
-            try:
-                await ws.close(code=4003, reason="ping timeout")
-            except RuntimeError:
-                _logger.debug("Runner %s websocket already closed during ping timeout", runner_id)
+            close = asyncio.ensure_future(ws.close(code=4003, reason="ping timeout"))
+
+            def _log_close_error(task: asyncio.Future[None]) -> None:
+                if not task.cancelled() and task.exception() is not None:
+                    _logger.debug(
+                        "Runner %s websocket already closed during ping timeout", runner_id
+                    )
+
+            close.add_done_callback(_log_close_error)
+            await asyncio.wait({close}, timeout=_PING_TIMEOUT_CLOSE_S)
             return
         # Still within the liveness window — refresh the row so the
         # freshness gate keeps the runner in the online set cross-replica.
         # Best-effort and deduplicated inside the chokepoint; the enqueue
         # inherits this handler's workspace scope via copy_context.
-        session_live_state.touch_runner_liveness([runner_id])
+        if time.monotonic() - last_liveness_touch >= PING_INTERVAL_S:
+            session_live_state.touch_runner_liveness([runner_id])
+            last_liveness_touch = time.monotonic()
         try:
             ping_ts = int(time.time() * 1000)
             await registry.send_text(
                 session,
-                encode_frame(PingFrame(ts=ping_ts)),
+                encode_frame(PingFrame(ts=ping_ts, interval_ms=round(interval_s * 1000))),
                 app_ping_ts=ping_ts,
             )
         except Exception:  # noqa: BLE001 -- any send failure ends the ping loop cleanly.
             return
-        await asyncio.sleep(PING_INTERVAL_S)
+        stalled = await _sleep_reports_stall(interval_s)

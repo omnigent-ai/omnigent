@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import time
+from typing import Any
+
 import pytest
 import uvicorn
 from uvicorn.server import ServerState
@@ -9,6 +13,7 @@ from websockets.datastructures import Headers
 from websockets.extensions.permessage_deflate import PerMessageDeflate
 
 from omnigent.server.websocket_protocol import (
+    RECEIVE_PROGRESS_EXTENSION,
     TERMINAL_ATTACH_DEFLATE_LEVEL,
     OmnigentWebSocketProtocol,
 )
@@ -72,3 +77,31 @@ async def test_compression_turned_off_stays_off_for_terminals() -> None:
         "/v1/sessions/conv_abc/resources/terminals/terminal_bash_s1/attach", deflate=False
     )
     assert (header, extensions) == (None, [])
+
+
+async def test_scope_reports_when_the_socket_last_received_bytes() -> None:
+    """The ASGI scope exposes the time of the socket's latest bytes, not of whole messages."""
+
+    async def accept(scope: dict[str, object], receive: Any, send: Any) -> None:
+        await receive()
+        await send({"type": "websocket.accept"})
+
+    config = uvicorn.Config(accept, **uvicorn_tunnel_kwargs())
+    config.load()
+    protocol = config.ws_protocol_class(config=config, server_state=ServerState(), app_state={})
+    handshake = Headers(
+        {
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            "Sec-WebSocket-Version": "13",
+        }
+    )
+    assert await protocol.process_request("/v1/runners/runner_1/tunnel", handshake) is None
+    last_received_at = protocol.scope["extensions"][RECEIVE_PROGRESS_EXTENSION]["last_received_at"]
+    before = time.monotonic()
+    protocol.data_received(b"\x81")
+    assert last_received_at() >= before
+    for task in protocol.tasks:
+        task.cancel()
+    await asyncio.gather(*protocol.tasks, return_exceptions=True)

@@ -2831,3 +2831,38 @@ async def test_sender_loop_ends_quietly_when_a_close_wins_mid_send() -> None:
     await asyncio.wait_for(frame_in_transport.wait(), timeout=5)
     await ws.close(code=4000)
     await asyncio.wait_for(sender, timeout=5)  # returns instead of raising
+
+
+async def test_receive_progress_keeps_a_runner_mid_message_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With socket progress in scope, pings advertise the faster cadence and byte silence kills."""
+    from omnigent.server.routes import runner_tunnel
+    from omnigent.server.websocket_protocol import RECEIVE_PROGRESS_EXTENSION
+
+    monkeypatch.setattr(runner_tunnel, "BYTE_PROGRESS_PING_INTERVAL_S", 0.02)
+    receiving = True
+    route_app = _tunnel_route_app()
+    scope = _websocket_scope(_TUNNEL_PATH)
+    scope["extensions"] = {
+        RECEIVE_PROGRESS_EXTENSION: {
+            "last_received_at": lambda: time.monotonic() if receiving else 0.0
+        }
+    }
+    communicator = ApplicationCommunicator(route_app.app, scope)
+    try:
+        await communicator.send_input({"type": "websocket.connect"})
+        assert (await communicator.receive_output(timeout=budget(1)))["type"] == "websocket.accept"
+        await _send_hello(communicator, route_app.registry)
+        for _ in range(10):
+            ping = decode_frame((await communicator.receive_output(timeout=budget(1)))["text"])
+            assert isinstance(ping, PingFrame)
+            assert ping.interval_ms == 20
+        receiving = False
+        async with asyncio.timeout(budget(2)):
+            while (message := await communicator.receive_output())["type"] != "websocket.close":
+                pass
+        assert message["code"] == 4003
+    finally:
+        communicator.stop(exceptions=False)
+        await asyncio.gather(communicator.future, return_exceptions=True)
