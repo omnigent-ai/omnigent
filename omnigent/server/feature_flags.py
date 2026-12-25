@@ -126,6 +126,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
 
@@ -945,6 +946,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.28.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.TERMINAL_REWIND_CONTINUATION,

@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { PropsWithChildren } from "react";
@@ -7,6 +7,7 @@ import { usePullRequestReviewThreads } from "./usePullRequestReviewThreads";
 import { usePullRequestReviewThreadComposer } from "./usePullRequests";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import type { Comment } from "../../hooks/useComments";
 
@@ -20,6 +21,9 @@ afterEach(() => {
   localStorage.clear();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  // A test's focus, as `document.hasFocus` or TanStack's focus, never reaches the next one.
+  vi.restoreAllMocks();
+  focusManager.setFocused(undefined);
 });
 
 it("remembers the last destination for new comments while preserving open drafts", async () => {
@@ -355,42 +359,249 @@ it("keeps the cached thread objects through a poll that reads them unchanged", a
   client.clear();
 });
 
-it("stops polling a review read that failed, until it is asked again", async () => {
+/** The PR's `updatedAt` as its details read it, and when that read went out. */
+interface PolledThreadsProps {
+  updatedAt: string | null;
+  dispatchedAt?: number;
+}
+
+/** The hook shown, with the read budget as given; `updatedAt` as the details read it. */
+function renderPolledThreads(budget: boolean) {
   vi.useFakeTimers();
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // A focused window in use, so the unfocused pause doesn't apply.
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  // The app's own default: no refetch on focus unless a query asks for one.
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, refetchOnWindowFocus: false } },
+  });
   const fetch = vi.fn(async () => new Response(JSON.stringify(first)));
   vi.stubGlobal("fetch", fetch);
   const wrapper = ({ children }: PropsWithChildren) => (
-    <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: budget } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
   );
-  const { result } = renderHook(
-    () => usePullRequestReviewThreads("session", "pr", "account", "base:head", true),
-    { wrapper },
+  const view = renderHook(
+    ({ updatedAt, dispatchedAt }: PolledThreadsProps) =>
+      usePullRequestReviewThreads(
+        "session",
+        "pr",
+        "account",
+        "base:head",
+        true,
+        updatedAt,
+        dispatchedAt,
+      ),
+    { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } as PolledThreadsProps },
   );
-  await act(() => vi.advanceTimersByTimeAsync(0));
-  expect(result.current.page?.data).toHaveLength(1);
+  return { ...view, fetch, client };
+}
 
-  // The next poll fails.
-  let respond!: (response: Response) => void;
-  fetch.mockImplementationOnce(
-    () =>
-      new Promise<Response>((resolve) => {
-        respond = resolve;
-      }),
+it.each([
+  ["went out before it", -1, 1],
+  ["went out with it", 0, 0],
+])(
+  "with the read budget on, reads again on an updatedAt move only when the last thread read %s",
+  async (_case, threadsLead, reads) => {
+    const { rerender, fetch, client } = renderPolledThreads(true);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const threadsReadAt = Date.now();
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    // The details read naming the move went out just after the thread read, or with it.
+    rerender({ updatedAt: "2026-01-01T00:05:00Z", dispatchedAt: threadsReadAt - threadsLead });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(1 + reads);
+    client.clear();
+  },
+);
+
+it.each([
+  [true, 1, 1],
+  [false, 4, 0],
+])(
+  "with the read budget %s, reads %i times in 30 s and %i more when the PR's updatedAt moves",
+  async (budget, reads, onChange) => {
+    const { rerender, fetch, client } = renderPolledThreads(budget);
+    await act(() => vi.advanceTimersByTimeAsync(30_000 + 10));
+    expect(fetch).toHaveBeenCalledTimes(reads);
+    const before = fetch.mock.calls.length;
+    rerender({ updatedAt: "2026-01-01T00:00:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(before);
+    rerender({ updatedAt: "2026-01-01T00:05:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch).toHaveBeenCalledTimes(before + onChange);
+    client.clear();
+  },
+);
+
+it("with the read budget on, reads hidden threads once when shown after the PR's updatedAt moved", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  // The app's own defaults: a read stays fresh for 30 s, so only a known change reads it sooner.
+  const client = new QueryClient({
+    defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+  });
+  const fetch = vi.fn(async () => new Response(JSON.stringify(first)));
+  vi.stubGlobal("fetch", fetch);
+  const wrapper = ({ children }: PropsWithChildren) => (
+    <CapabilitiesProvider
+      info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: true } }}
+    >
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    </CapabilitiesProvider>
   );
-  await act(() => vi.advanceTimersByTimeAsync(10_010));
+  const { rerender } = renderHook(
+    ({ enabled, updatedAt }: { enabled: boolean; updatedAt: string }) =>
+      usePullRequestReviewThreads("session", "pr", "account", "base:head", enabled, updatedAt),
+    { wrapper, initialProps: { enabled: true, updatedAt: "2026-01-01T00:00:00Z" } },
+  );
+  const settle = () => act(() => vi.advanceTimersByTimeAsync(1));
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Another tab shows: a review lands meanwhile, and nothing reads while threads are hidden.
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:00:00Z" });
+  await settle();
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(1);
+
+  // Shown again within the 30 s their read stays fresh: they read the change, once.
+  rerender({ enabled: true, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  await settle();
   expect(fetch).toHaveBeenCalledTimes(2);
-  expect(result.current.isFetching).toBe(true);
-  await act(async () => respond(new Response("{}", { status: 502 })));
-  await act(() => vi.advanceTimersByTimeAsync(0));
-  expect(result.current.error).toBeTruthy();
 
-  // After a failure it waits for Refresh rather than asking again.
-  const calls = fetch.mock.calls.length;
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(fetch.mock.calls.length).toBe(calls);
-  expect(result.current.isFetching).toBe(false);
+  // Hidden and shown again with nothing new: no read.
+  rerender({ enabled: false, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  rerender({ enabled: true, updatedAt: "2026-01-01T00:05:00Z" });
+  await settle();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  client.clear();
 });
+
+it("with the read budget on, reads threads again on a 5 minute backstop", async () => {
+  const { fetch, client } = renderPolledThreads(true);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  // Input keeps the window in use, so idle pacing doesn't stretch the backstop.
+  await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+  window.dispatchEvent(new Event("pointerdown"));
+  await act(() => vi.advanceTimersByTimeAsync(3 * 60_000 + 10));
+  expect(fetch).toHaveBeenCalledTimes(2);
+  client.clear();
+});
+
+it.each([
+  [true, 1],
+  [false, 0],
+])(
+  "with the read budget %s, a window focused again reads threads %i times once their last read is 30 s old",
+  async (budget, reads) => {
+    const { fetch, client } = renderPolledThreads(budget);
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    focusManager.setFocused(false);
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    const before = fetch.mock.calls.length;
+    // Too soon after the last read: nothing.
+    act(() => focusManager.setFocused(true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length - before).toBe(0);
+    focusManager.setFocused(false);
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    // Without the read budget the 10 s poll ran meanwhile; only the focus read counts.
+    const polled = fetch.mock.calls.length;
+    act(() => focusManager.setFocused(true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length - polled).toBe(reads);
+    focusManager.setFocused(undefined);
+    client.clear();
+  },
+);
+
+it.each([
+  [false, 10_000],
+  [true, 5 * 60_000],
+])(
+  "stops polling a review read that failed, until it is asked again (read budget %s)",
+  async (budget, pollMs) => {
+    vi.useFakeTimers();
+    // A focused window in use, so the unfocused pause doesn't hold the poll.
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const client = new QueryClient({
+      defaultOptions: { queries: { ...APP_QUERY_DEFAULTS, retry: false } },
+    });
+    const fetch = vi.fn(async () => new Response(JSON.stringify(first)));
+    vi.stubGlobal("fetch", fetch);
+    const wrapper = ({ children }: PropsWithChildren) => (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { github_read_budget: budget } }}
+      >
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      </CapabilitiesProvider>
+    );
+    const { result, rerender } = renderHook(
+      ({ updatedAt }: { updatedAt: string }) =>
+        usePullRequestReviewThreads("session", "pr", "account", "base:head", true, updatedAt),
+      { wrapper, initialProps: { updatedAt: "2026-01-01T00:00:00Z" } },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(result.current.page?.data).toHaveLength(1);
+
+    // The next poll fails.
+    let respond!: (response: Response) => void;
+    fetch.mockImplementationOnce(
+      () =>
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+    );
+    // Input keeps the window in use, so idle pacing doesn't stretch the poll.
+    await act(() => vi.advanceTimersByTimeAsync(pollMs / 2));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(pollMs / 2 + 10));
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(result.current.isFetching).toBe(true);
+    await act(async () => respond(new Response("{}", { status: 502 })));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(result.current.error).toBeTruthy();
+
+    // After a failure it waits for Refresh rather than asking again, the tab shown again included.
+    // Past the 5-minute backstop, with input so idle pacing doesn't stretch it.
+    const calls = fetch.mock.calls.length;
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    window.dispatchEvent(new Event("pointerdown"));
+    await act(() => vi.advanceTimersByTimeAsync(2 * 60_000));
+    expect(fetch.mock.calls.length).toBe(calls);
+    // A newer PR timestamp doesn't read a failed query either.
+    rerender({ updatedAt: "2026-01-01T00:05:00Z" });
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(calls);
+    expect(result.current.isFetching).toBe(false);
+    act(() => focusManager.setFocused(false));
+    act(() => focusManager.setFocused(true));
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(calls);
+
+    // Asked again, it reads and recovers.
+    act(() => result.current.retry());
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(calls + 1);
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.page?.data).toHaveLength(1);
+    // The timestamp seen while failed is already recorded, so recovery doesn't read again.
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(fetch.mock.calls.length).toBe(calls + 1);
+  },
+);
 
 it("keeps the loaded threads when a history refresh fails, and replaces them once one succeeds", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });

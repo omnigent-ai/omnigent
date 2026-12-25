@@ -1110,10 +1110,21 @@ class NativeInterruptRunner:
                 "OpenCode-native interrupt: no bridge state for %s; falling through.", conv_id
             )
             return None
-        client = client_for_state(
-            base_url=state.server_base_url,
-            auth_secret=state.auth_secret,
-            directory=state.workspace,
+        server_pid = getattr(state, "server_pid", None)
+        client = (
+            client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+                server_pid=server_pid,
+                server_start_id=getattr(state, "server_start_id", None),
+            )
+            if server_pid is not None
+            else client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+            )
         )
         try:
             # Record before closing the client: the forwarder publishes the idle edge
