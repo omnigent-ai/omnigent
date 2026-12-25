@@ -1678,10 +1678,7 @@ function ReviewerChoices({
     }
   }
   const available = identities.filter(
-    (identity) =>
-      !identity.retired &&
-      !identityIds.includes(identity.id) &&
-      (identityIds.length === 0 || identity.created_by_session_id === null),
+    (identity) => !identity.retired && !identityIds.includes(identity.id),
   );
   const unavailableReason = !canManage
     ? REVIEWER_EDIT_ACCESS_MESSAGE
@@ -1698,8 +1695,7 @@ function ReviewerChoices({
       <ReviewerDescription reviewStageName={reviewStageName} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
-        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
-        person.
+        Choose up to {FACTORY_REVIEWERS_MAX} roles, including roles created by the Lead.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState owner={owner} />

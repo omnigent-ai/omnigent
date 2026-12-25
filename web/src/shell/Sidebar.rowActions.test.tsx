@@ -25,6 +25,7 @@ import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import type { ServerInfo } from "@/lib/capabilities";
+import { factoryKeys } from "@/lib/factoryApi";
 import * as identity from "@/lib/identity";
 import { ApiError } from "@/lib/apiError";
 import type * as ClipboardModule from "@/lib/clipboard";
@@ -287,9 +288,12 @@ function CurrentPath() {
 function renderSidebar(
   activeId?: string,
   info?: ServerInfo,
-  { open = true, header }: { open?: boolean; header?: ReactElement } = {},
+  {
+    open = true,
+    header,
+    qc = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  }: { open?: boolean; header?: ReactElement; qc?: QueryClient } = {},
 ) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   let sidebarOpen = open;
   let currentInfo = info;
   // Build a FRESH element tree per render: re-rendering the identical element
@@ -2048,6 +2052,32 @@ describe("pinned row project flyout", () => {
       }
     },
   );
+});
+
+describe("Factory role sessions", () => {
+  it.each([
+    { session: "another role's", roleLabel: "reviewer-role", shown: false },
+    { session: "an ordinary", shown: true },
+    { session: "a replaced role's", roleLabel: "reviewer-role", active: "conv_2", shown: true },
+    { session: "a Factory-off role's", roleLabel: "reviewer-role", factoryOff: true, shown: true },
+  ])("offers Pin and Archive on $session pinned row: $shown", (row) => {
+    const { roleLabel, active, factoryOff = false, shown } = row;
+    mocks.projects = ["Moonshot"];
+    mocks.pinnedStore.set(["conv_1"]);
+    const labels: Record<string, string> = roleLabel
+      ? { "omnigent.project_identity_id": roleLabel }
+      : {};
+    mockConversations([{ ...CONV, project_id: "p_Moonshot", labels }]);
+    const qc = new QueryClient();
+    const roles = [{ id: roleLabel, active_session_id: active }];
+    if (active) qc.setQueryData(factoryKeys.identities("p_Moonshot"), { data: roles });
+    renderSidebar(undefined, serverInfo({ factory_available: !factoryOff }), { qc });
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    for (const action of ["pin", "archive"]) {
+      expect(!!screen.queryByTestId(`quick-${action}-conversation`)).toBe(shown);
+      expect(!!screen.queryByTestId(`${action}-conversation`)).toBe(shown);
+    }
+  });
 });
 
 describe("two-step move menu", () => {

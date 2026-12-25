@@ -1802,6 +1802,7 @@ async def _get_session_metadata(
     session_id: str,
     *,
     timeout: float,
+    headers: dict[str, str] | None = None,
     include_items: bool = False,
     include_usage: bool = False,
     include_liveness: bool = False,
@@ -1819,6 +1820,7 @@ async def _get_session_metadata(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
     :param timeout: Request timeout in seconds.
+    :param headers: Optional request headers, e.g. the orchestration source.
     :param include_items: Return the latest committed ``items``.
     :param include_usage: Return ``total_cost_usd`` / ``usage_by_model``.
     :param include_liveness: Return ``runner_online`` / ``host_online``.
@@ -1835,6 +1837,7 @@ async def _get_session_metadata(
     return await server_client.get(
         _session_url(session_id),
         params={name: "true" if enabled else "false" for name, enabled in flags.items()},
+        headers=headers,
         timeout=timeout,
     )
 
@@ -7269,6 +7272,7 @@ async def _session_get_info_via_rest(
             server_client,
             raw_target,
             timeout=30.0,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
             include_usage=include_usage,
             include_liveness=True,
             include_live_status=True,
@@ -8276,6 +8280,7 @@ async def _session_list_via_rest(
             sessions_page = await _collect_global_sessions(
                 server_client,
                 agent_name,
+                conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
@@ -8347,6 +8352,7 @@ async def _collect_created_sessions(
         page = await _collect_global_sessions(
             server_client,
             agent_name,
+            conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
             project=project,
@@ -8665,6 +8671,7 @@ async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
@@ -8691,6 +8698,7 @@ async def _collect_global_sessions(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
         non-empty string.
+    :param conversation_id: Calling session for the orchestration source header, if known.
     :param include_archived: Also return archived sessions, each marked
         ``archived``.
     :param visibility: The server's ownership filter. ``"mine"`` (the
@@ -8731,7 +8739,12 @@ async def _collect_global_sessions(
     if after is not None:
         params["after"] = after
     try:
-        resp = await server_client.get("/v1/sessions", params=params, timeout=30.0)
+        resp = await server_client.get(
+            "/v1/sessions",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            timeout=30.0,
+        )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
     if resp.status_code != 200:

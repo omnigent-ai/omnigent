@@ -279,7 +279,12 @@ def _refusal(response: httpx.Response) -> str:
 
 
 async def _updatable_snapshot(
-    client: httpx.AsyncClient, session_id: str, *, set_project: bool, archive_only: bool
+    client: httpx.AsyncClient,
+    session_id: str,
+    source_id: str | None,
+    *,
+    set_project: bool,
+    archive_only: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Return ``(snapshot, None)`` for a session this tool may update, else ``(None, error)``.
@@ -290,7 +295,10 @@ async def _updatable_snapshot(
     """
     try:
         snapshot = await client.get(
-            f"/v1/sessions/{session_id}", params=_SNAPSHOT_PARAMS, timeout=30.0
+            f"/v1/sessions/{session_id}",
+            params=_SNAPSHOT_PARAMS,
+            headers={ORCHESTRATION_SOURCE_HEADER: source_id} if source_id else None,
+            timeout=30.0,
         )
         if snapshot.is_error:
             return None, _refusal(snapshot)
@@ -522,6 +530,7 @@ async def execute_session_update(
     current, error = await _updatable_snapshot(
         client,
         canonical,
+        source_id,
         set_project=set_project,
         archive_only=not set_project and changes == {"archived": True},
     )

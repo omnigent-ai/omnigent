@@ -4393,6 +4393,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the tool was interrupted before completing.",
+            "title": "Cancelled"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -5650,7 +5662,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\nOne bounded batch of the owner's items; `agent_id` scopes it to one\nposting agent, `dismiss` closes open items with `not_now` instead of\nmarking them read, and `after`/`newer_than` bound the walk's range.",
         "properties": {
           "after": {
             "anyOf": [
@@ -5675,6 +5687,23 @@
               }
             ],
             "title": "Agent Id"
+          },
+          "dismiss": {
+            "default": false,
+            "title": "Dismiss",
+            "type": "boolean"
+          },
+          "newer_than": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newer Than"
           }
         },
         "title": "MarkAllReadRequest",
@@ -9238,6 +9267,11 @@
             "title": "Harness Install Enabled",
             "type": "boolean"
           },
+          "inbox_dismiss_all": {
+            "default": false,
+            "title": "Inbox Dismiss All",
+            "type": "boolean"
+          },
           "inbox_items_available": {
             "default": false,
             "title": "Inbox Items Available",
@@ -11727,6 +11761,17 @@
           "call_id": {
             "title": "Call Id",
             "type": "string"
+          },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled"
           },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
@@ -22165,7 +22210,7 @@
     },
     "/v1/inbox/items/mark-read": {
       "post": {
-        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "description": "Mark one batch of the caller's unread items read \u2014 or, with\n`dismiss`, close its open items with the `not_now` resolution \u2014 and\nreport the unread total after.",
         "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
         "requestBody": {
           "content": {
