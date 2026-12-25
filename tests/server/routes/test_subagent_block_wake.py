@@ -36,6 +36,36 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.async_tasks import format_await_chain
+
+
+def _wake_timeout_diagnostics(publish_started: float) -> str:
+    """Describe pending notifier work without changing its scheduling."""
+    loop = asyncio.get_running_loop()
+    elapsed = loop.time() - publish_started
+    task_chains: list[str] = []
+    for task in sorted(asyncio.all_tasks(), key=lambda task: task.get_name()):
+        frames = format_await_chain(task.get_coro())
+        if any(
+            "omnigent/runtime/subagent_block_notifier.py:" in frame.replace("\\", "/")
+            or (
+                "omnigent/server/routes/_sessions/orchestration.py:" in frame.replace("\\", "/")
+                and frame.rsplit(":", 1)[-1]
+                in {"_wake_parent_for_blocked_child", "_wake_dispatch"}
+            )
+            for frame in frames
+        ):
+            task_chains.append(f"{task.get_name()} await chain:\n" + "\n".join(frames))
+    executor = getattr(loop, "_default_executor", None)
+    threads = getattr(executor, "_threads", None)
+    work_queue = getattr(executor, "_work_queue", None)
+    thread_count = len(threads) if threads is not None else "unknown"
+    queue_size = work_queue.qsize() if work_queue is not None else "unknown"
+    return (
+        f"Subagent wake timed out {elapsed:.3f}s after record_publish\n"
+        f"Default executor: threads={thread_count}, work_queue_size={queue_size}\n"
+        + ("\n".join(task_chains) if task_chains else "no notifier task")
+    )
 
 
 async def _instant_sleep(_seconds: float) -> None:
@@ -182,6 +212,7 @@ async def test_record_publish_delivers_wake_message_to_parent(
         conv_store, None, agent_store=agent_store
     )
     try:
+        publish_started = asyncio.get_running_loop().time()
         pending_elicitations.record_publish(
             child.id,
             _request_event("elicit_demo", "Codex wants to run 'git fetch'"),
@@ -189,7 +220,10 @@ async def test_record_publish_delivers_wake_message_to_parent(
         # Deterministic: the recorder sets ``fired`` from inside the
         # dispatch, so this resolves exactly when the wake lands (the
         # timeout is only a stuck-test guard).
-        await asyncio.wait_for(fired.wait(), timeout=2.0)
+        try:
+            await asyncio.wait_for(fired.wait(), timeout=2.0)
+        except TimeoutError as exc:
+            raise AssertionError(_wake_timeout_diagnostics(publish_started)) from exc
 
         # Exactly one wake, to the PARENT session (owner-scoped) — never the
         # child. A child target would mean the parent never learns of the block.

@@ -453,6 +453,7 @@ function functionCallOutputToBlock(item: FunctionCallOutputItem): ToolResultBloc
     callId: item.call_id,
     agentName: ctx.agent ?? "",
     output: item.output,
+    ...(item.cancelled === true ? { cancelled: true } : {}),
   };
 }
 

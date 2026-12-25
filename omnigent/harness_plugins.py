@@ -373,6 +373,12 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
+        workspace_trust_preanswered=True,
+        # Role automation create and update delegate to server review.
+        factory_role_mode="default",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex-native": _C(
         _IM.NATIVE_TUI,
@@ -390,6 +396,11 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Trust set pre-launch: _trust_codex_project (codex_native/app_server.py).
+        workspace_trust_preanswered=True,
+        factory_role_mode="approve-for-me",
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     # streaming is declared True unless a live bench run proves a harness does
     # NOT emit token-level deltas. Only kiro-native is so proven (0 deltas over
@@ -397,9 +408,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
     # grep is NOT sufficient — pi-native has no such delta-posting forwarder yet
     # streams 7 deltas live (by what path was not traced), so the grep-based
     # flip was wrong for it. The rest stay True until live-verified.
+    # Pi has no approval of its own; a policy ASK holds its extension's tool hook.
     "pi-native": _C(
         _IM.NATIVE_TUI,
-        _EL.NONE,
+        _EL.HOOK,
         _RS.WARM_REATTACH,
         _EF.PI,
         _MF.MULTI,
@@ -412,6 +424,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
+        factory_role_mode="ask",
     ),
     # streaming=False is LIVE-VERIFIED: a bench run observed 0 text deltas.
     "cursor-native": _C(
@@ -430,6 +443,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Pane prompt answered: _TRUST_MARKER (cursor_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # kiro_native_permissions.py: "TUI ACP recorder -> web elicitation".
     # streaming=False is LIVE-VERIFIED: a full SSE capture recorded 0 text
@@ -515,6 +530,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         shell_tool_prompt=_BASH_PROMPT,
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
+        # Pane prompt answered: _TRUST_HEADER (kimi_native/bridge.py).
+        workspace_trust_preanswered=True,
     ),
     # OpenCode 2.x: streaming is backed by session.text.delta /
     # session.reasoning.delta events (see tests/fixtures/opencode_v2/events.ndjson).
@@ -620,6 +637,11 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Role automation create and update share native server review.
+        # Runs roles without a launch mode; claude-native carries the native default.
+        factory_role_mode=None,
+        factory_backlog_notes=True,
+        parent_answerable_questions=True,
     ),
     "codex": _C(
         _IM.CLI_SUBPROCESS,
@@ -670,6 +692,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         interrupt=True,
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
+        factory_backlog_notes=True,
     ),
     "cursor": _C(
         _IM.SDK_IN_PROCESS,
@@ -1392,6 +1415,22 @@ def harness_setup_steps_by_spelling() -> dict[str, list[dict[str, str | None]]]:
     spellings.update(ui_installable_harnesses())
     return {
         spelling: [step.as_dict() for step in ui_setup_steps(spelling)] for spelling in spellings
+    }
+
+
+def factory_role_modes() -> dict[str, str]:
+    """Map each native harness that can run a Factory role to its default launch mode.
+
+    Native wrappers aren't :func:`harness_catalog` rows, so the web reads this to
+    offer a role's modes. A harness missing here may still run a role without a
+    launch mode, as ``claude-sdk`` does.
+
+    :returns: ``{harness: mode}``, e.g. ``{"pi-native": "ask"}``.
+    """
+    return {
+        harness: capability.factory_role_mode
+        for harness, capability in harness_capabilities().items()
+        if capability.factory_role_mode is not None
     }
 
 

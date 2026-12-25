@@ -111,7 +111,6 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
 }));
 
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
-  // Keep the real module (PROJECT_LABEL_KEY, the mutation hooks) — only the
   // list/projects queries the header + sidebar read are replaced. useProjects
   // returns an empty set so the breadcrumb resolves no project folder.
   ...(await importOriginal<typeof UseConversationsModule>()),
@@ -306,8 +305,14 @@ vi.mock("./FileViewer", () => ({
 }));
 vi.mock("./InlineTerminalsSection", () => ({
   // Minimal stand-in exposing onExpand so tests can trigger the inline terminal expand path.
-  InlineTerminalsSection: ({ onExpand }: { onExpand: (key: string) => void }) => (
-    <div data-testid="inline-terminals-section">
+  InlineTerminalsSection: ({
+    onExpand,
+    showNewShell,
+  }: {
+    onExpand: (key: string) => void;
+    showNewShell?: boolean;
+  }) => (
+    <div data-testid="inline-terminals-section" data-show-new-shell={String(showNewShell ?? false)}>
       <button
         type="button"
         aria-label="rail: open terminal"
@@ -390,21 +395,24 @@ vi.mock("./TerminalsPanel", () => ({
     open,
     initialTerminalKey,
     fluid,
+    readOnly,
   }: {
     open: boolean;
     initialTerminalKey: string | null;
     fluid?: boolean;
+    readOnly?: boolean;
   }) => (
     <div
       data-testid="terminals-panel"
       data-state={open ? "open" : "closed"}
       data-initial-key={initialTerminalKey ?? ""}
       data-fluid={fluid ? "true" : "false"}
+      data-read-only={readOnly ? "true" : "false"}
     />
   ),
 }));
 
-import { PROJECT_LABEL_KEY, useConversations, useProjects } from "@/hooks/useConversations";
+import { useConversations, useProjects } from "@/hooks/useConversations";
 import { factoryKeys } from "@/lib/factoryApi";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import {
@@ -683,6 +691,7 @@ function serverInfo(overrides: Partial<ServerInfo> = {}): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -1202,8 +1211,8 @@ describe("AppShell header", () => {
           harness: "codex-native",
           projectId,
           permissionLevel,
+          project_id: "Old Factory",
           labels: {
-            [PROJECT_LABEL_KEY]: "Old Factory",
             "omnigent.project_identity_id":
               role === "Lead" ? "00000000000000000000000000000001" : "designer",
           },
@@ -1345,8 +1354,7 @@ describe("AppShell header", () => {
               id: "shared-session",
               permission_level: 1,
               project_id: projectId,
-              labels:
-                deniedResource === "ordinary" ? {} : { [PROJECT_LABEL_KEY]: "Private Factory" },
+              labels: {},
             },
           ],
     );
@@ -4098,19 +4106,41 @@ describe("FilesPanel visibility", () => {
     expect(listings).toEqual([]);
   });
 
-  it("keeps FilesPanel for an edit-level collaborator", () => {
-    // Edit collaborators can already write files and run shell in the shared
-    // workspace, so the browsing surfaces stay available.
-    useEnvironmentMock.mockReturnValue({
-      data: { available: true, root: null },
-      isLoading: false,
-    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
-    mockConversations([{ id: "conv_abc", permission_level: 2 }]);
+  it.each([2, 3, 4, 5])(
+    "keeps FilesPanel for permission level %s with file sharing off",
+    (level) => {
+      useEnvironmentMock.mockReturnValue({
+        data: { available: true, root: null },
+        isLoading: false,
+      } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+      mockConversations([{ id: "conv_abc", permission_level: level }]);
+      useSessionMock.mockReturnValue({
+        session: {
+          id: "conv_abc",
+          agentId: "ag_owner",
+          agentName: "developer",
+          runnerId: null,
+          status: "idle",
+          createdAt: 1_700_000_000,
+          title: "Shared session",
+          labels: {},
+          items: [],
+          pendingElicitations: [],
+          permissionLevel: level,
+          shareWorkspaceFiles: false,
+          parentSessionId: null,
+          subAgentName: null,
+          kind: "default",
+        },
+        isLoading: false,
+        error: null,
+      });
 
-    renderShell("/c/conv_abc");
+      renderShell("/c/conv_abc");
 
-    expect(screen.getByTestId("files-panel")).toBeInTheDocument();
-  });
+      expect(screen.getByTestId("files-panel")).toBeInTheDocument();
+    },
+  );
 
   it("shows FilesPanel to a view-only collaborator once the owner shares files", () => {
     // The share opt-in (share_workspace_files on the snapshot) lets a view
@@ -4925,6 +4955,19 @@ describe("Right workspace card visibility", () => {
     expect(screen.getByRole("complementary", { name: "Workspace" })).toBeInTheDocument();
   });
 
+  it("closes from the panel's own X and reopens from the header's toggle", () => {
+    writeSessionWorkspaceState("conv_close_x", { open: true });
+    mockConversations([{ id: "conv_close_x", permission_level: null }]);
+    renderShell("/c/conv_close_x");
+    const header = document.querySelector<HTMLElement>("header.chat-header")!;
+
+    const panel = screen.getByRole("complementary", { name: "Workspace" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close right panel" }));
+    expect(railOpenState()).toBe("closed");
+    fireEvent.click(within(header).getByRole("button", { name: "Expand right panel" }));
+    expect(railOpenState()).toBe("open");
+  });
+
   it("keeps the pane mounted and transitions its width target to zero", () => {
     useEnvironmentMock.mockReturnValue({
       data: { available: false, root: null, home: null },
@@ -4938,7 +4981,11 @@ describe("Right workspace card visibility", () => {
     const panelWidth = Number.parseFloat(panel.style.width);
     const headerGroup = panel.parentElement;
     expect(headerGroup?.querySelector("header")).not.toBeNull();
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe(`${panelWidth}px`);
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe(`${panelWidth}px`);
 
     fireEvent.click(screen.getByRole("button", { name: "Collapse right panel" }));
     const exiting = document.querySelector('aside[aria-label="Workspace"]');
@@ -4948,7 +4995,11 @@ describe("Right workspace card visibility", () => {
     expect(exiting).toHaveClass("workspace-panel-motion", "md:overflow-hidden");
     expect(exiting).toHaveStyle({ width: "0px" });
     expect(headerGroup).toHaveAttribute("data-workspace-panel-animate", "true");
-    expect(headerGroup?.style.getPropertyValue("--workspace-panel-offset")).toBe("0px");
+    expect(
+      headerGroup
+        ?.querySelector<HTMLElement>("header")
+        ?.style.getPropertyValue("--workspace-panel-offset"),
+    ).toBe("0px");
   });
 
   it("restores a different session width without visibility motion", () => {
@@ -7710,9 +7761,13 @@ describe("Mobile header actions menu", () => {
     });
   });
 
-  it("offers no Share to a read-only collaborator", () => {
-    // level 1 = read: can fork, but not share (needs ≥3).
-    mockConversations([{ id: "conv_shared", permission_level: 1 }]);
+  it.each([
+    [1, "read"],
+    [5, "comment"],
+  ])("offers no Share to a level-%d (%s) collaborator", (permissionLevel) => {
+    // Read and comment can fork but not share (manage or owner only). Comment
+    // (5) is numerically above owner, so a `>=` check would wrongly allow it.
+    mockConversations([{ id: "conv_shared", permission_level: permissionLevel }]);
 
     renderShell("/c/conv_shared");
     openActionsMenu();
@@ -8231,6 +8286,39 @@ describe("AppShell design-mode submission", () => {
     expect(chat.queuedMessages).toHaveLength(1);
   });
 
+  it("rejects design-mode submission for a read-only sub-agent session", () => {
+    useSessionMock.mockReturnValue({
+      session: {
+        id: "conv_design",
+        agentId: "agent_design",
+        agentName: null,
+        runnerId: null,
+        status: "idle",
+        createdAt: 0,
+        title: null,
+        labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+        items: [],
+        pendingElicitations: [],
+        permissionLevel: 4,
+        parentSessionId: "conv_parent",
+        subAgentName: null,
+        kind: "sub_agent",
+      },
+      isLoading: false,
+      error: null,
+    });
+    renderShell("/c/conv_design");
+    submitInstruction();
+
+    expect(enqueueMessage).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    expect(signal).toHaveBeenCalledWith("conv_design", {
+      id: 1,
+      ok: false,
+      message: "This session is read-only.",
+    });
+  });
+
   it("preserves queued instructions when always-steer is enabled mid-session", () => {
     localStorage.setItem("omnigent:always-steer", "false");
     renderShell("/c/conv_design");
@@ -8407,6 +8495,27 @@ describe("shell command drafts", () => {
       expect(createShell).toHaveBeenCalledTimes(2);
     },
   );
+
+  // Play opens a new shell, which structurally read-only sessions don't offer even to
+  // their owner.
+  it.each<{ reason: string; labels: Record<string, string> }>([
+    { reason: "closed", labels: { "omnigent.closed": "true" } },
+    { reason: "sub-agent", labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" } },
+  ])("offers no Play action on a $reason session", ({ labels }) => {
+    const createShell = vi.fn();
+    vi.mocked(useCreateTerminal).mockReturnValue({
+      mutateAsync: createShell,
+      isPending: false,
+    } as unknown as ReturnType<typeof useCreateTerminal>);
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "agent", name: "test", terminals: ["bash"] },
+    } as ReturnType<typeof useSessionAgent>);
+    mockConversations([{ id: "conv_command", permission_level: 4, labels }]);
+    render(sessionShellTree(new QueryClient(), "/c/conv_command", <CommandProbe />));
+    expect(screen.queryByRole("button", { name: "Open command" })).toBeNull();
+    expect(createShell).not.toHaveBeenCalled();
+  });
 });
 
 describe("new-session browser shortcut", () => {
@@ -8764,4 +8873,76 @@ describe("AppShell approve hotkey", () => {
     expect(approve).not.toHaveBeenCalled();
     expect(useChatStore.getState().blocks).toMatchObject([{ status: "pending" }]);
   });
+});
+
+describe("Shell creation and workspace writes by session state", () => {
+  const closed = { "omnigent.closed": "true" };
+  const subAgent = { "omnigent.wrapper": "claude-code-native-ui-subagent" };
+
+  function declareShell() {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
+    useSessionAgentMock.mockReturnValue({
+      data: { id: "agent", name: "test", terminals: ["bash"] },
+    } as ReturnType<typeof useSessionAgent>);
+  }
+
+  // Creating a shell needs the level that may type into it (owner) and a writable session.
+  it.each([
+    { viewer: "an editor in a writable session", level: 2, labels: {}, creates: false },
+    { viewer: "the owner in a writable session", level: 4, labels: {}, creates: true },
+    { viewer: "the owner of a closed session", level: 4, labels: closed, creates: false },
+  ])(
+    "gives $viewer shell creation in the Terminals panel and Shells drawer: $creates",
+    ({ level, labels, creates }) => {
+      declareShell();
+      mockConversations([{ id: "conv_shells", permission_level: level, labels }]);
+      renderShell("/c/conv_shells");
+
+      // A read-only Terminals panel attaches without input and offers no New shell.
+      expect(screen.getByTestId("terminals-panel")).toHaveAttribute(
+        "data-read-only",
+        String(!creates),
+      );
+      fireEvent.pointerDown(screen.getByTestId("session-actions-menu"), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: /^Shells/i }));
+      expect(
+        within(screen.getByTestId("shells-panel-drawer")).getByTestId("inline-terminals-section"),
+      ).toHaveAttribute("data-show-new-shell", String(creates));
+    },
+  );
+
+  it("attaches the owner of a sub-agent session read-only", () => {
+    declareShell();
+    mockConversations([{ id: "conv_shells", permission_level: 4, labels: subAgent }]);
+    renderShell("/c/conv_shells");
+    expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-read-only", "true");
+  });
+
+  it.each([
+    { state: "writable", labels: {}, offersShell: true },
+    { state: "closed", labels: closed, offersShell: false },
+    { state: "sub-agent", labels: subAgent, offersShell: false },
+  ])(
+    "offers the owner a new shell from the workspace + menu in a $state session: $offersShell",
+    async ({ labels, offersShell }) => {
+      // Unpinned pages keep the + menu present, so the shell entry is the only difference.
+      writePinnedWorkspaceTabs([]);
+      declareShell();
+      mockConversations([{ id: "conv_ws_menu", permission_level: 4, labels }]);
+      renderShell("/c/conv_ws_menu");
+
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+      expect(await screen.findByRole("menuitem", { name: "Changes" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: /^Shell \(bash\)/ }) !== null).toBe(
+        offersShell,
+      );
+    },
+  );
 });

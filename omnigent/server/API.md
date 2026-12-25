@@ -458,6 +458,12 @@ Fields:
     show the session as waiting, with its composer free. Each entry has
     the same shape as a `background_tasks` entry. Omitted otherwise.
 
+  waiting (boolean, optional)
+    `true` while the session's turn has ended but it waits on background
+    work, such as sub-agents or workers it started. `status` still reads
+    `"running"` then; clients that know this field treat the turn as
+    finished, so the composer is free. `false` otherwise.
+
   created_at (integer, required)
     Unix timestamp (seconds) when the session was created.
 
@@ -1339,6 +1345,23 @@ Request body matches `SessionForkRequest`:
     source's full native transcript. When null or omitted, the full
     history is copied.
 
+  continuation (boolean, default false)
+    The fork carries the source's conversation on, as a terminal
+    `/rewind` does, rather than starting a new one. It is shared as the
+    source is: the source's grants are copied before the fork is returned
+    (public access only where the server's sharing policy still allows
+    it) instead of applying the creation defaults. Only the source's
+    owner may ask (403 otherwise). A history of more than 10000 items, or
+    a source with more than 100 grants, is refused with 400 instead of
+    being copied in part; a grant the sharing policy no longer allows for
+    the source's working directory (an unknown one counts as not allowed
+    under the restricted policy) is not copied. Refused with 400 unless
+    `GET /v1/info` reports `session_fork_continuation: true`. Cannot be
+    combined with `side_chat`. With `empty: true` (only valid with
+    `continuation`, and not with `up_to_response_id`) none of the history is
+    copied, as for a rewind to before the first prompt; the fork is still
+    shared as the source is.
+
   side_chat (boolean, default false)
     Creates the fork as a side chat: hidden from the session list,
     listed by `GET /v1/sessions/{source_id}/side_chats`, and allowed
@@ -1448,7 +1471,9 @@ Content-Type: application/json
 {
   "sandbox_provider": "modal",                          // optional
   "host_id": "0123456789abcdef0123456789abcdef",        // optional
-  "workspace": "https://github.com/org/repo#main"       // optional
+  "workspace": "https://github.com/org/repo#main",      // optional
+  "sandbox_profile_id": "build",                        // optional
+  "sandbox_profile_revision": "2026.10"                 // optional
 }
 
 Request body matches `SessionManagedHostRequest`. Each field means what
@@ -1469,13 +1494,21 @@ it does on a `host_type: "managed"` fork:
     sandbox as the session's working directory; null gives the
     session an empty sandbox.
 
+  sandbox_profile_id / sandbox_profile_revision (string | null, optional)
+    Sandbox profile for a session with no host and no saved profile,
+    such as an import, sent only when `GET /v1/info` reports
+    `managed_host_sandbox_profile`. Saved like a create-time
+    selection; null takes the provider's default. A session that
+    already has a profile keeps it.
+
 202 Accepted — body matches `SessionResponse`, with `host_id` and
   `workspace` null and `sandbox_status` reporting the launch.
 
 400 Bad Request — the session is a sub-agent or side chat, has no
   agent binding, already runs in a sandbox, or asks for a sandbox
   this server has not configured or whose provider manages sandbox
-  profiles
+  profiles; or names a sandbox profile for a session that has a host
+  or a different saved profile
 403 / 404 — the caller does not own the session, or (403) the server's
   nested-agent destination policy keeps this session off new sandboxes
 409 Conflict — a runner is still bound, the session has no host to

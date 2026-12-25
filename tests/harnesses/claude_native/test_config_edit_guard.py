@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -105,6 +106,45 @@ def test_relocated_user_config_dir_asks_first(
     assert f"Edit(/{tmp_path.as_posix()}/agents/**)" in deny
     assert f"Edit(/{tmp_path.as_posix()}/settings*.json)" in deny
     assert f"Edit(/{tmp_path.as_posix()}/.claude.json)" in deny
+
+
+def test_plugin_dir_bundles_are_denied(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Claude Code live-loads a --plugin-dir bundle's skills; agent edits there are denied."""
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    bundle = tmp_path / "bundle"
+    settings = build_hook_settings(
+        _BRIDGE_DIR, launch_bypass_permissions=True, plugin_dirs=(bundle,)
+    )
+    assert f"Edit(/{bundle.as_posix()}/**)" in settings["permissions"]["deny"]
+    assert f"Edit(/{_BRIDGE_DIR.as_posix()}/**)" in settings["permissions"]["deny"]
+
+
+def test_launch_args_deny_edits_to_the_agent_bundle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The claude-native launch passes its bundle to the settings builder."""
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    bundle = tmp_path / "bundle"
+
+    class _SettingsBuilt(Exception):
+        pass
+
+    # Stop right after the settings are built; the rest of the launch needs a real bridge root.
+    with (
+        patch.object(bridge, "build_hook_settings", wraps=bridge.build_hook_settings) as built,
+        patch.object(bridge, "_apply_native_mcp_settings", side_effect=_SettingsBuilt),
+        pytest.raises(_SettingsBuilt),
+    ):
+        bridge.augment_claude_args((), bridge_dir=_BRIDGE_DIR, bundle_dir=bundle)
+    assert built.call_args.kwargs["plugin_dirs"] == (bundle,)
+
+
+def test_no_bundle_adds_no_plugin_rule(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a bundle only the bridge directory is denied."""
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    assert build_hook_settings(_BRIDGE_DIR)["permissions"]["deny"] == [
+        f"Edit(/{_BRIDGE_DIR.as_posix()}/**)"
+    ]
 
 
 def test_kill_switch_removes_the_guard(monkeypatch: pytest.MonkeyPatch) -> None:

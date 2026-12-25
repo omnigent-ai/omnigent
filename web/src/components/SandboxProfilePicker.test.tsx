@@ -73,7 +73,11 @@ function mount(
   const onChange = vi.fn();
   function Picker() {
     const [selection, setSelection] = useState(value);
-    const { launchError } = useSandboxProfileCatalog("company", selection, remembered);
+    const { launchError, defaultMissing } = useSandboxProfileCatalog(
+      "company",
+      selection,
+      remembered,
+    );
     return (
       <>
         <SandboxProfilePicker
@@ -89,6 +93,7 @@ function mount(
         <button type="button" disabled={launchError !== null}>
           Start
         </button>
+        <span data-testid="default-missing">{String(defaultMissing)}</span>
       </>
     );
   }
@@ -121,6 +126,8 @@ it.each([
   await waitFor(() =>
     expect(screen.getByRole("button", { name: "Start" })).toHaveProperty("disabled", false),
   );
+  // Found by id, a default off the first page still exists.
+  expect(screen.getByTestId("default-missing")).toHaveProperty("textContent", "false");
 });
 
 it.each([

@@ -222,6 +222,9 @@ it.each([
     expect(expected.anchor_content.length > 2000).toBe(oversized);
     selectPdfRange(text, rects);
     const add = screen.getByRole("button", { name: "Add comment" });
+    expect(add).toHaveClass("absolute");
+    expect(add.style.left).toBe("498px");
+    expect(add.style.top).toBe("305px");
     fireEvent.click(add);
     fireEvent.change(screen.getByLabelText("File comment"), {
       target: { value: "Review this selection" },
