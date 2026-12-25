@@ -2852,6 +2852,27 @@ async def test_worker_mentions_in_review(
         ]
 
 
+@contextmanager
+def _failed_specialist_read(board: _Board, session_id: str, failure: str) -> Iterator[None]:
+    def fail_read(_connection, _cursor, statement, _parameters, context, _many):
+        if "FROM conversations" in statement and any(
+            values.get("conversation_id") in (session_id, bytes.fromhex(session_id))
+            for values in context.compiled_parameters or []
+        ):
+            if failure == "decode":
+                raise envelope.EnvelopeDecodeError("damaged specialist session")
+            if failure == "cipher-unavailable":
+                raise envelope.EnvelopeCipherUnavailableError("decryption unavailable")
+            raise OperationalError("SELECT", {}, Exception("specialist read failed"))
+
+    engine = get_or_create_engine(board.db_uri)
+    sa.event.listen(engine, "after_cursor_execute", fail_read)
+    try:
+        yield
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", fail_read)
+
+
 @pytest.mark.parametrize(
     ("failure", "kind"),
     [
@@ -2885,23 +2906,8 @@ async def test_unreadable_specialist_cannot_hold_review(
     text = "pushed 4f9c2ab." if kind == "head" else "check the logs."
     board.comment(project, ticket, f"{targets} {text}", by=author)
 
-    def fail_qa_read(_connection, _cursor, statement, _parameters, context, _many):
-        if "FROM conversations" in statement and any(
-            values.get("conversation_id") in (qa, bytes.fromhex(qa))
-            for values in context.compiled_parameters or []
-        ):
-            if failure == "decode":
-                raise envelope.EnvelopeDecodeError("damaged specialist session")
-            if failure == "cipher-unavailable":
-                raise envelope.EnvelopeCipherUnavailableError("decryption unavailable")
-            raise OperationalError("SELECT", {}, Exception("specialist read failed"))
-
-    engine = get_or_create_engine(board.db_uri)
-    sa.event.listen(engine, "after_cursor_execute", fail_qa_read)
-    try:
+    with _failed_specialist_read(board, qa, failure):
         await board.worker.run_pass()
-    finally:
-        sa.event.remove(engine, "after_cursor_execute", fail_qa_read)
     key = (0, project.id, ticket)
     if failure == "decode":
         expected = ([reviewer] if kind == "head" else []) + ([design] if design else [])
@@ -3371,12 +3377,25 @@ async def test_agent_mentions_disabled_resume_full_window(
     assert first and board.worker._relay_allowed(first)
 
 
-@pytest.mark.parametrize("mode", ["enabled", "offline", "disabled", "capacity", "live-off"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "enabled",
+        "offline",
+        "disabled",
+        "capacity",
+        "live-off",
+        "age-out",
+        "unopened",
+        "retry",
+        "other-owner",
+    ],
+)
 @pytest.mark.asyncio
 async def test_reserved_review_with_late_specialist_in_full_window(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    """A frozen review waits without re-planning, even when no specialist can take a turn."""
+    """A frozen review stays deferred through lookup faults and releases its slot on settlement."""
     monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
     project, ticket, author, reviewer = _legacy_review(board)
     specialist = board.role(project, "QA", running=False)
@@ -3411,8 +3430,10 @@ async def test_reserved_review_with_late_specialist_in_full_window(
     board.sent.deferred.clear()
     board.sent.attempts.clear()
     key = (0, project.id, ticket)
-    qa = None if mode == "offline" else board.session(project, specialist)
+    relay_key = worker._relay_retry_key(held)
+    qa = None if mode in ("offline", "retry") else board.session(project, specialist)
     await worker.run_pass()
+    assert (relay_key in worker._retry_at) == enabled
     if mode != "disabled":
         expected = [reviewer, qa] if enabled and qa else [reviewer]
         assert board.sent.attempts == board.sent.to() == expected
@@ -3435,15 +3456,53 @@ async def test_reserved_review_with_late_specialist_in_full_window(
         with recorded_statements(board.db_uri, own_work_only=True) as statements:
             assert await worker._event(project, saved) is None
         assert not statements
+        if mode in ("age-out", "unopened"):
+            if mode == "unopened":
+                board.flag_off.add(OWNER)
+            now = held.created_at + notifications.PENDING_MAX_AGE_SECONDS
+            await worker.run_pass()
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED]
+            assert relay_key not in worker._retry_at
+            return
+        if mode == "other-owner":
+            page = store.pending_notifications([NOTIFICATION_PENDING]).items
+            await board.worker.run_pass()
+            assert not await worker._scoped_project_events(project, page)
+            assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 2
+            assert relay_key not in worker._retry_at
+            return
         if mode == "live-off":
             enabled = False
         else:
             now = expiry
+        if mode == "retry":
+            # A competing head takes the freed slot before the held event can resume.
+            qa = board.session(project, specialist)
+            [change] = _written(
+                lambda: board.comment(project, ticket, "Pushed 4f9c2ac.", by=author)
+            )
+            result = await worker._event(project, change.events[0])
+            assert result and store.set_notification_state(*result)
+            with _failed_specialist_read(board, qa, "driver"), pytest.raises(OperationalError):
+                await worker._event(project, saved)
+            now += notifications.DIGEST_POLL_SECONDS
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                assert await worker._event(project, saved) is None
+            assert not statements
+            assert board.sent.attempts == [reviewer, reviewer]
+            assert key not in worker._mention_relays
+            now = expiry + notifications.RETRY_SECONDS
+            await worker.run_pass()
+            expected = [reviewer, reviewer, qa]
+            assert board.sent.attempts == expected
+            assert len(worker._mention_relays[key]) == 1
+            now = expiry + notifications.RELAY_WINDOW_SECONDS
         await worker.run_pass()
         assert board.sent.attempts == board.sent.to() == [*expected, reviewer]
     else:
         assert board.sent.attempts == board.sent.to() == [reviewer, reviewer]
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 2
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * (3 if mode == "retry" else 2)
+    assert relay_key not in worker._retry_at
 
 
 @pytest.mark.asyncio

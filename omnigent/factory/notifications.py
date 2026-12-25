@@ -53,6 +53,7 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from itertools import chain, groupby
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
@@ -381,6 +382,20 @@ class _Plan:
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
+
+
+@lru_cache(maxsize=CANDIDATE_CURSORS_MAX * AGENT_MENTION_LIMIT)
+def _warn_unreadable_specialist(
+    project_id: str, ticket_id: str, event_id: str, role_name: str
+) -> None:
+    """Suppress repeat warnings if another recipient's lookup forces the event to retry."""
+    _logger.warning(
+        "Skipping unreadable specialist %r for project %s, ticket %s, event %s",
+        role_name,
+        project_id,
+        ticket_id,
+        event_id,
+    )
 
 
 def _agent_authored(event: TicketEvent) -> bool:
@@ -812,6 +827,11 @@ class FactoryNotifications:
                         for written in change.events:
                             try:
                                 event = await self._current(written)
+                                if (
+                                    event is None
+                                    or event.notification_state != NOTIFICATION_PENDING
+                                ):
+                                    self._forget_relay(written)
                                 if event is None:
                                     continue
                                 if event.notification_state in _IMMEDIATE_STATES:
@@ -1178,6 +1198,7 @@ class FactoryNotifications:
         for event in events:
             opened = decoded.get(event.id)
             if opened is None:
+                self._forget_relay(event)
                 continue
             if isinstance(opened, EnvelopeDecodeError):
                 _logger.warning("Unreadable ticket event %s in project %s", event.id, project.id)
@@ -1186,17 +1207,16 @@ class FactoryNotifications:
             if self._owned_projects is not None:
                 # A push or previous owner may have settled this event since the page read.
                 try:
-                    current = await self._current(opened)
+                    opened = await self._current(opened)
                 except (SQLAlchemyError, EnvelopeDecodeError):
                     _logger.warning("Could not refresh notification %s", event.id)
                     again = True
                     continue
-                if current is None or current.notification_state != event.notification_state:
-                    continue
-                opened = current
-            elif opened.notification_state != event.notification_state:
+            if opened is None or opened.notification_state != event.notification_state:
+                self._forget_relay(event)
                 continue
             if opened.notification_state in DIGEST_STATES:
+                self._forget_relay(event)
                 digests.append(opened)
                 continue
             try:
@@ -1283,6 +1303,8 @@ class FactoryNotifications:
             settled = await to_thread_joined(
                 self._runtime.tickets.set_notification_state, event, state
             )
+            # A lost settlement race also ends this notifier's wait on the observed state.
+            self._forget_relay(event)
             if not settled:
                 settled_all = False
                 continue
@@ -1538,9 +1560,13 @@ class FactoryNotifications:
         return event.workspace_id, event.project_id, self._singleton_input_id(event)
 
     @staticmethod
-    def _relay_retry_key(event: TicketEvent) -> tuple[int, str, str]:
+    def _relay_retry_key(event: TicketEvent | PendingNotification) -> tuple[int, str, str]:
         # Keep per-instance limits separate from lookup backoff and shared receipt capacity.
         return event.workspace_id, event.project_id, f"relay:{event.id}"
+
+    def _forget_relay(self, event: TicketEvent | PendingNotification) -> None:
+        if self._retry_at and event.kind == "comment":
+            self._forget_batch(self._relay_retry_key(event))
 
     async def _deliver_batch(self, project: Project, batch: NotificationBatch) -> bool:
         return await self._deliver_digest(project, batch, batch.input_id)
@@ -1962,14 +1988,12 @@ class FactoryNotifications:
         current = route.get("current")
         relay_retry_at = None
         relay_key = self._relay_retry_key(event)
-        if relay_key in self._retry_at:
-            if (
-                unfinished
-                and now < self._retry_at[relay_key][1]
-                and await asyncio.to_thread(self._mentions_enabled)
-            ):
+        retry = self._retry_at.get(relay_key)
+        if retry is not None and await asyncio.to_thread(self._mentions_enabled):
+            if now < retry[1] and (unfinished or not current):
                 return None
-            self._forget_batch(relay_key)
+            # A failed re-plan must wait out a backoff even though the relay window expired.
+            self._defer_batch(relay_key)
         if (
             current
             and current["relay"]
@@ -2004,6 +2028,8 @@ class FactoryNotifications:
             )
         else:
             plan = await asyncio.to_thread(self._plan, project, event, roles)
+        if retry is not None:
+            self._forget_batch(relay_key)
         if isinstance(plan, int):
             return event, NOTIFICATION_QUEUED if any(route.get("done", {}).values()) else plan
         actor = TurnActor(event.actor.user_id)
@@ -2553,7 +2579,7 @@ class FactoryNotifications:
         if ticket is None:
             return NOTIFICATION_SKIPPED
         targets = self._mention_targets(roles, names, event, router_id)
-        sessions = self._role_sessions(project, targets or (), load_roles, optional=True)
+        sessions = self._role_sessions(project, targets or (), load_roles, mention_event=event)
         if not sessions:
             return self._mention_fallback(event)
         turn = comment_turn(ticket, f"Session `{event.actor.session_id}`", text, MENTIONED)
@@ -3108,6 +3134,9 @@ class FactoryNotifications:
                         session = self._role_session(project, roles[target])
                     except EnvelopeDecodeError:
                         # A retry cannot repair permanent damage to a specialist's session.
+                        _warn_unreadable_specialist(
+                            project.id, ticket.id, event.id, roles[target].name
+                        )
                         exhausted = True
                         continue
                 if session is not None:
@@ -3171,7 +3200,7 @@ class FactoryNotifications:
         identity_ids: Sequence[str],
         load_roles: _HopRoles,
         *,
-        optional: bool = False,
+        mention_event: TicketEvent | None = None,
     ) -> dict[str, Conversation]:
         """Live role sessions keyed by session id, in the order the roles were named."""
         if not identity_ids:
@@ -3182,8 +3211,11 @@ class FactoryNotifications:
             try:
                 session = self._role_session(project, roles.get(identity_id))
             except EnvelopeDecodeError:
-                if not optional:
+                if mention_event is None:
                     raise
+                _warn_unreadable_specialist(
+                    project.id, mention_event.ticket_id, mention_event.id, roles[identity_id].name
+                )
                 continue
             if session is not None:
                 sessions[session.id] = session
