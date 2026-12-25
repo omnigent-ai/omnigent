@@ -6482,6 +6482,29 @@ describe("Sidebar view options", () => {
     expect(meta).not.toHaveTextContent("Build Mac");
   });
 
+  it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
+    vi.stubGlobal("omnigentDesktop", {
+      kind: "electron",
+      getHostIdentity: async () => ({ cliInstalled: true, hostId: null }),
+    });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
+    isServerLocalMock.mockReturnValue(true);
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "dev-box", sandbox_provider: null, status: "online" }],
+    });
+    mockConversations([conv("conv_remote", "Codex", { status: "idle", host_id: "host_remote" })]);
+    renderGroupingSidebar();
+    await act(async () => {});
+    const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
+      "session-row-meta",
+    );
+    expect(meta).toHaveTextContent(/^Remote/);
+    expect(meta).not.toHaveTextContent(/^This /);
+  });
+
   it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {
     mockConversations([
       conv("conv_sandbox", "Codex", {

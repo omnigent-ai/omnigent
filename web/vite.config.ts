@@ -55,6 +55,7 @@ const { target: OMNIGENT_URL, orgId: ORG_ID } = resolveTarget(
 );
 // Mint tokens from this Databricks CLI profile instead of matching by host.
 const DATABRICKS_PROFILE = process.env.OMNIGENT_DATABRICKS_PROFILE || undefined;
+const LOOPBACK_HOSTNAMES = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const devTlsCert = process.env.OMNIGENT_DEV_TLS_CERT;
 const devTlsKey = process.env.OMNIGENT_DEV_TLS_KEY;
 
@@ -79,10 +80,7 @@ function reportRefreshFailure(message: string) {
 function refreshToken(host: string): Promise<void> {
   const target = new URL(host);
   // A Databricks token never travels in cleartext, except to this machine.
-  if (
-    target.protocol === "http:" &&
-    !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname)
-  ) {
+  if (target.protocol === "http:" && !LOOPBACK_HOSTNAMES.has(target.hostname)) {
     reportRefreshFailure(`refusing to send it over plain http to ${host}; use https`);
     return Promise.resolve();
   }
@@ -254,6 +252,11 @@ const useAuth =
 // turns it on.
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
+// The browser sees only this UI's origin, so say when the proxied server runs on another machine.
+// Unit tests stay independent of the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !LOOPBACK_HOSTNAMES.has(parsed.hostname)) {
+  process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
+}
 
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {
