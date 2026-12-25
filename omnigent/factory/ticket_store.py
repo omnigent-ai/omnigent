@@ -126,6 +126,7 @@ LABEL_ROUTINE_PAYLOAD_KEY = "label_routine"
 TICKET_OWNER_PAYLOAD_KEY = "ticket_owner_id"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
+AGENT_MENTIONS_KEY = "agent_mentions_v1"
 BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
@@ -2508,23 +2509,21 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_route(
-        self, event: TicketEvent, candidate: dict[str, Any]
+        self,
+        event: TicketEvent,
+        candidate: dict[str, Any] | None,
+        *,
+        mention_ids: Sequence[str] = (),
     ) -> TicketEvent | None:
         """Freeze the next tier, or reuse the tier another owner already chose."""
 
         def reserve(route: dict[str, Any], session: Session) -> dict[str, Any]:
-            if route.get("current"):
+            if candidate is None or route.get("current"):
                 return route
             recipients = {item["session"] for item in candidate["deliveries"]}
-            reviewer = candidate.get("reviewer")
-            # A specialist who already accepted may be offline when the Reviewer starts.
-            if (
-                not candidate["hold"]
-                and (not reviewer or route.get("done", {}).get(reviewer) is True)
-                and any(
-                    saved and session_id not in recipients
-                    for session_id, saved in route.get("done", {}).items()
-                )
+            if not candidate["hold"] and any(
+                saved and session_id not in recipients
+                for session_id, saved in route.get("done", {}).items()
             ):
                 return route
             if route.get("after") and not candidate.get("after"):
@@ -2607,7 +2606,7 @@ class SqlAlchemyProjectTicketStore:
                 else route
             )
 
-        return self._change_notification_route(event, reserve)
+        return self._change_notification_route(event, reserve, mention_ids=mention_ids)
 
     def defer_notification_capacity(
         self, event: _DeliveryT, deferrals: Mapping[str, tuple[int, int]]
@@ -2708,12 +2707,14 @@ class SqlAlchemyProjectTicketStore:
         current: dict[str, Any],
         outcomes: Mapping[str, bool],
         *,
-        reviewer_session_id: str | None = None,
+        accepted_mentions: Sequence[str] = (),
     ) -> TicketEvent | None:
         """Remember definitive outcomes so refused ids are never attempted again."""
         # Tier completion follows durable results, including other owners' acknowledgements.
 
         def record(route: dict[str, Any], _session: Session) -> dict[str, Any]:
+            if not outcomes:
+                return route
             if route.get("current") != current:
                 accepted_ids = {
                     item["session"]
@@ -2727,12 +2728,7 @@ class SqlAlchemyProjectTicketStore:
             done = dict(route.get("done", {}))
             for session_id, outcome in outcomes.items():
                 done[session_id] = done.get(session_id) is True or outcome
-            # Release a refused review tier so the next pass can find a replacement.
-            accepted = (
-                done.get(reviewer_session_id) is True
-                if reviewer_session_id
-                else any(done.get(item["session"]) is True for item in current["deliveries"])
-            )
+            accepted = any(done.get(item["session"]) is True for item in current["deliveries"])
             unresolved = any(item["session"] not in done for item in current["deliveries"])
             updated = {
                 **route,
@@ -2758,6 +2754,7 @@ class SqlAlchemyProjectTicketStore:
         return self._change_notification_route(
             event,
             record,
+            accepted_mentions=accepted_mentions,
             accepted_workers=[
                 item["session"]
                 for item in current["deliveries"]
@@ -2771,6 +2768,8 @@ class SqlAlchemyProjectTicketStore:
         change: Callable[[dict[str, Any], Session], dict[str, Any]],
         *,
         accepted_workers: Sequence[str] = (),
+        mention_ids: Sequence[str] = (),
+        accepted_mentions: Sequence[str] = (),
     ) -> TicketEvent | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification route requires its workspace scope")
@@ -2797,12 +2796,24 @@ class SqlAlchemyProjectTicketStore:
                 return None
             metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
             route = metadata.get("immediate_route", {})
+            if mention_ids:
+                # Only the winner may send. A stale owner must re-plan against the saved route.
+                if AGENT_MENTIONS_KEY in metadata or route != event.payload.get(
+                    BATCH_PAYLOAD_KEY, {}
+                ).get("immediate_route", {}):
+                    return None
+                metadata = {**metadata, AGENT_MENTIONS_KEY: dict.fromkeys(mention_ids, "spent")}
+            if accepted_mentions:
+                claims = dict(metadata.get(AGENT_MENTIONS_KEY, {}))
+                for key in accepted_mentions:
+                    if key in claims:
+                        claims[key] = "accepted"
+                metadata = {**metadata, AGENT_MENTIONS_KEY: claims}
             updated = change(route, session)
             if updated != route:
-                payload = {
-                    **row.payload,
-                    BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": updated},
-                }
+                metadata = {**metadata, "immediate_route": updated}
+            if metadata != row.payload.get(BATCH_PAYLOAD_KEY, {}):
+                payload = {**row.payload, BATCH_PAYLOAD_KEY: metadata}
                 if accepted_workers and event.kind == "comment" and event.actor.session_id is None:
                     handoff = payload.get(HANDOFF_PAYLOAD_KEY, {})
                     answered = handoff.get("answered", [])
