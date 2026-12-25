@@ -525,6 +525,14 @@ def _with_host_slice_key(
     return merged
 
 
+#: The repository labels a bounded label read loads: the legacy key and the first 10
+#: indexed ones, so session health checks at most a session's first 10 repositories.
+MANAGED_REPO_LABEL_KEYS = (
+    MANAGED_REPO_LABEL_KEY,
+    *(f"{MANAGED_REPO_LABEL_KEY}.{index}" for index in range(10)),
+)
+
+
 def managed_repo_labels(workspaces: Sequence[str]) -> dict[str, str]:
     """
     Build the per-repo relaunch labels for a managed session's workspaces.
