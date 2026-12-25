@@ -9,8 +9,9 @@ events in pages across workspaces and settles each one:
   once the first one, the Reviewer, can take it. While the ticket is there, an agent's
   comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
-- A worker's explicit role mentions get one attempt each, independently of the
-  Reviewer's relay. An optional acceptance never completes an outstanding review.
+- With batch writes and role mentions enabled, a worker's explicit role mentions
+  get one attempt each, independently of the Reviewer's relay. An optional
+  acceptance never completes an outstanding review.
   Without a review relay, mentioned roles get comments that would otherwise be skipped.
   Asks, final updates, comments clearing needs-human and router mentions keep their digest.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
@@ -1922,6 +1923,11 @@ class FactoryNotifications:
             mentions = plan.mentions
             if mentions and not await asyncio.to_thread(self._agent_role_mentions_enabled):
                 mentions = []
+            writes_enabled = bool(tier or current or mentions) and await asyncio.to_thread(
+                self._batch_writes_enabled
+            )
+            if not writes_enabled:
+                mentions = []
             if not tier and not current and not mentions:
                 if plan.mentions_only:
                     return event, NOTIFICATION_SKIPPED
@@ -1941,10 +1947,8 @@ class FactoryNotifications:
                 **({"after": tier[0].after} if tier and tier[0].after else {}),
                 **({"router": plan.router_id} if plan.router_id else {}),
             }
-            reserve_primary = bool(tier or current) and await asyncio.to_thread(
-                self._batch_writes_enabled
-            )
-            if reserve_primary or mentions:
+            reserve_primary = bool(tier or current) and writes_enabled
+            if writes_enabled:
                 reserved = await to_thread_joined(
                     self._runtime.tickets.reserve_notification_route,
                     event,
@@ -2032,7 +2036,7 @@ class FactoryNotifications:
                     if (
                         len(turns) >= RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
                         or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
-                        or not await asyncio.to_thread(self._agent_role_mentions_enabled)
+                        or not await asyncio.to_thread(self._mentions_enabled)
                     ):
                         break
                 elif self._clock() >= recipient_deadline(delivery.session.id):
@@ -2121,21 +2125,21 @@ class FactoryNotifications:
                     return None
                 event = retained
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
-            record_primary = bool(outcomes or route.get("current")) and await asyncio.to_thread(
-                self._batch_writes_enabled
-            )
-            if (record_primary and outcomes) or accepted_mentions:
+            record = bool(
+                outcomes or route.get("current") or accepted_mentions
+            ) and await asyncio.to_thread(self._batch_writes_enabled)
+            if record and (outcomes or accepted_mentions):
                 recorded = await to_thread_joined(
                     self._runtime.tickets.record_notification_route_outcomes,
                     event,
                     current,
-                    outcomes if record_primary else {},
+                    outcomes,
                     accepted_mentions=accepted_mentions,
                 )
                 if recorded is None:
                     return None
                 event = recorded
-            if record_primary:
+            if record and (outcomes or route.get("current")):
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
                 done = route.get("done", {})
                 taken = {
@@ -2426,9 +2430,7 @@ class FactoryNotifications:
             return self._person_comment(project, ticket, event)
         load_roles = load_roles or self._pass_roles_for(project)
         mentions_enabled = (
-            event.kind == "comment"
-            and _agent_authored(event)
-            and self._agent_role_mentions_enabled()
+            event.kind == "comment" and _agent_authored(event) and self._mentions_enabled()
         )
         plan = self._review(project, ticket, event, load_roles, mentions_enabled=mentions_enabled)
         if isinstance(plan, _Plan):
@@ -2471,6 +2473,10 @@ class FactoryNotifications:
             mentions=[_Delivery.mention(event, session, turn) for session in sessions.values()],
             mentions_only=True,
         )
+
+    def _mentions_enabled(self) -> bool:
+        # Claims share the private batch key, so every reader must be able to hide it.
+        return self._agent_role_mentions_enabled() and self._batch_writes_enabled()
 
     @staticmethod
     def _mention_fallback(event: TicketEvent) -> int:
