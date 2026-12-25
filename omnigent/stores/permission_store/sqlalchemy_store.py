@@ -52,13 +52,16 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.managed_tasks import managed_task_header_message
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
+    LEVEL_RANKS,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     effective_admin,
+    level_rank,
+    level_satisfies,
 )
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.permission_store import (
@@ -232,7 +235,12 @@ def _upsert_grant(
             .values(**key, level=level)
             .on_conflict_do_nothing(index_elements=key_columns)
         )
-    next_level = case((model.level < level, level), else_=model.level) if ensure_minimum else level
+    if ensure_minimum:
+        # Rank in SQL too: a raw compare would treat Comment (5) as above Edit and Manage.
+        stored_rank = case(LEVEL_RANKS, value=model.level, else_=0)
+        next_level = case((stored_rank < level_rank(level), level), else_=model.level)
+    else:
+        next_level = level
     if dialect == "sqlite":
         return (
             sqlite_insert(model)
@@ -325,7 +333,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
-    manager_marker_policy(row[2], "share")
+    message = managed_task_header_message(row[2], "share")
+    if message is not None:
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -1269,12 +1279,13 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return False
 
         grant = self.get(user_id, conversation_id)
-        if grant is not None and grant.level >= required_level:
+        if grant is not None and level_satisfies(grant.level, required_level):
             return True
 
         public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        public_level = effective_public_level(public_grant.level if public_grant else None)
-        if public_level is not None and public_level >= required_level:
+        if level_satisfies(
+            effective_public_level(public_grant.level if public_grant else None), required_level
+        ):
             return True
 
         return False
@@ -1311,7 +1322,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
             if level is not None
         ]
-        return max(levels) if levels else None
+        return max(levels, key=level_rank) if levels else None
 
     def _resolve_cache_lookup(self, conversation_id: str, user_id: str) -> ResolvedAccess | None:
         """Return a live cached resolve_access result, or ``None`` on miss/expiry."""

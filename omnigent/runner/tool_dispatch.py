@@ -182,8 +182,19 @@ from omnigent.util.session_lifecycle import (
 _logger = logging.getLogger(__name__)
 
 _EventPublisher = Callable[[str, _JsonObject], None]
-# (session_id, handle_id, tool_name, status) once a background result is in the inbox.
-AsyncResultWake = Callable[[str, str, str, str], None]
+# (session_id, handle_id, tool_name, status) once a background result is in the inbox,
+# plus keyword ``created_by`` (the actor whose turn dispatched the task) when it is known.
+AsyncResultWake = Callable[..., None]
+
+# a runner-originated wake (background-task result,
+# runner timer, late workflow answer) names the actor whose turn created the deferred work,
+# so the server never attributes it to the session owner by default. "0" turns it off.
+DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enabled() -> bool:
+    """Whether deferred runner wakes carry the actor responsible for them."""
+    return os.environ.get(DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
 
 
 class _UnsetLocalToolWorkdir:
@@ -393,6 +404,7 @@ _SESSION_QUERY_TOOLS = frozenset(
         "sys_session_close",
         "sys_session_get_info",
         "sys_session_share",
+        "sys_session_answer_question",
     }
 )
 
@@ -727,6 +739,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         without the spec. This mirrors the relay.
     :returns: Flat tool schemas for native bridges.
     """
+    from omnigent.runtime import child_questions_stamp
     from omnigent.tools.builtins.agents import (
         SysAgentDownloadTool,
         SysAgentGetTool,
@@ -734,6 +747,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
     )
     from omnigent.tools.builtins.list_comments import ListCommentsTool
     from omnigent.tools.builtins.spawn import (
+        SysSessionAnswerQuestionTool,
         SysSessionGetHistoryTool,
         SysSessionGetInfoTool,
         SysSessionListTool,
@@ -781,6 +795,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             UpdateCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
+            SysSessionAnswerQuestionTool,
             SysSessionGetInfoTool,
             SysSessionCompactTool,
             SysSessionRenameTool,
@@ -797,6 +812,8 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysPolicyRegistryTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+                continue
+            if _cls is SysSessionAnswerQuestionTool and not child_questions_stamp():
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -1240,13 +1257,13 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
-# Granted tool names per live AgentSpec, effective harness, and routing answer,
+# Granted tool names per live AgentSpec, effective harness, and server tool stamps,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
-# is part of the key because it gates ``sys_advise_models``, so a flip is seen
+# and child-question answers are part of the key, so a flip is seen
 # on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1288,9 +1305,9 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    from omnigent.runtime import routing_stamp
+    from omnigent.runtime import child_questions_stamp, routing_stamp
 
-    cache_key = (id(agent_spec), harness, routing_stamp())
+    cache_key = (id(agent_spec), harness, routing_stamp(), child_questions_stamp())
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -1331,6 +1348,11 @@ def _ungranted_tool_reason(
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec
 
+    if tool_name == "sys_session_answer_question":
+        from omnigent.runtime import child_questions_stamp
+
+        if not child_questions_stamp():
+            return "Child question answers are not enabled by the server"
     if agent_spec is None and tool_name in _FILE_TOOLS:
         return (
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
@@ -1745,7 +1767,9 @@ async def _find_existing_child_session(
         )
         title_value = child.get("title")
         session_title = title_value if isinstance(title_value, str) else None
-        if is_session_closed(labels, session_title):
+        if is_session_closed(
+            labels, session_title, conversation_id=_optional_string(child.get("id"))
+        ):
             continue
         return child
     return None
@@ -1778,6 +1802,7 @@ async def _get_session_metadata(
     session_id: str,
     *,
     timeout: float,
+    headers: dict[str, str] | None = None,
     include_items: bool = False,
     include_usage: bool = False,
     include_liveness: bool = False,
@@ -1795,6 +1820,7 @@ async def _get_session_metadata(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
     :param timeout: Request timeout in seconds.
+    :param headers: Optional request headers, e.g. the orchestration source.
     :param include_items: Return the latest committed ``items``.
     :param include_usage: Return ``total_cost_usd`` / ``usage_by_model``.
     :param include_liveness: Return ``runner_online`` / ``host_online``.
@@ -1811,6 +1837,7 @@ async def _get_session_metadata(
     return await server_client.get(
         _session_url(session_id),
         params={name: "true" if enabled else "false" for name, enabled in flags.items()},
+        headers=headers,
         timeout=timeout,
     )
 
@@ -1821,19 +1848,108 @@ async def _session_turn_actor(
     conversation_id: str,
 ) -> str | None:
     """Return the parent turn actor label for runner-originated callbacks."""
+    _read, actor = await _read_session_turn_actor(
+        server_client=server_client, conversation_id=conversation_id
+    )
+    return actor
+
+
+async def _get_session_turn_actor_label(
+    server_client: httpx.AsyncClient, session_id: str
+) -> httpx.Response:
+    """Read only the turn-actor label; a server without the labels route gives the snapshot."""
+    resp = await server_client.get(
+        f"{_session_url(session_id)}/labels",
+        params={"key": _TURN_ACTOR_LABEL},
+        timeout=10.0,
+    )
+    if resp.status_code in (404, 405):
+        return await _get_session_metadata(server_client, session_id, timeout=10.0)
+    return resp
+
+
+async def _read_session_turn_actor(
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+    label_only: bool = False,
+) -> tuple[bool, str | None]:
+    """
+    Read the session's turn-actor label.
+
+    :param label_only: Read just that label rather than the session snapshot.
+    :returns: ``(False, None)`` when the server could not be read (no response, a 5xx, 408
+        or 429), so the answer is unknown; otherwise ``(True, actor)``, where ``actor`` is
+        ``None`` when the session has no turn-actor label, the server answered without its
+        metadata, or the local client failed (a closed client), as before deferred wakes
+        named their actor.
+    """
     try:
-        resp = await _get_session_metadata(server_client, conversation_id, timeout=10.0)
-    except (httpx.HTTPError, ValueError, RuntimeError):
-        return None
+        resp = (
+            await _get_session_turn_actor_label(server_client, conversation_id)
+            if label_only
+            else await _get_session_metadata(server_client, conversation_id, timeout=10.0)
+        )
+    except httpx.HTTPError:
+        return False, None
+    except (ValueError, RuntimeError):
+        return True, None
+    if resp.status_code >= 500 or resp.status_code in (408, 429):
+        return False, None
     if resp.status_code != 200:
-        return None
+        return True, None
     decoded: object = resp.json()
     payload = _string_object_dict(decoded)
     labels = _string_object_dict(payload.get("labels")) if payload is not None else None
     if labels is None:
-        return None
+        return True, None
     actor = labels.get(_TURN_ACTOR_LABEL)
-    return actor if isinstance(actor, str) and actor else None
+    return True, actor if isinstance(actor, str) and actor else None
+
+
+class DeferredWakeActorUnavailable(RuntimeError):
+    """The session metadata naming a deferred wake's actor could not be read."""
+
+
+# a wake that names no actor runs as the session
+# owner, so a failed turn-actor read is retried and then refuses the deferred work.
+_DEFERRED_WAKE_ACTOR_READ_ATTEMPTS = 3
+_DEFERRED_WAKE_ACTOR_RETRY_DELAY_S = 0.5
+_DEFERRED_WAKE_ACTOR_UNAVAILABLE_MESSAGE = (
+    "couldn't confirm which user this turn runs as (the session's details could not be read); "
+    "try again"
+)
+
+
+async def _deferred_wake_actor(
+    *,
+    caller_user_id: str | None,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    label_only: bool = False,
+) -> str | None:
+    """
+    Return the actor a deferred wake names.
+
+    The dispatching turn's ``caller_user_id`` is that actor and needs no round trip. Only
+    dispatches without one (the ``/mcp/execute`` path) read the turn-actor label; a session
+    without the label (a single-user session) has no actor to name.
+
+    :raises DeferredWakeActorUnavailable: When the label could not be read after retries.
+    """
+    if caller_user_id is not None:
+        return caller_user_id
+    if server_client is None or conversation_id is None:
+        return None
+    for attempt in range(1, _DEFERRED_WAKE_ACTOR_READ_ATTEMPTS + 1):
+        read, actor = await _read_session_turn_actor(
+            server_client=server_client, conversation_id=conversation_id, label_only=label_only
+        )
+        if read:
+            return actor
+        if attempt < _DEFERRED_WAKE_ACTOR_READ_ATTEMPTS:
+            await asyncio.sleep(_DEFERRED_WAKE_ACTOR_RETRY_DELAY_S * attempt)
+    raise DeferredWakeActorUnavailable(_DEFERRED_WAKE_ACTOR_UNAVAILABLE_MESSAGE)
 
 
 async def _patch_subagent_label(
@@ -3534,7 +3650,9 @@ async def _send_to_existing_session(
                 ),
             }
         )
-    if is_session_closed(snap_data.get("labels"), snap_data.get("title")):
+    if is_session_closed(
+        snap_data.get("labels"), snap_data.get("title"), conversation_id=target_session_id
+    ):
         return json.dumps(
             {
                 "error": "session_closed",
@@ -3542,8 +3660,10 @@ async def _send_to_existing_session(
                 "message": "target sub-agent session is closed; create a new session to continue.",
             }
         )
-    display_title = title_without_closed_marker(_optional_string(snap_data.get("title")))
-    parsed = _parse_session_title(display_title)
+    display_title = title_without_closed_marker(
+        _optional_string(snap_data.get("title")), conversation_id=target_session_id
+    )
+    parsed = _parse_session_title(display_title, target_session_id)
     # A sys_session_create child keeps its verbatim title and has no
     # sub_agent_name, so when the title does not parse as "<agent>:<title>"
     # the identity comes from the snapshot's agent fields instead.
@@ -5125,6 +5245,7 @@ async def _execute_timer_set(
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
+    caller_user_id: str | None = None,
 ) -> str:
     """
     Set a timer that wakes this session: on the server when it can save it, else here.
@@ -5142,17 +5263,44 @@ async def _execute_timer_set(
     seconds, repeat, note = validated
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "timer requires server_client and conversation_id"})
+    # The setting turn's actor is resolved before choosing where the timer lives. The server
+    # saves only the session owner's timers, so one set by a collaborator stays in this runner.
+    try:
+        created_by = (
+            await _deferred_wake_actor(
+                caller_user_id=caller_user_id,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                # Every timer pays this read, so it fetches only the label.
+                label_only=True,
+            )
+            if deferred_wake_actor_enabled()
+            else None
+        )
+    except DeferredWakeActorUnavailable as exc:
+        _logger.warning(
+            "sys_timer_set refused in session=%s: %s",
+            conversation_id,
+            exc,
+            extra={"session_id": conversation_id},
+        )
+        return json.dumps({"error": f"The timer was not set: {exc}."})
     if seconds < DURABLE_TIMER_MIN_SECONDS:
         minutes = DURABLE_TIMER_MIN_SECONDS // 60
         reason = f"timers under {minutes} minutes aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:
-        saved = await _save_server_timer(server_client, conversation_id, seconds, repeat, note)
+        saved = await _save_server_timer(
+            server_client, conversation_id, seconds, repeat, note, created_by=created_by
+        )
         if "error" in saved or saved.get("durable") is True:
             return json.dumps(saved)
         reason = str(saved.get("reason") or "the server didn't save it")
-    return _set_runner_timer(conversation_id, server_client, seconds, repeat, note, reason)
+    # Every firing of a runner-kept timer is the setting turn's actor's, not the owner's.
+    return _set_runner_timer(
+        conversation_id, server_client, seconds, repeat, note, reason, created_by=created_by
+    )
 
 
 async def _save_server_timer(
@@ -5161,17 +5309,24 @@ async def _save_server_timer(
     seconds: float,
     repeat: bool,
     note: str | None,
+    *,
+    created_by: str | None = None,
 ) -> _JsonObject:
     """
     Ask the server to save the timer.
 
+    :param created_by: Actor whose turn set the timer, if known; the server saves only
+        the session owner's timers.
     :returns: The server's reply: ``durable`` true with the saved timer, or ``durable``
         false with the ``reason`` it keeps none for this session; else ``{"error"}``.
     """
+    body: _JsonObject = {"seconds": seconds, "repeat": repeat, "note": note}
+    if created_by is not None:
+        body["created_by"] = created_by
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/timers",
-            json={"seconds": seconds, "repeat": repeat, "note": note},
+            json=body,
             timeout=30.0,
         )
         if resp.status_code < 400:
@@ -5179,6 +5334,10 @@ async def _save_server_timer(
     except (httpx.HTTPError, ValueError) as exc:
         # The server may have saved the timer before its reply was lost.
         return {"error": f"sys_timer_set failed ({exc}); the timer may still have been set"}
+    # A server without the created_by field refuses it before saving anything; it can't say
+    # whose timer it is, so this runner keeps it.
+    if created_by is not None and resp.status_code == 400 and "unknown timer fields" in resp.text:
+        return {"durable": False, "reason": "this server can't record who set the timer"}
     error = f"server returned {resp.status_code}"
     if resp.status_code >= 500:
         # A gateway can answer 502 or 504 after the server saved the timer.
@@ -5193,12 +5352,15 @@ def _set_runner_timer(
     repeat: bool,
     note: str | None,
     reason: str,
+    *,
+    created_by: str | None = None,
 ) -> str:
     """
     Start a timer in this runner's memory, which posts its wake to the session.
 
     :param reason: Why the server isn't keeping it, e.g. ``"this server doesn't save
         timers"``; the result's ``warning`` names it.
+    :param created_by: Actor whose turn set the timer; every firing is posted as theirs.
     :returns: JSON with ``timer_id``, ``status``, ``durable`` false and the ``warning``.
     """
     from omnigent.runner import app as _app
@@ -5212,6 +5374,7 @@ def _set_runner_timer(
             repeat=repeat,
             note=note,
             server_client=server_client,
+            created_by=created_by,
         ),
         name=f"timer-{timer_id}",
     )
@@ -5242,6 +5405,7 @@ async def _timer_loop(
     repeat: bool,
     note: str | None,
     server_client: httpx.AsyncClient,
+    created_by: str | None = None,
 ) -> None:
     """
     Background loop: sleep then fire timer notifications.
@@ -5252,8 +5416,11 @@ async def _timer_loop(
     :param repeat: Loop indefinitely when True.
     :param note: Optional note echoed in firing text.
     :param server_client: httpx client for persistence.
+    :param created_by: Actor whose turn set the timer. The server attributes each
+        firing to them only while they can still edit the session.
     """
     from omnigent.runner import app as _app
+    from omnigent.runner.subagent_work import DEFERRED_WAKE_ORIGIN, wake_response_not_run
 
     try:
         while True:
@@ -5261,14 +5428,21 @@ async def _timer_loop(
             text = f"[System: timer {timer_id} fired]"
             if note:
                 text += f"\nnote: {note!r}"
-            wake = {
-                "type": "message",
-                "data": {
-                    "role": "user",
-                    "is_meta": True,
-                    "content": [{"type": "input_text", "text": text}],
-                },
+            plain_data: _JsonObject = {
+                "role": "user",
+                "is_meta": True,
+                "content": [{"type": "input_text", "text": text}],
             }
+            plain_wake: _JsonObject = {"type": "message", "data": plain_data}
+            wake = plain_wake
+            if created_by is not None:
+                # Attributed to the actor who set the timer; the server records the wake as
+                # a notice instead of running it once that actor can no longer edit.
+                wake = {
+                    **plain_wake,
+                    "created_by": created_by,
+                    "data": {**plain_data, "origin": DEFERRED_WAKE_ORIGIN},
+                }
             try:
                 # A rate limiter refuses before the server takes the wake, so it is
                 # safe to wait the limit out and send it again.
@@ -5291,9 +5465,32 @@ async def _timer_loop(
                         },
                     )
                 else:
+                    if created_by is not None and resp.status_code == 403:
+                        # Only a server that does not accept runner attribution answers 403
+                        # here; deliver the firing unattributed, as before.
+                        _logger.debug(
+                            "Timer %s firing attribution rejected for %s; retrying without actor",
+                            timer_id,
+                            conversation_id,
+                            extra={"session_id": conversation_id},
+                        )
+                        resp = await server_client.post(
+                            f"{_session_url(conversation_id)}/events",
+                            json=plain_wake,
+                            timeout=30.0,
+                        )
                     # httpx does not raise on 4xx/5xx by default; treat those
                     # as delivery failures so they share the warning path below.
                     resp.raise_for_status()
+                    if created_by is not None and wake_response_not_run(resp):
+                        # Every later firing would be recorded as the same notice.
+                        _logger.info(
+                            "Timer %s stopped: the user who set it can no longer edit %s",
+                            timer_id,
+                            conversation_id,
+                            extra={"session_id": conversation_id},
+                        )
+                        break
             except (TimeoutError, httpx.HTTPError, ValueError):
                 _logger.warning(
                     "Timer %s firing persist failed for %s",
@@ -6300,7 +6497,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(
@@ -6615,7 +6812,7 @@ class _ParsedTitle:
     title: str | None
 
 
-def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
+def _parse_session_title(raw_title: str | None, conversation_id: str | None) -> _ParsedTitle:
     """
     Split a child-session title into agent + instance label.
 
@@ -6630,9 +6827,12 @@ def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
     :param raw_title: The conversation ``title``, e.g.
         ``"researcher:auth"`` or ``"ui:claude-native-ui:1"``; may be
         ``None``.
+    :param conversation_id: The row's own id, which the legacy closed marker
+        ends with, so the suffix is stripped for display. Required, so a caller
+        can't silently skip the stripping; ``None`` only when the id is unknown.
     :returns: The parsed agent/title pair.
     """
-    display_title = title_without_closed_marker(raw_title)
+    display_title = title_without_closed_marker(raw_title, conversation_id=conversation_id)
     if not display_title or ":" not in display_title:
         return _ParsedTitle(agent=None, title=None)
     head, _, tail = display_title.partition(":")
@@ -6848,6 +7048,20 @@ async def _execute_session_query_tool(
         )
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
+    if tool_name == "sys_session_answer_question":
+        try:
+            response = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    f"/v1/sessions/{conversation_id}/child-question-answer",
+                    json=args,
+                    headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+                    timeout=30.0,
+                )
+            )
+            response.raise_for_status()
+            return json.dumps(response.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            return json.dumps({"error": f"Child question answer failed: {exc}"})
     if tool_name == "sys_session_get_info":
         return await _session_get_info_via_rest(args, conversation_id, server_client)
     if tool_name == "sys_session_share":
@@ -7058,6 +7272,7 @@ async def _session_get_info_via_rest(
             server_client,
             raw_target,
             timeout=30.0,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
             include_usage=include_usage,
             include_liveness=True,
             include_live_status=True,
@@ -7201,7 +7416,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -7245,12 +7460,14 @@ async def _session_share_via_rest(
             }
         )
     # Friendly level name -> the server's numeric permission level
-    # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
-    level_by_name = {"read": 1, "edit": 2, "manage": 3}
+    # (see GrantPermissionRequest; comment is 5, not between read and edit).
+    # "manage" is no longer advertised but still accepted from older callers.
+    level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
@@ -7263,7 +7480,13 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied: dict[str, str] = {"error": "access_denied", "session_id": target}
+        # A 403 isn't always about ownership — e.g. the server refuses comment
+        # grants while comment sharing is off — so pass its reason along.
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public
@@ -8057,6 +8280,7 @@ async def _session_list_via_rest(
             sessions_page = await _collect_global_sessions(
                 server_client,
                 agent_name,
+                conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
@@ -8128,6 +8352,7 @@ async def _collect_created_sessions(
         page = await _collect_global_sessions(
             server_client,
             agent_name,
+            conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
             project=project,
@@ -8446,6 +8671,7 @@ async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
@@ -8472,6 +8698,7 @@ async def _collect_global_sessions(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
         non-empty string.
+    :param conversation_id: Calling session for the orchestration source header, if known.
     :param include_archived: Also return archived sessions, each marked
         ``archived``.
     :param visibility: The server's ownership filter. ``"mine"`` (the
@@ -8512,7 +8739,12 @@ async def _collect_global_sessions(
     if after is not None:
         params["after"] = after
     try:
-        resp = await server_client.get("/v1/sessions", params=params, timeout=30.0)
+        resp = await server_client.get(
+            "/v1/sessions",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            timeout=30.0,
+        )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
     if resp.status_code != 200:
@@ -8660,7 +8892,11 @@ def _child_rows_to_entries(
     for row in rows:
         title = _optional_string(row.get("title"))
         labels = _string_mapping(row.get("labels"))
-        if not title or ":" not in title or is_session_closed(labels, title):
+        if (
+            not title
+            or ":" not in title
+            or is_session_closed(labels, title, conversation_id=_optional_string(row.get("id")))
+        ):
             continue
         entries.append(
             {
@@ -8909,10 +9145,12 @@ async def _session_close_via_rest(
     )
     if scope_error is not None:
         return scope_error
-    parsed = _parse_session_title(_optional_string(target_snap.get("title")))
+    parsed = _parse_session_title(_optional_string(target_snap.get("title")), target_id)
     if parsed.agent is None or parsed.title is None:
         return json.dumps({"error": "session_not_a_sub_agent", "conversation_id": target_id})
-    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{target_id}"
+    # The server's own id spelling, so every reader finds this row's suffix.
+    canonical_id = _optional_string(target_snap.get("id")) or target_id
+    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{canonical_id}"
     try:
         patch = await server_client.patch(
             f"{_session_url(target_id)}",
@@ -8988,7 +9226,7 @@ async def _fetch_peek_meta(
     body = _string_object_dict(snap.json())
     if body is None:
         return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    parsed = _parse_session_title(_optional_string(body.get("title")))
+    parsed = _parse_session_title(_optional_string(body.get("title")), target_id)
     raw_pending = body.get("pending_elicitations")
     pending = _json_object_list(raw_pending)
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
@@ -9182,6 +9420,7 @@ async def execute_tool(
                 effective_harness=effective_harness,
                 wake_on_async_result=wake_on_async_result,
                 session_workspace=session_workspace,
+                caller_user_id=caller_user_id,
             )
         elif tool_name in _SUBAGENT_TOOLS:
             output = await _execute_subagent_tool(
@@ -9306,6 +9545,7 @@ async def execute_tool(
                     args,
                     server_client=server_client,
                     conversation_id=conversation_id,
+                    caller_user_id=caller_user_id,
                 )
             else:
                 output = await _execute_timer_cancel(
@@ -10310,7 +10550,8 @@ async def _execute_file_tool(
 
     if tool_name == UploadFileTool.name():
         from omnigent.mcp_selection import FACTORY_MCP_SERVICE
-        from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+        from omnigent.runner.github_images import _sniff
+        from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 
         factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
         if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
@@ -10322,13 +10563,16 @@ async def _execute_file_tool(
                 server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
                 for server in agent_spec.mcp_servers
             ):
-                return "Error: Factory ticket images require this session's Factory tool selection"
+                return (
+                    "Error: Factory ticket attachments require this session's "
+                    "Factory tool selection"
+                )
             try:
                 project = _route_identifier(args["factory_project_id"], "Project")
                 ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
             except ValueError as exc:
                 return f"Error: {exc}"
-            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments/images/v1"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -10350,15 +10594,22 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read(MAX_IMAGE_UPLOAD_BYTES + 1) if factory_upload else f.read()
-            if factory_upload and len(content) > MAX_IMAGE_UPLOAD_BYTES:
+                content = f.read(MAX_ATTACHMENT_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_ATTACHMENT_UPLOAD_BYTES:
                 return (
-                    f"Error: Image exceeds the {MAX_IMAGE_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                    "Error: Attachment exceeds the "
+                    f"{MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB limit"
                 )
+            guessed_type = mimetypes.guess_type(filename)[0] or ""
+            image_upload = factory_upload and (
+                _sniff(content) is not None or guessed_type.startswith("image/")
+            )
+            if image_upload:
+                files_path += "/images/v1"
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
-                data={"image_only": "true"} if factory_upload else None,
+                data={"image_only": "true"} if image_upload else None,
                 headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
@@ -10371,17 +10622,18 @@ async def _execute_file_tool(
                         {
                             "file_id": data["id"],
                             "url": data["url"],
-                            "markdown": f"![{label}]({data['url']})",
+                            "markdown": f"{'!' if image_upload else ''}[{label}]({data['url']})",
                         }
                     )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
             if factory_upload:
                 if resp.status_code == 404:
+                    upload_kind = "image uploads" if image_upload else "attachments"
                     return (
-                        "Error: Server does not support agent image uploads, "
+                        f"Error: Server does not support agent {upload_kind}, "
                         "or the Factory ticket is unavailable (404)"
                     )
-                return f"Error: Factory image upload returned {resp.status_code}: {resp.text}"
+                return f"Error: Factory attachment upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -10725,6 +10977,7 @@ async def _execute_async_inbox_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    caller_user_id: str | None = None,
 ) -> str:
     """
     Runner-local dispatch for async inbox tools.
@@ -10761,6 +11014,27 @@ async def _execute_async_inbox_tool(
         )
 
     if tool_name == SysCallAsyncTool.name():
+        # the task's result wake names the actor of
+        # the turn dispatching it, resolved now, while that turn is running. A dispatch the
+        # actor can't be resolved for is refused before a handle promises a wake.
+        dispatch_actor: str | None = None
+        if deferred_wake_actor_enabled():
+            try:
+                dispatch_actor = await _deferred_wake_actor(
+                    caller_user_id=caller_user_id,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                )
+            except DeferredWakeActorUnavailable as exc:
+                target = args.get("tool")
+                _logger.warning(
+                    "sys_call_async refused for %s in session=%s: %s",
+                    target,
+                    conversation_id,
+                    exc,
+                    extra={"session_id": conversation_id},
+                )
+                return f"Error: sys_call_async did not start {target}: {exc}."
         return _spawn_async_tool(
             args,
             session_inbox=session_inbox,
@@ -10780,6 +11054,7 @@ async def _execute_async_inbox_tool(
             effective_harness=effective_harness,
             wake_on_async_result=wake_on_async_result,
             session_workspace=session_workspace,
+            dispatch_actor=dispatch_actor,
         )
 
     if tool_name == SysCancelAsyncTool.name():
@@ -11196,6 +11471,16 @@ async def _drain_inbox(
                 )
                 items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
             continue
+        if payload.get("type") == "child_question":
+            from omnigent.runtime import child_questions_stamp
+
+            deadline = payload.get("parent_deadline")
+            if isinstance(deadline, (int, float)) and deadline > time.time():
+                if child_questions_stamp():
+                    items.append(json.dumps(payload))
+                else:
+                    retry_payloads.append(payload)
+            continue
         evaluation = await _evaluate_subagent_inbox_output(
             payload,
             server_client=server_client,
@@ -11302,6 +11587,7 @@ def _spawn_async_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    dispatch_actor: str | None = None,
 ) -> str:
     """
     Spawn a tool as a background asyncio.Task.
@@ -11326,6 +11612,8 @@ def _spawn_async_tool(
         Cancelled results are not reported: whoever cancelled is not waiting.
     :param session_workspace: The session's own workspace, forwarded to
         ``execute_tool`` for file tools.
+    :param dispatch_actor: Actor the result wake names, e.g. ``"alice@example.com"``;
+        ``None`` posts it without one.
     :returns: JSON handle string with canonical ``handle_id``,
         plus compatibility ``task_id`` (identical value; remove in 0.8.0),
         ``tool_name``, ``status``, and ``message``. Prefer
@@ -11366,7 +11654,12 @@ def _spawn_async_tool(
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
         try:
-            wake_on_async_result(conversation_id, handle_id, target_tool, status)
+            if dispatch_actor is not None:
+                wake_on_async_result(
+                    conversation_id, handle_id, target_tool, status, created_by=dispatch_actor
+                )
+            else:
+                wake_on_async_result(conversation_id, handle_id, target_tool, status)
         except Exception:
             _logger.exception("async tool %s result wake failed", target_tool)
 

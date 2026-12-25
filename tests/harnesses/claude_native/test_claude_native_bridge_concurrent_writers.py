@@ -85,7 +85,7 @@ elif args["writer"] == "ensure_claude_workspace_trusted":
 
     bridge._atomic_write_user_json = paused_write
     bridge.ensure_claude_workspace_trusted(
-        root / "workspace", env={"HOME": str(root)}, added_dirs=(bridge_dir / "agent-skills",)
+        Path(args["workspace"]), env=args["env"], added_dirs=(bridge_dir / "agent-skills",)
     )
 else:
     raise SystemExit(f"unknown writer {args['writer']!r}")
@@ -217,33 +217,43 @@ def start_competing_writer(
     return future
 
 
-def test_concurrent_launches_keep_both_skill_directories_trusted(tmp_path: Path) -> None:
-    """Losing either overlay's trust leaves that session at an unanswered startup prompt."""
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
+def test_concurrent_launches_keep_both_workspaces_and_the_bridge_root_trusted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions share overlay trust but must preserve each other's workspace entries."""
+    bridge_root = tmp_path / "bridge"
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", bridge_root)
     first, second = tmp_path / "one", tmp_path / "two"
-    overlays = (first / "agent-skills", second / "agent-skills")
-    for overlay in overlays:
-        overlay.mkdir(parents=True)
+    for workspace in (first, second):
+        workspace.mkdir()
+        (bridge_root / workspace.name / "agent-skills").mkdir(parents=True)
     env = {"HOME": str(tmp_path)}
-    ensure_claude_workspace_trusted(workspace, env=env)
 
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         start_paused_bridge_writer(
-            tmp_path, first, pause_on=".claude.json", writer="ensure_claude_workspace_trusted"
+            bridge_root,
+            bridge_root / first.name,
+            pause_on=".claude.json",
+            writer="ensure_claude_workspace_trusted",
+            workspace=str(first),
+            env=env,
         ) as launch,
     ):
         launch.wait_until_read()
         other = start_competing_writer(
-            pool, ensure_claude_workspace_trusted, workspace, env=env, added_dirs=(overlays[1],)
+            pool,
+            ensure_claude_workspace_trusted,
+            second,
+            env=env,
+            added_dirs=(bridge_root / second.name / "agent-skills",),
         )
         launch.resume_and_wait()
         other.result(timeout=_WRITER_TIMEOUT_S)
 
     projects = json.loads((tmp_path / ".claude.json").read_text())["projects"]
     assert {key for key, value in projects.items() if value["hasTrustDialogAccepted"]} == {
-        path.resolve().as_posix() for path in (workspace, *overlays)
+        path.resolve().as_posix() for path in (first, second, bridge_root)
     }
 
 

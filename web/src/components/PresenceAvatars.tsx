@@ -36,7 +36,7 @@ export function AvatarStack({
   items: readonly AvatarStackItem[];
   /** Members counted beyond `items`, such as ones the server didn't list. */
   more?: number;
-  /** One tooltip for the whole group, in place of a tooltip per circle. */
+  /** One group tooltip instead of per-avatar tooltips; false disables all tooltips. */
   tooltip?: ReactNode;
   /** Props for the group tooltip's content, such as event guards. */
   tooltipProps?: Omit<ComponentProps<typeof TooltipContent>, "children">;
@@ -89,7 +89,7 @@ export function AvatarStack({
         )}
     </div>
   );
-  if (!grouped) return stack;
+  if (!grouped || tooltip === false) return stack;
   return (
     <Tooltip>
       <TooltipTrigger asChild>{stack}</TooltipTrigger>

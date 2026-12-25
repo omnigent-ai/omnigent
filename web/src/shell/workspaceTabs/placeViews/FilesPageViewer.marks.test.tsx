@@ -4,7 +4,7 @@
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { EditorView } from "@codemirror/view";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { type ReactNode, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -52,6 +52,10 @@ const ANCHOR = '"hello " + name';
 const comments = vi.hoisted(() => ({ list: [] as Comment[] }));
 vi.mock("@/hooks/useComments", () => ({
   useComments: () => ({ data: comments.list }),
+  useAddComment: () => ({ mutateAsync: vi.fn() }),
+  useUpdateComment: () => ({ mutate: vi.fn() }),
+  useDeleteComment: () => ({ mutate: vi.fn() }),
+  useSendCommentsToAgent: () => ({ mutate: vi.fn(), isPending: false }),
 }));
 
 function Providers({ children }: { children: ReactNode }) {
@@ -146,6 +150,22 @@ it("opens a comment's thread from a click on its mark in the editor", async () =
   const view = EditorView.findFromDOM(mark)!;
   clickAt(view, mark, view.posAtDOM(mark) + 1);
   expect(onOpenComment).toHaveBeenCalledWith("c1");
+});
+
+it("opens the comment box beside the editor for Add comment on a new selection", async () => {
+  const { container, onOpenComment } = renderCommentedFile();
+  const view = EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!;
+  vi.spyOn(view, "coordsAtPos").mockReturnValue({ left: 40, right: 41, top: 80, bottom: 96 });
+  act(() => {
+    view.focus();
+    view.dispatch({ selection: { anchor: 0, head: 3 } });
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+  expect(onOpenComment).not.toHaveBeenCalled();
+  const panel = screen.getByTestId("comments-panel");
+  expect(within(panel).getByPlaceholderText("Add a comment…")).toBeInTheDocument();
+  expect(within(panel).getByText("def")).toBeInTheDocument();
+  expect(EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)).toBe(view);
 });
 
 it("neither marks nor opens a comment while the file has unsaved edits", async () => {

@@ -29,6 +29,7 @@ from starlette.responses import RangeNotSatisfiable
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from omnigent._platform import normalize_interactive_shells
+from omnigent.entities.environment_filesystem import OWNER_ONLY_WRITE_ERROR_CODE
 from omnigent.entities.session_resources import (
     DEFAULT_ENVIRONMENT_ID,
     SessionResourceView,
@@ -39,6 +40,7 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
+from omnigent.inner.terminal import CwdOverrideRefused
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -51,6 +53,7 @@ from omnigent.runner.app_support import (
     _ResourceType,
     _SpecEntry,
 )
+from omnigent.runner.environment_filesystem import harness_config_write_refusal
 from omnigent.runner.native import (
     _COST_POPUP_REPOP_TASKS,
     _REPL_TERMINAL_NAME,
@@ -743,6 +746,15 @@ def register_resource_routes(
             ):
                 launched_relay = relay_after.relay
 
+        # A spec-declared terminal is one the agent's sys_terminal tools may reach;
+        # body-synthesized and bridge panes stay runner-owned. The flag applies only
+        # to an instance this launch creates, so a declared name that collides with a
+        # live runner pane leaves that pane runner-owned.
+        launch_options: dict[str, Any] = {}
+        if declared_terminal is not None and not bridge_inject:
+            launch_options["agent_accessible"] = True
+        if prepare_settings is not None:
+            launch_options["prepare_terminal"] = prepare_settings
         try:
             launch_method = (
                 resource_registry.launch_required_terminal
@@ -758,7 +770,19 @@ def register_resource_routes(
                 sandbox_override=sandbox_override,
                 parent_os_env=agent_os_env,
                 resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
-                **({"prepare_terminal": prepare_settings} if prepare_settings is not None else {}),
+                **launch_options,
+            )
+        except CwdOverrideRefused as exc:
+            if launched_relay is not None:
+                _discard_comment_relay(session_id, launched_relay)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": ErrorCode.INVALID_INPUT,
+                        "message": str(exc),
+                    }
+                },
             )
         except RuntimeError as exc:
             if launched_relay is not None:
@@ -2206,6 +2230,48 @@ def register_resource_routes(
             relative_path, operation, session_id, lambda: _read_editor_text(fs, relative_path)
         )
 
+    def _owner_only_write_refusal(
+        session_id: str,
+        environment_id: str,
+        env: Any,
+        agent_spec: AgentSpec | None,
+        relative_path: str,
+        *,
+        follow_leaf: bool,
+        recursive: bool = False,
+    ) -> JSONResponse | None:
+        """The refusal for a non-owner's change the server asked this runner to check.
+
+        The server sends ``harness_config_guard`` only for a non-owner while its owner-only gate
+        is on; it can't see where a symlink leads.
+
+        :returns: A 403 naming the reason and the matched entry, or ``None`` to proceed.
+        """
+        workspace = (
+            env
+            if environment_id == DEFAULT_ENVIRONMENT_ID
+            else resource_registry.resolve_environment(
+                session_id, DEFAULT_ENVIRONMENT_ID, agent_spec
+            )
+        ).cwd
+        refusal = harness_config_write_refusal(
+            env.cwd, workspace, relative_path, follow_leaf=follow_leaf, recursive=recursive
+        )
+        if refusal is None:
+            return None
+        reason, entry = refusal
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": {
+                    "code": OWNER_ONLY_WRITE_ERROR_CODE,
+                    "message": "Only the session's owner can make this change",
+                    "reason": reason,
+                    "entry": entry,
+                }
+            },
+        )
+
     @app.put(
         "/v1/sessions/{session_id}/resources/environments"
         "/{environment_id}/filesystem/{relative_path:path}"
@@ -2215,6 +2281,7 @@ def register_resource_routes(
         environment_id: str,
         relative_path: str,
         request: Request,
+        harness_config_guard: bool = Query(default=False),
     ) -> JSONResponse:
         from omnigent.runner.environment_filesystem import (
             CallerProcessFilesystem,
@@ -2234,6 +2301,12 @@ def register_resource_routes(
             environment_id,
             agent_spec,
         )
+        if harness_config_guard and (
+            refusal := _owner_only_write_refusal(
+                session_id, environment_id, env, agent_spec, relative_path, follow_leaf=True
+            )
+        ):
+            return refusal
         fs = CallerProcessFilesystem(env)
         content_str = body.get("content", "")
         encoding = body.get("encoding", "utf-8")
@@ -2291,6 +2364,7 @@ def register_resource_routes(
         environment_id: str,
         relative_path: str,
         request: Request,
+        harness_config_guard: bool = Query(default=False),
     ) -> JSONResponse:
         from omnigent.entities.environment_filesystem import TextEditRequest
         from omnigent.runner.environment_filesystem import CallerProcessFilesystem
@@ -2301,6 +2375,12 @@ def register_resource_routes(
             environment_id,
             agent_spec,
         )
+        if harness_config_guard and (
+            refusal := _owner_only_write_refusal(
+                session_id, environment_id, env, agent_spec, relative_path, follow_leaf=True
+            )
+        ):
+            return refusal
         fs = CallerProcessFilesystem(env)
         await _seed_editor_original(fs, relative_path, session_id, environment_id)
         body = await request.json()
@@ -2333,6 +2413,7 @@ def register_resource_routes(
         environment_id: str,
         relative_path: str,
         recursive: bool = Query(default=False),
+        harness_config_guard: bool = Query(default=False),
     ) -> JSONResponse:
         from omnigent.runner.environment_filesystem import CallerProcessFilesystem
 
@@ -2342,6 +2423,18 @@ def register_resource_routes(
             environment_id,
             agent_spec,
         )
+        if harness_config_guard and (
+            refusal := _owner_only_write_refusal(
+                session_id,
+                environment_id,
+                env,
+                agent_spec,
+                relative_path,
+                follow_leaf=False,
+                recursive=recursive,
+            )
+        ):
+            return refusal
         fs = CallerProcessFilesystem(env)
         _forget_other_environment_original(relative_path, session_id, environment_id)
         result = await fs.delete(relative_path, recursive=recursive)

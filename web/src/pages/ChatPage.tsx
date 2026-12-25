@@ -15,6 +15,7 @@ import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useSkills } from "@/hooks/useSkills";
 import { useStableCallback } from "@/hooks/useStableCallback";
+import { useShallow } from "zustand/react/shallow";
 import { useDismissOnEscape } from "@/hooks/useDismissOnEscape";
 import {
   type ForwardedRef,
@@ -54,11 +55,14 @@ import {
   ComposerSendButton,
 } from "@/components/composer/ChatComposer";
 import {
+  COMPOSER_ACCENT_RING_CLASS,
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   nativeShellHarness,
   ownerOnlyShellHarness,
   useComposerHighlight,
   usePublishComposerCommands,
 } from "@/components/composer/composerHighlight";
+import { ComposerTray, FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import {
   COMPOSER_TAIL_INPUT_ID,
   composerTargetElement,
@@ -78,8 +82,13 @@ import {
   ComposerWorkspaceBar,
   ComposerPermissionPicker,
 } from "@/components/composer/ComposerControls";
-import { useAppName } from "@/lib/branding";
+import { useDocumentTitle, useTabAppName } from "@/lib/documentTitle";
+import {
+  useFactoryRoleTabTitle,
+  useIsFactoryLeadSession,
+} from "@/projectHome/useFactorySessionRole";
 import { hasPendingOwnElicitation, isPendingBlockingElicitation } from "@/lib/blocks";
+import { openFactoryQuestionOf, useFactoryQuestionComposer } from "@/lib/factoryQuestionAnswer";
 import { cn } from "@/lib/utils";
 import { isInlineRenameFocused } from "@/lib/inlineRename";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
@@ -106,12 +115,12 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
+  LEVEL_COMMENT,
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
 import { SideChatAnchorsProvider } from "@/components/chat/sideChatAnchors";
 import { getProject } from "@/lib/projectsApi";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   takeFailedSendDraft,
   consumePendingInitialPrompt,
@@ -247,6 +256,7 @@ import {
 } from "@/components/chat/chatBubbleParts";
 import { useReportConversationShown } from "@/hooks/useReportConversationShown";
 import { useSession } from "@/hooks/useSession";
+import { useIsMainSession } from "@/hooks/useMainSession";
 import { useOpenGithubTab } from "@/shell/FileViewerContext";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -543,6 +553,8 @@ export function ChatPage() {
   const rebasePath = useRebasePath();
   const effectiveConvId = useWarmSwitchConversationId(urlConvId);
   const warmSwitchPending = effectiveConvId !== urlConvId;
+  // Main steers every mid-turn message in, whatever this device's Always steer preference.
+  const isMainSession = useIsMainSession(effectiveConvId);
   const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
   if (sessionUi.conversationId !== effectiveConvId) {
     // Session creation promotes the same draft; every other switch starts fresh local UI.
@@ -556,7 +568,6 @@ export function ChatPage() {
   const sessionConvId = isTempConvId(effectiveConvId) ? undefined : effectiveConvId;
   const navigate = useNavigate();
   const { pathname, search } = useLocation();
-  const appName = useAppName();
   const {
     data: agents,
     error: agentsError,
@@ -930,18 +941,22 @@ export function ChatPage() {
     launchedAt: runnerLaunchedAt,
   });
 
-  // Browser tab title mirrors the header; "● " flags main-session work in background tabs.
-  // Sessions missing from the loaded sidebar rows use their snapshot (sub-agent name for
-  // children), and untitled sessions read "New session" to match their sidebar row.
+  // The tab mirrors the header ("● " = background work). Role sessions use their project,
+  // sessions missing from the sidebar their snapshot, untitled ones "New session", and "/"
+  // the app name.
+  const factoryRoleTabTitle = useFactoryRoleTabTitle(activeSession);
   const sessionTabTitle =
     activeSession?.parentSessionId != null
       ? (boundAgentBySession?.name ?? boundAgentName ?? subAgentLabel ?? null)
       : (activeSession?.title ?? null);
-  useEffect(() => {
-    const fallback = effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName;
-    const base = truncateTitle(activeConv?.title || sessionTabTitle || fallback);
-    document.title = showsWorking ? `● ${base}` : base;
-  }, [activeConv?.title, sessionTabTitle, showsWorking, effectiveConvId, appName]);
+  const appName = useTabAppName();
+  const tabTitle = truncateTitle(
+    factoryRoleTabTitle ||
+      activeConv?.title ||
+      sessionTabTitle ||
+      (effectiveConvId ? UNTITLED_CONVERSATION_LABEL : appName),
+  );
+  useDocumentTitle(showsWorking ? `● ${tabTitle}` : tabTitle);
 
   const sessionModelOptions = useChatStore((s) => s.codexModelOptions);
   const fallbackPickerKind = modelPickerKindForConv({
@@ -1109,7 +1124,7 @@ export function ChatPage() {
           chat.status,
           chat.sessionStatus,
           chat.queuedMessages,
-          readAlwaysSteer() && options?.queue !== true,
+          (isMainSession || readAlwaysSteer()) && options?.queue !== true,
           opensSideChat,
           holdsInitialDraft(chat),
         )
@@ -1132,6 +1147,7 @@ export function ChatPage() {
     [
       agentId,
       effectiveConvId,
+      isMainSession,
       runnerOnline,
       routesToResumePicker,
       isUnreachable,
@@ -1280,12 +1296,11 @@ export function ChatPage() {
 
   const newSessionProjectId =
     activeConv?.project_id !== undefined ? activeConv.project_id : activeSession?.projectId;
-  const newSessionProjectLabel = (activeConv?.labels ?? activeSession?.labels)?.[PROJECT_LABEL_KEY];
   const openNewSession = useCallback(async () => {
     try {
       const projectName = newSessionProjectId
         ? (await getProject(newSessionProjectId)).name
-        : newSessionProjectLabel;
+        : undefined;
       navigate(projectName ? `/?project=${encodeURIComponent(projectName)}` : "/");
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
@@ -1294,7 +1309,7 @@ export function ChatPage() {
       }
       toast.error("Couldn't open a new session in this project. Please try again.");
     }
-  }, [newSessionProjectId, newSessionProjectLabel, navigate]);
+  }, [newSessionProjectId, navigate]);
 
   // Loading + error gates for `/c/:id` hydration. Placed after all hooks so the
   // early return can't change the hook order between renders.
@@ -2285,9 +2300,9 @@ interface ComposerProps {
   permissionPending?: boolean;
   /**
    * When non-null, the composer is forced read-only and the string is
-   * shown as the textarea placeholder. Distinct from
-   * ``permissionLevel === 1`` (which means "user has read-only
-   * grant") — this captures the "this session structurally can't be
+   * shown as the textarea placeholder. Distinct from a below-edit
+   * ``permissionLevel`` (a read or comment grant), which only means the
+   * user can't send. This captures the "this session structurally can't be
    * interacted with" case: e.g. a claude-native sub-agent whose
    * transcript is mirrored from disk and has no input surface. ``null``
    * leaves the existing ``permissionLevel`` gate alone.
@@ -2585,23 +2600,15 @@ function ComposerStatusLine() {
   );
 }
 
-/**
- * Sub-agent shelf tucked behind the workspace bar's rounded top.
- * Bottom padding keeps the label above the overlap; opaque surfaces prevent
- * the pink tint from bleeding through the bar.
- */
+/** Sub-agent shelf tucked behind the workspace bar's rounded top. */
 function SubagentComposerTray({ label }: { label: string }) {
   return (
-    <div
+    <ComposerTray
       data-testid="composer-subagent-tray"
-      className="composer-subagent-surface mx-3 -mb-4 flex items-center gap-1.5 rounded-t-2xl px-4 pb-5.5 pt-1.5 text-sm text-brand-accent"
+      icon={<BotIcon className="size-3.5 shrink-0" aria-hidden="true" />}
     >
-      <BotIcon className="size-3.5 shrink-0" aria-hidden="true" />
-      {/* truncate so a long sub-agent name never wraps the tray to two rows */}
-      <span className="min-w-0 truncate">
-        Chatting with sub-agent <strong className="font-semibold">{label}</strong>
-      </span>
-    </div>
+      Chatting with sub-agent <strong className="font-semibold">{label}</strong>
+    </ComposerTray>
   );
 }
 
@@ -2851,10 +2858,8 @@ function ComposerImpl(
   );
   const isStreaming = status === "streaming";
 
-  // Read-only when either the user lacks a write grant OR the session
-  // is structurally non-interactive (``readOnlyReason``). The
-  // structural reason takes priority for the placeholder text since it
-  // explains *why* this specific row can't receive input.
+  // Read and comment grants can't send. A structural read-only reason overrides
+  // the permission placeholder.
   const isReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   // This session's own blocking card parks the turn, so a message sent now
   // would sit unread: lock Send, but keep the textarea editable so focus and
@@ -2911,6 +2916,7 @@ function ComposerImpl(
   // No server session behind a temp id — gate goal/workspace fetches on it so
   // the create window issues no `/v1/sessions/temp:*` requests.
   const composerSessionId = isTempConvId(conversationId) ? null : conversationId;
+  const steersMidTurn = useIsMainSession(composerSessionId);
   // Over a full screen space the pickers show only in its Open session menu: a shortcut or
   // command opens that menu first, then the picker once the menu offers its slot.
   const [pendingPicker, setPendingPicker] = useState<"harness" | "permission" | null>(null);
@@ -2946,6 +2952,20 @@ function ComposerImpl(
   // A send held while the host was offline goes out once the host is back.
   useReleaseHostHeldSends(composerSessionId);
   const { session: composerSession } = useSession(composerSessionId);
+  // The question the Lead's newest reply ends on, as plain values so streaming text doesn't
+  // re-render the composer. A queued answer counts as sent. None under the sub-agent tray.
+  const leadSession = useIsFactoryLeadSession(composerSession);
+  const openQuestion = useChatStore(
+    useShallow((s) =>
+      leadSession && !subAgentLabel
+        ? openFactoryQuestionOf(
+            s.blocks,
+            s.pendingUserMessages.length +
+              Number(s.queuedMessages.some((queued) => queued.conversationId === s.conversationId)),
+          )
+        : null,
+    ),
+  );
   const mcpPanelRequested = composerSessionId !== null && value.trim() === "/mcp";
   const inheritedHostId = useSyncExternalStore(subscribeSessionHostChanges, () =>
     composerSessionId === null ? null : getSessionHost(composerSessionId),
@@ -3936,7 +3956,7 @@ function ComposerImpl(
             chat.status,
             chat.sessionStatus,
             chat.queuedMessages,
-            readAlwaysSteer(),
+            steersMidTurn || readAlwaysSteer(),
           )
         ) {
           toast.error("Compact is disabled while a chat is in progress", { richColors: true });
@@ -4669,10 +4689,18 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // A side chat ignores a focus request while another text field has focus, so
+  // the composer that opened it lets go first.
+  const handFocusToSideChat = (childId: string) => {
+    const textarea = textareaRef.current;
+    if (textarea !== null && isComposerTargetFocused(textarea)) textarea.blur();
+    useChatStore.getState().requestSideChatFocus(childId);
+  };
+
   const openPendingSideChat = (sourceId: string) => {
     const store = useChatStore.getState();
     const pendingId = newPendingSideChatId();
-    store.requestSideChatFocus(pendingId);
+    handFocusToSideChat(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
@@ -4695,6 +4723,7 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
+      isReadOnly ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
@@ -4773,6 +4802,7 @@ function ComposerImpl(
             if (valueRef.current === submitted) {
               dirtyRef.current = true;
               replaceText("");
+              handFocusToSideChat(childSessionId);
             }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },
@@ -4965,6 +4995,47 @@ function ComposerImpl(
           : (sendDisabledReason ??
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
+  // "Use this" in the question's tray sends its suggestion and leaves the draft alone.
+  const answerFactoryQuestion = (answer: string) => {
+    const reason = blockedReasonFor("answer the Lead");
+    if (reason) {
+      toast.error(reason);
+      return false;
+    }
+    setCommandError(null);
+    appendEntry(answer);
+    onSend(answer);
+    return true;
+  };
+  // A pre-fill isn't the owner's text, so it isn't saved as a draft until they edit it. Taking it
+  // back from a draft saved since (with an attachment, say) saves that draft without it.
+  const fillSuggestion = useCallback(
+    (suggestion: string) => {
+      const savedSinceFill = dirtyRef.current;
+      replaceText(suggestion);
+      dirtyRef.current = suggestion === "" && savedSinceFill;
+    },
+    [replaceText],
+  );
+  const suggested = useFactoryQuestionComposer({
+    conversationId: conversationId ?? null,
+    // The session composer's text is its saved draft, so an equal draft is the owner's own.
+    composerKey: null,
+    open: openQuestion,
+    text: fullText,
+    canFill:
+      !inputDisabled &&
+      settledConversationId === conversationId &&
+      // A failed send's text, waiting to come back, goes back before any pre-fill.
+      failedSendDraft?.conversationId !== conversationId &&
+      files.length === 0 &&
+      draft.quotes.length === 0 &&
+      !hasMentions &&
+      localReviewComments.length === 0,
+    canAnswer: !isReadOnly,
+    fill: fillSuggestion,
+    send: answerFactoryQuestion,
+  });
   taskActionRef.current = (action, taskName) => {
     const reason = blockedReasonFor(`${action === "proceed" ? "continue" : action} the task`);
     if (reason) toast.error(reason);
@@ -5060,7 +5131,7 @@ function ComposerImpl(
     if (conversationId !== null && !hasPendingElicitation && shouldSteerAllFromKeyboard) {
       e.preventDefault();
       // An empty composer has nothing to queue, so it still steers the backlog.
-      if (hasDraft && isWorking && readAlwaysSteer()) {
+      if (hasDraft && isWorking && (steersMidTurn || readAlwaysSteer())) {
         if (!mentionListingPending) submit({ queue: true });
         return;
       }
@@ -5415,6 +5486,13 @@ function ComposerImpl(
             SubagentComposerTray). Truthy (not just non-null) so an empty
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
+        {openQuestion !== null && (
+          <FactoryQuestionTray
+            conversationId={conversationId ?? null}
+            question={openQuestion.question}
+            suggested={suggested}
+          />
+        )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
           {(composerGit) =>
@@ -5486,6 +5564,8 @@ function ComposerImpl(
           COMPOSER_COLUMN_WIDTH,
           isDragActive && "ring-2 ring-ring ring-inset",
           highlight.cardClassName,
+          openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
+          suggested && COMPOSER_SUGGESTION_TEXT_CLASS,
         )}
         data-suggestions-open={
           slashCompletion.open || mentionOpen || modelStage.open ? "true" : undefined
@@ -5543,7 +5623,9 @@ function ComposerImpl(
             : readOnlyReason !== null
               ? readOnlyReason
               : isReadOnly
-                ? "You have read-only access to this session"
+                ? permissionLevel === LEVEL_COMMENT
+                  ? "You have comment-only access to this session"
+                  : "You have read-only access to this session"
                 : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation

@@ -634,6 +634,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         callId: event.callId,
         agentName: ex?.agentName ?? "",
         output: event.output,
+        ...(event.cancelled === true ? { cancelled: true } : {}),
       } satisfies ToolResultBlock;
       // Drop from `pendingTools` (current turn only — the live tool is
       // still pending) so the next text_delta / response_created sweep
@@ -989,6 +990,9 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
 
     // ── Interrupt (Stop) ─────────────────────────────
     case "session_interrupted": {
+      // A stop for an earlier turn arriving after this stream moved on: the
+      // live blocks belong to the newer turn, so leave them open.
+      if (event.responseId && state.responseId && event.responseId !== state.responseId) return;
       // Stop fences the turn (no response.cancelled), so seal the partial
       // HERE in stream order — deferring to the next response_created lets
       // a followup user message land first and split the stopped bubble.
