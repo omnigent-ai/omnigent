@@ -4,6 +4,9 @@ The sidebar's unread dot is where a finished session's new output shows. The
 Inbox and its badge are kept for items that need the user: here an unread
 reply leaves both empty, while a pending approval beside it is listed and
 counted until it is answered.
+
+The shared server may hold more sessions than one Inbox page, so the test seeds
+a full page of older sessions itself and always checks the paged empty state.
 """
 
 from __future__ import annotations
@@ -13,18 +16,24 @@ import re
 import threading
 import time
 import uuid
+from collections.abc import Iterator
 
 import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.polling import poll_until
+from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.approvals.test_inbox_approval import (
     _assert_allow,
     _park_in_thread,
     _pending_elicitations,
 )
-from tests.e2e_ui.conftest import _recording_requested, configure_mock_llm
+from tests.e2e_ui.conftest import (
+    _build_hello_world_bundle,
+    _recording_requested,
+    configure_mock_llm,
+)
 from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row, unread_dot
 
 _REPLY = "Refactor finished: 3 files changed, all tests green."
@@ -33,6 +42,35 @@ _ANY_BADGE = re.compile(r"inbox items? waiting")
 # Lets a wrongly listed row render before the absence checks run.
 _SETTLE_MS = 1_000
 _RECORDING_HOLD_MS = 3_000
+# One Inbox page holds 30 sessions; this many older ones always leave a next page.
+_FULL_PAGE_SESSIONS = 30
+_EMPTY_LOADED = "Nothing waiting in the loaded items"
+
+
+@pytest.fixture
+def paged_session_pair(
+    request: pytest.FixtureRequest, live_server: str
+) -> Iterator[tuple[str, str, str]]:
+    """Seed a full Inbox page of older sessions, then the test's own pair.
+
+    :param request: Pytest request, to create the pair after the older page.
+    :param live_server: Spawned server fixture.
+    :returns: ``seeded_session_pair``'s ``(base_url, unread_id, approval_id)``.
+    """
+    session_ids: list[str] = []
+    try:
+        for _ in range(_FULL_PAGE_SESSIONS):
+            create = post_session_bundle(
+                httpx.post, f"{live_server}/v1/sessions", _build_hello_world_bundle(), timeout=30.0
+            )
+            create.raise_for_status()
+            session_ids.append(create.json()["session_id"])
+        _wait_for_next_second()
+        yield request.getfixturevalue("seeded_session_pair")
+    finally:
+        for session_id in session_ids:
+            with contextlib.suppress(httpx.HTTPError):
+                httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
 
 
 def _send_user_message(base_url: str, session_id: str, text: str) -> None:
@@ -82,16 +120,16 @@ def _hold_for_recording(page: Page, request: pytest.FixtureRequest) -> None:
 
 def test_inbox_lists_and_counts_only_what_needs_the_user(
     request: pytest.FixtureRequest,
-    seeded_session_pair: tuple[str, str, str],
+    paged_session_pair: tuple[str, str, str],
     mock_llm_server_url: str,
 ) -> None:
     """An unread reply lights only the sidebar dot; a pending approval is listed and counted."""
-    base_url, unread_id, approval_id = seeded_session_pair
+    base_url, unread_id, approval_id = paged_session_pair
     marker = _queue_reply(mock_llm_server_url)
 
     page: Page = request.getfixturevalue("page")
     page.goto(f"{base_url}/inbox")
-    expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
+    expect(page.get_by_text(_EMPTY_LOADED)).to_be_visible(timeout=30_000)
 
     # A reply that lands off-screen lights the sidebar dot but not the Inbox.
     _wait_for_next_second()
@@ -101,7 +139,7 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
     expect(dot).to_be_visible(timeout=_TURN_TIMEOUT_MS)
     page.wait_for_timeout(_SETTLE_MS)
     expect(page.get_by_test_id("inbox-item")).to_have_count(0)
-    expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
+    expect(page.get_by_text(_EMPTY_LOADED)).to_be_visible()
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
     # There is no Unread tab to list the session under.
     expect(page.get_by_role("tab", name="Unread")).to_have_count(0)
@@ -109,7 +147,7 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
 
     # After a reload the session is still unread, and still not in the Inbox.
     page.reload()
-    expect(page.get_by_text("Nothing waiting on you")).to_be_visible(timeout=30_000)
+    expect(page.get_by_text(_EMPTY_LOADED)).to_be_visible(timeout=30_000)
     expect(page.get_by_role("tab", name="Unread")).to_have_count(0)
     expect(dot).to_be_visible(timeout=30_000)
     expect(page.get_by_label(_ANY_BADGE)).to_have_count(0)
@@ -131,7 +169,7 @@ def test_inbox_lists_and_counts_only_what_needs_the_user(
         _assert_allow(sink, "inbox approval")
         expect(page.get_by_test_id("inbox-item")).to_have_count(0, timeout=30_000)
         expect(page.get_by_label(_ANY_BADGE)).to_have_count(0, timeout=30_000)
-        expect(page.get_by_text("Nothing waiting on you")).to_be_visible()
+        expect(page.get_by_text(_EMPTY_LOADED)).to_be_visible()
         expect(dot).to_be_visible()
         _hold_for_recording(page, request)
     finally:

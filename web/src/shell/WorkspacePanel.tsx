@@ -44,6 +44,7 @@ import {
 } from "@/components/KeyboardShortcut";
 import { useDesktopCommand } from "@/lib/desktopCommands";
 import { hasCommandModifier } from "@/lib/hotkeys";
+import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
 import { focusedBrowserView, supportsDesktopCommands } from "@/lib/nativeBridge";
 import {
   type DefaultWorkspaceTab,
@@ -196,6 +197,33 @@ export function WorkspaceTabTooltip({
         <span>{label}</span>
       </TooltipContent>
     </Tooltip>
+  );
+}
+
+export const CLOSE_RIGHT_PANEL_LABEL = "Close right panel";
+
+/** The panel's top-right X. It may hide when narrow; the header toggle beside Share also closes. */
+export function WorkspacePanelCloseButton({
+  onClose,
+  className,
+}: {
+  onClose: () => void;
+  className?: string;
+}) {
+  return (
+    <WorkspaceTabTooltip label={CLOSE_RIGHT_PANEL_LABEL} shortcut={shortcutKeys("sidebar.right")}>
+      <Button
+        type="button"
+        variant="ghost"
+        aria-label={CLOSE_RIGHT_PANEL_LABEL}
+        aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
+        onClick={onClose}
+        size="icon-xs"
+        className={cn("flex size-6 text-muted-foreground hover:text-foreground", className)}
+      >
+        <XIcon className="size-4" />
+      </Button>
+    </WorkspaceTabTooltip>
   );
 }
 
@@ -612,6 +640,7 @@ function NewTabMenu({
   onCreateError,
   liveness,
   menuAlign,
+  readOnly = false,
 }: {
   conversationId: string;
   panels: readonly DefaultWorkspaceTab[];
@@ -642,6 +671,8 @@ function NewTabMenu({
   liveness?: SessionLiveness;
   /** Menu edge to line up with the trigger: "end" once "+" sits at the right edge. */
   menuAlign: "start" | "end";
+  /** Hide turn-producing shell creation while retaining read-only tabs. */
+  readOnly?: boolean;
 }) {
   const { data: agent } = useSessionAgent(conversationId);
   const create = useCreateTerminal(conversationId);
@@ -658,7 +689,7 @@ function NewTabMenu({
   // Shell access mirrors NewTerminalButton's gate: the agent's spec must
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
-  const canOpenShell = declaredTerminals.length > 0;
+  const canOpenShell = !readOnly && declaredTerminals.length > 0;
   const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
   const chromeBrowserIsDefault =
     onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
@@ -1523,6 +1554,7 @@ function WorkspacePanelImpl({
   onHasSideChatTabsChange,
   subagentPanelOpener,
 }: WorkspacePanelProps) {
+  const canMutateWorkspace = isEditorLevel(permissionLevel);
   const contentSearchInputRef = useRef<HTMLInputElement>(null);
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
@@ -1915,12 +1947,13 @@ function WorkspacePanelImpl({
       restoreSideChats(savedSideChats.map((chat) => chat.id));
     }
   }, [savedSideChats, discoverSideChats, restoreSideChats]);
-  const onNewSideChat = supportsSideChat(sideChatHarness, canStartSideChat)
-    ? () => {
-        useChatStore.getState().requestSideChatFocus(sideChats.openPending());
-        onRightRailTabChange("sidechat");
-      }
-    : undefined;
+  const onNewSideChat =
+    canMutateWorkspace && supportsSideChat(sideChatHarness, canStartSideChat)
+      ? () => {
+          useChatStore.getState().requestSideChatFocus(sideChats.openPending());
+          onRightRailTabChange("sidechat");
+        }
+      : undefined;
   // First message sent in a pending side-chat tab: create the fork now. The
   // pending tab stays put and is rekeyed to the real child once it arrives (via
   // the sideChatToOpen effect above), so there's no disappear/reappear.
@@ -2057,6 +2090,8 @@ function WorkspacePanelImpl({
           }
           onStart={(text) => startPendingSideChat(selectedSideChat, text)}
           pendingHarness={sideChatHarness}
+          // Editors leave read-only to the pane (closed chats); others can't send.
+          readOnly={canMutateWorkspace ? undefined : true}
         />
       </SideChatSurface>
     );
@@ -2187,6 +2222,7 @@ function WorkspacePanelImpl({
       onCreateError={onShellCreateFailed}
       liveness={liveness}
       menuAlign={menuAlign}
+      readOnly={!canMutateWorkspace}
     />
   );
   const shortcutFor = (tab: RightRailTab) => {
@@ -2969,6 +3005,7 @@ function WorkspacePanelImpl({
                 </Button>
               </WorkspaceTabTooltip>
             )}
+            {onHide && !spaceFullScreen && <WorkspacePanelCloseButton onClose={onHide} />}
           </div>
         </div>
         {/* Single content slot: an open shell or file tab, else the selected tab's view. */}
