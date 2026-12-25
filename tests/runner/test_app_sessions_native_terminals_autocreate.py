@@ -9705,6 +9705,6 @@ async def test_cancelled_claude_launch_drains_its_settings_writes(
         await asyncio.wait_for(launch, timeout=budget(10))
     settings = bridge_dir_for_bridge_id(session_id) / "claude-settings.json"
     written = settings.read_text(encoding="utf-8")
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.2)  # custom-lint: disable=sleep-then-assert -- no later write
     assert settings.read_text(encoding="utf-8") == written == settings_writes[-1]
     await fake_client.aclose()
