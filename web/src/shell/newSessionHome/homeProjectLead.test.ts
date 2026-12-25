@@ -56,7 +56,13 @@ describe("homeProjectFallbackMode", () => {
   it("uses the harness default where a project can't save a reviewed mode", () => {
     expect(homeProjectFallbackMode("claude-native", false)).toBe("default");
     expect(homeProjectFallbackMode("antigravity-native", true)).toBe("default");
-    // An ACP harness has no reviewer, so its default, which asks, replaces a skip.
+    // An ACP harness the server declares no role mode for keeps its default, which asks.
     expect(homeProjectFallbackMode("antigravity-acp", true)).toBe("default");
+  });
+
+  it("uses an ACP harness's Accept edits once the server declares its role modes", () => {
+    const roleModes = { "antigravity-acp": "default" };
+    expect(homeProjectFallbackMode("antigravity-acp", true, roleModes)).toBe("acceptEdits");
+    expect(homeProjectFallbackMode("antigravity-acp", false, roleModes)).toBe("default");
   });
 });
