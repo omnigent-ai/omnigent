@@ -208,6 +208,7 @@ async def test_runner_relay_ready_waits_for_runner_heartbeat(
     assert request.url.path == "/v1/sessions/a7f039e9f1311474878eb7d4699c1013/stream"
     assert request.url.params["accepts_inferred_status"] == "true"
     assert request.url.params["accepts_input_only_failures"] == "true"
+    assert "accepts_status_snapshot" not in request.url.params
     assert SCHEDULED_RUN_HEADER not in request.headers
 
 
@@ -441,6 +442,72 @@ async def test_relay_forwards_deltas_without_status_or_item_work(
     status_reads.assert_not_called()
     identity_reads.assert_not_called()
     conversions.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("cached", "reported", "expected"),
+    [("running", "idle", "idle"), (None, "running", "running"), ("failed", "running", "failed")],
+)
+@pytest.mark.asyncio
+async def test_relay_applies_runner_status_snapshot_on_stream_open(
+    db_uri: str, cached: str | None, reported: str, expected: str
+) -> None:
+    """A stream-open snapshot corrects status and drops prompts the runner no longer holds."""
+    from omnigent.runtime import pending_elicitations, session_stream
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    pending_elicitations.reset_for_tests()
+    if cached is not None:
+        orchestration._session_status_cache[session_id] = cached
+
+    def prompt(elicitation_id: str) -> dict[str, Any]:
+        return {"type": "response.elicitation_request", "elicitation_id": elicitation_id}
+
+    pending_elicitations.record_publish(session_id, prompt("elicit_server"))
+    release = asyncio.Event()
+    release.set()
+    first = _ScriptedRunnerClient(release, [prompt("elicit_gone"), prompt("elicit_live")])
+    reopened = _ScriptedRunnerClient(
+        release,
+        [
+            {
+                "type": "session.status",
+                "snapshot": True,
+                "status": reported,
+                "pending_elicitation_ids": ["elicit_live"],
+            },
+            prompt("elicit_live"),
+        ],
+    )
+    try:
+        await orchestration._relay_runner_stream_once(
+            session_id, cast(httpx.AsyncClient, first), store
+        )
+        async with contextlib.aclosing(
+            session_stream.subscribe(session_id, ready_event={})
+        ) as live:
+            await anext(live)
+            await orchestration._relay_runner_stream_once(
+                session_id, cast(httpx.AsyncClient, reopened), store
+            )
+            session_stream.close(session_id)
+            published = [event async for event in live]
+        held = {event["elicitation_id"] for event in pending_elicitations.snapshot_for(session_id)}
+        assert held == {"elicit_server", "elicit_live"}
+        assert orchestration._session_status_cache.get(session_id) == expected
+    finally:
+        orchestration._session_status_cache.pop(session_id, None)
+        orchestration._runner_relayed_elicitation_ids.pop(session_id, None)
+        pending_elicitations.reset_for_tests()
+    assert {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": "elicit_gone",
+        "reason": "unanswered",
+    } in published
+    status_edges = [event["status"] for event in published if event["type"] == "session.status"]
+    assert status_edges == ([] if expected == cached else [expected])
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])

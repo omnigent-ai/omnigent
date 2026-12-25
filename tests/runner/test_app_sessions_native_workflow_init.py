@@ -2989,6 +2989,60 @@ async def test_session_stream_emits_heartbeat_on_idle() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_stream_reports_status_snapshot_before_prompt_replay() -> None:
+    """A server that accepts snapshots gets status and live prompt ids after the heartbeat."""
+    from omnigent.runtime import pending_elicitations
+
+    session_id = "5b0f3f7a9c2d4e1fa6b8c0d2e4f6a8b0"
+    prompt = {"type": "response.elicitation_request", "elicitation_id": "elicit_live"}
+    pending_elicitations.reset_for_tests()
+    app, _pm, _hc = _build_lifecycle_app()
+    try:
+        async with _runner_client(app) as client:
+            await client.post(
+                "/v1/sessions",
+                json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            pending_elicitations.record_publish(session_id, dict(prompt))
+            app.state.native_pane_status[session_id] = "waiting"
+
+            async def _frames(query: str) -> list[dict[str, Any]]:
+                frames: list[dict[str, Any]] = []
+                async with client.stream(
+                    "GET", f"/v1/sessions/{session_id}/stream{query}"
+                ) as stream:
+                    async for line in stream.aiter_lines():
+                        if line == "data: [DONE]":
+                            return frames
+                        if line.startswith("data: "):
+                            frames.append(json.loads(line[6:]))
+                return frames
+
+            legacy_task = asyncio.create_task(_frames(""))
+            await asyncio.sleep(0.1)
+            app.state.drain_session_streams()
+            legacy = await asyncio.wait_for(legacy_task, timeout=5.0)
+            current_task = asyncio.create_task(_frames("?accepts_status_snapshot=true"))
+            await asyncio.sleep(0.1)
+            await client.delete(f"/v1/sessions/{session_id}")
+            current = await asyncio.wait_for(current_task, timeout=5.0)
+    finally:
+        pending_elicitations.reset_for_tests()
+
+    assert legacy == [{"type": "session.heartbeat"}, prompt]
+    assert current == [
+        {"type": "session.heartbeat"},
+        {
+            "type": "session.status",
+            "snapshot": True,
+            "pending_elicitation_ids": ["elicit_live"],
+            "status": "waiting",
+        },
+        prompt,
+    ]
+
+
+@pytest.mark.asyncio
 async def test_create_session() -> None:
     """``POST /v1/sessions`` spawns harness and returns SessionResponse shape."""
     app, pm, _hc = _build_lifecycle_app()

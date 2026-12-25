@@ -201,7 +201,7 @@ from omnigent.server.bundles import (
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, runner_status_snapshot_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
@@ -305,6 +305,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _RelayHandle,
     _RelayStatusSnapshot,
     _runner_relay_tasks,
+    _runner_relayed_elicitation_ids,
     _runner_status_probe_backoff,
     _runner_status_probe_inflight,
     _RunnerStatusProbeBackoff,
@@ -11741,6 +11742,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_response_opener_cache.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
+    _runner_relayed_elicitation_ids.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
 
 
@@ -12445,6 +12447,80 @@ def _runner_sse_frames(chunk: str, fragments: list[str]) -> Iterator[str]:
         fragments.append(chunk[start:])
 
 
+async def _relay_runner_elicitation_resolved(
+    session_id: str, event: dict[str, Any], conversation_store: ConversationStore
+) -> None:
+    session_stream.publish(session_id, event)
+    elicitation_id = event.get("elicitation_id")
+    if isinstance(elicitation_id, str) and elicitation_id:
+        relayed = _runner_relayed_elicitation_ids.get(session_id)
+        if relayed is not None:
+            relayed.discard(elicitation_id)
+            if not relayed:
+                _runner_relayed_elicitation_ids.pop(session_id, None)
+        from omnigent.server.child_questions import stop_child_question_registrations
+
+        await stop_child_question_registrations(session_id, elicitation_id)
+        await asyncio.to_thread(
+            _publish_elicitation_resolved_to_ancestors,
+            conversation_store,
+            session_id,
+            elicitation_id,
+            event.get("action"),
+            reason=event.get("reason"),
+        )
+
+
+async def _apply_runner_status_snapshot(
+    session_id: str,
+    event: dict[str, Any],
+    conversation_store: ConversationStore,
+    *,
+    status_intake: int | None,
+    status_at_intake: str | None,
+) -> None:
+    status = event.get("status")
+    believed = status_at_intake
+    if believed is None:
+        relay = _runner_relay_tasks.get(session_id)
+        saved = relay.status_snapshot if relay is not None else None
+        believed = saved.live_status if saved is not None else "idle"
+    if (
+        status in ("idle", "running", "waiting")
+        and believed not in (status, "failed")
+        and session_id not in _interrupt_fenced_sessions
+    ):
+        blocked_on = event.get("blocked_on")
+        _publish_status(
+            session_id,
+            status,
+            blocked_on=blocked_on if isinstance(blocked_on, str) and blocked_on else None,
+            background_agents=_parse_background_tasks(event.get("background_agents")),
+            status_intake=status_intake,
+            status_at_intake=status_at_intake,
+            failure_origin="runner_status_snapshot",
+        )
+    listed = event.get("pending_elicitation_ids")
+    relayed = _runner_relayed_elicitation_ids.get(session_id)
+    if not isinstance(listed, list) or not relayed:
+        return
+    for elicitation_id in sorted(relayed - set(listed)):
+        if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is None:
+            relayed.discard(elicitation_id)
+            continue
+        await _relay_runner_elicitation_resolved(
+            session_id,
+            {
+                "type": "response.elicitation_resolved",
+                "elicitation_id": elicitation_id,
+                "reason": "unanswered",
+            },
+            conversation_store,
+        )
+    if not relayed:
+        _runner_relayed_elicitation_ids.pop(session_id, None)
+
+
 async def _relay_runner_stream_once(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -12517,7 +12593,8 @@ async def _relay_runner_stream_once(
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
-            "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            "?accepts_inferred_status=true&accepts_input_only_failures=true"
+            + ("&accepts_status_snapshot=true" if runner_status_snapshot_enabled() else ""),
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()
@@ -12581,6 +12658,15 @@ async def _relay_runner_stream_once(
                                 on_stream_ready()
                         if ready is not None:
                             ready.set()
+                        continue
+                    if evt_type == "session.status" and event.get("snapshot") is True:
+                        await _apply_runner_status_snapshot(
+                            session_id,
+                            event,
+                            conversation_store,
+                            status_intake=status_intake,
+                            status_at_intake=status_at_intake,
+                        )
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
@@ -13318,6 +13404,11 @@ async def _relay_runner_stream_once(
                         # Only the server's ancestor mirrors may name a resolve target.
                         event = _untargeted_elicitation_event(event)
                         session_stream.publish(session_id, event)
+                        relayed_id = event.get("elicitation_id")
+                        if isinstance(relayed_id, str) and relayed_id:
+                            _runner_relayed_elicitation_ids.setdefault(session_id, set()).add(
+                                relayed_id
+                            )
                         family = {}
                         ancestor_ids = await asyncio.to_thread(
                             _publish_elicitation_request_to_ancestors,
@@ -13342,22 +13433,9 @@ async def _relay_runner_stream_once(
                             registration_task.add_done_callback(registration_tasks.discard)
                         continue
                     if evt_type == "response.elicitation_resolved":
-                        session_stream.publish(session_id, event)
-                        elicitation_id = event.get("elicitation_id")
-                        if isinstance(elicitation_id, str) and elicitation_id:
-                            from omnigent.server.child_questions import (
-                                stop_child_question_registrations,
-                            )
-
-                            await stop_child_question_registrations(session_id, elicitation_id)
-                            await asyncio.to_thread(
-                                _publish_elicitation_resolved_to_ancestors,
-                                conversation_store,
-                                session_id,
-                                elicitation_id,
-                                event.get("action"),
-                                reason=event.get("reason"),
-                            )
+                        await _relay_runner_elicitation_resolved(
+                            session_id, event, conversation_store
+                        )
                         continue
                     session_stream.publish(session_id, event)
 

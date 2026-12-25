@@ -125,6 +125,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    RUNNER_STATUS_SNAPSHOT = "runner_status_snapshot"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
@@ -936,6 +937,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.RUNNER_STATUS_SNAPSHOT,
+        description=(
+            "On each runner stream open, the runner reports its status and live prompts and "
+            "the server corrects a stale status or resolves prompts the runner no longer holds"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.BOUNDED_STORE_READS,
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
@@ -1151,6 +1162,11 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def runner_status_snapshot_enabled() -> bool:
+    """Whether the relay asks a runner for its status snapshot when its stream opens."""
+    return _serving_feature_enabled(Feature.RUNNER_STATUS_SNAPSHOT)
 
 
 def bounded_store_reads_enabled() -> bool:
