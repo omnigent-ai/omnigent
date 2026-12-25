@@ -226,7 +226,7 @@ from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.inner._subprocess_lifecycle import await_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -5448,12 +5448,7 @@ async def resume_managed_host(
                 return
             lease_token = secrets.token_urlsafe(32)
             try:
-                claimed = await asyncio.to_thread(
-                    host_store.claim_managed_recovery,
-                    host,
-                    lease_token,
-                    lease=MANAGED_RESUME_LEASE,
-                )
+                claimed = await _claim_resume_lease(host_store, host, lease_token)
             except ValueError:
                 # The host was deleted or its sandbox replaced since it was read: retire the
                 # sandbox this wake targeted, as a lost generation claim does.
@@ -5513,6 +5508,28 @@ async def resume_managed_host(
             # A cancelled wake keeps the lease until its resume, host start and registration
             # wait finish, so another replica can't resume the same sandbox meanwhile.
             await await_joined(wake(launcher, host, sandbox_id=sandbox_id))
+
+
+async def _claim_resume_lease(host_store: HostStore, host: Host, token: str) -> bool:
+    """Claim *host*'s resume lease, finishing it first if the caller is cancelled.
+
+    A cancelled claim can still commit, and nothing would then renew or finish it.
+    """
+    try:
+        return await to_thread_joined(
+            host_store.claim_managed_recovery, host, token, lease=MANAGED_RESUME_LEASE
+        )
+    except asyncio.CancelledError:
+        # The claim has finished; finishing its token is a no-op unless it committed.
+        with suppress(Exception):
+            await to_thread_joined(
+                host_store.update_managed_recovery,
+                host.host_id,
+                token,
+                finished=True,
+                lease=MANAGED_RESUME_LEASE,
+            )
+        raise
 
 
 async def _resumable_host(

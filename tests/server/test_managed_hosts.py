@@ -5137,6 +5137,42 @@ async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
 
 
 @pytest.mark.usefixtures("resume_single_flight")
+async def test_wake_cancelled_during_its_claim_leaves_no_held_lease(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim that commits after its wake is cancelled is finished; another replica can claim."""
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "6b8d0f2a4c6e4b8d0f2a4c6e8b0d2f4a")
+    entered, gate, committed = threading.Event(), threading.Event(), threading.Event()
+    original_claim = first_store.claim_managed_recovery
+
+    def _blocked_claim(read: Host, token: str, *, lease: str) -> bool:
+        entered.set()
+        assert gate.wait(10)
+        try:
+            return original_claim(read, token, lease=lease)
+        finally:
+            committed.set()
+
+    monkeypatch.setattr(first_store, "claim_managed_recovery", _blocked_claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+    wake = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(fake), force=True)
+    )
+    assert await asyncio.to_thread(entered.wait, 10)
+
+    wake.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await wake
+    assert await asyncio.to_thread(committed.wait, 10)
+
+    assert fake.resumed == []
+    assert second_store.claim_managed_recovery(host, "other", lease=MANAGED_RESUME_LEASE)
+
+
+@pytest.mark.usefixtures("resume_single_flight")
 async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
