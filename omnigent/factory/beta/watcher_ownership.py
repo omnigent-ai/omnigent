@@ -20,11 +20,13 @@ from omnigent.db.envelope import (
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.kinds import DOC_KINDS
-from omnigent.factory.beta.store import BetaStoreError, _open_page
+from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
+    UNVERIFIED,
     WatcherTarget,
     managed_run_problem,
     managed_task_message,
+    unverified_rule_watchers,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
@@ -77,7 +79,11 @@ def management_documents(
                 )
             )
         )
-        payloads = _open_page(current_workspace_id(), [row[3] for row in rows])
+        payloads = _open_page(
+            current_workspace_id(),
+            [row[3] for row in rows],
+            max_decoded_bytes=[DECODED_LIMITS.get(row[1]) for row in rows],
+        )
         for (project, kind, key, _), payload in zip(rows, payloads, strict=True):
             documents[(project, kind, key)] = payload
     return {
@@ -101,16 +107,20 @@ def managed_tasks(
     if documents is None:
         documents = management_documents(session, tasks)
     marked = [(task_id, target) for task_id, prompt in tasks if (target := watcher_target(prompt))]
-    result = {}
+    result: dict[str, dict[str, Any]] = {}
     for task_id, target in marked:
         payload = documents.get(target)
-        if payload is None or payload.get("v") != 1:
-            continue
-        if target.kind == "connection_rule":
+        if target.kind == "connection_rule" and target in documents:
             try:
+                if not isinstance(payload, dict):
+                    raise ValueError("The connection rule is unreadable")
                 ConnectionRule.from_payload(payload)
             except (KeyError, TypeError, ValueError):
+                # A present rule that can't be read may still name this task.
+                result[task_id] = {"kind": UNVERIFIED}
                 continue
+        if payload is None or payload.get("v") != 1:
+            continue
         pending = payload.get("manager_pending_retirement")
         retiring = payload.get("retiring_manager_task_id")
         if target.kind == "slack_binding" and isinstance(pending, dict):
@@ -153,7 +163,7 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
             projects.update(factory.projects(project_ids[offset : offset + 500]))
     except OWNERSHIP_READ_ERRORS:
         _logger.warning("Could not resolve Factory-managed automation metadata")
-        return {}
+        return unverified_rule_watchers(tasks)
     from omnigent.server.routes.scheduled_task_permissions import (
         owns_scheduled_task,
         scheduled_task_owner_id,
@@ -161,7 +171,7 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
 
     for task in tasks:
         ownership = ownerships.get(task.id)
-        if ownership is None:
+        if ownership is None or ownership["kind"] == UNVERIFIED:
             continue
         target = watcher_target(task.prompt)
         assert target is not None

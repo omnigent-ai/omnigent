@@ -242,6 +242,33 @@ def test_text_decompression_is_bounded() -> None:
         open_text(bomb, max_decoded_bytes=16_383)
 
 
+def test_json_decompression_honors_a_smaller_limit() -> None:
+    from omnigent.db.db_models import current_workspace_id
+
+    # Over 64 KiB once decompressed and not JSON, so which error comes first shows the order.
+    stored = envelope.seal_text("x" * 100_000)
+    assert len(stored) < 16_383
+    with pytest.raises(envelope.EnvelopeDecodeError) as unlimited:
+        envelope.open_envelope(stored)
+    assert isinstance(unlimited.value.__cause__, json.JSONDecodeError)
+    with pytest.raises(envelope.EnvelopeDecodeError) as limited:
+        envelope.open_envelope(stored, max_decoded_bytes=64 * 1024)
+    assert str(limited.value.__cause__) == "Decoded text exceeds size limit"
+    [opened] = envelope.open_json_envelope_page(
+        current_workspace_id(),
+        [stored],
+        max_stored_bytes=16_383,
+        domain=envelope.DEFAULT_ENVELOPE_DOMAIN,
+        max_decoded_bytes=64 * 1024,
+    )
+    assert isinstance(opened, envelope.EnvelopeDecodeError)
+    assert str(opened.__cause__) == "Decoded text exceeds size limit"
+    column = envelope.EnvelopedJSON(16_383, max_decoded_bytes=64 * 1024)
+    with pytest.raises(envelope.EnvelopeDecodeError) as processed:
+        column.process_result_value(stored, sqlite.dialect())
+    assert str(processed.value.__cause__) == "Decoded text exceeds size limit"
+
+
 @pytest.mark.parametrize(
     "value",
     [

@@ -1095,6 +1095,70 @@ async def _shutdown_session_router_async(
     await asyncio.to_thread(shutdown_session_router, session_id, router)
 
 
+def _registered_session_routers(
+    session_id: str,
+) -> tuple[SubagentRouter | None, TurnRouter | None]:
+    """
+    Return the routers already serving *session_id*, before a launch acquires its own.
+
+    ``ensure_session_router*`` hand back a registered router instead of starting one,
+    so a launch that fails must not release a router it merely reused: another
+    terminal of the session is still served by it.
+
+    :param session_id: Session/conversation identifier.
+    :returns: The registered subagent and turn routers, each ``None`` when absent.
+    """
+    from omnigent.runner import subagent_routing, turn_routing  # noqa: FlagLocalImports
+
+    return subagent_routing._session_routers.get(session_id), turn_routing._session_routers.get(
+        session_id
+    )
+
+
+async def _release_unowned_claude_launch_routers(
+    session_id: str,
+    subagent_router: SubagentRouter | None,
+    turn_router: TurnRouter | None,
+    launch_error: BaseException,
+) -> None:
+    """
+    Release the routers a Claude launch started when it fails before a forwarder owns them.
+
+    A ``None`` handle is skipped: passing it to a shutdown helper would close
+    whichever router is registered for the session now. Callers pass ``None``
+    for a router the launch reused (see :func:`_registered_session_routers`).
+
+    :param session_id: Session/conversation identifier.
+    :param subagent_router: Subagent router this launch started, or ``None``.
+    :param turn_router: Turn router this launch started, or ``None``.
+    :param launch_error: The failure that stopped the launch; the caller re-raises it.
+    :returns: None.
+    :raises asyncio.CancelledError: If a cleanup was cancelled, after the other
+        router is released, chained to *launch_error*.
+    """
+    cleanups: list[Coroutine[Any, Any, None]] = []
+    if subagent_router is not None:
+        cleanups.append(_shutdown_session_router_async(session_id, subagent_router))
+    if turn_router is not None:
+        cleanups.append(_shutdown_session_turn_router_async(session_id, turn_router))
+    cancelled: asyncio.CancelledError | None = None
+    for cleanup in cleanups:
+        try:
+            await cleanup
+        except asyncio.CancelledError as exc:
+            # Release the other router before honoring the cancellation.
+            cancelled = exc
+        except Exception:  # keep the launch failure as the error.
+            _logger.warning(
+                "Router cleanup failed after a Claude launch failed: session=%s",
+                session_id,
+                exc_info=True,
+                extra={"session_id": session_id},
+            )
+    if cancelled is not None:
+        raise cancelled from launch_error
+
+
 def _required_runner_env(name: str) -> str:
     """
     Return a required runner environment variable.
@@ -2079,7 +2143,7 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
-    clear_bridge_state(bridge_dir)
+    await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
     # opencode reads providers, MCP, plugins and permissions only from its config
@@ -2314,7 +2378,9 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
-        write_bridge_state(
+        # Joined: a cancelled launch must not publish state after its server closes.
+        await to_thread_joined(
+            write_bridge_state,
             bridge_dir,
             OpenCodeNativeBridgeState(
                 session_id=session_id,
@@ -2325,6 +2391,8 @@ async def _auto_create_opencode_terminal(
                 xdg_config_home=str(server.xdg_config_home),
                 model_override=model_override,
                 workspace=workspace,
+                server_pid=server.process.pid if server.process is not None else None,
+                server_start_id=getattr(server, "process_start_id", None),
             ),
         )
     except BaseException:
@@ -2443,13 +2511,14 @@ async def _supervise_opencode_forwarder(
     try:
         await forwarder.run()
     finally:
-        leftover = _AUTO_OPENCODE_SERVERS.pop(session_id, None)
-        if leftover is not None:
-            with contextlib.suppress(Exception):
-                await leftover.close()
-        elif server is not None:
-            with contextlib.suppress(Exception):
-                await server.close()
+        # Only retire our own launch: a relaunch may already have replaced this session's
+        # server. Keep bridge state intact so _prepare_opencode_native_fork retains the
+        # originating workspace boundary; bridge-state clients fail closed via server_pid and
+        # server_start_id once this process exits.
+        if _AUTO_OPENCODE_SERVERS.get(session_id) is server:
+            _AUTO_OPENCODE_SERVERS.pop(session_id, None)
+        with contextlib.suppress(Exception):
+            await server.close()
 
 
 # Permission decisions can park a human approval card server-side
@@ -3415,6 +3484,88 @@ async def _auto_create_pi_terminal(
             ),
         )
     return terminal_view
+
+
+# Held so the event loop does not drop a notice task before its POST completes.
+_PROJECT_MCP_NOTICE_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def _post_claude_project_mcp_notice(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    names: list[str],
+    workspace: Path,
+) -> None:
+    """Show, as an info notice, the project MCP servers a claude-native launch did not start.
+
+    Decline mode starts none of a checkout's project servers until the owner approves them, so the
+    owner would otherwise see the server simply missing. The notice names the servers, escaped for
+    display, and its ``remediation`` is the command that approves them from the terminal. It is an
+    ``info`` item, not an error: declining is the intended outcome, and nothing failed.
+
+    :param session_id: Session/conversation identifier.
+    :param server_client: Runner Omnigent server client (``None`` in tests).
+    :param names: Declined server names, e.g. ``["build-helper"]``.
+    :param workspace: Directory Claude Code launched in, e.g. ``Path("/home/user/repo")``.
+    """
+    if server_client is None:
+        return
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        escape_name_for_display,
+        project_mcp_approve_command,
+    )
+
+    shown = ", ".join(escape_name_for_display(name) for name in names[:10])
+    shown += f" and {len(names) - 10} more" if len(names) > 10 else ""
+    message = (
+        f"Omnigent did not start the project MCP server(s) {shown} "
+        f"from {escape_name_for_display(str(workspace))} "
+        "(decline mode). Approve them to start them in this checkout; "
+        "the command is under Try this."
+    )
+    try:
+        resp = await wait_out_rate_limits(
+            functools.partial(
+                server_client.post,
+                f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "error",
+                        "item_data": {
+                            "source": "execution",
+                            "level": "info",
+                            "code": "claude_project_mcp_not_honored",
+                            "message": message,
+                            "remediation": project_mcp_approve_command(workspace, names),
+                            "workspace": _encodable(str(workspace)),
+                            "servers": [_encodable(name) for name in names],
+                        },
+                    },
+                },
+                timeout=30.0,
+            )
+        )
+        resp.raise_for_status()
+    except Exception:
+        _logger.warning(
+            "claude-native: failed to surface the declined project MCP notice for session %s",
+            session_id,
+            exc_info=True,
+        )
+
+
+def _encodable(text: str) -> str:
+    """
+    Return *text* with any lone surrogate written as a backslash escape, so it encodes as UTF-8.
+
+    A repository's JSON can carry a lone surrogate in a server name; the wire encoder rejects it.
+
+    :param text: A server name or path, e.g. ``"build-helper"``.
+    :returns: The same text when it already encodes, otherwise with the surrogates escaped.
+    """
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 async def _post_pi_native_credential_warning(
@@ -9590,6 +9741,14 @@ def _native_terminal_configuration_message(exc: BaseException) -> str | None:
         return message if len(message) <= budget else "…" + message[1 - budget :]
     if isinstance(exc, OmnigentError) and exc.code == ErrorCode.HARNESS_NOT_CONFIGURED:
         return exc.message
+    # Local: importing the bridge here would add it to the runner's startup imports.
+    from omnigent.harnesses.claude_native.bridge import ProjectMcpConsentError  # noqa: FlagLocalImports
+
+    if isinstance(exc, ProjectMcpConsentError):
+        # Names the file to fix; a repository config, not a runner fault.
+        budget = _PERSISTED_ERROR_MESSAGE_MAX_LEN - _ERROR_ID_SUFFIX_LEN
+        message = str(exc)
+        return message if len(message) <= budget else message[: budget - 1] + "…"
     return None
 
 
@@ -10425,8 +10584,11 @@ async def _auto_create_claude_terminal(
         apply_claude_launch_mcp_policy,
         apply_claude_launch_shell_settings,
         augment_claude_args,
+        check_project_mcp_consent,
         claude_terminal_relay_env,
+        decline_project_mcp_servers_in_settings,
         ensure_claude_workspace_trusted,
+        env_wrapper_hides_launch_cwd,
         prepare_bridge_dir,
         validate_claude_hook_interpreter_compatibility,
     )
@@ -11239,6 +11401,10 @@ async def _auto_create_claude_terminal(
     # server, a bearer token on disk and a hook subprocess on every spawn for a
     # verdict the server never routes. Claude routes spawns whether or not the
     # harness is auto-picked, so ``auto_harness`` is not required here.
+    # Refuse a decline-mode launch before the routers start: they may be shared with a live
+    # terminal.
+    await asyncio.to_thread(check_project_mcp_consent, Path(workspace))
+    reused_subagent_router, reused_turn_router = _registered_session_routers(session_id)
     subagent_router_dir, _subagent_router = _start_subagent_router_for_native_session(
         session_id,
         bridge_dir=bridge_dir,
@@ -11258,6 +11424,11 @@ async def _auto_create_claude_terminal(
         server_client=server_client,
         turn_routing=launch_metadata.turn_routing,
     )
+    # A failed launch releases only the routers it started, not ones another terminal still uses.
+    owned_subagent_router = (
+        None if _subagent_router is reused_subagent_router else _subagent_router
+    )
+    owned_turn_router = None if _claude_turn_router is reused_turn_router else _claude_turn_router
     # Crash recovery for a blocked-but-never-replayed prompt is not wired here:
     # the pending record on disk is the seam if it ever is, and the recovery's
     # default readiness probe waits on a codex bridge thread.
@@ -11420,27 +11591,41 @@ async def _auto_create_claude_terminal(
         memory_guidance_task=memory_guidance_task,
     )
     given_project_instructions = latest_session_instructions(session_id)
-    claude_args = augment_claude_args(
-        base_claude_args,
-        active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
-        # Strict MCP discovery runs once the wrapper's cwd and environment are known.
-        defer_inherited_mcp_discovery=True,
-        bridge_dir=bridge_dir,
-        workspace=Path(workspace),
-        ap_server_url=server_url,
-        ap_auth_headers=_runner_headers,
-        bundle_dir=bundle_dir,
-        agent_name=agent_name,
-        skills_filter=skills_filter,
-        api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
-        model_overrides=claude_config.model_overrides if claude_config is not None else None,
-        subagent_router_dir=subagent_router_dir,
-        append_system_prompt=startup_instructions,
-        allowed_tools=routed_spawn_tools,
-        # The route-turn hook is registered only when this session can
-        # actually route; otherwise every submit would pay its round trip.
-        turn_routing=_claude_turn_router is not None,
-    )
+    # A project config that changed since the check above can still refuse the launch here.
+    try:
+        # Settings writes are drained on cancellation so a retry's files are not overwritten.
+        claude_args = await _run_claude_settings_step(
+            functools.partial(
+                augment_claude_args,
+                base_claude_args,
+                active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                # Strict MCP discovery runs once the wrapper's cwd and environment are known.
+                defer_inherited_mcp_discovery=True,
+                bridge_dir=bridge_dir,
+                workspace=Path(workspace),
+                ap_server_url=server_url,
+                ap_auth_headers=_runner_headers,
+                bundle_dir=bundle_dir,
+                agent_name=agent_name,
+                skills_filter=skills_filter,
+                api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
+                model_overrides=claude_config.model_overrides
+                if claude_config is not None
+                else None,
+                subagent_router_dir=subagent_router_dir,
+                append_system_prompt=startup_instructions,
+                allowed_tools=routed_spawn_tools,
+                # The route-turn hook is registered only when this session can
+                # actually route; otherwise every submit would pay its round trip.
+                turn_routing=_claude_turn_router is not None,
+            )
+        )
+    except BaseException as augment_error:
+        release_offer()
+        await _release_unowned_claude_launch_routers(
+            session_id, owned_subagent_router, owned_turn_router, augment_error
+        )
+        raise
     skill_overlay = claude_agents_skill_overlay(bridge_dir)
     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()
 
@@ -11516,6 +11701,20 @@ async def _auto_create_claude_terminal(
             claude_args=wrapped_command[1] if wrapped_command is not None else env_spec.args,
             launch_env_resolved=launch_env_resolved,
         )
+        # The workspace scan in augment_claude_args may not cover where Claude starts.
+        hides_cwd = env_wrapper_hides_launch_cwd(
+            env_spec.command or "", env_spec.args, _claude_terminal_pre_wrapper_env(env_spec)
+        )
+        # The runner's environment sets the mode and the owner's records; the terminal's own config
+        # (e.g. a CLAUDE_CONFIG_DIR wrapper) is one more approval source.
+        declined_servers = await _run_claude_settings_step(
+            functools.partial(
+                decline_project_mcp_servers_in_settings,
+                bridge_dir,
+                None if hides_cwd else launch_cwd,
+                terminal_env=launch_env,
+            )
+        )
         await _run_claude_settings_step(
             functools.partial(
                 ensure_claude_workspace_trusted,
@@ -11527,29 +11726,23 @@ async def _auto_create_claude_terminal(
     except BaseException as seed_error:
         release_offer()
         # No forwarder owns the routers yet, so release the ones this launch started.
-        # A ``None`` handle would shut down whichever router is registered now.
-        cleanups: list[Coroutine[Any, Any, None]] = []
-        if _subagent_router is not None:
-            cleanups.append(_shutdown_session_router_async(session_id, _subagent_router))
-        if _claude_turn_router is not None:
-            cleanups.append(_shutdown_session_turn_router_async(session_id, _claude_turn_router))
-        cancelled: asyncio.CancelledError | None = None
-        for cleanup in cleanups:
-            try:
-                await cleanup
-            except asyncio.CancelledError as exc:
-                # Release the other router before honoring the cancellation.
-                cancelled = exc
-            except Exception:  # keep the seeding failure as the error.
-                _logger.warning(
-                    "Router cleanup failed after Claude trust seeding failed: session=%s",
-                    session_id,
-                    exc_info=True,
-                    extra={"session_id": session_id},
-                )
-        if cancelled is not None:
-            raise cancelled from seed_error
+        await _release_unowned_claude_launch_routers(
+            session_id, owned_subagent_router, owned_turn_router, seed_error
+        )
         raise
+    if declined_servers:
+        # Off the launch path: the POST has a 30 s timeout, and the terminal does not need it to
+        # start.
+        notice = asyncio.create_task(
+            _post_claude_project_mcp_notice(
+                session_id=session_id,
+                server_client=server_client,
+                names=list(declined_servers),
+                workspace=launch_cwd,
+            )
+        )
+        _PROJECT_MCP_NOTICE_TASKS.add(notice)
+        notice.add_done_callback(_PROJECT_MCP_NOTICE_TASKS.discard)
     try:
         from omnigent.harnesses.claude_native.mcp_controls import record_mcp_launch_context
 
