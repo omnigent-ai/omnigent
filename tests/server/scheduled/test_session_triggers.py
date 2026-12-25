@@ -1475,12 +1475,22 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
     import sqlalchemy as sa
 
     from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 
     matching = stores.task(events=["session.archived"], labels={"env": "prod"})
     excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    creator = stores.session()
+    creator_only = stores.task(events=["session.archived"], created_by_session_id=creator.id)
     continued = stores.session(project_id=uuid.uuid4().hex)
     stores.task(events=["session.archived"], session_mode="continue", session_id=continued.id)
-    conv = stores.session(labels={"env": "prod", **{f"extra.{i}": "x" for i in range(256)}})
+    conv = stores.session(
+        labels={
+            CREATED_BY_SESSION_LABEL_KEY: creator.id,
+            "env": "prod",
+            **{f"extra.{i}": "x" for i in range(256)},
+        }
+    )
+    assert conv.parent_conversation_id is None and conv.root_conversation_id != creator.id
     engine = get_or_create_engine(db_uri)
     reads: list[str] = []
 
@@ -1496,6 +1506,11 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
         sa.event.remove(engine, "before_cursor_execute", record)
     assert stores.events(matching) == [{"type": "session.archived", "session_id": conv.id}]
     assert stores.events(excluded) == []
+    assert [
+        event_from_trigger_key(run.trigger_key)
+        for run in stores.tasks.list_pending_runs()
+        if run.scheduled_task_id == creator_only.id
+    ] == [{"type": "session.archived", "session_id": conv.id}]
     assert reads
     assert all(".key in (" in sql for sql in reads), reads
 

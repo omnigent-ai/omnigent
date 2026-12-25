@@ -78,6 +78,7 @@ class _TicketFields(Protocol):
 
 
 SESSION_TRIGGER_PROVIDER = "omnigent"
+_MATCHING_SESSION_LABEL_KEYS = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, CREATED_BY_SESSION_LABEL_KEY)
 # The rule an event-triggered task keeps for servers that cannot read its trigger;
 # servers that can skip its occurrences.
 EVENT_TRIGGER_RULE = "FREQ=WEEKLY"
@@ -1246,9 +1247,10 @@ def _record(
     matched = listed.by_event.get(event.type, ())
     if not matched:
         return
-    base_labels = (SCHEDULED_TASK_ORIGIN_LABEL_KEY, CREATED_BY_SESSION_LABEL_KEY)
     conv = conversation or (
-        wiring.conversation_store.get_conversation(event.session_id, label_keys=base_labels)
+        wiring.conversation_store.get_conversation(
+            event.session_id, label_keys=_MATCHING_SESSION_LABEL_KEYS
+        )
         if bounded_labels
         else wiring.conversation_store.get_conversation(event.session_id)
     )
@@ -1259,7 +1261,9 @@ def _record(
     root = conv
     if root_id != conv.id:
         root = (
-            wiring.conversation_store.get_conversation(root_id, label_keys=base_labels)
+            wiring.conversation_store.get_conversation(
+                root_id, label_keys=_MATCHING_SESSION_LABEL_KEYS
+            )
             if bounded_labels
             else wiring.conversation_store.get_conversation(root_id)
         ) or conv
@@ -1332,11 +1336,18 @@ def _record_for_task(
             required_keys = tuple(config.labels or ())
             if known_labels is None:
                 snapshot_keys.update(required_keys)
-                known_labels = (
-                    wiring.conversation_store.get_labels(conv.id, required_keys)
-                    if required_keys
-                    else {}
-                )
+                known_labels = {
+                    **{
+                        key: conv.labels[key]
+                        for key in _MATCHING_SESSION_LABEL_KEYS
+                        if key in conv.labels
+                    },
+                    **(
+                        wiring.conversation_store.get_labels(conv.id, required_keys)
+                        if required_keys
+                        else {}
+                    ),
+                }
             # An edited filter cannot combine this snapshot with later label values.
             if not snapshot_keys.issuperset(required_keys):
                 return False
