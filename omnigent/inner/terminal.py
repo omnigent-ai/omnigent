@@ -1353,6 +1353,7 @@ class TerminalInstance:
     _screen_watch_started_at: float | None = field(default=None, repr=False)
     _screen_watched_at: float | None = field(default=None, repr=False)
     _screen_changed_at: float | None = field(default=None, repr=False)
+    _deferred_start_seen: bool = field(default=False, init=False, repr=False)
     _backoff_predicate_failure_logged: bool = field(default=False, init=False, repr=False)
     _probe_failures: deque[dict[str, object]] = field(
         default_factory=lambda: deque(maxlen=2 * _IDLE_EXIT_FAILURE_THRESHOLD),
@@ -1921,6 +1922,7 @@ class TerminalInstance:
         if self.running:
             return
         self._release_exec_launcher()
+        self._deferred_start_seen = False
         self._last_exit_snapshot = None
         self._last_exit_status = None
         self._last_exit_signal = None
@@ -2811,13 +2813,18 @@ class TerminalInstance:
         # this monotonic deadline passes, so a turn's setup lull does not
         # immediately re-grow the interval.
         hold_base_until = 0.0
-        if self.tmux_start_on_attach and not self.keep_alive_after_exit:
+        if (
+            self.tmux_start_on_attach
+            and not self.keep_alive_after_exit
+            and not self._deferred_start_seen
+        ):
             with contextlib.suppress(_TmuxProcessStartError):
                 baseline = self._capture_pane_state_or_none()
                 if baseline is not None:
                     detector.tick(baseline[1])
             if not self._wait_for_deferred_start(stop_event):
                 return
+            self._deferred_start_seen = True
         self._probe_failures.clear()
         self._screen_watch_started_at = time.monotonic()
         while True:
