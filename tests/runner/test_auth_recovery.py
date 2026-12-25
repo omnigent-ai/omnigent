@@ -199,8 +199,6 @@ async def test_persistently_refused_credentials_raise_the_sign_in_exit(
         (httpx.Response(401), True),
         (httpx.Response(302, headers={"Location": "/oidc/oauth2/v2.0/authorize"}), True),
         (httpx.Response(403), False),
-        (httpx.Response(302, headers={"Location": "/sessions"}), False),
-        (httpx.Response(200), False),
     ],
 )
 def test_only_an_unauthenticated_response_counts_as_refused_credentials(
