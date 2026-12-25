@@ -984,7 +984,11 @@ export class PullRequestMetadataScheduler {
     this.timer = setTimeout(() => this.schedule(true), Math.max(0, time - this.now()));
   }
 
-  /** `hover`: a hover's read, which asks no CI (no GraphQL); the schedule reads CI when due. */
+  /**
+   * `hover`: a hover's read sends `readCi: false`, so it asks for no CI itself. The host may
+   * still read CI with GraphQL where the pull's head or base changed; the schedule reads it
+   * otherwise, when due.
+   */
   private validators(
     state: TargetState,
     entry: CatalogEntry,
