@@ -22,6 +22,7 @@ from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
+    PROVIDERS,
     UNVERIFIED,
     WatcherTarget,
     managed_run_problem,
@@ -30,7 +31,6 @@ from omnigent.factory.managed_tasks import (
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_trigger import factory_target
 
 _logger = logging.getLogger(__name__)
 
@@ -135,7 +135,7 @@ def managed_tasks(
         if watcher is None:
             continue
         provider = "slack" if target.kind == "slack_binding" else payload.get("provider")
-        if provider not in ("slack", "jira", "linear", "github", "pagerduty"):
+        if provider not in PROVIDERS:
             continue
         result[task_id] = {
             "kind": target.kind,
@@ -180,13 +180,11 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
         opted_in = project is not None and factory_enabled(project.config)
         if ownership["kind"] == "connection_rule":
             problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
-        elif (
-            project is not None
-            and factory_target(task.prompt) is not None
-            and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+        elif project is not None and owns_scheduled_task(
+            task, scheduled_task_owner_id(project.user_id)
         ):
             problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
             if factory.slack_manager_mutation_problem is None or not factory.beta_ready():
-                problem = managed_task_message(ownership)
+                problem = managed_task_message(ownership["provider"])
         ownership["run_blocked_reason"] = problem
     return ownerships

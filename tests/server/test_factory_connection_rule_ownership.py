@@ -30,13 +30,13 @@ from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.managed_tasks import (
-    MANAGED_CONNECTION_MESSAGE,
     MAX_MANAGED_LOOKUPS,
+    managed_task_message,
     manager_ownership_policy,
     request_managed_tasks,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE, manager_mutation_guard
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
@@ -128,7 +128,7 @@ def _owned(
     )
     display = {"jira": "Jira", "linear": "Linear", "github": "GitHub", "pagerduty": "PagerDuty"}
     message = (
-        WATCHER_SETTINGS_MESSAGE
+        managed_task_message("slack")
         if provider == "slack"
         else f"This automation is run by the project's {display[provider]} connection. "
         "Use Connections to pause, resume, repair or disconnect it."
@@ -271,9 +271,9 @@ def test_owned_watcher_refuses_mutations(
         if action not in ("clone", "share"):
             assert refused.value.code == "conflict"
             if provider == "slack":
-                assert refused.value.message == WATCHER_SETTINGS_MESSAGE
+                assert refused.value.message == managed_task_message("slack")
             elif document_state != "readable":
-                assert refused.value.message == MANAGED_CONNECTION_MESSAGE
+                assert refused.value.message == managed_task_message(None)
             else:
                 display = {
                     "jira": "Jira",
@@ -379,7 +379,7 @@ def test_watcher_run_requires_active_current_ownership(
         expected_problem = refused.value.message
         assert refused.value.code == "conflict"
         if provider == "slack":
-            assert refused.value.message == WATCHER_SETTINGS_MESSAGE
+            assert refused.value.message == managed_task_message("slack")
         else:
             assert "connection. Use Connections" in refused.value.message
     assert tasks.get(task.id) == task
@@ -629,18 +629,18 @@ def test_managed_watcher_lock_with_hidden_connections(
                         manager_mutation_guard(request, task, action)
                     assert refused.value.code == "conflict"
                     assert refused.value.message == (
-                        WATCHER_SETTINGS_MESSAGE
+                        managed_task_message("slack")
                         if provider == "slack"
-                        else MANAGED_CONNECTION_MESSAGE
+                        else managed_task_message(None)
                     )
                 if locked_guard is not None:
                     with pytest.raises(OmnigentError) as refused:
                         locked_guard(task)
                     assert refused.value.code == "conflict"
                     assert refused.value.message == (
-                        WATCHER_SETTINGS_MESSAGE
+                        managed_task_message("slack")
                         if provider == "slack"
-                        else MANAGED_CONNECTION_MESSAGE
+                        else managed_task_message(None)
                     )
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in refused_statements)
@@ -652,7 +652,7 @@ def test_managed_watcher_lock_with_hidden_connections(
                 "pagerduty": "PagerDuty",
             }
             message = (
-                WATCHER_SETTINGS_MESSAGE
+                managed_task_message("slack")
                 if provider == "slack"
                 else f"This automation is run by the project's {display[provider]} connection. "
                 "Use Connections to pause, resume, repair or disconnect it."
