@@ -32,6 +32,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
+from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
 from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.db_models import current_workspace_id
@@ -183,6 +184,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
+    level_rank,
     local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
@@ -1736,7 +1738,7 @@ def _build_session_list_item(
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
-        level = project_level if level is None else max(level, project_level)
+        level = project_level if level is None else max(level, project_level, key=level_rank)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.
@@ -9242,6 +9244,7 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    event[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True
     event["user_authored"] = user_authored
     if factory_capped_input:
         event["factory_capped_input"] = True
@@ -9983,6 +9986,7 @@ async def _forward_event_to_runner(
     user_authored: bool,
     factory: FactoryRuntime | None,
     factory_live: bool | None = None,
+    actor_factory_live: bool | None = None,
     runs_genie: bool = False,
 ) -> str:
     """
@@ -10142,6 +10146,7 @@ async def _forward_event_to_runner(
         **host_chrome_turn_flag(),
         **child_questions_turn_flag(),
     }
+    runner_body[FACTORY_ROLE_AUTOMATION_KEY] = body.data.get(FACTORY_ROLE_AUTOMATION_KEY) is True
     if agent_revision is not None:
         runner_body["agent_revision"] = agent_revision
     caller_user_id = created_by
@@ -10158,7 +10163,7 @@ async def _forward_event_to_runner(
         created_by,
         user_authored=user_authored,
         factory=factory,
-        factory_live=factory_live,
+        factory_live=factory_live if actor_factory_live is None else actor_factory_live,
     )
     # Forward request-supplied client-side tool schemas so non-native
     # harnesses can emit (and tunnel) the caller's tools — the runner
@@ -11072,6 +11077,27 @@ async def _dispatch_session_event_to_runner_impl(
     """
     from omnigent.server.session_journal import require_current_workflow_run
 
+    delegate_automation = False
+    actor_factory_live = factory_live
+    if (
+        (created_by is not None or user_authored)
+        and factory is not None
+        and factory.may_be_enabled()
+        and factory_live is not False
+        and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        and conv.project_id is not None
+    ):
+        if factory_project is None:
+            factory_project = await asyncio.to_thread(
+                factory.session_events_project, conv.project_id
+            )
+        if actor_factory_live is None:
+            actor_factory_live = factory_project is not None
+        delegate_automation = factory_project is not None and factory_project.id == conv.project_id
+    body = body.model_copy(
+        update={"data": {**body.data, FACTORY_ROLE_AUTOMATION_KEY: delegate_automation}}
+    )
+
     if runner_router is not None:
         await asyncio.to_thread(runner_router.require_runtime_support, conv)
     await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -11366,6 +11392,7 @@ async def _dispatch_session_event_to_runner_impl(
                 and conv.project_id is not None
                 and factory.may_be_enabled()
                 and factory_live is not False
+                and (not conv.labels.get(PROJECT_IDENTITY_LABEL_KEY) or delegate_automation)
                 and (
                     factory_project is not None
                     or (
@@ -11519,6 +11546,7 @@ async def _dispatch_session_event_to_runner_impl(
         user_authored=user_authored and (startup_input is None or startup_input.user_authored),
         factory=factory,
         factory_live=factory_live,
+        actor_factory_live=actor_factory_live,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13674,11 +13702,27 @@ async def _evaluate_policy_with_fresh_engine(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_delete_review: bool = False,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
+    automation_kwargs: dict[str, Any] = {}
+    if automation_factory is not None:
+        automation_kwargs["automation_factory"] = automation_factory
+        automation_kwargs["automation_owner"] = automation_owner
+    if automation_delete_review:
+        automation_kwargs["automation_delete_review"] = True
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
-            _build_policy_engine_for_context, spec, session_id, conversation_store, conv, ctx
+            _build_policy_engine_for_context,
+            spec,
+            session_id,
+            conversation_store,
+            conv,
+            ctx,
+            **automation_kwargs,
         )
         # The evaluation's label and session-state writes are store transactions:
         # run them in a worker, still under this session's evaluation lock, so they
@@ -13692,6 +13736,10 @@ def _build_policy_engine_for_context(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    automation_factory: Any = None,
+    automation_owner: str | None = None,
+    automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """
     Build a fresh engine; read an unread tool result only if it could see it.
@@ -13705,7 +13753,20 @@ def _build_policy_engine_for_context(
         it, the runner's reply is parsed into it here, before evaluation.
     :returns: The engine.
     """
-    engine = _build_policy_engine_from_spec(spec, session_id, conversation_store, conv)
+    automation_kwargs: dict[str, Any] = {}
+    if automation_factory is not None:
+        automation_kwargs["automation_factory"] = automation_factory
+        automation_kwargs["automation_owner"] = automation_owner
+        automation_kwargs["automation_task"] = ctx.automation_task
+    if automation_delete_review:
+        automation_kwargs["automation_delete_review"] = True
+    engine = _build_policy_engine_from_spec(
+        spec,
+        session_id,
+        conversation_store,
+        conv,
+        **automation_kwargs,
+    )
     if isinstance(ctx.content, _UnreadToolResult) and _tool_result_policy_may_fire(
         engine, ctx.tool_name or ""
     ):
@@ -15830,6 +15891,7 @@ async def _create_session_from_existing_agent(
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
+        validate_sandbox_profile_harness,
     )
 
     runtime_host_id = body.host_id
@@ -15872,6 +15934,7 @@ async def _create_session_from_existing_agent(
         require_spec_keeps_approval(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
+    validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
@@ -17444,6 +17507,7 @@ async def _can_guard_task_change(
             )
 
         task = await asyncio.to_thread(owned_task)
+        request.state.automation_task = task
         if task is None:
             return False
         await require_automation_scope(request, task.session_id, task.project_id, rrule=task.rrule)
@@ -17548,7 +17612,15 @@ async def _handle_mcp_tools_call(
         unavailable, or the underlying MCP call fails.
     """
 
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
     namespaced_name = params.get("name", "")
+    # Matching headers retain delete consent when Factory cannot authorize the request.
+    automation_delete_review = (
+        namespaced_name == "sys_scheduled_task_delete"
+        and request is not None
+        and request.headers.get(ORCHESTRATION_SOURCE_HEADER) == session_id
+    )
     arguments: dict[str, Any] = params.get("arguments") or {}
     request_state_str: str | None = params.get("requestState")
     input_responses: dict[str, Any] = params.get("inputResponses") or {}
@@ -17618,7 +17690,6 @@ async def _handle_mcp_tools_call(
         GUARDED_TASK_CHANGE_HEADER,
         GUARDED_TASK_CHANGE_SDK_V1,
         GUARDED_TASK_CHANGE_V1,
-        ORCHESTRATION_SOURCE_HEADER,
     )
     from omnigent.server.mcp_identity import runner_authorized
 
@@ -17649,6 +17720,23 @@ async def _handle_mcp_tools_call(
                 credential_user,
                 conversation_store,
             )
+        )
+
+    from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
+
+    automation_context: dict[str, Any] = {}
+    if automation_delete_review:
+        automation_context["automation_delete_review"] = True
+    if (
+        request is not None
+        and namespaced_name in POLICY_REVIEWED_AUTOMATION_TOOLS
+        and getattr(request.state, "verified_policy_source_id", None) == session_id
+    ):
+        automation_context.update(
+            {
+                "automation_factory": getattr(request.app.state, "factory", None),
+                "automation_owner": authorized_caller,
+            }
         )
 
     if is_retry:
@@ -17717,13 +17805,16 @@ async def _handle_mcp_tools_call(
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            automation_task=getattr(request.state, "automation_task", None)
+            if request is not None
+            else None,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
         )
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, retry_ctx
+            session_id, spec, conversation_store, conv, retry_ctx, **automation_context
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
@@ -17777,13 +17868,16 @@ async def _handle_mcp_tools_call(
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             guarded_task_change=guarded_change,
+            automation_task=getattr(request.state, "automation_task", None)
+            if request is not None
+            else None,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
             actor=actor,
         )
         engine, call_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, call_ctx
+            session_id, spec, conversation_store, conv, call_ctx, **automation_context
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))

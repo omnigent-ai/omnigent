@@ -50,6 +50,8 @@ CODEX_COMPACTION_MODEL_FAILED = "codex_compaction_model_failed"
 CODEX_PROVIDER_AUTH_FAILED = "codex_provider_auth_failed"
 # A runner that connected and then exited, as opposed to one that never came up.
 RUNNER_PROCESS_CRASH = "runner_process_crash"
+# An agent CLI stopped because the host reached its process and thread limit.
+HOST_PROCESS_LIMIT_CODE = "host_process_limit"
 
 
 @dataclass(frozen=True)
@@ -63,12 +65,15 @@ class FailureDiagnosis:
     :param remediation: The concrete next step, e.g. a command to run or a
         config to change. ``None`` when there is no single clear fix.
     :param category: Fault attribution stamped on the failure's log row.
+    :param error_code: Turn error code naming this cause, e.g.
+        ``"host_process_limit"``. ``None`` keeps the caller's generic code.
     """
 
     title: str
     cause: str
     remediation: str | None = None
     category: ErrorCategory = ErrorCategory.CONFIG
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +195,8 @@ _PROCESS_LIMIT_MARKERS = (
     "can't start new thread",
     "cannot fork",
     "fork: retry",
+    # Node (the npm ``codex`` launcher) aborts when libuv cannot start a thread.
+    "== (uv_thread_create(",
 )
 
 HOST_PROCESS_LIMIT = FailureDiagnosis(
@@ -204,6 +211,7 @@ HOST_PROCESS_LIMIT = FailureDiagnosis(
         "then send your message again to relaunch the agent."
     ),
     category=ErrorCategory.HOST,
+    error_code=HOST_PROCESS_LIMIT_CODE,
 )
 
 # Ordered most-specific first: the root case also reads like a permission /
@@ -899,6 +907,9 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "agent_startup_pending": "The agent is still starting in the session terminal.",
     "databricks_sign_in_completed": "The Databricks sign-in completed and the agent is ready.",
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
+    HOST_PROCESS_LIMIT_CODE: (
+        "The agent stopped because the host ran out of processes, so this turn never ran."
+    ),
     "native_turn_error": "The agent ran into an error during this turn.",
     "claude_prompt_pending": (
         "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal."

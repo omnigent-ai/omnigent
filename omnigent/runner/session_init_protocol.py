@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
+from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_KEY
 from omnigent.entities import Conversation
 from omnigent.runner.identity import EXECUTION_SOURCES
 from omnigent.stores.conversation_store import (
@@ -171,11 +172,13 @@ class SessionInitLaunch:
 def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:
     """*payload* with its snapshot labels set to the launch's window, or stripped when off.
 
-    A launch that wasn't read keeps the labels the payload was built with, so a failed
-    lookup falls back to the stored window.
+    A launch that wasn't read keeps the stored window. Only a successful active
+    Factory read lets a role session delegate automation consent to server policy.
     """
     if launch.permission_error is not None:
         raise launch.permission_error
+    payload = {**payload}
+    payload.pop(FACTORY_ROLE_AUTOMATION_KEY, None)
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if launch.state is LaunchWindowState.UNREAD or not isinstance(envelope, dict):
         return payload
@@ -188,6 +191,8 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
         labels[AUTO_COMPACT_WINDOW_LABEL_KEY] = str(launch.auto_compact_window)
+    if launch.state is LaunchWindowState.RESOLVED and labels.get(PROJECT_IDENTITY_LABEL_KEY):
+        payload[FACTORY_ROLE_AUTOMATION_KEY] = True
     return {
         **payload,
         SESSION_INIT_PAYLOAD_KEY: {

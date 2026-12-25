@@ -41,6 +41,7 @@ from omnigent.entities.session_resources import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
+from omnigent.inner.terminal import CwdOverrideRefused
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
@@ -789,6 +790,18 @@ def register_resource_routes(
                 parent_os_env=agent_os_env,
                 resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
                 **launch_options,
+            )
+        except CwdOverrideRefused as exc:
+            if launched_relay is not None:
+                _discard_comment_relay(session_id, launched_relay)
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "code": ErrorCode.INVALID_INPUT,
+                        "message": str(exc),
+                    }
+                },
             )
         except RuntimeError as exc:
             if launched_relay is not None:

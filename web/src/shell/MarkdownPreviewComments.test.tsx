@@ -15,7 +15,7 @@ import {
   rehypeSourceOffsets,
 } from "./markdownPreviewSource";
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn(), useCanComment: vi.fn() }));
 
 const painted = new Map<string, string[]>();
 
@@ -38,6 +38,7 @@ const originalLayout = STUBBED_LAYOUT.map(
 
 beforeEach(() => {
   vi.mocked(permissions.useCanEdit).mockReturnValue(true);
+  vi.mocked(permissions.useCanComment).mockReturnValue(true);
   painted.clear();
   vi.stubGlobal("Highlight", FakeHighlight);
   vi.stubGlobal("CSS", {
@@ -496,11 +497,21 @@ describe("commenting on a selection in the Markdown preview", () => {
 
   it("offers no button to read-only viewers", () => {
     vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(false);
     renderPreview("Intro with Review word.\n");
 
     selectRendered("Review");
 
     expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+  });
+
+  it("offers the button to a collaborator who can comment but not edit", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    renderPreview("Intro with Review word.\n");
+
+    selectRendered("Review");
+
+    expect(screen.getByRole("button", { name: "Add comment" })).toBeDefined();
   });
 
   it("replaces the switch-to-edit hint for regular Markdown", () => {
