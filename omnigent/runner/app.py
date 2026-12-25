@@ -209,7 +209,6 @@ from omnigent.runner.session_init_protocol import (
 )
 from omnigent.runner.session_instructions import (
     claim_instructions_publication,
-    claude_sdk_session_instructions,
     deliver_in_claim_order,
     forget_session_instructions,
     latest_session_skills,
@@ -221,6 +220,7 @@ from omnigent.runner.session_instructions import (
     remember_session_instructions,
     remember_session_skills,
     session_instructions_update,
+    turn_session_instructions,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
 from omnigent.runner.subagent_recovery import build_subagent_recovery
@@ -8024,16 +8024,20 @@ def create_runner_app(
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
+            _session_text_bg = turn_session_instructions(harness_name, conv)
             if harness_name in GATED_COMPOSED_INSTRUCTION_HARNESSES:
                 instructions = build_instructions_nullable(
-                    cached_spec, _raw_per_request_instructions, []
+                    cached_spec,
+                    _raw_per_request_instructions,
+                    [],
+                    framework_instructions=_session_text_bg,
                 )
             else:
                 instructions = build_instructions(
                     cached_spec,
                     _raw_per_request_instructions,
                     [],
-                    framework_instructions=claude_sdk_session_instructions(harness_name, conv),
+                    framework_instructions=_session_text_bg,
                 )
             # Warn once per (conversation, harness, delivery) if the agent has
             # authored instructions but the harness can't deliver them.
@@ -8848,10 +8852,14 @@ def create_runner_app(
                     if _instr_spec_ds is not None:
                         _per_req_instr = cast(str | None, body.get("instructions"))
                         _authored_ds = raw_author_instructions(_instr_spec_ds) is not None
+                        _session_text_ds = turn_session_instructions(harness_name, conv_id)
                         _ic_ds = InstructionComposition(
                             authored_present=_authored_ds,
                             composed=build_instructions_nullable(
-                                _instr_spec_ds, _per_req_instr, []
+                                _instr_spec_ds,
+                                _per_req_instr,
+                                [],
+                                framework_instructions=_session_text_ds,
                             ),
                         )
                         # Gated harnesses get nullable — skip the fallback literal.
@@ -8866,9 +8874,7 @@ def create_runner_app(
                                     _instr_spec_ds,
                                     _per_req_instr,
                                     [],
-                                    framework_instructions=claude_sdk_session_instructions(
-                                        harness_name, conv_id
-                                    ),
+                                    framework_instructions=_session_text_ds,
                                 ),
                             }
                         if _authored_ds and harness_name:

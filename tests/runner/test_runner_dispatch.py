@@ -16983,11 +16983,10 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("harness", "stream"), [("claude-sdk", False), ("claude-sdk", True), ("pi", False)]
-)
-async def test_claude_sdk_turns_add_only_the_sdk_part_of_the_saved_text(harness, stream):
-    """The init's SDK part follows a claude-sdk session's instructions; nothing else does.
+@pytest.mark.parametrize("harness", ["claude-sdk", "pi", "hermes", "claude-native"])
+@pytest.mark.parametrize("stream", [False, True])
+async def test_in_process_turns_add_only_the_sdk_part_of_the_saved_text(harness, stream):
+    """The init's SDK part follows an in-process session's instructions.
 
     Without that part, as with Factory off, every harness gets what it does on main.
     """
@@ -17054,7 +17053,7 @@ async def test_claude_sdk_turns_add_only_the_sdk_part_of_the_saved_text(harness,
     finally:
         forget_session_instructions(sid)
     on_main = build_instructions(spec, None, [])
-    assert with_part == (f"{on_main}\n\n{factory_text}" if harness == "claude-sdk" else on_main)
+    assert with_part == (f"{on_main}\n\n{factory_text}" if harness != "claude-native" else on_main)
     assert without_part == on_main
 
 
