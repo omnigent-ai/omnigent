@@ -1,6 +1,6 @@
 """Resolve MCP policy attribution without changing credential ownership."""
 
-from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from omnigent.entities import Conversation
 from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
@@ -10,7 +10,7 @@ from omnigent.server.routes._sessions.helpers import _build_actor
 
 
 def runner_authorized(
-    request: Request, conversation: Conversation, *, bound_only: bool = False
+    request: HTTPConnection, conversation: Conversation, *, bound_only: bool = False
 ) -> bool:
     """Check the session's runner binding, allowing server tokens unless bound_only is set."""
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
@@ -27,7 +27,7 @@ def session_turn_user(conversation: Conversation, owner: str | None) -> str | No
 
 
 def mcp_policy_actor(
-    request: Request, conversation: Conversation, caller: str | None
+    request: HTTPConnection, conversation: Conversation, caller: str | None
 ) -> dict[str, str] | None:
     """Use the recorded turn actor, and the session's level cap, only for a
     server-authorized runner. The cap is passed as written, so the tools refuse one they

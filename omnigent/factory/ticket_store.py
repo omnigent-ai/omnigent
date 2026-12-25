@@ -58,6 +58,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
@@ -1529,11 +1530,13 @@ class SqlAlchemyProjectTicketStore:
         waiting: str | None = None,
         recipient: str | None = None,
         remote: bool = False,
+        clear_ask: Callable[[TicketEvent], bool] | None = None,
     ) -> bool:
         """Append once under the ticket lock, only while its snapshot is current.
 
         A *recipient* delivers the reminder to that one session instead of the digest;
         *waiting* also clears that label, and needs a recipient.
+        *clear_ask* can settle the latest ask under the same ticket lock.
         """
         _check_actor(actor, self._session_ids)
         if waiting is not None and recipient is None:
@@ -1560,6 +1563,25 @@ class SqlAlchemyProjectTicketStore:
                     return False
                 row.labels = [label for label in row.labels if label["key"] != "waiting"]
                 payload["changes"] = {"labels": row.labels}
+            if clear_ask is not None and any(
+                label["key"] == "needs-human" for label in row.labels
+            ):
+                try:
+                    latest = select_envelope_rows(
+                        session, _latest_event_query(key, "ask"), SqlProjectTicketEvent
+                    )
+                    latest_ask = _event(latest[0], self._session_ids) if latest else None
+                except (EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+                    _logger.warning("Board scan skipped unreadable ask on T-%s", snapshot.number)
+                    latest_ask = None
+                if latest_ask is not None and clear_ask(latest_ask):
+                    from omnigent.factory.asks import without_needs_human
+
+                    row.labels = without_needs_human(row.labels)
+                    payload["changes"] = {"labels": row.labels}
+                    payload["cleared_needs_human"] = True
+                    payload["cleared_by"] = "merge"
+                    payload["text"] += " The merge ask was cleared because this PR has merged."
             if recipient is not None:
                 # Version 1 readers defer unknown versions until the normal retry window ends.
                 payload[BATCH_PAYLOAD_KEY] = {

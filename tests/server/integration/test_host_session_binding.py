@@ -4754,7 +4754,10 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
     for tick_s in ticks_s:
         window.next_tick(interval_s(tick_s))
     conn.ping_gap_s = window.gap_s
-    conn.last_frame_at = time.time() - silent_s
+    # Keep the silence boundary independent of database and scheduling delays.
+    current_time = time.time()
+    monkeypatch.setattr(time, "time", lambda: current_time)
+    conn.last_frame_at = current_time - silent_s
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=config,

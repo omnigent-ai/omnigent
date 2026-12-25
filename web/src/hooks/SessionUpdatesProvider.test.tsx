@@ -22,7 +22,11 @@ import {
   type Conversation,
   type ConversationsPage,
 } from "@/hooks/useConversations";
-import { resetLivenessLedgerForTests, streamLiveness } from "@/lib/livenessLedger";
+import {
+  currentLivenessOrder,
+  resetLivenessLedgerForTests,
+  streamLiveness,
+} from "@/lib/livenessLedger";
 import { clearRecentlyCreated, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import {
   beginMuteSave,
@@ -2419,5 +2423,26 @@ describe("SessionUpdatesProvider liveness ledger", () => {
     expect(reconciled.data[0]?.host_online).toBeUndefined();
     expect(reconciled.data[1]?.runner_online).toBe(true);
     expect(reconciled.data[1]?.host_online).toBeNull();
+  });
+
+  it("caches a streamed null host_online as a list read fills it, so a refetch leaves rows unchanged", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_local"]);
+    renderProvider(client, ["/"]);
+    const local = { ...conv("conv_local"), runner_online: true, runner_id: "runner_2" };
+    act(() =>
+      frameHandler()({ type: "snapshot", items: [{ ...local, host_online: null, host_id: null }] }),
+    );
+    const cached = client.getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data[0];
+    expect(cached?.host_online).toBeNull();
+
+    // `GET /v1/sessions` omits null fields; the reconcile fills them from the ledger.
+    const refetched = keepStreamedLiveness(
+      { data: [local], first_id: "conv_local", last_id: "conv_local", has_more: false },
+      currentLivenessOrder(),
+    ).data[0];
+    expect(refetched?.host_online).toBe(cached?.host_online);
+    expect(refetched?.runner_online).toBe(cached?.runner_online);
   });
 });

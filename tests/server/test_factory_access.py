@@ -6,6 +6,7 @@ import contextlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -26,6 +27,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
+    SharingMode,
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
@@ -370,6 +372,30 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
     assert asked == [2, 2, 1]
     # The owner's rows already hold more than a project confers, so nothing is asked.
     assert len(alice_rows) == 5 and provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    rows = [
+        conversations.create_conversation(
+            agent_id=AGENT_ID, project_id=project_id, workspace=workspace
+        )
+        for workspace in ("/workspace/project", "/")
+    ]
+    app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
+    policy_store = app.state.project_access_provider._conversations
+    assert policy_store is not None
+    load = Mock(wraps=policy_store.get_conversations)
+    monkeypatch.setattr(policy_store, "get_conversations", load)
+
+    assert app.state.factory.session_levels(BOB, rows) == {rows[0].id: LEVEL_READ}
+    load.assert_not_called()
 
 
 @pytest.mark.asyncio

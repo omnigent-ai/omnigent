@@ -38,6 +38,8 @@ from omnigent.factory.signoffs import (
     pending_sign_offs,
 )
 from omnigent.factory.ticket_store import TicketEvent
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules
+from omnigent.git_providers import resolve_pr_url
 from omnigent.server.auth import LEVEL_MANAGE
 
 ASK_EVENT = "ask"
@@ -90,9 +92,10 @@ class Ask:
             "options": list(self.options),
         }
 
-    def view(self) -> dict[str, Any]:
+    def view(self, *, owner: str | None = None) -> dict[str, Any]:
         return {
             **self.payload(),
+            **({"deciders": [owner]} if self.reason == APPROVED_LABEL and owner else {}),
             "position": self.position,
             "raised_at": self.raised_at,
             "raised_by_user_id": self.asker,
@@ -212,6 +215,7 @@ def open_ask(
     stage_id: str,
     previous_stage_id: str | None = None,
     settings: Mapping[str, Any] | None = None,
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> Ask | None:
     """The ticket's open ask: its latest ``ask`` event while ``needs-human`` is set.
 
@@ -229,6 +233,7 @@ def open_ask(
         stage_id=stage_id,
         previous_stage_id=previous_stage_id,
         settings=settings,
+        rules=rules,
     )
     reason = next(
         (
@@ -243,3 +248,42 @@ def open_ask(
 
 def without_needs_human(labels: Iterable[Mapping[str, str]]) -> list[dict[str, str]]:
     return [dict(label) for label in labels if label.get("key") != NEEDS_HUMAN_LABEL]
+
+
+def is_merge_ask_for(ask: Ask, url: str, *, linked_urls: Sequence[str] = ()) -> bool:
+    """Match only a single merge sentence for this PR."""
+    reference = resolve_pr_url(url)
+    if (
+        ask.reason != QUESTION
+        or ask.options
+        or not ask.question
+        or len(ask.question) >= ASK_QUESTION_MAX_CHARS
+        or reference is None
+    ):
+        return False
+    targets = [re.escape(reference.url)]
+    if linked_urls and all(
+        (linked := resolve_pr_url(link)) is not None
+        and linked.host == reference.host
+        and linked.repository.lower() == reference.repository.lower()
+        for link in linked_urls
+    ):
+        targets.extend(
+            [
+                re.escape(f"{reference.repository}#{reference.number}"),
+                re.escape(f"#{reference.number}"),
+            ]
+        )
+    target = "(?:" + "|".join(targets) + ")"
+    wrapped_target = rf"(?:{target}|`{target}`|<{target}>|\*\*{target}\*\*)"
+    request = (
+        r"(?:@[A-Za-z0-9._%+@-]+[ \t]+)?"
+        r"(?:(?:please|(?:can|could|would|will)[ \t]+you(?:[ \t]+please)?)[ \t]+)?"
+        r"merge[ \t]+(?:(?:the|this|that|pr|pull[ \t]+request)[ \t]+)?"
+    )
+    matched = re.fullmatch(
+        request + wrapped_target + r"(?:[ \t]+at[ \t]+[0-9a-f]{7,40})?[ \t]*[?.]?",
+        ask.question.strip(),
+        re.I | re.A,
+    )
+    return matched is not None

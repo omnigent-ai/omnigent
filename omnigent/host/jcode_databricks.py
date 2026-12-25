@@ -55,8 +55,8 @@ def _jcode_default_model() -> str:
     """The served model jcode's gateway provider defaults to.
 
     The deployment override ``OMNIGENT_DATABRICKS_GATEWAY_MODEL`` if set, else the
-    bundled Databricks Claude catalog default — resolved from the catalog rather than
-    hardcoded, mirroring claude-native's ``_connect_broker_default_model``. Both
+    bundled Databricks Claude catalog default. Claude SDK retains that fallback when
+    live discovery raises, but rejects an authoritative empty result. Both
     ``databricks-*`` and ``system.ai.*`` ids route on the gateway's openai path.
     """
     pinned = os.environ.get(_JCODE_DATABRICKS_GATEWAY_MODEL_ENV, "").strip()

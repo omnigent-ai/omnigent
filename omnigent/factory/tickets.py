@@ -133,7 +133,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
-from omnigent.factory.work_rules import project_work_rules
+from omnigent.factory.work_rules import InvalidWorkRules, WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -716,7 +716,7 @@ def _with_ask(
         )
     return {
         **_shown(factory, caller.project, ticket),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
@@ -1111,6 +1111,21 @@ def create_ticket(
         session_id=caller.source_session_id,
         subject_id=ticket.id,
     )
+    for event in recorded:
+        if event.kind == ASK_EVENT:
+            name, properties = "ticket.asked", {"reason": event.payload["reason"]}
+        elif event.kind == "comment":
+            name, properties = "ticket.commented", {"audience": event.payload["audience"]}
+        else:
+            continue
+        factory.queue_usage(
+            name,
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props=properties,
+        )
     return _with_ask(factory, current, ticket)
 
 
@@ -1299,6 +1314,40 @@ def update_ticket(
     ticket, events = written
     asked = next((event for event in events if event.kind == ASK_EVENT), None)
     factory.ticket_events_written(ticket, events)
+    if any(event.kind == "updated" for event in events):
+        changes = {
+            {"stage_id": "stage", "related_ids": "related"}.get(field, field)
+            for event in events
+            if event.kind == "updated"
+            for field in event.payload.get("changes", {})
+        }
+        factory.queue_usage(
+            "ticket.updated",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"changes": sorted(changes)},
+        )
+    commented = next((event for event in events if event.kind == "comment"), None)
+    if commented is not None:
+        factory.queue_usage(
+            "ticket.commented",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"audience": commented.payload["audience"]},
+        )
+    if asked is not None:
+        factory.queue_usage(
+            "ticket.asked",
+            project_id=caller.project.id,
+            user_id=None if caller.source_session_id else caller.user_id,
+            session_id=caller.source_session_id,
+            subject_id=ticket.id,
+            props={"reason": asked.payload["reason"]},
+        )
     previous_stage_id = next(
         (
             event.payload["previous_stage"]["id"]
@@ -1379,6 +1428,14 @@ def comment_on_ticket(
     ticket, events = written
     [event] = [event for event in events if event.kind == "comment"]
     factory.ticket_events_written(ticket, events)
+    factory.queue_usage(
+        "ticket.commented",
+        project_id=caller.project.id,
+        user_id=None if caller.source_session_id else caller.user_id,
+        session_id=caller.source_session_id,
+        subject_id=ticket.id,
+        props={"audience": event.payload["audience"]},
+    )
     return {
         "ticket": _with_ask(factory, caller, ticket),
         "comment": _event_views(factory, caller, ticket, [event])[0],
@@ -1722,7 +1779,7 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
     )
     return {
         **ticket_view(ticket, _view_roles(caller.project, names, [ticket.labels])),
-        "ask": ask.view() if ask is not None else None,
+        "ask": ask.view(owner=caller.project.user_id) if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
 
@@ -1892,6 +1949,7 @@ def _board_hit(
     selected: _BoardFilter,
     asks: dict[str, TicketEvent],
     settings: Mapping[str, Any],
+    rules: WorkRules | InvalidWorkRules | None = None,
 ) -> dict[str, str] | None:
     if selected.needs is not None:
         ask = open_ask(
@@ -1901,11 +1959,14 @@ def _board_hit(
             stage_id=ticket.stage_id,
             owner=caller.project.user_id,
             settings=settings,
+            rules=rules,
         )
         if ask is None:
             return None
         if selected.needs == "you" and (
-            caller.user_id not in ask.responders or caller.user_id == ask.asker
+            not answers(caller, ask)
+            if ask.reason == APPROVED_LABEL
+            else caller.user_id not in ask.responders or caller.user_id == ask.asker
         ):
             return None
     return _query_match(ticket, list(selected.terms), selected.number) if selected.terms else {}
@@ -1930,6 +1991,7 @@ def _board_scan(
     including rows after a match cap. Sparse pages can be empty with a cursor.
     """
     settings = factory_settings(caller.project.config) if selected.needs is not None else {}
+    rules: WorkRules | InvalidWorkRules | None = None
     found: list[tuple[Ticket, dict[str, str]]] = []
     cursor, more = after, True
     while budget[0] > 1 and more:
@@ -1961,7 +2023,14 @@ def _board_scan(
                 continue
             if skip_number is not None and ticket.number == skip_number:
                 continue
-            hit = _board_hit(ticket, caller, selected, asks, settings)
+            if (
+                rules is None
+                and selected.needs is not None
+                and ticket.id not in asks
+                and needs_human(ticket.labels) is not None
+            ):
+                rules = project_work_rules(settings)
+            hit = _board_hit(ticket, caller, selected, asks, settings, rules)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:
