@@ -21,8 +21,8 @@ comments.
 - **Shelf.** Per user: pinned spaces (listed in the sidebar) and the spaces each session
   shows in its side panel. The session a person last opened a space in becomes their space
   session for it, if its agent may make the space calls that work needs: on a server with
-  sharing, one they own and haven't shared with edit access. Others only show the space, and
-  a space session later shared with an editor stops taking actions.
+  sharing, one they own and haven't shared with edit or comment access. Others only show the
+  space, and a space session later shared with an editor or commenter stops taking actions.
 
 ## Where it runs
 
@@ -31,8 +31,8 @@ comments.
   (`/v1/spaces/{id}/permissions`, the same shape as workflow sharing).
 - **Agents** get `sys_space_*` builtin tools from the runner, which call those routes as the
   session's owner (like the journal tools), so no extra credentials or MCP server are needed.
-  An agent's call from a session shared with edit access is refused, reads included, so a
-  collaborator cannot read the owner's spaces through the owner's agent. The tools'
+  An agent's call from a session shared with edit or comment access is refused, reads included,
+  so a collaborator cannot read the owner's spaces through the owner's agent. The tools'
   descriptions stay short; how to work as a space session, build a page and use the SDK is in
   the `space` framework skill (`omnigent/resources/skills/space/SKILL.md`), which agents get
   with the tools.

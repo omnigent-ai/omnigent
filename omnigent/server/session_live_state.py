@@ -502,6 +502,33 @@ def _write_pending_count(
     _pending_count_state[conversation_id] = (watermark, count)
 
 
+# Longest an answer waits for its count write; past it the write lands after the answer.
+_PENDING_COUNT_SETTLE_TIMEOUT_S = 2.0
+
+
+async def settle_pending_count_writes() -> None:
+    """
+    Wait, bounded, until the pending-count writes queued so far are applied.
+
+    The ordered writer runs submissions in order, so a no-op queued now runs
+    after every count write queued before it. An answer that awaits this
+    returns only once its drop is stored, so a list read from any replica
+    no longer counts the answered prompt.
+    """
+    if _pending_count_configuration[0] is None:
+        return
+    # Straight onto the ordered worker, not through submit(): the marker writes
+    # nothing, so it needs no request context and no store-side setup.
+    settled = _executor.submit(lambda: None)
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(settled), _PENDING_COUNT_SETTLE_TIMEOUT_S)
+    except TimeoutError:
+        _logger.warning(
+            "pending count writes did not settle within %.1fs; answering first",
+            _PENDING_COUNT_SETTLE_TIMEOUT_S,
+        )
+
+
 def reconcile_pending_count(
     conversation_id: str, stored_count: int | None, *, runner_id: str | None = None
 ) -> Future[Any] | None:
