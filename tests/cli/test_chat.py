@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import socket
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -3511,6 +3513,23 @@ def test_remote_headers_prefers_paired_databricks_creds_before_ambient(
     assert headers == expected_headers
     assert chat_module._server_auth("https://srv.example.com") is not None
     assert resolve_calls == ([((), {})] if workspace_host is None else [])
+
+
+def test_remote_headers_reads_a_databrickscfg_token_without_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An install without the ``databricks`` extra still sends the config file's token."""
+    monkeypatch.setitem(sys.modules, "databricks.sdk.config", None)
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    config_file = tmp_path / "databrickscfg"
+    config_file.write_text("[dev]\nhost = https://workspace.example.com\ntoken = pat-token\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
+
+    headers = _remote_headers(server_url="https://srv.example.com", host_id=None)
+
+    assert headers["Authorization"] == "Bearer pat-token"
+    assert chat_module._server_auth("https://srv.example.com") is not None
 
 
 def test_remote_headers_adds_org_id_header(monkeypatch: pytest.MonkeyPatch) -> None:

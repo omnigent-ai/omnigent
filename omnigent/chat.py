@@ -72,6 +72,7 @@ from omnigent.inner import _proc
 from omnigent.inner.databricks_executor import (
     _ambient_databricks_config_present,
     _forget_remembered_profile,
+    _read_databrickscfg_file_fallback,
     _remember_profile,
     _ReusedDatabricksTokenSource,
 )
@@ -818,7 +819,10 @@ def _ambient_databricks_token(server_url: str | None) -> str | None:
     """
     if not _ambient_databricks_config_present():
         return None
-    return _shared_token_source(server_url).current_token()
+    token = _shared_token_source(server_url).current_token()
+    if token is None and (creds := _read_databrickscfg_file_fallback()) is not None:
+        return creds.token
+    return token
 
 
 def _remember_accepted_credential(server_url: str, authorization: str | None) -> None:
