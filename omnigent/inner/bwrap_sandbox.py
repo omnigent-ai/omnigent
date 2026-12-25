@@ -630,6 +630,10 @@ class BwrapSandboxBackend(SandboxBackend):
             # cannot shadow the redirect overlay; --ro-bind fails closed if the source is missing.
             bwrap_args += ["--ro-bind", str(hosts_overlay), "/etc/hosts"]
 
+        # Read-only entries inside a write grant; emitted after it so they win.
+        for path in policy.read_only_paths or []:
+            bwrap_args += ["--ro-bind", str(path), str(path)]
+
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any
         # symlink (at any depth) whose target escapes the sandbox mount set

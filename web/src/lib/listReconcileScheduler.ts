@@ -8,7 +8,7 @@
 //
 // Frames also starve the lists' own polls: TanStack Query restarts a query's
 // refetchInterval on every cache write, and each frame writes the list caches.
-// So while frames keep arriving, a round over every list still runs every
+// So while frames keep arriving, visible tabs still reconcile all lists at
 // RECONCILE_WHILE_ACTIVE_MS to pick up sessions no frame covers (new, or
 // outside the loaded window).
 
@@ -41,6 +41,8 @@ export interface ListReconcileScheduler {
   schedule: (scope?: ReconcileScope) => void;
   /** Record a frame; asks for a full reconcile if none started in RECONCILE_WHILE_ACTIVE_MS. */
   noteActivity: () => void;
+  /** Hold only the periodic round, keeping one catch-up due until a full round runs. */
+  setActivityPaused: (paused: boolean) => void;
   /** Drop a pending reconcile and stop scheduling new ones. */
   dispose: () => void;
 }
@@ -58,6 +60,11 @@ export function createListReconcileScheduler(
   let running = false;
   // Lists asked for since the last round started; null when none were.
   let requested: ReconcileScope | null = null;
+  // Keep explicit work separate: a tab can hide after a frame but before the timer fires.
+  let activityDue = false;
+  let activityPaused = false;
+  const pendingScope = (): ReconcileScope | null =>
+    activityDue && !activityPaused ? "all" : requested;
   let disposed = false;
   let lastEnd = Number.NEGATIVE_INFINITY;
   let lastDuration = 0;
@@ -66,11 +73,15 @@ export function createListReconcileScheduler(
   let lastFullStart = now();
 
   const fire = async (): Promise<void> => {
-    const scope = requested ?? "all";
+    const scope = pendingScope();
+    if (scope === null) return;
     requested = null;
     running = true;
     const started = now();
-    if (scope === "all") lastFullStart = started;
+    if (scope === "all") {
+      activityDue = false;
+      lastFullStart = started;
+    }
     let roundTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -86,12 +97,12 @@ export function createListReconcileScheduler(
       lastEnd = now();
       lastDuration = lastEnd - started;
       running = false;
-      if (requested !== null && !disposed) arm();
+      arm();
     }
   };
 
   const arm = (): void => {
-    if (running || timer !== null) return;
+    if (disposed || running || timer !== null || pendingScope() === null) return;
     // A server that took long to answer gets proportionally fewer rounds.
     const gap = Math.min(RECONCILE_MAX_GAP_MS, Math.max(RECONCILE_MIN_GAP_MS, 2 * lastDuration));
     const delay = Math.max(RECONCILE_DEBOUNCE_MS, lastEnd + gap - now());
@@ -110,7 +121,13 @@ export function createListReconcileScheduler(
   return {
     schedule,
     noteActivity() {
-      if (now() - lastFullStart >= RECONCILE_WHILE_ACTIVE_MS) schedule();
+      if (now() - lastFullStart < RECONCILE_WHILE_ACTIVE_MS) return;
+      activityDue = true;
+      arm();
+    },
+    setActivityPaused(paused) {
+      activityPaused = paused;
+      arm();
     },
     dispose() {
       disposed = true;
