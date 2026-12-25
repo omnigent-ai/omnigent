@@ -416,6 +416,41 @@ async def test_create_lists_and_gets(
         detail = await auth_client.get(f"/v1/scheduled-tasks/{watcher.id}", headers=_headers())
         assert detail.status_code == 200, detail.text
         assert detail.json()["managed_by"] == expected
+        # A present rule that can't be parsed leaves ownership unverified; a copy is personal.
+        _, _, beta, tasks, _ = factory_connections
+        malformed, broken = connection_rule_ownership._owned(
+            factory_connections, "github", "current", owner="alice@example.com"
+        )
+        stored = beta.get_doc_after_gate(
+            broken["project_id"], "connection_rule", broken["connection_id"]
+        )
+        assert beta.put_doc(
+            broken["project_id"],
+            "connection_rule",
+            broken["connection_id"],
+            {**stored.payload, "events": None},
+        )
+        personal = connection_rule_ownership._task(
+            tasks, watcher.prompt, owner="alice@example.com"
+        )
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert listed.status_code == 200, listed.text
+        by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
+        for task, managed_by in ((malformed, {"kind": "unverified"}), (personal, None)):
+            assert by_id[task.id]["managed_by"] == managed_by
+            detail = await auth_client.get(f"/v1/scheduled-tasks/{task.id}", headers=_headers())
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["managed_by"] == managed_by
+        refused = await auth_client.patch(
+            f"/v1/scheduled-tasks/{malformed.id}", json={"name": "renamed"}, headers=_headers()
+        )
+        assert refused.status_code == 409, refused.text
+        assert tasks.get(malformed.id) == malformed
+        renamed = await auth_client.patch(
+            f"/v1/scheduled-tasks/{personal.id}", json={"name": "renamed"}, headers=_headers()
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["managed_by"] is None
     finally:
         auth_app.state.factory = previous_factory
 

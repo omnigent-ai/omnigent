@@ -328,7 +328,8 @@ describe("the Pull Requests list on the catalog", () => {
     const { result } = renderList();
     await settle();
 
-    await settle(2 * 60_000);
+    // Past one 15 minute confirmation interval.
+    await settle(16 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls[0].revalidate).toBe(true);
@@ -383,7 +384,7 @@ describe("the Pull Requests list on the catalog", () => {
 
     route.decided = true;
     rerender();
-    await settle(2 * 60_000);
+    await settle(16 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls.every((call) => call.revalidate)).toBe(true);
@@ -534,35 +535,50 @@ describe("the Pull Requests list on the catalog", () => {
     expect(stops).toBe(0);
   });
 
-  it("reads rows as before while the session's host isn't known yet", async () => {
+  it("reads nothing for a hostless session until the probe answers, then reads every row", async () => {
     await keptSizeAndReviewers("OPEN");
     setSessionHost(SESSION, null);
     route.decided = false;
     await openCatalog(new FakeTransport());
 
-    const { result } = renderList();
+    const { result, rerender } = renderList();
     await settle();
 
     expect(result.current.rows[0].stats).toBeUndefined();
-    const options = reads.infoOptions.at(-1) as { readUrls?: unknown };
+    const probing = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+    expect(probing.readUrls).toBeInstanceOf(Set);
+    expect([...(probing.readUrls ?? [])]).toEqual([]);
+
+    route.served = false;
+    route.decided = true;
+    rerender();
+    await settle();
+
+    const answered = reads.infoOptions.at(-1) as { readUrls?: unknown };
     // A list without a window reads every row, as without the catalog.
-    expect(options.readUrls).toBeUndefined();
+    expect(answered.readUrls).toBeUndefined();
   });
 
-  it("reads only a windowed list's read targets while the session's host isn't known yet", async () => {
+  it("reads a hostless session's selected row only once the probe answers, and no other", async () => {
     await keptSizeAndReviewers("OPEN");
     setSessionHost(SESSION, null);
     route.decided = false;
     await openCatalog(new FakeTransport());
 
-    // Scrolled off and not worked with: as without the catalog, the row isn't read.
-    const { result } = renderList({ readWindow: { visible: [], exceptions: [] } });
+    const { result, rerender } = renderList({ readWindow: { visible: [], exceptions: [URL] } });
+    await settle();
+    expect(readUrls()).toEqual([]);
+
+    route.served = false;
+    route.decided = true;
+    rerender();
     await settle();
 
     expect(result.current.rows[0].stats).toBeUndefined();
+    // As without the catalog: the window's read targets, not every row.
     const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
     expect(options.readUrls).toBeInstanceOf(Set);
-    expect([...(options.readUrls ?? [])]).toEqual([]);
+    expect([...(options.readUrls ?? [])]).toEqual([URL]);
   });
 
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {
