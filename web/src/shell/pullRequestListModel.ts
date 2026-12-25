@@ -37,7 +37,8 @@ export type { PullRequestListDirection, PullRequestListGrouping, PullRequestList
 
 export type PullRequestListState = "open" | "draft" | "merged" | "closed" | "unknown";
 export type PullRequestListFilter = "all" | "attention" | Exclude<PullRequestListState, "unknown">;
-export type PullRequestReviewStatus = "changes_requested" | "approved" | "review_requested";
+export type PullRequestReviewStatus =
+  "changes_requested" | "approved" | "review_requested" | "review_required";
 
 /** One list row: the stored association overlaid with the live PR when it has loaded. */
 export interface PullRequestListRow {
@@ -317,23 +318,33 @@ export function hostListStatsTargets(
   });
 }
 
-/** The strongest review outcome: requested changes outrank approvals, which outrank waiting. */
+/**
+ * The strongest review outcome: requested changes outrank approvals, which outrank waiting.
+ * Approvals make a PR approved only when GitHub's `reviewDecision` says so, or is absent.
+ */
 export function pullRequestReviewStatus(
   reviewers: readonly PullRequestReviewer[] | undefined,
+  reviewDecision?: string | null,
 ): PullRequestReviewStatus | undefined {
-  if (!reviewers?.length) return undefined;
-  if (reviewers.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")) {
+  if (
+    reviewDecision === "CHANGES_REQUESTED" ||
+    reviewers?.some((reviewer) => reviewer.state === "CHANGES_REQUESTED")
+  ) {
     return "changes_requested";
   }
-  if (reviewers.some((reviewer) => reviewer.state === "APPROVED")) return "approved";
+  if (!reviewers?.length) return undefined;
+  const approved = reviewers.some((reviewer) => reviewer.state === "APPROVED");
+  // Without a decision (no review rule, or an older host), approvals alone mean approved.
+  if (approved && (reviewDecision == null || reviewDecision === "APPROVED")) return "approved";
   if (reviewers.some((reviewer) => reviewer.state === "PENDING")) return "review_requested";
-  return undefined;
+  return approved ? "review_required" : undefined;
 }
 
 export const REVIEW_STATUS_TITLES: Record<PullRequestReviewStatus, string> = {
   changes_requested: "Changes requested",
   approved: "Approved",
   review_requested: "Review requested",
+  review_required: "Review required",
 };
 
 /** Whether `pr` waits on a review from `login` itself, not only from a team it's on. */
@@ -358,7 +369,10 @@ export function reviewRequestedFrom(
  * blocking failure, a review to answer, a reviewer to find, or a PR ready to merge.
  */
 export function needsViewer(
-  pr: Pick<PullRequest, "state" | "is_draft" | "author" | "reviewers" | "checks">,
+  pr: Pick<
+    PullRequest,
+    "state" | "is_draft" | "author" | "reviewers" | "checks" | "review_decision"
+  >,
   viewer: string | null | undefined,
   mergeReadiness?: MergeReadinessStatus,
 ): boolean {
@@ -367,7 +381,10 @@ export function needsViewer(
   if (reviewRequestedFrom(pr, viewer)) return true;
   if (pr.author?.toLowerCase() !== login) return false;
   if (mergeReadiness !== undefined) return mergeReadinessNeedsAttention(mergeReadiness);
-  return pullRequestReviewStatus(pr.reviewers) === "changes_requested" || pr.checks.failing > 0;
+  return (
+    pullRequestReviewStatus(pr.reviewers, pr.review_decision) === "changes_requested" ||
+    pr.checks.failing > 0
+  );
 }
 
 /**
@@ -424,7 +441,7 @@ export function pullRequestListRow(
     ci: status.ci,
     stateRead: status.lifecycleSource === "live" || status.lifecycleSource === "batch",
     checksIncomplete: !!pr && (!!pr.checks.partial || pr.checks_supported === false),
-    review: pullRequestReviewStatus(pr?.reviewers),
+    review: pullRequestReviewStatus(pr?.reviewers, pr?.review_decision),
     reviewers: pr?.reviewers ?? [],
     stats,
     needsYou: !!pr && needsViewer(pr, viewer, knownMergeReadinessStatus(mergeReadinessView)),

@@ -18,8 +18,9 @@ from omnigent.entities import Comment
 from omnigent.entities.comment import PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import (
+    _require_persisted_session_id,
     attribution_user,
     get_user_id,
     require_access,
@@ -33,6 +34,7 @@ from omnigent.stores.comment_store import (
     serialize_comment_anchor,
 )
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import parse_uuid
 
 
 def _format_message(comments: list[Comment]) -> str:
@@ -156,8 +158,9 @@ def create_comments_router(
 
     When both ``permission_store`` and ``conversation_store`` are provided
     (multi-user mode), every handler enforces session-level access:
-    read endpoints require ``LEVEL_READ``, mutating endpoints require
-    ``LEVEL_EDIT``.
+    read endpoints require ``LEVEL_READ``; writing, editing, and deleting
+    your own comments require ``LEVEL_COMMENT``; changing a comment's status
+    and sending comments to the agent require ``LEVEL_EDIT``.
 
     :param store: The shared :class:`CommentStore` instance.
     :param auth_provider: Auth provider used to identify the requesting
@@ -192,35 +195,51 @@ def create_comments_router(
             if conversation is None:
                 raise session_not_found()
 
-    async def _require_comment_author(
-        user_id: str | None, comment_id: str, session_id: str
+    async def _require_comment_author_access(
+        user_id: str | None, session_id: str, comment_id: str, level: int
     ) -> None:
-        """Enforce that the caller authored the comment they are mutating.
+        """Authorize an author-only comment mutation with one session-access check.
 
-        Used to gate the author-only operations — editing a comment's
-        ``body`` and deleting a comment — on top of the session-level
-        ``LEVEL_EDIT`` gate, which callers MUST run first. A session
-        collaborator with edit access can still mark *anyone's* comment
-        addressed (a shared review-workflow action), but cannot rewrite or
-        delete another user's comment.
+        Gates the author-only operations, editing a comment's ``body`` and
+        deleting a comment. A session collaborator with edit access can still
+        mark *anyone's* comment addressed (a shared review-workflow action), but
+        cannot rewrite or delete another user's comment.
 
-        Comments with no recorded author (``created_by is None`` — legacy
+        Comments with no recorded author (``created_by is None``: legacy
         comments created before per-user attribution, or single-user mode)
         remain editable/deletable by any editor, since there is no author to
-        protect. This helper is only invoked when permission enforcement is
-        active (``permission_store`` set), so single-user mode never reaches
-        it regardless.
+        protect, but not by a comment-only collaborator. The session is
+        checked once, at ``LEVEL_EDIT`` for an unattributed comment and at
+        *level* otherwise, and nothing about the comment is reported before
+        that check passes. This helper is only invoked when permission
+        enforcement is active (``permission_store`` set), so single-user mode
+        never reaches it.
 
         The synchronous store read is dispatched to a worker thread to keep
         the event loop unblocked, matching :func:`require_access`.
 
         :param user_id: The authenticated caller, e.g. ``"bob@example.com"``.
-        :param comment_id: The comment being mutated, e.g. ``"a1b2c3d4-..."``.
         :param session_id: The owning session, e.g. ``"conv_abc123"``.
-        :raises OmnigentError: 404 if the comment is not found in this
+        :param comment_id: The comment being mutated, e.g. ``"a1b2c3d4-..."``.
+        :param level: The level the operation needs on an attributed comment,
+            e.g. ``LEVEL_COMMENT``.
+        :raises OmnigentError: the auth helper's 401/403/404 if the caller lacks
+            the level the comment needs; 404 if the comment is not found in this
             session; 403 if the caller is not the comment's author.
         """
-        comment = await asyncio.to_thread(store.get, comment_id, session_id)
+        # Provisional new-chat ids stay out of the comment store, as out of the others.
+        _require_persisted_session_id(session_id)
+        # A comment's keys are uuids. A read by an id that isn't one would fail ahead
+        # of the access check, which answers it as it does any missing comment.
+        ids_are_uuids = parse_uuid(session_id) is not None and parse_uuid(comment_id) is not None
+        comment = (
+            await asyncio.to_thread(store.get, comment_id, session_id) if ids_are_uuids else None
+        )
+        unattributed = comment is not None and comment.created_by is None
+        await _require_session_access(user_id, session_id, LEVEL_EDIT if unattributed else level)
+        if not ids_are_uuids:
+            # The answer the store's uuid bind gives such an id.
+            raise OmnigentError("Not found.", code=ErrorCode.NOT_FOUND)
         if comment is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)
         if comment.created_by is not None and comment.created_by != user_id:
@@ -237,17 +256,17 @@ def create_comments_router(
     ) -> dict[str, Any]:
         """Create a new review comment.
 
-        Requires ``LEVEL_EDIT`` on the session in multi-user mode.
+        Requires ``LEVEL_COMMENT`` on the session in multi-user mode.
 
         :param request: The incoming request, used to extract the user identity.
         :param session_id: The owning session, e.g. ``"conv_abc123"``.
         :param body: Comment payload including path, body text, and the
             two range fields (start_index, end_index).
         :returns: The created comment as a serialized dict.
-        :raises OmnigentError: 401/403/404 if the user lacks edit permission.
+        :raises OmnigentError: 401/403/404 if the user lacks comment permission.
         """
         user_id = get_user_id(request, auth_provider)
-        await _require_session_access(user_id, session_id, LEVEL_EDIT)
+        await _require_session_access(user_id, session_id, LEVEL_COMMENT)
         # Store writes run in a worker thread so a slow database doesn't stall the
         # event loop. Joined: a cancelled request still waits for its write to land.
         comment = await to_thread_joined(
@@ -262,7 +281,7 @@ def create_comments_router(
             # Map the single-user "local" sentinel to None (matching the
             # sessions/messages write paths) so single-user comments record
             # no author and stay editable/deletable by any editor — both the
-            # author-only server gate (``_require_comment_author``) and the
+            # author-only server gate (``_require_comment_author_access``) and the
             # client's Edit/Delete affordances key off ``created_by is None``.
             created_by=attribution_user(user_id),
         )
@@ -317,29 +336,33 @@ def create_comments_router(
     ) -> dict[str, Any]:
         """Update a comment's status and/or body text.
 
-        Requires ``LEVEL_EDIT`` on the session in multi-user mode.
-        Editing the ``body`` additionally requires the caller to be the
-        comment's author: rewriting another user's comment is forbidden,
-        while changing only the ``status`` (e.g. marking it ``"addressed"``)
-        stays open to any editor as a shared review-workflow action.
+        Editing the ``body`` requires ``LEVEL_COMMENT`` on the session in
+        multi-user mode and that the caller is the comment's author:
+        rewriting another user's comment is forbidden. Changing the
+        ``status`` (e.g. marking it ``"addressed"``) requires ``LEVEL_EDIT``
+        and stays open to any editor as a shared review-workflow action.
 
         :param request: The incoming request, used to extract the user identity.
         :param session_id: The owning session, e.g. ``"conv_abc123"``.
         :param comment_id: The comment to update, e.g. ``"a1b2c3d4-..."``.
         :param body: Fields to update; ``None`` fields are left unchanged.
         :returns: The updated serialized comment.
-        :raises OmnigentError: 401/403/404 if the user lacks edit permission,
-             403 if a body edit is attempted on another user's comment,
-            or 404 if the comment is not found.
+        :raises OmnigentError: 401/403/404 if the user lacks the required
+            permission, 403 if a body edit is attempted on another user's
+            comment, or 404 if the comment is not found.
         """
         user_id = get_user_id(request, auth_provider)
-        await _require_session_access(user_id, session_id, LEVEL_EDIT)
-        if permission_store is not None:
+        # Only a body-only edit is a commenter action. An empty update stays an
+        # editor action, which succeeds as a no-op.
+        body_only = body.body is not None and body.status is None
+        level = LEVEL_COMMENT if body_only else LEVEL_EDIT
+        if permission_store is not None and body.body is not None:
             # Rewriting comment text is author-only; a status-only change is a
             # shared review-workflow action that any editor (and the agent's
             # update_comment tool) may perform.
-            if body.body is not None:
-                await _require_comment_author(user_id, comment_id, session_id)
+            await _require_comment_author_access(user_id, session_id, comment_id, level)
+        else:
+            await _require_session_access(user_id, session_id, level)
         # Validate the status only after existence/ownership checks, so a
         # request targeting a comment the caller can't see still returns 404
         # (not a 400 that would leak the comment's existence). The check keeps
@@ -367,7 +390,7 @@ def create_comments_router(
     ) -> dict[str, Any]:
         """Delete a comment.
 
-        Requires ``LEVEL_EDIT`` on the session in multi-user mode, and
+        Requires ``LEVEL_COMMENT`` on the session in multi-user mode, and
         additionally that the caller is the comment's author — one
         collaborator may not delete another user's comment.
 
@@ -375,14 +398,15 @@ def create_comments_router(
         :param session_id: The owning session, e.g. ``"conv_abc123"``.
         :param comment_id: The comment to delete, e.g. ``"a1b2c3d4-..."``.
         :returns: ``{"deleted": true}``.
-        :raises OmnigentError: 401/403/404 if the user lacks edit permission,
+        :raises OmnigentError: 401/403/404 if the user lacks comment permission,
             403 if the caller is not the comment's author, or 404 if the
             comment is not found or does not belong to this session.
         """
         user_id = get_user_id(request, auth_provider)
-        await _require_session_access(user_id, session_id, LEVEL_EDIT)
         if permission_store is not None:
-            await _require_comment_author(user_id, comment_id, session_id)
+            await _require_comment_author_access(user_id, session_id, comment_id, LEVEL_COMMENT)
+        else:
+            await _require_session_access(user_id, session_id, LEVEL_COMMENT)
         deleted = await to_thread_joined(store.delete, comment_id, session_id)
         if deleted is None:
             raise OmnigentError("Comment not found", code=ErrorCode.NOT_FOUND)

@@ -38,6 +38,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
@@ -65,7 +66,9 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
+    TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
     SPLITTABLE_TERMINAL_VIEW_UI = "splittable_terminal_view_ui"
     SIDEBAR_WINDOWED_ROWS = "sidebar_windowed_rows"
@@ -84,6 +87,8 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    ISOLATE_HOST_TOOL_PROCESSES = "isolate_host_tool_processes"
+    OWNER_ONLY_EXECUTABLE_CONFIG_WRITES = "owner_only_executable_config_writes"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -101,6 +106,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
+    FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     FACTORY_HOME_IDEAS = "factory_home_ideas"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
@@ -120,6 +126,9 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    COMMENT_SHARING = "comment_sharing"
+    TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
 
 
 class FeatureIntent(StrEnum):
@@ -145,6 +154,25 @@ class FeatureDefinition:
 
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
+    FeatureDefinition(
+        feature=Feature.ISOLATE_HOST_TOOL_PROCESSES,
+        description=(
+            "Start stdio MCP servers and uv-launched local Python tools for sandboxed agents "
+            "outside the agent-writable workspace, in a runner-private directory with no "
+            "workspace project or config discovery; a server may declare a cwd outside the "
+            "workspace; the runner must enable it"
+        ),
+        owner="runner",
+        review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CHILD_QUESTIONS_TO_PARENT,
+        description="Offer informational child questions to their parent agent for 60 seconds",
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
@@ -361,6 +389,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.27.0",
     ),
     FeatureDefinition(
+        feature=Feature.AUTOMATION_RANDOM_MINUTE,
+        description=(
+            "A new automation's default schedule runs at a random minute past 9:00, drawn "
+            "once per draft, so automations left at the default don't all start at once; "
+            "off, it runs at 9:00"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
+        default_enabled=True,
+    ),
+    FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
         description="Create repeating composer prompts after all schedulers support loop timers",
         owner="server",
@@ -377,6 +416,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.26.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TIMER_IDENTITY_RETRIES,
+        description=(
+            "Fire a one-time timer again after a jittered, growing wait, for up to 30 minutes "
+            "after it was due, when the database scheduler couldn't act as its owner for a "
+            "reason other than revocation. Off, such a firing fails as before. Safe beside "
+            "older database schedulers: one fires a waiting retry as it does any due timer"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -411,6 +462,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.24.0",
         frontend_visible=False,
         default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.OWNER_ONLY_EXECUTABLE_CONFIG_WRITES,
+        description=(
+            "Require OWNER to write, edit or delete harness configuration (.claude, .mcp.json, "
+            ".codex, .git, ...) inside a session workspace through the file API; collaborators "
+            "keep EDIT for every other path"
+        ),
+        owner="server",
+        review_by_release="0.27.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,
@@ -748,6 +810,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_TICKET_ACTIVITY_FORWARD,
+        description=(
+            "Forward local ticket activity hints to the other servers that hold open board "
+            "sockets, so their sockets update without a rescan"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY,
         description="Factory projects (beta): ticket boards, sharing and the project Lead",
         owner="server",
@@ -870,6 +942,39 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
             "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.28.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_REWIND_CONTINUATION,
+        description=(
+            "Let Claude Code's own /rewind in a native terminal move the session to a fork "
+            "that continues it: the fork copies the source's grants (at most 100) and at "
+            "most 10000 history items; the runner asks /v1/info before it forks"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
+        description=(
+            "Resume a dormant managed host once across server replicas: each resume claims "
+            "a shared lease, and a wake no request started skips a running sandbox whose "
+            "host is live on another replica"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1031,6 +1136,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
         return False
 
 
+def child_questions_to_parent_stamp() -> bool | None:
+    """The server's live child-question answer; absent outside a serving process."""
+    if _serving_feature_flags is None:
+        return None
+    return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
 def kms_envelope_writes_enabled() -> bool:
     """Whether an oversized credential write may request a new KMS data key."""
     return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
@@ -1072,6 +1184,25 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def managed_resume_single_flight_enabled() -> bool:
+    """
+    Whether a managed-host resume coordinates with other replicas, right now.
+
+    Read at each resume before any provider status call or lease write, so off adds
+    neither and resumes exactly as before.
+    """
+    return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+
+
+def factory_ticket_activity_forward_enabled() -> bool:
+    """
+    Whether local ticket activity hints are forwarded to other servers, right now.
+
+    Read per hint before anything is queued, so off costs one in-memory read per local write.
+    """
+    return _serving_feature_enabled(Feature.FACTORY_TICKET_ACTIVITY_FORWARD)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:
@@ -1177,6 +1308,51 @@ def resolve_feature_flags(environ: Mapping[str, str] | None = None) -> FeatureFl
     return FeatureFlags(
         resolve_effective_features(FEATURE_DEFINITIONS, intents), MappingProxyType(intents)
     )
+
+
+def host_tool_isolation_enabled() -> bool:
+    """Whether the isolate_host_tool_processes feature is enabled for this process.
+
+    Defined here, not in ``omnigent.tools.local``: the runner entry point imports it at module
+    load, and importing the tools package pulls in the client SDK.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed. Isolation must not turn off
+        silently.
+    """
+    return resolve_feature_flags().enabled(Feature.ISOLATE_HOST_TOOL_PROCESSES)
+
+
+def host_tools_isolated_for_spec(spec: object) -> bool:
+    """Whether host-side tool processes for the agent *spec* start outside its workspace.
+
+    Only an agent its root runs explicitly sandboxed needs it: an ``os_env`` whose sandbox type
+    is one that confines the agent's writes (``linux_bwrap``, ``darwin_seatbelt``). A root agent
+    without ``os_env`` has no OS tools, and ``sandbox: none`` or ``windows_jobobject`` runs
+    unconfined, so those keep the workspace. A sub-agent follows its root, whose ``os_env``
+    AgentSpec stamps onto every nested sub-agent.
+
+    :raises ValueError: If ``OMNIGENT_FEATURES`` is malformed.
+    """
+    if not host_tool_isolation_enabled():
+        return False
+    if getattr(spec, "host_tools_sub_agent", False):
+        os_env = getattr(spec, "host_tools_root_os_env", None)
+    else:
+        os_env = getattr(spec, "os_env", None)
+    return _os_env_confines_writes(os_env)
+
+
+def _os_env_confines_writes(os_env: object | None) -> bool:
+    if os_env is None:
+        return False
+    # Imported here: the sandbox module is large and only needed with the feature on.
+    from omnigent.inner.sandbox import (  # noqa: FlagLocalImports
+        _SPAWN_WRAP_BACKENDS,
+        _default_sandbox_for_platform,
+    )
+
+    sandbox = getattr(os_env, "sandbox", None) or _default_sandbox_for_platform()
+    return getattr(sandbox, "type", None) in _SPAWN_WRAP_BACKENDS
 
 
 def resolve_effective_features(

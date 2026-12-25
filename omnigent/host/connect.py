@@ -855,6 +855,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
         "OMNIGENT_CLAUDE_LAUNCHER",
+        # Claude native project .mcp.json consent switch (decline); not a secret.
+        "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS",
         # claude-sdk executor reads this and forwards it as CLAUDE_CODE_ENTRYPOINT;
         # the daemon→runner strip would otherwise drop it. Not a secret.
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",
@@ -945,6 +947,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
         # Preserve the Claude config-edit guard switch in spawned runners.
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
+        # must survive both hops.
+        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK",
         "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
@@ -978,8 +983,16 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # linux_bwrap's relative-grant kill switch; the runner that resolves the
         # sandbox policy must see a host-set value.
         "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
+        # Deferred-wake actor switch: a host-set value must reach the runners that read it.
+        "OMNIGENT_DEFERRED_WAKE_ACTOR",
         # The workspace git reads' no-fetch opt-out, read by spawned runners.
         "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # The local-Ollama listener owner-check mode; the runner prewarms provider detection.
+        "OMNIGENT_OLLAMA_LISTENER_CHECK",
         # Opt-in that puts Git's own message back into workspace git failure
         # details; the runner-side reads honor it too.
         "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
@@ -1006,6 +1019,16 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
+        # Non-secret boolean kill switch read by the runner's sys_terminal tools,
+        # so it must survive both hops.
+        "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
@@ -1882,7 +1905,7 @@ class HostProcess:
     def _orphan_child_pids() -> list[int]:
         """Snapshot direct children without consuming any exit status."""
         try:
-            return [child.pid for child in psutil.Process().children()]
+            return _proc.direct_child_pids()
         except psutil.Error:
             _logger.debug("Could not enumerate host children", exc_info=True)
             return []
@@ -6665,11 +6688,17 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
-        if self._server_still_ours is not None and not self._server_still_ours():
-            # Our local server exited; another data dir's server may now own the
-            # port, and registering there steals that host's same-name row.
+        # The listener check reads /proc or runs psutil, so keep it off the event loop.
+        if self._server_still_ours is not None and not await asyncio.to_thread(
+            self._server_still_ours
+        ):
+            # Our local server exited, or its listener is not ours; another data dir's or
+            # user's server may now own the port, and registering there steals that host's
+            # same-name row or hands it the token.
             raise ConnectionRefusedError(
-                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+                errno.ECONNREFUSED,
+                f"the local server at {self._server_url} is no longer running or its listener "
+                "is not verifiably ours",
             )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the

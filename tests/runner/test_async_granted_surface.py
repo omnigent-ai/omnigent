@@ -7,6 +7,7 @@ import json
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from omnigent.inner.datamodel import OSEnvSpec
@@ -113,6 +114,73 @@ async def test_sys_call_async_granted_target_reports_through_inbox(
         session_async_tasks=tasks,
     )
     assert drained == "Inbox is empty — no completed tasks."
+
+
+@pytest.mark.parametrize(
+    ("verdict", "runs"),
+    [("POLICY_ACTION_ALLOW", True), ("POLICY_ACTION_DENY", False)],
+    ids=["allow", "deny"],
+)
+async def test_sys_call_async_runs_its_target_only_after_the_session_policy_check(
+    monkeypatch: pytest.MonkeyPatch,
+    verdict: str,
+    runs: bool,
+) -> None:
+    """The background dispatch checks its target with the session's policies first.
+
+    A Pi session in ``ask`` mode relies on this check to ask before the inner call.
+    """
+    executed: list[str] = []
+    checked: list[dict[str, Any]] = []
+
+    async def _fake_session_query(tool_name: str, *_a: Any, **_kw: Any) -> str:
+        executed.append(tool_name)
+        return json.dumps({"ran": tool_name})
+
+    def _policy_server(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/sessions/conv_granted/policies/evaluate"
+        checked.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": verdict})
+
+    monkeypatch.setattr(tool_dispatch, "_execute_session_query_tool", _fake_session_query)
+    spec = AgentSpec(spec_version=1, async_enabled=True)
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    tasks: dict[str, tuple[asyncio.Task[str], asyncio.Event]] = {}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_policy_server), base_url="http://server"
+    ) as client:
+        handle = json.loads(
+            await tool_dispatch.execute_tool(
+                tool_name="sys_call_async",
+                arguments=json.dumps({"tool": "sys_session_list", "args": '{"limit": 3}'}),
+                agent_spec=spec,
+                conversation_id="conv_granted",
+                session_inbox=inbox,
+                session_async_tasks=tasks,
+                server_client=client,
+                # A dispatch that names its caller reads no session metadata for its wake.
+                caller_user_id="owner@example.com",
+            )
+        )
+        await tasks[handle["handle_id"]][0]
+
+    assert checked == [
+        {
+            "event": {
+                "type": "PHASE_TOOL_CALL",
+                "data": {"name": "sys_session_list", "arguments": {"limit": 3}},
+            }
+        }
+    ]
+    item = inbox.get_nowait()
+    if runs:
+        assert executed == ["sys_session_list"]
+        assert item["status"] == "completed"
+    else:
+        assert executed == []
+        assert item["status"] == "failed"
+        assert item["output"] == "[Result suppressed by policy: PHASE_TOOL_CALL denied]"
 
 
 async def test_sys_call_async_without_spec_is_not_gated(

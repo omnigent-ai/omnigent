@@ -1,3 +1,5 @@
+import { useQueryClient } from "@tanstack/react-query";
+import { createProject as apiCreateProject, projectAfterCreateConflict } from "@/lib/projectsApi";
 import { useId, useState } from "react";
 import { ChevronDownIcon, WorkflowIcon } from "lucide-react";
 
@@ -23,11 +25,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  type ProjectSummary,
-  useProjects,
-  useResolveOrCreateProjectId,
-} from "@/hooks/useConversations";
+import { type ProjectSummary, useProjects } from "@/hooks/useConversations";
 import type { SavedWorkflow } from "@/hooks/useSavedWorkflows";
 import type { WorkflowDetail } from "@/hooks/useWorkflow";
 import { useNavigate } from "@/lib/routing";
@@ -122,9 +120,11 @@ export function WorkflowSessionForm({
     isSuccess: projectsLoaded,
     isError: projectsFailed,
   } = useProjects({ enabled: request.kind === "run" });
-  const resolveProjectId = useResolveOrCreateProjectId();
   // Undefined restores the last run's project; null explicitly chooses none.
-  const [pickedProject, setPickedProject] = useState<ProjectSummary | null>();
+  const queryClient = useQueryClient();
+  const [pickedProject, setPickedProject] = useState<
+    (Pick<ProjectSummary, "name" | "icon"> & { id?: string }) | null
+  >();
   const project =
     pickedProject === undefined
       ? (projects.find((p) => choices.projectId !== null && p.id === choices.projectId) ?? null)
@@ -178,10 +178,15 @@ export function WorkflowSessionForm({
         await onStarted(launched.session, launched.prompt);
         return;
       }
-      const projectId =
-        request.kind === "run" && project
-          ? (project.id ?? (await resolveProjectId(project.name)))
-          : undefined;
+      let projectId = request.kind === "run" ? project?.id : undefined;
+      if (request.kind === "run" && project && projectId === undefined) {
+        const created = await apiCreateProject(project.name).catch((creationError: unknown) =>
+          projectAfterCreateConflict(project.name, creationError),
+        );
+        projectId = created.id;
+        setPickedProject({ ...project, id: created.id });
+        void queryClient.invalidateQueries({ queryKey: ["projects"] });
+      }
       const started = await start.create({
         text,
         projectId,
@@ -248,9 +253,13 @@ export function WorkflowSessionForm({
                   )}
                   <ProjectPicker
                     currentProject={project?.name ?? null}
-                    onSelect={(name) =>
+                    onCreate={(name) => setPickedProject({ name })}
+                    onSelect={(name, projectId) =>
                       setPickedProject(
-                        name ? (projects.find((p) => p.name === name) ?? { id: null, name }) : null,
+                        name
+                          ? (projects.find((p) => p.name === name) ??
+                              (projectId ? { id: projectId, name } : null))
+                          : null,
                       )
                     }
                   />
