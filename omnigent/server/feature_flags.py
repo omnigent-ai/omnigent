@@ -128,6 +128,7 @@ class Feature(StrEnum):
     BOUNDED_STORE_READS = "bounded_store_reads"
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
 
 
 class FeatureIntent(StrEnum):
@@ -968,6 +969,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
+    FeatureDefinition(
+        feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
+        description=(
+            "Resume a dormant managed host once across server replicas: each resume claims "
+            "a shared lease, and a wake no request started skips a running sandbox whose "
+            "host is live on another replica"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1171,6 +1184,16 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def managed_resume_single_flight_enabled() -> bool:
+    """
+    Whether a managed-host resume coordinates with other replicas, right now.
+
+    Read at each resume before any provider status call or lease write, so off adds
+    neither and resumes exactly as before.
+    """
+    return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

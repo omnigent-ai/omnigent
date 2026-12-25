@@ -6,7 +6,7 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
@@ -1042,6 +1042,40 @@ class SqlAlchemyPermissionStore(PermissionStore):
             result[entity.conversation_id].append(entity)
         return result
 
+    def list_direct_for_sessions_limited(
+        self, conversation_ids: Sequence[str], *, limit: int
+    ) -> dict[str, list[SessionPermission]]:
+        """Return at most *limit* direct grants per session, by user id, in one statement.
+
+        Each session reads its own bounded range of ``ix_session_permissions_conversation_id``.
+        """
+        ids = list(dict.fromkeys(conversation_ids))
+        if not ids:
+            return {}
+        workspace = current_workspace_id()
+        windows = [
+            select(
+                select(SqlSessionPermission)
+                .where(
+                    SqlSessionPermission.workspace_id == workspace,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .order_by(SqlSessionPermission.user_id)
+                .limit(limit)
+                .subquery()
+            )
+            for conversation_id in ids
+        ]
+        query = select(SqlSessionPermission).from_statement(union_all(*windows))
+        with self._session("list_bounded_permissions_for_sessions") as session:
+            entities = [_to_entity(row) for row in session.scalars(query)]
+        result: dict[str, list[SessionPermission]] = {
+            conversation_id: [] for conversation_id in ids
+        }
+        for entity in sorted(entities, key=lambda grant: grant.user_id):
+            result[entity.conversation_id].append(entity)
+        return result
+
     def list_for_user(self, user_id: str, *, limit: int = 1000) -> list[SessionPermission]:
         """Return all grants for a user. See base class for contract."""
         with self._session("list_user_permissions") as session:
@@ -1569,6 +1603,30 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 limit=limit,
                 after_user_id=after_user_id,
             )
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the requested task ids with grants, probing one share row per task."""
+        ids = list(dict.fromkeys(scheduled_task_ids))
+        if not ids:
+            return frozenset()
+        workspace = current_workspace_id()
+        probes = [
+            select(
+                select(SqlScheduledTaskShare.scheduled_task_id)
+                .where(
+                    SqlScheduledTaskShare.workspace_id == workspace,
+                    SqlScheduledTaskShare.scheduled_task_id == task_id,
+                )
+                .limit(1)
+                .subquery()
+                .c.scheduled_task_id
+            )
+            for task_id in ids
+        ]
+        with self._session("find_shared_scheduled_tasks") as session:
+            return frozenset(session.scalars(union_all(*probes)))
 
     def resolve_scheduled_task_access(
         self,
