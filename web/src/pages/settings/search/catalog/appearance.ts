@@ -188,6 +188,15 @@ export const SHOW_FINAL_ANSWER_ENTRY = settingsEntry({
   keywords: ["fold", "progress", "narration", "worked", "transcript", "collapse"],
 });
 
+export const FULL_WIDTH_CHAT_ENTRY = settingsEntry({
+  id: "full-width-chat",
+  section: "appearance",
+  label: "Full-width chat",
+  description:
+    "Let messages and the composer use the full width of the chat pane instead of a centered reading column.",
+  keywords: ["width", "wide", "column", "layout", "transcript", "reading", "stretch"],
+});
+
 export const WORKSPACE_PANEL_DEFAULT_ENTRY = settingsEntry({
   id: "workspace-panel-default",
   section: "appearance",
@@ -279,6 +288,7 @@ export const APPEARANCE_SETTINGS = [
   PICKER_VISIBILITY_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
+  FULL_WIDTH_CHAT_ENTRY,
   WORKSPACE_PANEL_DEFAULT_ENTRY,
   WORKSPACE_TABS_ENTRY,
   DEFAULT_WORKSPACE_TAB_ENTRY,

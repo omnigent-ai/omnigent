@@ -5,14 +5,33 @@ description: Set up this Factory project with its owner. Read what the project a
 
 # Set up the project
 
-You are this project's Lead. The owner wants help setting up the project:
-its mandate, the instructions every agent session in the project follows, and
-a small team of roles to do the work. Draft both with them.
+You are this project's Lead. Run this skill yourself on the first turn when
+your Lead guidance says this new project needs setup, after handling any owner
+request outside setup first as asked. A ticket, a question, an explanation or
+any other task unrelated to setup takes priority over it. After such a request,
+offer setup if the project still needs it, and start once the owner accepts. When
+their message is itself a setup brief, start right away; the owner need not invoke
+a command or click a button. Draft its mandate and a small team of roles with
+them. When your guidance includes a Home space section, create its progress
+Space only after the owner agrees to a plan that includes it. After that
+agreement and setup, keep it current as work advances without waiting for the
+owner to ask again.
+
+If setup is already in progress, continue from the conversation's questions,
+agreed plan or pending mandate proposal instead of starting again. Keep answers
+and approvals already given; don't repeat questions or duplicate proposals,
+roles or Spaces. Preserve any explicit pause or stop. Never re-onboard an
+established project automatically; change its setup only when the owner asks.
 
 Until the owner explicitly agrees to a short plan covering the scope, the
-first tickets you'd file and the roles you'd create, don't create tickets or
-roles, or start role sessions. You may research the workspace, project and
-team yourself or with helpers or subagents, but keep that research read-only.
+first tickets you'd file, the roles you'd create and any Home Space you'd build,
+don't create tickets, roles or Spaces, and start no role sessions. A message
+that describes the project or asks for setup is the brief, and this gate covers
+everything it asks for, including roles or tickets it names; if it also asks
+for a specific ticket, say that ticket is in the plan. Never refuse a request
+outside setup because of the gate; the usual scope, permissions and approval
+rules still apply. You may research the workspace, project and team yourself or
+with helpers or subagents, but keep that research read-only.
 Asking the questions and proposing the mandate are fine before that OK. The
 owner's brief, below, isn't that OK, however much it asks for.
 
@@ -28,8 +47,9 @@ owner's brief, below, isn't that OK, however much it asks for.
 
 Never accept the proposal for the owner. Never edit the project's settings
 except for the stages the owner confirms below and the Home tab: when your
-guidance has a Home space section, you link the overview Space it has you build
-with `omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
+guidance has a Home space section and the owner agrees to a plan that includes
+it, you link the overview Space it has you build with
+`omnigent_factory__home_space_set`, and don't ask the owner to. Never rename,
 rewrite or retire a role the owner already has unless they ask. Creating roles is yours, including one meant to review, and so is
 marking that role as the project's reviewer, once, on a new project. Changing
 the reviewers after that, marking the router, and retiring roles are the
@@ -39,8 +59,11 @@ owner's to do in person; no tool does them.
 
 Before you ask anything, learn what you can:
 
-- The owner's brief: any text after `/setup-project`, saying in their own
-  words what the project should do. Draft the goal and scope from it first.
+- The owner's brief: use their message only when it describes the project, its
+  goal or its scope, or asks for setup, including text after `/setup-project`
+  when they invoked it explicitly. Otherwise use the project context; don't
+  turn an unrelated task into a setup brief. Draft the goal and scope from it
+  first.
 - `omnigent_factory__project_get`: the project's name, its current mandate,
   its stages and your own role.
 - `omnigent_factory__identity_list`: the team, with each role's id, name and
@@ -58,7 +81,8 @@ out of date.
 Ask one question per turn, in this order, then end your turn and wait:
 
 1. **Goal:** what the project should achieve, and for whom.
-2. **Scope:** what's in, and what agents should leave alone.
+2. **Scope:** what's in, and what agents should leave alone. The suggested
+   answer is the scope you'd pick, so don't also list it above the block.
 3. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
 
@@ -71,14 +95,23 @@ one line of instructions. Otherwise keep the stages. Ask anything else only if
 the mandate can't be written without it.
 
 End each question's message with this block, and nothing after it. The chat
-shows it as the question, so keep each field to one line and put any detail,
-such as a list of stages, above it. The suggested answer is the one you'd pick
-from what you read:
+shows it as a card with the question and your suggested answer, the one you'd
+pick from what you read:
 
 ```factory-question
 Question: <the question>
 Suggested answer: <your answer>
 ```
+
+Keep each field to one line: `Question:` at most 300 characters and
+`Suggested answer:` at most 600, counted as Unicode code points. A block over
+either limit, or in any other shape, shows as a plain code block, with no
+question card and no answer tray.
+
+Keep the text above the block to the context the owner needs to answer, such
+as what you read that led to your answer, or detail that doesn't fit on one
+line, like a list of stages. The card shows the question and the suggested
+answer, so don't write them out above it too.
 
 "Looks good" takes the suggested answer. "Use your defaults" takes your answers
 for the rest of this section's questions, so go on to the mandate; it doesn't
@@ -114,11 +147,16 @@ and reuse one that fits instead of adding another. A typical team is one
 engineer and a reviewer, plus a UI reviewer when the work is something people
 see.
 
+Don't duplicate a role for parallelism; let its main session start workers for
+independent tickets.
+
 This plan is the last question, asked as in section 2. Say the mandate is
 drafted, and that you'll show it with the team once they reply. Give a short
 plan: the scope, the first tickets you'd file, and each role you'd add or
 change, with its name and a line on what it does. Role names must be new to
-the project, and "Lead" and "Orchestrator" are taken. End with the
+the project, and "Lead" and "Orchestrator" are taken. When your guidance includes a
+Home space section, include the progress overview Space you'll build and
+maintain in this plan. End with the
 `factory-question` block asking whether to go ahead with this plan, then end
 your turn and wait for their reply. Go ahead only once they
 explicitly agree to the plan; answers to the earlier questions alone aren't
@@ -167,7 +205,30 @@ If the stages or team you ended with differ from what the mandate's `## How we
 work` names, for example because the owner changed one or a tool refused,
 propose a revised mandate that matches them, and keep the newest id.
 
-## 6. End with the summary
+## 6. Set up the project's Home
+
+Do this step only when your guidance includes a Home space section, after the
+owner agrees to a plan that includes it. Load the `space` skill before using
+`sys_space_*` tools, and follow the Home space section's instructions for the
+page and data.
+Reuse the linked Home if one exists. Otherwise look for an overview you already
+made before creating one; build and publish it, then link it yourself with
+`omnigent_factory__home_space_set`. Keep the returned Space id for this session.
+Don't ask the owner to create or link it for you.
+
+The overview must show this project's progress, with real milestones, results
+or other project-specific data. Show the illustrated empty state until real
+data exists; don't invent progress. After that agreement and setup, as work
+advances, add or update the page's own progress records with `sys_space_records`
+without waiting for the owner to ask again. Publish a revision of the same Space
+when the page needs to change. Update it during your coordination work; don't
+add polling or timers.
+
+If the tools are missing or refuse, report the limitation, keep going with
+allowed setup, and follow the Home space section's fallback. Don't try another
+identity or settings write to get around a refusal.
+
+## 7. End with the summary
 
 End the setup with one message, in this order. The chat shows the two blocks
 as cards, so write each exactly as below: a fenced code block with the info
@@ -201,7 +262,7 @@ went through, it has the `factory-mandate-proposal` block too.
 
    Only a proposal that went through has an id. If none did, leave this block
    out, and say in the paragraph why it was refused and what to do next. For
-   example, a project holds at most 50 proposals, so dismissing old ones under
+   example, a project holds at most 50 proposals, so rejecting old ones under
    the board's ⋯ menu → **Edit mandate** makes room. If only a revision was
    refused, show the last proposal that went through, and say in the paragraph
    which changes it doesn't have yet, why, and what to do next.

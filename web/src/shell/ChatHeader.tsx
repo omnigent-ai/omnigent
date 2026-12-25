@@ -11,7 +11,6 @@ import {
   GitCompareIcon,
   GitForkIcon,
   GitPullRequestIcon,
-  KanbanIcon,
   ListChecksIcon,
   InfoIcon,
   ListIcon,
@@ -23,6 +22,7 @@ import {
   PanelRightIcon,
   SearchIcon,
   ShareIcon,
+  SquareKanbanIcon,
   TerminalIcon,
   UserPlusIcon,
   XIcon,
@@ -774,7 +774,7 @@ export function ChatHeader({
             title="View board"
             className="shrink-0 gap-1.5 whitespace-nowrap"
           >
-            <KanbanIcon aria-hidden className="size-4" />
+            <SquareKanbanIcon aria-hidden className="size-4" />
             {!isMobile && <span>View board</span>}
           </MobileHeaderLink>
         )}

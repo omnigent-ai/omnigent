@@ -514,7 +514,7 @@ describe("authenticatedFetch rate-limited writes", () => {
     answers(refused, ok);
     const { approveTicketSignOff } = await import("./factoryApi");
 
-    const outcome = approveTicketSignOff("p1", "k1", { key: "risk-ok", snapshot: "s" }).catch(
+    const outcome = approveTicketSignOff("p1", "k1", { id: "risk-ok", snapshot: "s" }).catch(
       (error: unknown) => error,
     );
     await vi.runAllTimersAsync();
@@ -566,6 +566,9 @@ describe("authenticatedFetch rate-limited writes", () => {
     const sends = new Map<string, number>();
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const request = `${init?.method ?? "GET"} ${String(input)}`;
+      if (request === "GET /v1/projects/p3") {
+        return Promise.resolve(Response.json({ id: "p3", config: { factory: { enabled: true } } }));
+      }
       const count = (sends.get(request) ?? 0) + 1;
       sends.set(request, count);
       return Promise.resolve(count === 1 ? refused() : new Response("{}", { status: 200 }));
