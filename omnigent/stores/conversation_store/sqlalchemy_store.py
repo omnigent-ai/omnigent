@@ -156,6 +156,7 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
+    PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_MEMBER_COUNT_CAP,
@@ -11504,6 +11505,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             # only path that sets it, and only from an explicit request field.
             if extra_labels:
                 fork_labels.update(extra_labels)
+            if fence_project:
+                # A continuation can retain placement, but it needs its own teardown proof.
+                fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
 
         def insert_ap(session: Session) -> SqlConversation:
             if (

@@ -5462,7 +5462,11 @@ def register_core_routes(
                 budget = current_cleanup_budget()
                 assert budget is not None
                 walk = budget.descendant_snapshots[lifecycle_id]
-                snapshot = _completion_certificate_value({**walk.ancestry, **walk.targets})
+                # Missing rows retain their identity in the task snapshot.
+                snapshot = tuple(
+                    (target_id, _completion_certificate_value({target_id: target}))
+                    for target_id, target in sorted({**walk.ancestry, **walk.targets}.items())
+                )
                 deadline = asyncio.get_running_loop().time() + 30.0
                 while True:
                     remaining = deadline - asyncio.get_running_loop().time()

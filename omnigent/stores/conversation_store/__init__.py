@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
 )
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -154,6 +155,7 @@ if TYPE_CHECKING:
 # chat session. Canonical home is the store layer; the server route and
 # the SQLAlchemy store both import it.
 FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
+PROJECT_CLEANUP_MEMBER_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the

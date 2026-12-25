@@ -175,6 +175,7 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
         for race in (
             "spawn",
             "rebind",
+            "fork_member_receipt",
             "pause",
             "overflow",
             "reserve",
@@ -297,6 +298,48 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             no_client_case = race == "unregistered_child" or runnerless_case
             set_runner_client(None if no_client_case else runner_client)
             roots.append(root)
+            if race == "fork_member_receipt":
+                from omnigent.server.auth import LEVEL_OWNER
+                from omnigent.server.project_session_cleanup import (
+                    _MEMBER_TEARDOWN_LABEL,
+                    _member_teardown_value,
+                )
+                from omnigent.stores.permission_store.sqlalchemy_store import (
+                    SqlAlchemyPermissionStore,
+                )
+
+                set_runner_client(None)
+                store.set_conversation_project(root, None)
+                source = store.create_conversation(
+                    agent_id=AGENT_ID,
+                    project_id=project,
+                    workspace="/tmp/example",
+                    git_branch="feature/example",
+                )
+                # Older completion data can have a member receipt without a certificate.
+                store.set_labels(
+                    source.id, {_MEMBER_TEARDOWN_LABEL: _member_teardown_value(source)}
+                )
+                ordinary = store.fork_conversation(source.id, continue_source=True)
+                assert _MEMBER_TEARDOWN_LABEL in ordinary.labels
+                fork = store.fork_conversation(
+                    source.id, project_id=project, continue_source=True, fence_project=True
+                )
+                SqlAlchemyPermissionStore(db_uri).grant(ALICE, fork.id, LEVEL_OWNER)
+                store.set_conversation_project(source.id, None)
+                store.update_conversation(fork.id, archived=True)
+                response = await client.post(
+                    f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
+                )
+                assert response.status_code == 200 and not response.json()["remaining"], (
+                    response.text
+                )
+                completed = store.get_conversation(fork.id)
+                assert completed.project_id is None
+                assert _COMPLETION_CERTIFICATE_LABEL in completed.labels
+                assert _MEMBER_TEARDOWN_LABEL not in fork.labels
+                assert _MEMBER_TEARDOWN_LABEL in store.get_conversation(source.id).labels
+                return
             if race == "rebind":
                 from unittest.mock import AsyncMock
 
@@ -2045,7 +2088,7 @@ async def test_cleanup_preview_counts_collaborator_activity_across_pages(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("race", ["walk", "retained_stop"])
+@pytest.mark.parametrize("race", ["walk", "retained_stop", "retained_stop_missing"])
 async def test_cleanup_concurrent_descendants_stop_before_detachment(
     runtime_init: None, db_uri: str, tmp_path: Path, race: str
 ) -> None:
@@ -2090,7 +2133,7 @@ async def test_cleanup_concurrent_descendants_stop_before_detachment(
     async def control(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST" and request.url.path.endswith("/events")
         target = request.url.path.split("/")[3]
-        if target == child_id and race == "retained_stop" and not old_stop.is_set():
+        if target == child_id and race.startswith("retained_stop") and not old_stop.is_set():
             old_stop.set()
             await release_old_stop.wait()
         if target == new_id:
@@ -2148,6 +2191,20 @@ async def test_cleanup_concurrent_descendants_stop_before_detachment(
                     ),
                 )
             root, project = await _seed(db_uri, client, opted_in=True, level=None)
+            if race == "retained_stop_missing":
+                from omnigent.db.db_models import SqlConversation
+
+                missing = store.create_conversation(agent_id=AGENT_ID)
+                with store._conv_engine.begin() as connection:
+                    connection.execute(
+                        sa.update(SqlConversation)
+                        .where(SqlConversation.id == root)
+                        .values(parent_conversation_id=missing.id, root_conversation_id=missing.id)
+                    )
+                    connection.execute(
+                        sa.delete(SqlConversation).where(SqlConversation.id == missing.id)
+                    )
+                assert store.get_conversation(missing.id) is None
             child = store.create_conversation(
                 agent_id=AGENT_ID, parent_conversation_id=root, runner_id=generations[0]
             )

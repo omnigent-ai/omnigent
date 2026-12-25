@@ -30,6 +30,7 @@ from omnigent.server.project_cleanup_walks import (
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
 from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
+    PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     ConversationStore,
     ProjectFenceOptions,
 )
@@ -53,7 +54,7 @@ def project_fence_options(
 
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
-_MEMBER_TEARDOWN_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
+_MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY
 _COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
 CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
 STOP_EVIDENCE_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
