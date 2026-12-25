@@ -901,12 +901,14 @@ export function keepStreamedLiveness(
         : newerThanRead;
     let nextRunner = row.runner_online;
     let nextObservedAt = observedAt;
+    let nextRunnerId = row.runner_id;
     if (streamed.runnerOnline !== undefined) {
       const sameRunner =
-        streamed.runnerId === undefined || (base.runner_id ?? null) === streamed.runnerId;
+        streamed.runnerId === undefined || (row.runner_id ?? null) === streamed.runnerId;
       if (runnerNewer || (row.runner_online === undefined && sameRunner)) {
         nextRunner = streamed.runnerOnline;
-        nextObservedAt = streamedObservedAt ?? observedAt;
+        nextObservedAt = streamedObservedAt ?? undefined;
+        nextRunnerId = streamed.runnerId ?? row.runner_id;
       }
     }
     let nextHost = row.host_online;
@@ -916,12 +918,20 @@ export function keepStreamedLiveness(
         nextHost = streamed.hostOnline;
       }
     }
-    if (base === row && nextRunner === row.runner_online && nextHost === row.host_online) {
+    if (
+      base === row &&
+      nextRunner === row.runner_online &&
+      nextObservedAt === observedAt &&
+      nextRunnerId === row.runner_id &&
+      nextHost === row.host_online
+    ) {
       return row;
     }
     changed = true;
+    const { runner_observed_at: _staleObservedAt, ...rest } = base;
     return {
-      ...base,
+      ...rest,
+      ...(nextRunnerId !== undefined ? { runner_id: nextRunnerId } : {}),
       ...(nextRunner !== undefined ? { runner_online: nextRunner } : {}),
       ...(nextObservedAt !== undefined ? { runner_observed_at: nextObservedAt } : {}),
       ...(nextHost !== undefined ? { host_online: nextHost } : {}),
@@ -937,6 +947,7 @@ function streamedRowFields(wire: SessionListWireItem): Partial<Conversation> {
     pending_elicitations_revision: _revision,
     runner_online: _runnerOnline,
     runner_observed_at: _runnerObservedAt,
+    runner_id: _runnerId,
     host_online: _hostOnline,
     ...fields
   } = nullsToUndefined(wire);

@@ -236,12 +236,24 @@ describe("keepStreamedLiveness", () => {
 
   it("keeps the later runner reading when both carry runner_observed_at", () => {
     const since = currentLivenessOrder();
-    noteStreamLiveness([{ id: "sess_observed", runner_online: false, runner_observed_at: 10 }]);
+    noteStreamLiveness([
+      {
+        id: "sess_observed",
+        runner_id: "runner_old",
+        runner_online: false,
+        runner_observed_at: 10,
+      },
+    ]);
 
     const fetched = page([
-      livenessRow("sess_observed", { runner_online: true, runner_observed_at: 20 }),
+      livenessRow("sess_observed", {
+        runner_id: "runner_new",
+        runner_online: true,
+        runner_observed_at: 20,
+      }),
     ]);
     expect(keepStreamedLiveness(fetched, since).data[0]).toMatchObject({
+      runner_id: "runner_new",
       runner_online: true,
       runner_observed_at: 20,
     });
