@@ -50,10 +50,41 @@ const ordinary = {
   runBlockedReason: undefined as string | undefined,
   managedBy: null as ScheduledTaskManagedBy | null,
 };
-const WatcherContext = createContext(ordinary);
+const WatcherContext = createContext(factoryWatcherValue());
 
 export function useFactoryWatcher() {
   return useContext(WatcherContext);
+}
+
+export function factoryWatcherValue(task?: ScheduledTask | null) {
+  const managedBy = task?.managedBy;
+  const value =
+    managedBy?.kind === "unverified"
+      ? {
+          restricted: true,
+          canRun: false,
+          message: FACTORY_WATCHER_UNVERIFIED_MESSAGE,
+          runBlockedReason: undefined,
+          managedBy,
+        }
+      : managedBy && task
+        ? {
+            restricted: true,
+            canRun: canRunManagedFactoryWatcher(task),
+            message: factoryWatcherMessage(managedBy.provider, task.viewerRole !== "owner"),
+            runBlockedReason: managedBy.run_blocked_reason ?? undefined,
+            managedBy,
+          }
+        : ordinary;
+  return {
+    ...value,
+    lock: value.restricted
+      ? {
+          message: value.message,
+          runBlockedReason: value.canRun ? null : (value.runBlockedReason ?? value.message),
+        }
+      : null,
+  };
 }
 
 export function FactoryWatcherProvider({
@@ -63,31 +94,8 @@ export function FactoryWatcherProvider({
   task?: ScheduledTask | null;
   children: ReactNode;
 }) {
-  const managedValue = useMemo(() => {
-    const managedBy = task?.managedBy;
-    if (managedBy?.kind === "unverified") {
-      return {
-        restricted: true,
-        canRun: false,
-        message: FACTORY_WATCHER_UNVERIFIED_MESSAGE,
-        runBlockedReason: undefined,
-        managedBy,
-      };
-    }
-    return managedBy && task
-      ? {
-          restricted: true,
-          canRun: canRunManagedFactoryWatcher(task),
-          message: factoryWatcherMessage(managedBy.provider, task.viewerRole !== "owner"),
-          runBlockedReason:
-            typeof managedBy.run_blocked_reason === "string"
-              ? managedBy.run_blocked_reason
-              : undefined,
-          managedBy,
-        }
-      : ordinary;
-  }, [task]);
-  return <WatcherContext.Provider value={managedValue}>{children}</WatcherContext.Provider>;
+  const value = useMemo(() => factoryWatcherValue(task), [task]);
+  return <WatcherContext.Provider value={value}>{children}</WatcherContext.Provider>;
 }
 
 /** Show the server's refusal even when connection ownership metadata is missing. */

@@ -14,20 +14,19 @@ import {
 } from "lucide-react";
 import { useMemo, useRef } from "react";
 
+import { factoryWatcherValue } from "@/hooks/useFactoryWatcher";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 import { hashText } from "@/lib/textHash";
 import { useQuickPickPaletteCommands } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import {
-  AVAILABLE,
   type CommandAvailability,
   isCommandListed,
   type PaletteCommand,
-  unavailableBecause,
 } from "@/store/paletteCommands";
 import { settingCommand } from "@/store/paletteSettings";
 
 import {
-  AUTOMATION_SAVING,
+  automationOwnerAction,
   type AutomationDetailActionId,
   automationDetailActions,
 } from "./automationDetailActions";
@@ -103,27 +102,24 @@ export interface AutomationListAction {
   availability: CommandAvailability;
 }
 
-function cloneAvailability(readOnly: boolean, busy: boolean): CommandAvailability {
-  if (readOnly) return unavailableBecause(OWNER_ONLY_REASONS.clone);
-  if (busy) return unavailableBecause(AUTOMATION_SAVING);
-  return AVAILABLE;
-}
-
 /** Each listed automation's row menu actions ⌘K offers, with why each can't run now. */
 export function automationListActions(state: AutomationListState): AutomationListAction[] {
   if (state.view !== "yours" || state.loadFailed || !state.tasks) return [];
   return state.tasks.flatMap((task) => {
     const readOnly = isSharedWithViewer(task);
     const busy = state.busyTaskId === task.id;
-    const actions: AutomationListAction[] = automationDetailActions({
+    const watcherLock = factoryWatcherValue(task).lock;
+    const facts = {
       readOnly,
+      watcherLock,
       busy,
       triggerMode: task.sessionMode === "continue" && isTriggerPrompt(task.prompt),
       runStarting: false,
       paused: task.state === "paused",
       canShare: state.canShare(task),
       shareDisabledReason: state.shareDisabledReason(task),
-    }).flatMap((action) =>
+    };
+    const actions: AutomationListAction[] = automationDetailActions(facts).flatMap((action) =>
       action.id === "delete" || !isCommandListed(action.availability)
         ? []
         : [
@@ -143,7 +139,7 @@ export function automationListActions(state: AutomationListState): AutomationLis
         task,
         id: "clone",
         label: automationListActionLabel("clone", task.name),
-        availability: cloneAvailability(readOnly, busy),
+        availability: automationOwnerAction(facts, OWNER_ONLY_REASONS.clone),
       });
     }
     return actions;

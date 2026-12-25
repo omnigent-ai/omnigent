@@ -18,6 +18,7 @@ export const RUN_IN_PROGRESS = "This run is already in progress.";
 export interface AutomationDetailFacts {
   /** Shared with the viewer, who may only read it. */
   readOnly: boolean;
+  watcherLock?: { message: string; runBlockedReason: string | null } | null;
   /** One of its writes is in flight; the actions wait for it. */
   busy: boolean;
   /** It runs when its trigger fires, so there's no Run now. */
@@ -38,13 +39,23 @@ export interface AutomationDetailAction {
   destructive: boolean;
 }
 
+export function automationOwnerAction(
+  facts: AutomationDetailFacts,
+  reason: string,
+  blocked: string | null = null,
+  run = false,
+): CommandAvailability {
+  const watcherReason = run ? facts.watcherLock?.runBlockedReason : facts.watcherLock?.message;
+  if (watcherReason) return unavailableBecause(watcherReason);
+  if (facts.readOnly) return unavailableBecause(reason);
+  if (facts.busy) return unavailableBecause(AUTOMATION_SAVING);
+  if (blocked) return unavailableBecause(blocked);
+  return AVAILABLE;
+}
+
 export function automationDetailActions(facts: AutomationDetailFacts): AutomationDetailAction[] {
-  const ownerAction = (reason: string, blocked: string | null = null): CommandAvailability => {
-    if (facts.readOnly) return unavailableBecause(reason);
-    if (facts.busy) return unavailableBecause(AUTOMATION_SAVING);
-    if (blocked) return unavailableBecause(blocked);
-    return AVAILABLE;
-  };
+  const ownerAction = (reason: string, blocked: string | null = null, run = false) =>
+    automationOwnerAction(facts, reason, blocked, run);
   const listedIf = (listed: boolean, availability: CommandAvailability) =>
     listed ? availability : HIDDEN;
   return [
@@ -52,8 +63,8 @@ export function automationDetailActions(facts: AutomationDetailFacts): Automatio
       id: "run-now",
       label: "Run automation now",
       availability: listedIf(
-        !facts.triggerMode,
-        ownerAction(OWNER_ONLY_REASONS.runNow, facts.runStarting ? RUN_IN_PROGRESS : null),
+        !facts.triggerMode || facts.watcherLock != null,
+        ownerAction(OWNER_ONLY_REASONS.runNow, facts.runStarting ? RUN_IN_PROGRESS : null, true),
       ),
       destructive: false,
     },
@@ -92,6 +103,7 @@ export function automationDetailActions(facts: AutomationDetailFacts): Automatio
 }
 
 function shareAvailability(facts: AutomationDetailFacts): CommandAvailability {
+  if (facts.watcherLock) return unavailableBecause(facts.watcherLock.message);
   if (facts.readOnly) return unavailableBecause(OWNER_ONLY_REASONS.share);
   if (!facts.canShare) return HIDDEN;
   if (facts.shareDisabledReason) return unavailableBecause(facts.shareDisabledReason);

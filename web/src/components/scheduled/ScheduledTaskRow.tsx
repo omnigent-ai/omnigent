@@ -61,6 +61,11 @@ import { useOmnigentAnalytics } from "@/lib/analytics";
 import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 
+import {
+  automationDetailActions,
+  automationOwnerAction,
+  type AutomationDetailActionId,
+} from "./automationDetailActions";
 import { FactoryWatcherAction, FactoryWatcherGuidance } from "./FactoryWatcherAction";
 
 export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
@@ -188,7 +193,6 @@ function ScheduledTaskRowContent({
     triggerMode,
     readOnly,
     watcherRestricted: watcher.restricted,
-    watcherCanRun: watcher.canRun,
     onOpenWatcher: () => navigate(`/tasks/${encodeURIComponent(task.id)}`),
     onEdit,
     onPauseToggle,
@@ -360,7 +364,6 @@ function TaskMenuItems({
   triggerMode,
   readOnly,
   watcherRestricted,
-  watcherCanRun,
   onOpenWatcher,
   onEdit,
   onPauseToggle,
@@ -377,7 +380,6 @@ function TaskMenuItems({
   /** The automation is shared with the viewer, so every action is the owner's. */
   readOnly: boolean;
   watcherRestricted: boolean;
-  watcherCanRun: boolean;
   onOpenWatcher: () => void;
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
@@ -390,6 +392,19 @@ function TaskMenuItems({
 }) {
   const watcher = useFactoryWatcher();
   const { trackClick } = useOmnigentAnalytics();
+  const facts = {
+    readOnly,
+    busy: false,
+    triggerMode,
+    runStarting: false,
+    paused,
+    canShare: !!onShare,
+    shareDisabledReason,
+    watcherLock: watcher.lock,
+  };
+  const actions = automationDetailActions(facts);
+  const shareAvailability = actions.find((action) => action.id === "share")!.availability;
+  const shareReason = shareAvailability.available ? undefined : shareAvailability.reason;
   // One action: disabled with the owner-only reason on a shared automation.
   function action(
     testId: string,
@@ -398,19 +413,22 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    const restricted = readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted);
+    const id =
+      testId === "task-pause-toggle"
+        ? paused
+          ? "resume"
+          : "pause"
+        : testId === "task-clone"
+          ? "edit"
+          : (testId.slice(5) as AutomationDetailActionId);
+    const availability =
+      testId === "task-clone"
+        ? automationOwnerAction(facts, OWNER_ONLY_REASONS.clone)
+        : actions.find((candidate) => candidate.id === id)!.availability;
     return (
       <TaskMenuItem
         Item={Item}
-        reason={
-          restricted
-            ? watcherRestricted
-              ? testId === "task-run-now"
-                ? (watcher.runBlockedReason ?? watcher.message)
-                : watcher.message
-              : ownerOnlyReason
-            : undefined
-        }
+        reason={availability.available ? undefined : (availability.reason ?? ownerOnlyReason)}
         testId={testId}
         explainOnActivation={watcherRestricted}
         onSelect={onSelect}
@@ -461,22 +479,17 @@ function TaskMenuItems({
           Edit
         </>,
       )}
-      {readOnly || watcherRestricted ? (
+      {shareReason ? (
         <TaskMenuItem
           Item={Item}
-          reason={watcherRestricted ? watcher.message : OWNER_ONLY_REASONS.share}
+          reason={shareReason}
           testId="task-share"
           explainOnActivation={watcherRestricted}
         >
           {share}
         </TaskMenuItem>
       ) : (
-        onShare &&
-        (shareDisabledReason ? (
-          <TaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
-            {share}
-          </TaskMenuItem>
-        ) : (
+        onShare && (
           <Item
             onSelect={() => {
               trackClick("tasks.scheduled.share", "button");
@@ -486,7 +499,7 @@ function TaskMenuItems({
           >
             {share}
           </Item>
-        ))
+        )
       )}
       {(onClone || watcherRestricted) &&
         action(

@@ -139,7 +139,6 @@ import {
   useRunNowErrorMessage,
   showScheduledTaskActionFailed,
 } from "@/hooks/useFactoryWatcher";
-import { unavailableBecause } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
 
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
@@ -448,23 +447,13 @@ function TaskDetailContent({
   const actions = automationDetailActions({
     readOnly,
     busy,
-    triggerMode: triggerMode && !watcher.restricted,
+    triggerMode,
     runStarting: awaitingRunRow,
     paused,
     canShare,
     shareDisabledReason,
-  }).map((action) =>
-    (action.id === "run-now" ? !watcher.canRun : watcher.restricted)
-      ? {
-          ...action,
-          availability: unavailableBecause(
-            action.id === "run-now"
-              ? (watcher.runBlockedReason ?? watcher.message)
-              : watcher.message,
-          ),
-        }
-      : action,
-  );
+    watcherLock: watcher.lock,
+  });
   const actionAvailable = (id: AutomationDetailActionId) =>
     automationDetailActionAvailable(actions, id);
 
