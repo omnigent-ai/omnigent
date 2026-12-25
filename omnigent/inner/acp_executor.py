@@ -690,18 +690,35 @@ def _retain_kind(cached: str | None, current: object) -> str | None:
     return cached
 
 
-# Idle (time-without-progress) timeout for a prompt turn, in seconds.
-# Some ACP agents stay silent while an external interaction is pending, so
-# this is configurable. Parsing is import-time and fail-loud: a malformed,
-# non-positive, or non-finite value aborts the ACP child at startup.
+# Optional idle (time-without-progress) timeout for a prompt turn, in seconds.
+# Unset means none: agents keep a prompt open in silence while a background
+# command runs, and the harness's turn idle watchdog still bounds a stuck turn.
+# Parsing is import-time and fail-loud: a malformed, non-positive, or
+# non-finite value aborts the ACP child at startup.
 _PROMPT_TIMEOUT_ENV = "HARNESS_ACP_PROMPT_TIMEOUT_S"
 _PROMPT_TIMEOUT_ERR = f"{_PROMPT_TIMEOUT_ENV} must be a positive finite number of seconds"
-try:
-    _PROMPT_TIMEOUT_SECONDS = float(os.environ.get(_PROMPT_TIMEOUT_ENV, "300"))
-except ValueError as exc:
-    raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
-if not math.isfinite(_PROMPT_TIMEOUT_SECONDS) or _PROMPT_TIMEOUT_SECONDS <= 0:
-    raise ValueError(_PROMPT_TIMEOUT_ERR)
+
+
+def _parse_prompt_timeout(raw: str | None) -> float | None:
+    """The prompt idle timeout *raw* names, or ``None`` when it is unset."""
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError as exc:
+        raise ValueError(_PROMPT_TIMEOUT_ERR) from exc
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError(_PROMPT_TIMEOUT_ERR)
+    return seconds
+
+
+_PROMPT_TIMEOUT_SECONDS = _parse_prompt_timeout(os.environ.get(_PROMPT_TIMEOUT_ENV))
+
+
+def _prompt_idle_deadline(now: float) -> float | None:
+    """When a prompt turn with no progress since *now* times out, or ``None`` for never."""
+    return None if _PROMPT_TIMEOUT_SECONDS is None else now + _PROMPT_TIMEOUT_SECONDS
+
 
 # How much of a reply's opening text is checked for an agent's error shape.
 _TURN_ERROR_PROBE_CHARS = 200
@@ -3142,13 +3159,13 @@ class AcpExecutor(Executor):
 
         self._turn_prompts = turns
         try:
-            deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+            deadline = _prompt_idle_deadline(loop.time())
             accumulated_text: list[str] = []
             turn_error: str | None = None
 
             while True:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
+                remaining = None if deadline is None else deadline - loop.time()
+                if remaining is not None and remaining <= 0:
                     close_turn()
                     yield ExecutorError(message="Timeout waiting for ACP response", retryable=True)
                     return
@@ -3244,7 +3261,7 @@ class AcpExecutor(Executor):
                     waits.add(reader)
                 await asyncio.wait(
                     waits,
-                    timeout=min(remaining, 2.0),
+                    timeout=2.0 if remaining is None else min(remaining, 2.0),
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if not queue_get.done():
@@ -3279,7 +3296,7 @@ class AcpExecutor(Executor):
                     await self._respond_to_agent_request(notification)
 
                 # Inbound message = progress; reset the idle deadline.
-                deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
+                deadline = _prompt_idle_deadline(loop.time())
         finally:
             close_turn()
 
