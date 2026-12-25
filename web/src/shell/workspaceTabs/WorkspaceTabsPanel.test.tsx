@@ -600,6 +600,11 @@ describe("WorkspaceTabsPanel session tools", () => {
     async (action) => {
       const conversationId = "conv_tools_move";
       const { store } = workspaceTabsSession(conversationId);
+      // Another tool's pinned tab, which the Files strip doesn't show, mustn't block its moves.
+      await store.open(
+        { place: { kind: "terminal", key: "terminal:term_b" } },
+        { opener: "user", disposition: "new" },
+      );
       await store.open(
         { place: { kind: "files", path: "a.ts" } },
         { opener: "user", disposition: "new" },
@@ -612,9 +617,16 @@ describe("WorkspaceTabsPanel session tools", () => {
         { place: { kind: "files", path: "b.ts" } },
         { opener: "user", disposition: "new" },
       );
-      const [fileA, shell, fileB] = store.tabs().map((tab) => tab.id);
+      const [pinnedShell, fileA, shell, fileB] = store.tabs().map((tab) => tab.id);
+      store.setPinned([pinnedShell], true);
       const host = toolHost();
-      renderPanels([{ conversationId, toolStripHost: host, terminalKeys: ["terminal:term_a"] }]);
+      renderPanels([
+        {
+          conversationId,
+          toolStripHost: host,
+          terminalKeys: ["terminal:term_a", "terminal:term_b"],
+        },
+      ]);
       const toolbar = within(screen.getByRole("toolbar", { name: "Workspace tabs" }));
       const displayedOrder = () => toolbar.getAllByRole("tab").map((tab) => tab.textContent);
       expect(within(host).getByRole("button", { name: "Files" })).toHaveAttribute(
@@ -642,8 +654,11 @@ describe("WorkspaceTabsPanel session tools", () => {
           direction === "left" ? ["b.ts", "a.ts"] : ["a.ts", "b.ts"],
         );
         expect(store.tabs().map((tab) => tab.id)).toEqual(
-          direction === "left" ? [fileB, shell, fileA] : [fileA, shell, fileB],
+          direction === "left"
+            ? [pinnedShell, fileB, shell, fileA]
+            : [pinnedShell, fileA, shell, fileB],
         );
+        expect(isPinnedTab(store.findTab(pinnedShell)!)).toBe(true);
       }
     },
   );
