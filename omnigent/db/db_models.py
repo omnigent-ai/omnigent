@@ -1678,6 +1678,31 @@ class SqlConversationItem(ConversationBase):
     )
 
 
+class SqlConversationItemId(ConversationBase):
+    """
+    SQLAlchemy model for the ``conversation_item_ids`` table.
+
+    Maps an appended item's id to its ``created_at``. A deployment that partitions
+    ``conversation_items`` by ``created_at`` cannot index ``id`` without it, so an
+    id-only read visits every partition; this table lets the append probe name the
+    partition. A row is a hint: an id whose item was deleted keeps its row, and the
+    item read decides.
+    """
+
+    __tablename__ = "conversation_item_ids"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    conversation_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 # Width of the ``conversation_labels.value`` column. Exported so the store
 # (and the session-status error-label path) can clamp values to fit instead
 # of letting an over-length write raise ``DataError`` on PostgreSQL.

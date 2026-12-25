@@ -58,6 +58,7 @@ from omnigent.db.db_models import (
     SqlComment,
     SqlConversation,
     SqlConversationItem,
+    SqlConversationItemId,
     SqlConversationLabel,
     SqlConversationMetadata,
     SqlHost,
@@ -909,6 +910,36 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
     )
 
 
+def _write_item_id_hints(
+    session: Session, rows: list[dict[str, Any]], hinted_ids: set[str]
+) -> None:
+    """
+    Record each appended stable id's ``created_at`` in ``conversation_item_ids``.
+
+    The append probe already read the ids that have a row, under the conversation
+    lock, so new ids are inserted and the rest updated. An id keeps its row after
+    its item is deleted (a settled pending input), so updates are rare.
+
+    :param session: The append transaction, holding the conversation lock.
+    :param rows: ``workspace_id``, ``conversation_id``, ``id`` and ``created_at`` per item.
+    :param hinted_ids: The ids among ``rows`` that already have a row.
+    """
+    new_rows = [row for row in rows if row["id"] not in hinted_ids]
+    if new_rows:
+        session.execute(insert(SqlConversationItemId), new_rows)
+    for row in rows:
+        if row["id"] in hinted_ids:
+            session.execute(
+                update(SqlConversationItemId)
+                .where(
+                    SqlConversationItemId.workspace_id == row["workspace_id"],
+                    SqlConversationItemId.conversation_id == row["conversation_id"],
+                    SqlConversationItemId.id == row["id"],
+                )
+                .values(created_at=row["created_at"])
+            )
+
+
 def _row_columns(model: type[Any]) -> list[Any]:
     """Return the columns an ORM load of ``model`` reads: every mapped column not deferred."""
     return [prop.columns[0] for prop in inspect(model).column_attrs if not prop.deferred]
@@ -1626,6 +1657,12 @@ class SqlAlchemyConversationStore(ConversationStore):
     via SQLAlchemy ORM. Also manages a full-text search (FTS) table
     for item content.
     """
+
+    # conversation_item_ids rollout, off by default: "off" never touches the table,
+    # "write" records each appended stable id, "read" also probes through it. The
+    # probe trusts a missing row, so turn on "read" only after every server writes
+    # and older items are backfilled (again after any time spent "off").
+    _stable_id_hints: Literal["off", "write", "read"] = "off"
 
     def __init__(
         self,
@@ -5648,6 +5685,61 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         return strip_nul_bytes(extract_search_text(item))
 
+    def _read_stored_stable_items(
+        self, session: Session, conversation_id: str, stable_ids: list[str]
+    ) -> tuple[list[SqlConversationItem], set[str]]:
+        """
+        Read the stored items among ``stable_ids``, in bounded batches.
+
+        Unless ``_stable_id_hints`` is ``"off"``, the read first takes each id's
+        ``created_at`` from ``conversation_item_ids``. With ``"read"`` the item read
+        then names those ``created_at`` values, so a ``created_at``-partitioned table
+        reads only those partitions. Otherwise it filters by id alone.
+
+        :param session: The append transaction, holding the conversation lock.
+        :param conversation_id: The conversation the items belong to.
+        :param stable_ids: Distinct stable ids of the items being appended.
+        :returns: The stored rows for those ids, and the ids that have a
+            ``conversation_item_ids`` row.
+        """
+        workspace_id = current_workspace_id()
+        indexed = self._stable_id_hints == "read"
+        rows: list[SqlConversationItem] = []
+        hinted_ids: set[str] = set()
+        for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
+            batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
+            where = [
+                SqlConversationItem.workspace_id == workspace_id,
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.id.in_(batch),
+            ]
+            hints: dict[str, int] = {}
+            if self._stable_id_hints != "off":
+                hints = dict(
+                    session.execute(
+                        select(SqlConversationItemId.id, SqlConversationItemId.created_at).where(
+                            SqlConversationItemId.workspace_id == workspace_id,
+                            SqlConversationItemId.conversation_id == conversation_id,
+                            SqlConversationItemId.id.in_(batch),
+                        )
+                    )
+                    .tuples()
+                    .all()
+                )
+                hinted_ids.update(hints)
+            if indexed:
+                if not hints:
+                    continue
+                where = [
+                    *where[:2],
+                    SqlConversationItem.id.in_(list(hints)),
+                    SqlConversationItem.created_at.in_(set(hints.values())),
+                ]
+            found = session.execute(select(SqlConversationItem).where(*where)).scalars().all()
+            # The two IN lists also match id/created_at pairs that no hint names.
+            rows.extend(row for row in found if not indexed or hints.get(row.id) == row.created_at)
+        return rows, hinted_ids
+
     def append(
         self,
         conversation_id: str,
@@ -5816,21 +5908,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
             deduped_by_id: dict[str, ConversationItem] = {}
+            hinted_ids: set[str] = set()
             if stable_ids:
-                existing_rows: list[SqlConversationItem] = []
-                for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
-                    batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
-                    existing_rows.extend(
-                        session.execute(
-                            select(SqlConversationItem).where(
-                                SqlConversationItem.workspace_id == current_workspace_id(),
-                                SqlConversationItem.conversation_id == conversation_id,
-                                SqlConversationItem.id.in_(batch),
-                            )
-                        )
-                        .scalars()
-                        .all()
-                    )
+                existing_rows, hinted_ids = self._read_stored_stable_items(
+                    session, conversation_id, stable_ids
+                )
                 replaced_ids = {item.replaces_pending_id for item in items}
                 existing_rows = [
                     row
@@ -6134,6 +6216,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                     insert(SqlConversationItem),
                     row_values,
                     execution_options={"render_nulls": len(row_values) > 1},
+                )
+            if self._stable_id_hints != "off":
+                stable_id_set = set(stable_ids)
+                _write_item_id_hints(
+                    session,
+                    [
+                        {
+                            "workspace_id": values["workspace_id"],
+                            "conversation_id": values["conversation_id"],
+                            "id": values["id"],
+                            "created_at": values["created_at"],
+                        }
+                        for values in row_values
+                        if values["id"] in stable_id_set
+                    ],
+                    hinted_ids,
                 )
             insert_fts_bulk(session, fts_rows)
             self._fold_latest_activity_error(session, conversation_id, fresh_items, now)
@@ -10716,6 +10814,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationItem.conversation_id.in_(subtree_ids),
                 )
             )
+            if self._stable_id_hints != "off":
+                ap_sess.execute(
+                    delete(SqlConversationItemId).where(
+                        SqlConversationItemId.workspace_id == current_workspace_id(),
+                        SqlConversationItemId.conversation_id.in_(subtree_ids),
+                    )
+                )
             ap_sess.execute(
                 delete(SqlConversation).where(
                     SqlConversation.workspace_id == current_workspace_id(),
