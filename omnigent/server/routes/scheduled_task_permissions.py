@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -256,6 +256,15 @@ def has_scheduled_task_grants(permission_store: PermissionStore | None, task_id:
         return False
     grants, _ = permission_store.list_for_scheduled_task(task_id, limit=1)
     return bool(grants)
+
+
+def scheduled_tasks_with_grants(
+    permission_store: PermissionStore | None, task_ids: Collection[str]
+) -> frozenset[str]:
+    """The ids among *task_ids* that anyone holds a grant on, when the store supports sharing."""
+    if permission_store is None or not permission_store.supports_scheduled_task_grants:
+        return frozenset()
+    return permission_store.scheduled_task_ids_with_grants(task_ids)
 
 
 def without_legacy_sandbox_workspace(task: ScheduledTask) -> ScheduledTask:

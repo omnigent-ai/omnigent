@@ -7,7 +7,7 @@ import type { ReviewRevealTarget } from "@/components/diff-review/reviewNavigati
 import { positionAt } from "@/components/diff-review/textAnchors";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import { useComments, type Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import {
   attachLinesToAgent,
@@ -87,10 +87,12 @@ export function useReviewCommentLayer({
 }) {
   const showsStored = context !== undefined && context.storedComments !== false;
   const commentsQuery = useComments(showsStored ? conversationId : undefined);
-  // The same permission gate as the Monaco diff.
+  // The same permission gates as the Monaco diff: commenters comment, and only editors
+  // attach to the agent.
+  const canComment = useCanComment(conversationId);
   const canEdit = useCanEdit(conversationId);
-  const canEditRef = useRef(canEdit);
-  canEditRef.current = canEdit;
+  const canCommentRef = useRef(canComment);
+  canCommentRef.current = canComment;
   const currentComments = context?.currentComments;
   const activeSelection = context?.activeSelection ?? null;
 
@@ -140,7 +142,7 @@ export function useReviewCommentLayer({
         if (
           !event.position ||
           !text.slice(event.start, event.end).trim() ||
-          !canEditRef.current ||
+          !canCommentRef.current ||
           !state.context.canCommentOn(event.path)
         ) {
           clearPending();
@@ -183,7 +185,10 @@ export function useReviewCommentLayer({
   );
   // Commenting can also stop being allowed while a selection is pending.
   const pendingAllowed =
-    pending !== null && pendingCurrent && canEdit && (context?.canCommentOn(pending.path) ?? false);
+    pending !== null &&
+    pendingCurrent &&
+    canComment &&
+    (context?.canCommentOn(pending.path) ?? false);
   useEffect(() => {
     if (pending && !pendingAllowed) clearPending();
   }, [pending, pendingAllowed, clearPending]);
@@ -193,7 +198,7 @@ export function useReviewCommentLayer({
     if (
       !pending ||
       !pendingAllowed ||
-      !canEditRef.current ||
+      !canCommentRef.current ||
       !state.context?.canCommentOn(pending.path)
     ) {
       clearPending();
@@ -220,7 +225,7 @@ export function useReviewCommentLayer({
     if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
 
-  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath);
+  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath, canEdit);
   useSelectionActionCommands({
     available: pendingAllowed,
     canAttachToAgent,

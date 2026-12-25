@@ -783,6 +783,10 @@ class _CodexForwarderState:
     parent_session_id: str | None = None
     codex_client: CodexAppServerClient | None = None
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
+    # Child threads verified to be side chats of this parent at registration
+    # (fork announcement, resume label validation or reattach lineage), so the
+    # relay can attribute their messages without re-reading session metadata.
+    side_chat_threads: set[str] = field(default_factory=set)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
     child_turn_status_by_thread: dict[str, str] = field(default_factory=dict)
@@ -1030,6 +1034,33 @@ class _CodexForwarderState:
         """
         self.subagents_by_thread[thread_id] = session_id
         self.pending_child_threads.pop(thread_id, None)
+
+    def note_side_chat_thread(self, thread_id: str) -> None:
+        """
+        Record a child thread as a verified side chat of this parent.
+
+        Only callers that verified the side-chat classification (a fork
+        announcement of this parent, resume's stored-label validation, or a
+        reattached ephemeral fork) may call this; the relay attributes a
+        mapped thread's ``sys_session_message`` to the side chat only when it
+        is recorded here.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_side"``.
+        :returns: None.
+        """
+        self.side_chat_threads.add(thread_id)
+
+    def side_chat_session_for_thread(self, thread_id: str) -> str | None:
+        """
+        Return the verified side-chat session running *thread_id*.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_side"``.
+        :returns: Omnigent child session id, e.g. ``"conv_side"``, or ``None``
+            when the thread is unknown or not a verified side chat.
+        """
+        if thread_id not in self.side_chat_threads:
+            return None
+        return self.subagents_by_thread.get(thread_id)
 
     def note_child_model(
         self, thread_id: str, model: object, *, source: _ChildModelSource
@@ -8394,6 +8425,10 @@ async def _reattach_descendant_thread(
     # mirrored any other thread's, and replaying it inline would stall the parent.
     announced = thread_id in forwarder_state.pending_child_threads
     forwarder_state.note_child_thread(thread_id, child_session_id)
+    if thread.get("ephemeral") is True and thread.get("forkedFromId") == expected_thread_id:
+        # An ephemeral fork of this parent's thread is a side chat whose
+        # registration this connection missed (e.g. after a relaunch).
+        forwarder_state.note_side_chat_thread(thread_id)
     forwarder_state.note_child_model(thread_id, thread.get("model"), source="snapshot")
     _queue_child_model_sync(client, forwarder_state, thread_id)
     if not announced:
