@@ -153,6 +153,7 @@ export interface ToolResult {
   type: "tool_result";
   callId: string;
   output: string;
+  cancelled?: boolean;
   itemId: string;
   responseId: string;
 }

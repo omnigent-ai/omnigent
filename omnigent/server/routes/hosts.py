@@ -97,6 +97,7 @@ from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
     host_absent_error,
     resolve_host_launch,
+    resolve_host_liveness_window_s,
     resolve_launch_timeout_s,
 )
 from omnigent.server.routes._workspace_validation import (
@@ -121,23 +122,15 @@ _LAUNCH_READY_INIT_TIMEOUT_S = 10.0
 _runner_launch_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
-# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_runner_launch_cleanup_tasks: set[asyncio.Task[None]] = set()
 
 
 def _track_runner_launch_cleanup(task: asyncio.Task[None]) -> None:
     """Keep detached launch cleanup alive and report failures."""
-    _runner_launch_cleanup_tasks.add(task)
+    from omnigent.inner.async_utils import track_background_task
 
-    def _done(completed: asyncio.Task[None]) -> None:
-        _runner_launch_cleanup_tasks.discard(completed)
-        if not completed.cancelled() and (error := completed.exception()) is not None:
-            _logger.warning(
-                "Detached runner launch cleanup failed",
-                exc_info=(type(error), error, error.__traceback__),
-            )
-
-    task.add_done_callback(_done)
+    track_background_task(
+        task, logger=_logger, failure_message="Detached runner launch cleanup failed"
+    )
 
 
 # Per-call timeout for host.list_dir round-trips. Listing is a single
@@ -1073,6 +1066,12 @@ def create_hosts_router(
         # One clock for the whole batch so every host is classified
         # against a consistent "now" (host_is_live's documented idiom).
         now = now_epoch()
+        # Liveness freshness window: a deployment can configure it
+        # (create_app(host_liveness_ttl_s=...)); falls back to the module
+        # default when unset or invalid.
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: list[dict[str, Any]] = []
         for host in hosts:
@@ -1091,7 +1090,7 @@ def create_hosts_router(
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
-                "status": "online" if host_is_live(host, now=now) else "offline",
+                "status": "online" if host_is_live(host, now=now, ttl_s=ttl_s) else "offline",
                 # Non-None marks a server-managed sandbox host (e.g.
                 # "modal"). Clients use it to hide sandbox-backed
                 # hosts from manual host pickers — they are launch
@@ -1155,7 +1154,11 @@ def create_hosts_router(
 
         # Status comes from the DB so the answer is consistent across
         # replicas, gated on the liveness freshness window — see
-        # list_hosts above for the full rationale.
+        # list_hosts above for the full rationale (incl. the deployment-
+        # configurable window).
+        ttl_s = resolve_host_liveness_window_s(
+            getattr(request.app.state, "host_liveness_ttl_s", None)
+        )
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
@@ -1163,7 +1166,7 @@ def create_hosts_router(
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,
-            "status": "online" if host_is_live(host) else "offline",
+            "status": "online" if host_is_live(host, ttl_s=ttl_s) else "offline",
             # Same semantics as list_hosts: non-None marks a
             # server-managed sandbox host (e.g. "modal").
             "sandbox_provider": host.sandbox_provider,

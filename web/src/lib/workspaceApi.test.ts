@@ -2499,6 +2499,27 @@ describe("servingRoutes", () => {
     expect(answers.failures).toHaveLength(1);
   });
 
+  it("answers without waiting for a later route once an earlier one is enough", async () => {
+    enable("workspace_direct_access", "workspace_api_server_access");
+    socket.mockImplementation(async () => ({
+      status: 200,
+      headers: PROTO_HEADERS,
+      body: capabilitiesBody("GetPullRequest"),
+    }));
+    serveMethods({
+      "direct-access": directGrantResponse,
+      // The server route's check never answers.
+      GetCapabilities: () => new Promise<Response>(() => {}),
+    });
+
+    const answers = await servingRoutes("s-routes-enough", undefined, ({ served }) =>
+      served.has("GetPullRequest"),
+    );
+
+    expect(answers.serving.map(({ route }) => route)).toEqual(["direct"]);
+    expect(answers.failures).toEqual([]);
+  });
+
   it("answers nothing where no route is turned on", async () => {
     enable();
     expect(await servingRoutes("s-routes-none")).toEqual({ serving: [], failures: [] });

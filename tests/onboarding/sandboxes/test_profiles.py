@@ -36,6 +36,8 @@ ALICE = SandboxProfileContext(user_id="alice", workspace_id=1)
         {"revision": 1},
         {"config": {}},
         {"users": ["alice"]},
+        {"harnesses": ["h"] * 65},
+        {"harnesses": ["h" * 101]},
     ],
 )
 def test_public_profile_rejects_invalid_metadata(invalid: dict[str, object]) -> None:
@@ -57,6 +59,23 @@ def test_public_contract_is_frozen_and_revision_is_opaque() -> None:
     assert ProviderSandboxProfile(id="x", name="X", revision="1").description == ""
     assert issubclass(SandboxProfileAccessDenied, SandboxError)
     assert issubclass(SandboxProfileChanged, SandboxError)
+
+
+def test_shipped_harnesses_are_optional_and_survive_json() -> None:
+    assert ProviderSandboxProfile(id="x", name="X", revision="1").harnesses is None
+    profile = ProviderSandboxProfile(
+        id="x", name="X", revision="1", harnesses=["claude-native", "codex-native"]
+    )
+    assert profile.harnesses == ("claude-native", "codex-native")
+    assert ProviderSandboxProfile.model_validate_json(profile.model_dump_json()) == profile
+    assert ProviderSandboxProfile(id="x", name="X", revision="1", harnesses=[]).harnesses == ()
+    # Undeclared is omitted from every dump, while an explicit empty declaration survives.
+    undeclared = ProviderSandboxProfile(id="x", name="X", revision="1")
+    assert "harnesses" not in undeclared.model_dump()
+    assert "harnesses" not in undeclared.model_dump(mode="json")
+    assert "harnesses" not in undeclared.model_dump_json()
+    empty = ProviderSandboxProfile(id="x", name="X", revision="1", harnesses=[])
+    assert empty.model_dump(mode="json")["harnesses"] == []
 
 
 def test_default_launcher_has_no_managed_profile_capability() -> None:
