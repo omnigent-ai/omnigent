@@ -146,6 +146,10 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
+While no Home space is linked, the owner also sees a suggestion above the board lanes once
+neither the mandate notice nor the team setup prompt shows. With one non-template Space it offers
+**Set as Home** (links it only if Home is still empty) and **Choose…**; with several, **Choose
+Home space…** opens the same picker. **✕** hides it for that project in this browser.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button

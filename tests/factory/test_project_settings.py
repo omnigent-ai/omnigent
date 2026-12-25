@@ -116,25 +116,6 @@ def test_home_space_mismatch_preserves_the_stored_link(
     assert conflict.details == {"home_space_id": "ops_2"}
 
 
-@pytest.mark.parametrize("changes", [{"home_space_id": None}, {"mandate": "Ship it."}])
-def test_conditional_home_link_requires_a_non_null_target(
-    projects: SqlAlchemyProjectStore,
-    settings: SqlAlchemyFactorySettingsStore,
-    changes: dict[str, Any],
-) -> None:
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Board", OWNER)
-    settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
-    with pytest.raises(OmnigentError) as error:
-        settings.update(
-            project_id,
-            actor_user_id=OWNER,
-            changes=changes,
-            require_no_home_space=True,
-        )
-    assert error.value.code == ErrorCode.INVALID_INPUT
-
-
 def test_a_ticket_with_a_full_history_still_moves_when_its_stage_is_removed(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,

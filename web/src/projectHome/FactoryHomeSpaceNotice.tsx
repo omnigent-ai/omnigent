@@ -20,16 +20,8 @@ function homeSpaceTaken(error: unknown): boolean {
   );
 }
 
-export function FactoryHomeSpaceNotice({
-  projectId,
-  candidates,
-  onChoose,
-}: {
-  projectId: string;
-  candidates: readonly Space[];
-  onChoose: () => void;
-}) {
-  const queryClient = useQueryClient();
+/** Whether the owner hid this project's Home space suggestion in this browser, and how to hide it. */
+export function useHomeSpaceNoticeDismissal(projectId: string) {
   const dismissal = useMemo(
     () =>
       createStoredPreference<boolean>(
@@ -39,7 +31,21 @@ export function FactoryHomeSpaceNotice({
       ),
     [projectId],
   );
-  const dismissed = dismissal.use();
+  return { dismissed: dismissal.use(), dismiss: () => dismissal.write(true) };
+}
+
+export function FactoryHomeSpaceNotice({
+  projectId,
+  candidates,
+  onChoose,
+  onDismiss,
+}: {
+  projectId: string;
+  candidates: readonly Space[];
+  onChoose: () => void;
+  onDismiss: () => void;
+}) {
+  const queryClient = useQueryClient();
   const save = useMutation({
     mutationFn: (spaceId: string) => setHomeSpace(projectId, spaceId, null),
     onSuccess: (updated) => {
@@ -53,7 +59,7 @@ export function FactoryHomeSpaceNotice({
       }
     },
   });
-  if (dismissed || candidates.length === 0) return null;
+  if (candidates.length === 0) return null;
   const onlyCandidate = candidates.length === 1 ? candidates[0] : null;
   return (
     <div className="mx-4 mb-3">
@@ -92,7 +98,7 @@ export function FactoryHomeSpaceNotice({
           size="icon-sm"
           aria-label="Dismiss Home space suggestion"
           title="Hide for this project in this browser"
-          onClick={() => dismissal.write(true)}
+          onClick={onDismiss}
         >
           <XIcon aria-hidden className="size-4" />
         </Button>

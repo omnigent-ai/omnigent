@@ -111,7 +111,7 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
-import { FactoryHomeSpaceNotice } from "./FactoryHomeSpaceNotice";
+import { FactoryHomeSpaceNotice, useHomeSpaceNoticeDismissal } from "./FactoryHomeSpaceNotice";
 import { homeSpaceCandidates, FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
@@ -969,8 +969,10 @@ function FactoryProjectHome({
     canManageMandate &&
     mandateProposals.known &&
     (proposalWaiting || (setupVisible === false && mandateEmpty));
+  const homeSpaceDismissal = useHomeSpaceNoticeDismissal(projectId);
   // Suggest a Home space only once setup is known to be done, so one prompt shows at a time.
   const homeSpaceNotice =
+    !homeSpaceDismissal.dismissed &&
     setupVisible === false &&
     !mandateNotice &&
     owner &&
@@ -1142,6 +1144,7 @@ function FactoryProjectHome({
                     projectId={projectId}
                     candidates={homeSpaceCandidates(homeSpaces.data ?? [])}
                     onChoose={() => setHomeSpaceDialogOpen(true)}
+                    onDismiss={homeSpaceDismissal.dismiss}
                   />
                 ) : null
               }
