@@ -1664,6 +1664,41 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
     assert page.data[1].data.role == "assistant"
 
 
+def test_recovery_checks_read_only_the_locked_guards(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from dataclasses import replace
+
+    from omnigent.session_recovery import SessionRecovery
+
+    store = conversation_store
+    conv = store.create_conversation(host_id="a" * 32, runner_id="runner", workspace="/work")
+    pending = SessionRecovery("a" * 32, "runner", 100)
+    assert store.replace_session_recovery(conv.id, None, pending)
+    intent = replace(pending, phase="dispatching")
+    with recorded_statements(engines=[store._engine]) as writes:
+        assert store.replace_session_recovery(conv.id, pending, intent, expected_conversation=conv)
+    with recorded_statements(engines=[store._engine]) as checks:
+        assert store.admit_session_recovery(conv.id, intent)
+    assert store.get_session_recovery(conv.id) == intent
+
+    for statements in (writes, checks):
+        [guard] = [sql for sql in statements if "FROM conversations" in sql]
+        assert "archived" in guard and "session_overrides" not in guard
+        if store._conv_engine.dialect.name != "sqlite":
+            assert "FOR UPDATE" in guard
+        assert sum("FROM conversation_labels" in sql for sql in statements) == 1
+    [binding] = [sql for sql in checks if "FROM omnigent_conversation_metadata" in sql]
+    assert "host_id" in binding and "runner_id" in binding
+    assert "session_state" not in binding and "inference_snapshot" not in binding
+    if store._engine.dialect.name != "sqlite":
+        assert "FOR UPDATE" in binding
+    if store._engine.dialect.name in ("mysql", "mariadb"):
+        with recorded_statements(engines=[store._engine]) as replay:
+            assert store.replace_session_recovery(conv.id, intent, intent)
+        assert not any(is_write_statement(sql) for sql in replay)
+
+
 @pytest.mark.parametrize("scheduled_run", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(

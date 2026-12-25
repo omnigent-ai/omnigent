@@ -938,6 +938,15 @@ _SELECT_METADATA_ROWS = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+_LOCK_RECOVERY_CONVERSATION = _SELECT_CONVERSATION_ROW.with_only_columns(
+    _CONVERSATIONS.c.archived, _CONVERSATIONS.c.next_position
+).with_for_update()
+_LOCK_RECOVERY_BINDING = _SELECT_METADATA_ROW.with_only_columns(
+    _CONVERSATION_METADATA.c.host_id,
+    _CONVERSATION_METADATA.c.runner_id,
+    _CONVERSATION_METADATA.c.pending_elicitation_count,
+    _CONVERSATION_METADATA.c.live_status,
+).with_for_update()
 
 
 def _external_session_probe(external_session_id: str, workspace_id: int) -> Select:
@@ -1166,11 +1175,12 @@ def _fetch_labels_bulk(
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
     rows = session.execute(
-        select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-            SqlConversationLabel.workspace_id == current_workspace_id(),
-            SqlConversationLabel.conversation_id == conversation_id,
-            SqlConversationLabel.key.in_(_RECOVERY_LABEL_KEYS),
-        )
+        _SELECT_LABELS_WITH_KEYS,
+        {
+            "workspace_id": current_workspace_id(),
+            "conversation_id": conversation_id,
+            "keys": _RECOVERY_LABEL_KEYS,
+        },
     ).all()
     if not rows:
         return None
@@ -1184,7 +1194,11 @@ def _read_session_recovery(session: Session, conversation_id: str) -> SessionRec
 
 
 def _write_session_recovery(
-    session: Session, conversation_id: str, recovery: SessionRecovery | None
+    session: Session,
+    conversation_id: str,
+    recovery: SessionRecovery | None,
+    *,
+    known_changed: bool = False,
 ) -> None:
     """Caller holds the conversation lock; all fields share its input transaction."""
     if recovery is None:
@@ -1203,7 +1217,9 @@ def _write_session_recovery(
     }
     if any(len(value) > LABEL_VALUE_MAX_LEN for value in updates.values()):
         raise ValueError("Session recovery field exceeds label storage limit")
-    _upsert_prepared_labels(session, conversation_id, updates, now_epoch())
+    _upsert_prepared_labels(
+        session, conversation_id, updates, now_epoch(), skip_pre_read=known_changed
+    )
 
 
 def _fetch_search_snippets(
@@ -4717,6 +4733,17 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("get_session_recovery") as session:
             return _read_session_recovery(session, conversation_id)
 
+    def _lock_recovery_conversation(
+        self, session: Session, conversation_id: str
+    ) -> Row[Any] | None:
+        # Keep the label read after the lock: a writer can commit while FOR UPDATE waits.
+        if not self._supports_for_update:
+            self._lock_conversation(session, conversation_id)
+        return session.execute(
+            _LOCK_RECOVERY_CONVERSATION,
+            {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+        ).one_or_none()
+
     def replace_session_recovery(
         self,
         conversation_id: str,
@@ -4726,8 +4753,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_conversation: Conversation | None = None,
     ) -> bool:
         def write(session: Session) -> bool:
-            self._lock_conversation(session, conversation_id)
-            conversation = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            conversation = self._lock_recovery_conversation(session, conversation_id)
             if conversation is None or conversation.archived:
                 return False
             if (
@@ -4738,7 +4764,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             actual = _read_session_recovery(session, conversation_id)
             if actual != expected:
                 return False
-            _write_session_recovery(session, conversation_id, recovery)
+            _write_session_recovery(
+                session, conversation_id, recovery, known_changed=actual != recovery
+            )
             return True
 
         return run_write_transaction(
@@ -4751,11 +4779,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             return False
 
         def check_binding(meta_session: Session) -> bool:
-            meta = meta_session.get(
-                SqlConversationMetadata,
-                (current_workspace_id(), conversation_id),
-                with_for_update=True,
-            )
+            meta = meta_session.execute(
+                _LOCK_RECOVERY_BINDING,
+                {"workspace_id": current_workspace_id(), "conversation_id": conversation_id},
+            ).one_or_none()
             if (
                 meta is None
                 or meta.host_id != expected.host_id
@@ -4766,8 +4793,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return False
 
             def check_input(session: Session) -> bool:
-                self._lock_conversation(session, conversation_id)
-                row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+                row = self._lock_recovery_conversation(session, conversation_id)
                 return (
                     row is not None
                     and not row.archived
