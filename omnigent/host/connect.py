@@ -1759,6 +1759,7 @@ class HostProcess:
         # Strong refs to detached runner stops (supersede / abandoned spawn),
         # for the same GC reason.
         self._runner_stop_tasks: set[asyncio.Task[None]] = set()
+        self._pending_runner_stops: dict[str, set[asyncio.Future[None]]] = {}
         # Strong ref to the orphan-reaper task (see :meth:`_orphan_reaper_loop`).
         self._reaper_task: asyncio.Task[None] | None = None
         # Host-owned machine-global cleanup. Runner exits trigger background
@@ -2651,8 +2652,7 @@ class HostProcess:
                     ),
                     name="host-stop-abandoned-runner-spawn",
                 )
-                self._runner_stop_tasks.add(task)
-                task.add_done_callback(self._runner_stop_tasks.discard)
+                self._retain_runner_stop(runner_id, task)
                 raise
             except OSError as exc:
                 if frame.request_id in self._spawned_launch_requests:
@@ -2994,7 +2994,7 @@ class HostProcess:
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
-        if not frame.stop_evidence:
+        if not (frame.stop_evidence or handle.stop_evidence):
             result, _ = await self._finish_claimed_stop(frame, handle)
             return result
         handle.stop_in_progress = True
@@ -3002,6 +3002,8 @@ class HostProcess:
         handle.stop_evidence = True
         self._session_stops.started(handle.session_id or "", frame.runner_id)
         self._session_stops.stopping(handle.session_id or "", frame.runner_id)
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._track_pending_runner_stop(frame.runner_id, completion)
         try:
             result, _ = await self._session_stops.finish(
                 handle.session_id or "",
@@ -3014,6 +3016,7 @@ class HostProcess:
             if handle.exit_observed_during_stop and frame.runner_id not in self._runners:
                 self._complete_runner_stop(frame.runner_id, handle)
             handle.stop_in_progress = False
+            completion.set_result(None)
 
     async def _finish_claimed_stop(
         self, frame: HostStopRunnerFrame, handle: _RunnerHandle
@@ -3023,8 +3026,6 @@ class HostProcess:
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
         confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
-        if confirmed and handle.stop_evidence and not frame.stop_evidence:
-            self._session_stops.completed(handle.session_id or "", frame.runner_id)
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -3111,8 +3112,26 @@ class HostProcess:
                     handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
+        self._retain_runner_stop(runner_id, task)
+
+    def _track_pending_runner_stop(self, runner_id: str, completion: asyncio.Future[None]) -> None:
+        pending = getattr(self, "_pending_runner_stops", None)
+        if pending is None:
+            pending = self._pending_runner_stops = {}
+        stops = pending.setdefault(runner_id, set())
+        stops.add(completion)
+
+        def finished(done: asyncio.Future[None]) -> None:
+            stops.discard(done)
+            if not stops:
+                pending.pop(runner_id, None)
+
+        completion.add_done_callback(finished)
+
+    def _retain_runner_stop(self, runner_id: str, task: asyncio.Task[None]) -> None:
         self._runner_stop_tasks.add(task)
         task.add_done_callback(self._runner_stop_tasks.discard)
+        self._track_pending_runner_stop(runner_id, task)
 
     def _complete_runner_stop(self, runner_id: str, handle: _RunnerHandle) -> None:
         if handle.stop_evidence:
@@ -3181,15 +3200,16 @@ class HostProcess:
 
     async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
         """Recover exact-generation exit evidence, including across host restarts."""
+        if any(
+            not stop.done()
+            for stop in getattr(self, "_pending_runner_stops", {}).get(runner_id, ())
+        ):
+            return "teardown_in_progress"
         status = self._session_stops.status(session_id, runner_id)
         # Tracking may outlive a claimed handle; require exit proof below.
         if status != "unknown" and (status != "running" or runner_id in self._runners):
             return status
-        if (
-            runner_id in self._runners
-            or runner_id in self._pending_runner_launches
-            or self._runner_stop_tasks
-        ):
+        if runner_id in self._runners or runner_id in self._pending_runner_launches:
             return "unknown"
         if self._session_stops.has_confirmed_exit(
             session_id, runner_id

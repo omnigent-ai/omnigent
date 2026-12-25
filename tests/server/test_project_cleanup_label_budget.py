@@ -17,7 +17,9 @@ from tests.server.test_factory_access import AGENT_ID, ALICE, AS_ALICE, _app, _c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("workspace_case", ["bounded", "oversized", "multibyte"])
+@pytest.mark.parametrize(
+    "workspace_case", ["bounded", "oversized", "multibyte", "old_certificate"]
+)
 async def test_cleanup_label_reads_remain_projected(
     runtime_init: None, db_uri: str, tmp_path: Path, workspace_case: str
 ) -> None:
@@ -72,7 +74,7 @@ async def test_cleanup_label_reads_remain_projected(
                         .where(SqlConversationMetadata.id == root)
                         .values(workspace="/tmp/" + "directory/" * 40)
                     )
-            if workspace_case == "multibyte":
+            if workspace_case in {"multibyte", "old_certificate"}:
                 from omnigent.server.project_cleanup_walks import CLEANUP_WALK_MEMBER_CAP
 
                 member_ids = [root] + [
@@ -91,6 +93,51 @@ async def test_cleanup_label_reads_remain_projected(
             unrelated = {f"user.label.{n}": "value" for n in range(256)}
             for session_id in member_ids:
                 store.set_labels(session_id, unrelated)
+            if workspace_case == "old_certificate":
+                import hashlib
+                import json
+
+                from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
+                from omnigent.server.project_session_cleanup import _MEMBER_TEARDOWN_LABEL
+
+                for session_id in member_ids:
+                    store.update_conversation(session_id, archived=True)
+                members = [store.get_conversation(session_id) for session_id in member_ids]
+                old_bindings = [
+                    [
+                        member.id,
+                        member.parent_conversation_id,
+                        member.side_chat_parent_id,
+                        member.project_id,
+                        member.host_id,
+                        member.runner_id,
+                        member.workspace,
+                        member.git_branch,
+                        member.archived,
+                        member.next_position,
+                    ]
+                    for member in sorted(members, key=lambda member: member.id)
+                ]
+                old_certificate = hashlib.sha256(json.dumps(old_bindings).encode()).hexdigest()
+                old_key = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
+                for member in members:
+                    old_member = hashlib.sha256(
+                        json.dumps(
+                            [
+                                member.project_id,
+                                member.host_id,
+                                member.workspace,
+                                member.git_branch,
+                            ]
+                        ).encode()
+                    ).hexdigest()
+                    store.set_labels(
+                        member.id,
+                        {
+                            old_key: old_certificate,
+                            _MEMBER_TEARDOWN_LABEL: old_member,
+                        },
+                    )
             if workspace_case == "oversized":
                 archived = await client.patch(
                     f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
@@ -132,13 +179,19 @@ async def test_cleanup_label_reads_remain_projected(
                 kept = store.get_conversation(session_id)
                 assert kept is not None and kept.archived and kept.project_id is None
                 assert kept.labels.items() >= unrelated.items()
-                if workspace_case == "multibyte":
+                if workspace_case in {"multibyte", "old_certificate"}:
                     assert kept.workspace == workspace
                 from omnigent.server.project_session_cleanup import _MEMBER_TEARDOWN_LABEL
 
                 assert len(kept.labels[_MEMBER_TEARDOWN_LABEL]) == 64
-            if workspace_case == "multibyte":
+            if workspace_case in {"multibyte", "old_certificate"}:
                 assert store.list_items(root).data == history
+            if workspace_case == "old_certificate":
+                from omnigent.server.project_session_cleanup import _COMPLETION_CERTIFICATE_LABEL
+
+                kept = store.get_conversation(root)
+                assert kept.labels[old_key] == old_certificate
+                assert kept.labels[_COMPLETION_CERTIFICATE_LABEL] != old_certificate
     finally:
         app.state.factory.close()
 
@@ -1542,6 +1595,8 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "upgrade",
         "missing_runner",
         "preflight_chains",
+        "unrelated_busy_host",
+        "pending_generation",
     ],
 )
 async def test_cleanup_recovers_exact_session_stop_status(
@@ -1561,6 +1616,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
     from omnigent.host.connect import HostProcess, _RunnerHandle
     from omnigent.host.frames import (
         CAP_SESSION_STOP_STATUS,
+        HostHelloFrame,
         HostSessionStopStatusFrame,
         HostSessionStopStatusResultFrame,
         HostStopRunnerFrame,
@@ -1621,6 +1677,10 @@ async def test_cleanup_recovers_exact_session_stop_status(
     replies: set[asyncio.Task[None]] = set()
     processes = ExitStack()
     lock_process = None
+    busy_states = {"unrelated_busy_host", "pending_generation"}
+    busy_entered, busy_released = threading.Event(), threading.Event()
+    busy_task = peer = spawn = None
+    stop_results = []
     lock_states = {
         "stop_timeout",
         "host_restarted_exited",
@@ -1642,7 +1702,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
             if state == "generation_mismatch" and not recovered
             else frame.runner_id,
             status=await host._session_stop_status(frame.session_id, frame.runner_id)
-            if state in {"expired_sharer_archive", "host_restarted"} | lock_states
+            if state in {"expired_sharer_archive", "host_restarted"} | lock_states | busy_states
             else tracking.status(frame.session_id, frame.runner_id),
         )
         if state == "host_restarted_lost_reply" and not recovered:
@@ -1657,6 +1717,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
 
     async def answer_stop(conn, frame):
         result = await host._handle_stop(frame)
+        stop_results.append(result)
         decoded = decode_host_frame(encode_host_frame(result))
         conn.pending_stops[frame.request_id].set_result(vars(decoded))
 
@@ -1696,14 +1757,44 @@ async def test_cleanup_recovers_exact_session_stop_status(
     monkeypatch.setattr(
         helpers, "_STOP_RUNNER_RESULT_TIMEOUT_S", 0.25 if state == "stop_timeout" else 0.01
     )
-    monkeypatch.setattr(app.state.host_registry, "send_text", send)
-    monkeypatch.setattr(
-        app.state.host_registry,
-        "get",
-        lambda candidate: (
-            connection if candidate == host_id and (state != "disconnected" or recovered) else None
-        ),
-    )
+    if state in busy_states:
+        connection = app.state.host_registry.register(
+            host_id,
+            SimpleNamespace(),
+            HostHelloFrame(
+                version="test",
+                frame_protocol_version=1,
+                name="local",
+                capabilities=[CAP_SESSION_STOP_STATUS],
+            ),
+            ALICE,
+        )
+
+        async def answer_registered():
+            while (outbound := await connection.outbound_queue.get()) is not None:
+                frame = decode_host_frame(outbound.data)
+                sent.append(json.loads(outbound.data)["kind"])
+                if isinstance(frame, HostSessionStopStatusFrame):
+                    await answer_status(connection, frame)
+                elif isinstance(frame, HostStopRunnerFrame):
+                    await answer_stop(connection, frame)
+                else:
+                    connection.pending_runner_status[frame.request_id].set_result(
+                        {"status": "unknown"}
+                    )
+
+        peer = asyncio.create_task(answer_registered())
+    else:
+        monkeypatch.setattr(app.state.host_registry, "send_text", send)
+        monkeypatch.setattr(
+            app.state.host_registry,
+            "get",
+            lambda candidate: (
+                connection
+                if candidate == host_id and (state != "disconnected" or recovered)
+                else None
+            ),
+        )
     engine = get_or_create_engine(db_uri)
     probe = sa.create_engine(db_uri)
 
@@ -1784,9 +1875,44 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     "oversized_family",
                     "oversized_runner",
                     "missing_runner",
+                    "unrelated_busy_host",
+                    "pending_generation",
                 },
             )
             tracking.started(root, runner_id)
+            if state == "unrelated_busy_host":
+                exited = Mock(spec=subprocess.Popen)
+                exited.poll.return_value = exited.returncode = 0
+                host._runners[runner_id] = _RunnerHandle(
+                    exited, tmp_path / "exited.log", session_id=root, stop_evidence=True
+                )
+                await host._watch_runner(runner_id)
+                now[0] = 3601
+                assert tracking.status(root, runner_id) == "unknown"
+                assert tracking.has_confirmed_exit(root, runner_id)
+                busy = Mock(spec=subprocess.Popen)
+                busy.pid = 12345
+                busy.poll.return_value = None
+                busy.wait.return_value = 0
+
+                def hold_stop():
+                    busy_entered.set()
+                    assert busy_released.wait(timeout=10)
+
+                busy.terminate.side_effect = hold_stop
+                host._spawn_superseded_stop(
+                    "c" * 32,
+                    _RunnerHandle(busy, tmp_path / "busy.log", session_id="d" * 32),
+                    "d" * 32,
+                )
+                busy_task = next(iter(host._runner_stop_tasks))
+                assert await asyncio.to_thread(busy_entered.wait, 5)
+            elif state == "pending_generation":
+                spawn = asyncio.get_running_loop().create_future()
+                busy_task = asyncio.create_task(
+                    host._stop_abandoned_spawn(spawn, root, runner_id, stop_evidence=True)
+                )
+                host._retain_runner_stop(runner_id, busy_task)
             if state in {"oversized_family", "oversized_runner"}:
                 from omnigent.server.project_cleanup_walks import CLEANUP_WALK_MEMBER_CAP
 
@@ -1904,6 +2030,35 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     else "unknown"
                 )
             response = await client.post(url, headers=AS_ALICE)
+            if state in busy_states:
+                assert len(stop_results) == 1
+                assert stop_results[0].status == "failed"
+                assert stop_results[0].error == f"unknown runner: {runner_id}"
+                assert busy_task is not None and not busy_task.done()
+                if state == "pending_generation":
+                    assert response.status_code == 409, response.text
+                    error = response.json()["error"]
+                    assert (
+                        error["cleanup_code"] == "partly_completed" and error["retryable"] is True
+                    )
+                    assert store.get_conversation(root).project_id == project
+                    assert _STOP_RECEIPT_LABEL not in store.get_conversation(root).labels
+                    exited = Mock(spec=subprocess.Popen)
+                    exited.pid = 12345
+                    exited.poll.return_value = exited.returncode = 0
+                    spawn.set_result((exited, tmp_path / "exited.log"))
+                    await asyncio.wait_for(busy_task, timeout=5)
+                    response = await client.post(url, headers=AS_ALICE)
+                assert response.status_code == 200 and response.json()["remaining"] is False, (
+                    response.text
+                )
+                kept = store.get_conversation(root)
+                assert kept is not None and kept.archived and kept.project_id is None
+                if state == "unrelated_busy_host":
+                    assert not busy_task.done()
+                    busy_released.set()
+                    await asyncio.wait_for(busy_task, timeout=5)
+                return
             if state == "missing_runner":
                 assert response.status_code == 409, response.text
                 error = response.json()["error"]
@@ -2058,6 +2213,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 assert runner_lifetime_lock_path(process_log_dir("runner"), runner_id).exists()
             assert not connection.pending_session_stop_status
     finally:
+        busy_released.set()
+        if spawn is not None and not spawn.done():
+            spawn.cancel()
+        if busy_task is not None:
+            await asyncio.wait_for(asyncio.gather(busy_task, return_exceptions=True), 10)
+        if peer is not None:
+            peer.cancel()
+            await asyncio.gather(peer, return_exceptions=True)
         try:
             await asyncio.gather(*replies)
         finally:

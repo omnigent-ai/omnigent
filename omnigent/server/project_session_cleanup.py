@@ -67,7 +67,7 @@ def project_fence_options(
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY
-_COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v1"
+_COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
 CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
 STOP_EVIDENCE_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
 
@@ -96,6 +96,20 @@ def _require_bounded_fingerprint(bindings: Sequence[Sequence[str | int | None]])
                 raise CleanupCollectionTooLarge
 
 
+def _fingerprint_bindings(bindings: Sequence[Sequence[str | int | None]]) -> str:
+    """Encode only fixed-size string digests, one small binding manifest at a time."""
+    _require_bounded_fingerprint(bindings)
+    fingerprint = hashlib.sha256(b"project_cleanup.bindings.v2\n")
+    for binding in bindings:
+        manifest = [
+            hashlib.sha256(value.encode("utf-8")).hexdigest() if isinstance(value, str) else value
+            for value in binding
+        ]
+        fingerprint.update(json.dumps(manifest, separators=(",", ":")).encode("ascii"))
+        fingerprint.update(b"\n")
+    return fingerprint.hexdigest()
+
+
 def _completion_certificate_value(targets: Mapping[str, Conversation | None]) -> str | None:
     if any(target is None for target in targets.values()):
         return None
@@ -117,8 +131,7 @@ def _completion_certificate_value(targets: Mapping[str, Conversation | None]) ->
         for _, target in sorted(targets.items())
         if target is not None
     ]
-    _require_bounded_fingerprint(bindings)
-    return hashlib.sha256(json.dumps(bindings).encode()).hexdigest()
+    return _fingerprint_bindings(bindings)
 
 
 async def _completion_certificate_matches(
@@ -157,9 +170,7 @@ async def _completion_certificate_matches(
 
 def _member_teardown_value(member: Conversation) -> str:
     binding = [member.project_id, member.host_id, member.workspace, member.git_branch]
-    _require_bounded_fingerprint([binding])
-    serialized = json.dumps(binding)
-    return hashlib.sha256(serialized.encode()).hexdigest()
+    return _fingerprint_bindings([binding])
 
 
 def _stop_receipt_value(session_id: str, host_id: str, runner_id: str) -> str:

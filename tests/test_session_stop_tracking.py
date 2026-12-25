@@ -1,9 +1,13 @@
 """Exact-generation teardown evidence survives acknowledgements and normal exits."""
 
+import asyncio
 import logging
 import subprocess
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -146,6 +150,45 @@ async def _unconfirmed_teardown() -> bool:
     return False
 
 
+@contextmanager
+def _held_tab_cleanup(
+    host: Any, data_dir: Path, session_id: str, runner_id: str
+) -> Iterator[tuple[asyncio.Event, asyncio.Event, asyncio.Event]]:
+    import httpx
+    import respx
+
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.runner.chrome_browser_state import update_state
+
+    chrome = ChromeBrowserHost(data_dir)
+    chrome._port = 9222
+    host._chrome_browser = chrome
+    entered, released, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    def tabs(state):
+        state.tabs[session_id] = ["tab"]
+        state.session_runners[session_id] = runner_id
+
+    update_state(chrome.state_file, tabs)
+
+    async def close_tab(_request):
+        entered.set()
+        try:
+            await released.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return httpx.Response(200)
+
+    with respx.mock(assert_all_called=False, assert_all_mocked=False) as transport:
+        transport.get("http://127.0.0.1:9222/json/version").respond(503)
+        transport.get("http://127.0.0.1:9222/json/close/tab").mock(side_effect=close_tab)
+        try:
+            yield entered, released, cancelled
+        finally:
+            released.set()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("stop_kind", "outcome", "stop_evidence"),
@@ -231,17 +274,12 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         from contextlib import ExitStack
         from types import SimpleNamespace
 
-        import httpx
-        import respx
-
-        from omnigent.host.chrome_browser_host import ChromeBrowserHost
         from omnigent.host.frames import (
             HostHelloFrame,
             HostSessionStopStatusFrame,
             HostSessionStopStatusResultFrame,
         )
         from omnigent.process_logging import process_log_dir
-        from omnigent.runner.chrome_browser_state import update_state
         from omnigent.runner.lifetime_lock import runner_lifetime_lock_path
         from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
         from omnigent.stores.host_store import HostStore
@@ -266,27 +304,8 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 handle.session_id = session_id
                 host._runners = {runner_id: handle}
                 if outcome == "cleanup_exit":
-                    chrome = ChromeBrowserHost(tmp_path / "chrome")
-                    chrome._port = 9222
-                    host._chrome_browser = chrome
-
-                    def tabs(state):
-                        state.tabs[session_id] = ["tab"]
-                        state.session_runners[session_id] = runner_id
-
-                    update_state(chrome.state_file, tabs)
-                    transport = resources.enter_context(
-                        respx.mock(assert_all_called=False, assert_all_mocked=False)
-                    )
-                    transport.get("http://127.0.0.1:9222/json/version").respond(503)
-
-                    async def close_tab(_request):
-                        tabs_entered.set()
-                        await tabs_released.wait()
-                        return httpx.Response(200)
-
-                    transport.get("http://127.0.0.1:9222/json/close/tab").mock(
-                        side_effect=close_tab
+                    tabs_entered, tabs_released, _ = resources.enter_context(
+                        _held_tab_cleanup(host, tmp_path / "chrome", session_id, runner_id)
                     )
                 assert not handle.stop_evidence
                 lock_path = runner_lifetime_lock_path(process_log_dir("runner"), runner_id)
@@ -411,6 +430,49 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             app.state.factory.close()
         return
 
+    if stop_kind == "ordinary" and not stop_evidence and outcome == "reaped":
+        with _held_tab_cleanup(host, tmp_path / "chrome", "session", "runner") as (
+            tabs_entered,
+            tabs_released,
+            _,
+        ):
+            process.returncode = None
+            polled = threading.Event()
+
+            def poll():
+                polled.set()
+                return process.returncode
+
+            process.poll.side_effect = poll
+            watcher = asyncio.create_task(host._watch_runner("runner"))
+            assert await asyncio.to_thread(polled.wait, 5)
+            task = asyncio.create_task(
+                host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
+            )
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                release.set()
+                await asyncio.wait_for(tabs_entered.wait(), timeout=5)
+                process.returncode = 0
+                await asyncio.wait_for(watcher, timeout=5)
+                assert handle.stop_in_progress
+                assert (
+                    await host._session_stop_status("session", "runner") == "teardown_in_progress"
+                )
+                assert not host._session_stops.has_confirmed_exit("session", "runner")
+                assert not task.done()
+                tabs_released.set()
+                result = await asyncio.wait_for(task, timeout=5)
+                assert result == HostStopRunnerResultFrame(request_id="stop", status="stopped")
+                assert "exit_confirmed" not in encode_host_frame(result)
+                assert await host._session_stop_status("session", "runner") == "stopped"
+            finally:
+                release.set()
+                tabs_released.set()
+                process.returncode = 0
+                await asyncio.wait_for(asyncio.gather(task, watcher, return_exceptions=True), 10)
+        return
+
     if joined_exit:
         process.returncode = None
         polled = threading.Event()
@@ -454,38 +516,30 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         monkeypatch.setattr(asyncio, "shield", observe_before_join)
 
     if outcome == "cancelled":
-        from types import SimpleNamespace
-
-        close_released, close_cancelled = asyncio.Event(), asyncio.Event()
-
-        async def close_tabs(*_args: object) -> None:
-            entered.set()
-            try:
-                await close_released.wait()
-            except asyncio.CancelledError:
-                close_cancelled.set()
-                raise
-
         process.poll.return_value = 0
-        host._chrome_browser = SimpleNamespace(close_runner_tabs=close_tabs)
-        task = asyncio.create_task(
-            host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
-        )
-        try:
-            await asyncio.wait_for(entered.wait(), timeout=5)
-            assert not handle.stop_in_progress
-            task.cancel()
-            await asyncio.wait_for(close_cancelled.wait(), timeout=5)
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert not host._session_stops._active
-            assert not host._session_stops._active_sessions_by_runner
-            assert not host._session_stops._stopped
-            assert not host._session_stops._confirmed_exits
-            assert not host._session_stops._unconfirmed
-        finally:
-            close_released.set()
-            await asyncio.gather(task, return_exceptions=True)
+        with _held_tab_cleanup(host, tmp_path / "chrome", "session", "runner") as (
+            close_entered,
+            close_released,
+            close_cancelled,
+        ):
+            task = asyncio.create_task(
+                host._handle_stop(HostStopRunnerFrame(request_id="stop", runner_id="runner"))
+            )
+            try:
+                await asyncio.wait_for(close_entered.wait(), timeout=5)
+                assert not handle.stop_in_progress
+                task.cancel()
+                await asyncio.wait_for(close_cancelled.wait(), timeout=5)
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                assert not host._session_stops._active
+                assert not host._session_stops._active_sessions_by_runner
+                assert not host._session_stops._stopped
+                assert not host._session_stops._confirmed_exits
+                assert not host._session_stops._unconfirmed
+            finally:
+                close_released.set()
+                await asyncio.gather(task, return_exceptions=True)
         return
 
     with caplog.at_level(logging.INFO, logger="omnigent.host.connect"):

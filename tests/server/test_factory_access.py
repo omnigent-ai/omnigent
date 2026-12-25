@@ -1141,7 +1141,7 @@ async def test_project_cleanup_recovers_missing_family_history(
                         stop_evidence=True,
                     )
                     assert host._runner_stop_tasks
-                    assert await host._session_stop_status(root.id, runner_id) == "unknown"
+                    assert await host._session_stop_status(root.id, runner_id) == "stopped"
                 retained = sessions.get_profile_host_binding(root.id)
                 assert (retained.host_id, retained.runner_id) == (host_id, runner_id)
                 if history == "missing_runner":
@@ -1246,7 +1246,6 @@ async def test_project_cleanup_recovers_missing_family_history(
                 "timeout": ("partly_completed", True),
                 "teardown_in_progress": ("partly_completed", True),
                 "unknown": ("partly_completed", True),
-                "busy_host": ("partly_completed", True),
                 "host_gone": ("missing_history_stop_unavailable", False),
                 "missing_runner": ("missing_history_stop_unavailable", False),
                 "inheriting_child": ("partly_completed", True),
@@ -1270,13 +1269,7 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert error["session_id"] == root.id and root.id in error["message"]
                     assert "Retry project cleanup" in error["message"]
                     assert "administrator" not in error["message"]
-                if history == "busy_host":
-                    assert busy_process is not None and busy_process.stdin is not None
-                    busy_process.stdin.close()
-                    await asyncio.wait_for(host._drain_runner_stop_tasks(), timeout=10)
-                    assert not host._runner_stop_tasks
-                    assert await host._session_stop_status(root.id, runner_id) == "stopped"
-                elif history == "inheriting_child":
+                if history == "inheriting_child":
                     tracking.completed(root.id, runner_id)
                     assert tracking.status(root.id, runner_id) == "stopped"
                 elif history == "relaunch":
