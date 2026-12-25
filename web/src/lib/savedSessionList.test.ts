@@ -268,6 +268,8 @@ describe("reading a saved list", () => {
           "a pull request without a number",
           { ...row("b"), pull_request: without(WIRE_FULL_ROW.pull_request, "number") },
         ],
+        ["a nonnumeric PR number", { ...row("b"), additional_pull_request_numbers: [7, "8"] }],
+        ["a scalar instead of PR numbers", { ...row("b"), additional_pull_request_numbers: 7 }],
       ] as const
     ).map(([shape, malformed]): [string, string] => [
       shape,
