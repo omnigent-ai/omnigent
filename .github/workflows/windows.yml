@@ -238,6 +238,7 @@ jobs:
 
       - name: Broader unit sweep (non-blocking)
         continue-on-error: true
+        timeout-minutes: 25
         run: >-
           uv run pytest tests/inner tests/runtime/harnesses
           -m "not posix_only"
