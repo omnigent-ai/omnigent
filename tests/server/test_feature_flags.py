@@ -693,6 +693,7 @@ def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider()
         Feature.IMPORT_CONCURRENT_SAVES: feature_flags.import_concurrent_saves_enabled,
         Feature.IMPORT_SKIP_KNOWN: feature_flags.import_skip_known_enabled,
         Feature.BOUNDED_STORE_READS: feature_flags.bounded_store_reads_enabled,
+        Feature.MANAGED_RESUME_SINGLE_FLIGHT: feature_flags.managed_resume_single_flight_enabled,
     }
     definitions = {definition.feature: definition for definition in FEATURE_DEFINITIONS}
     for feature in gates:
