@@ -4869,6 +4869,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
         sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
         sa.event.listen(sa.orm.Session, "after_transaction_create", hold_grant)
+        observer = observe_activity()
         role = asyncio.create_task(_start(second, project_id, identity_id))
         public = watching = None
         try:
@@ -4895,6 +4896,13 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
+            # The role start reports the session it stored, with no error, though it lost the
+            # race: it archived that session and then returned the winner or failed.
+            [started] = [r for r in observer.named("session.created") if r.request is None]
+            assert started.error is None and "joined" not in started.attributes
+            stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.session_id)
+            assert stored is not None and stored.archived
+            assert stored.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             if race_kind == "identity-success":
                 winner = responses[0].json()["id"]
                 assert responses[1].json()["session_id"] == winner
@@ -4905,6 +4913,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                     .data
                 )
                 [loser] = [row for row in rows if row.id != winner]
+                assert loser.id == started.session_id
                 assert loser.archived and loser.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
                 assert not next(row for row in rows if row.id == winner).archived
         finally:
@@ -5156,6 +5165,11 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         assert [response.status_code for response in responses] == [409, 409], [
             r.text for r in responses
         ]
+        # Neither start joined: the one that lost waited for a winner that never became ready.
+        failures = observer.named("session.created")
+        assert [(r.session_id, r.http_status, "joined" in r.attributes) for r in failures] == [
+            (None, 409, False)
+        ] * 2
         conversations = SqlAlchemyConversationStore(db_uri)
         assert all(conversations.get_conversation(session_id) is None for session_id in made)
         monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
@@ -5163,6 +5177,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
         retried = await second.post("/v1/sessions", json=losing_body, headers=HEADERS)
         assert retried.status_code == 201, retried.text
+        retry = observer.named("session.created")[2:]
+        assert [(r.session_id, r.http_status) for r in retry] == [(retried.json()["id"], 201)]
         texts = [
             block["text"]
             for item in conversations.list_items(retried.json()["id"]).data

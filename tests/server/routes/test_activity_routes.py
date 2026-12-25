@@ -971,8 +971,8 @@ def _turn_start(response_id: str) -> dict[str, Any]:
     return {"type": "response.in_progress", "response": {"id": response_id, "model": "test"}}
 
 
-def _turn_end(response_id: str) -> dict[str, Any]:
-    return {"type": "response.completed", "response": {"id": response_id, "status": "completed"}}
+def _turn_end(response_id: str, outcome: str = "completed") -> dict[str, Any]:
+    return {"type": f"response.{outcome}", "response": {"id": response_id, "status": outcome}}
 
 
 _TEXT = {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hi"}
@@ -1004,25 +1004,30 @@ _UNDELIVERED_FAILURE = {
                 _turn_start("r2"),
                 _turn_end("r2"),
             ],
-            [("r1", 1, True), ("r2", 0, False)],
+            [(_turn_end("r1"), 1, True), (_turn_end("r2"), 0, False)],
         ),
-        ([_turn_end("r1")], [("r1", None, False)]),
+        ([_turn_end("r1")], [(_turn_end("r1"), None, False)]),
         # A restart times the turn's first token and counts its calls again, not from the
         # earlier start's text or calls.
         (
             [_turn_start("r1"), _TEXT, _TOOL_CALL, _turn_start("r1"), _turn_end("r1")],
-            [("r1", 0, False)],
+            [(_turn_end("r1"), 0, False)],
         ),
         # A failure saying the harness never got the message, with no turn, ends no turn.
         ([_UNDELIVERED_FAILURE], []),
         # A call emitted in progress, or waiting on the client, and then completed counts once.
         (
             [_turn_start("r1"), _tool_call("in_progress"), _TOOL_CALL, _turn_end("r1")],
-            [("r1", 1, False)],
+            [(_turn_end("r1"), 1, False)],
         ),
         (
             [_turn_start("r1"), _tool_call("action_required"), _TOOL_CALL, _turn_end("r1")],
-            [("r1", 1, False)],
+            [(_turn_end("r1"), 1, False)],
+        ),
+        # A turn that fails, is stopped or is cut short ends too.
+        *(
+            ([_turn_start("r1"), _turn_end("r1", outcome)], [(_turn_end("r1", outcome), 0, False)])
+            for outcome in ("failed", "cancelled", "incomplete")
         ),
     ],
     ids=[
@@ -1032,10 +1037,15 @@ _UNDELIVERED_FAILURE = {
         "undelivered-failure",
         "call-in-two-steps",
         "client-call-in-two-steps",
+        "failed",
+        "cancelled",
+        "incomplete",
     ],
 )
 async def test_a_relayed_turn_reports_its_end(
-    db_uri: str, events: list[dict[str, Any]], ended: list[tuple[str, int | None, bool]]
+    db_uri: str,
+    events: list[dict[str, Any]],
+    ended: list[tuple[dict[str, Any], int | None, bool]],
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     session_id = store.create_conversation().id
@@ -1051,12 +1061,12 @@ async def test_a_relayed_turn_reports_its_end(
 
     reports = observer.named("session.turn_ended")
     assert len(reports) == len(ended)
-    for report, (response_id, tool_calls, texted) in zip(reports, ended, strict=True):
+    for report, (end, tool_calls, texted) in zip(reports, ended, strict=True):
         assert (report.session_id, report.request, report.http_status) == (session_id, None, None)
-        assert report.body == _turn_end(response_id)
+        assert report.body == end
         attributes = dict(report.attributes)
         latency, first_token = attributes.pop("latency_ms"), attributes.pop("first_token_ms")
-        assert attributes == {"response_id": response_id, "tool_calls": tool_calls}
+        assert attributes == {"response_id": end["response"]["id"], "tool_calls": tool_calls}
         assert (latency is None) is (tool_calls is None)
         assert (first_token is not None) is texted
         if texted:
