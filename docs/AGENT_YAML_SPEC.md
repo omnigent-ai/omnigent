@@ -1482,8 +1482,10 @@ On a shared session, an editor's turn can call them too. Set
 when the turn's user doesn't own the session. With it set:
 `sys_session_get_info` and `sys_session_get_history` run only on a session that
 user can read, `sys_session_list` keeps only the sessions and sub-agents they can
-read, and the share, agent and project tools are refused with an error. Owners
-and servers with auth off are unchanged. Unset, or any value other than `1`,
+read, and the share, agent and project tools are refused with an error, as is
+`sys_call_async` naming any of these tools. Calls are checked again on the
+arguments they run with, after a policy replaces them. Owners and servers with
+auth off are unchanged. Unset, or any value other than `1`,
 keeps the earlier behavior.
 
 ## Complete example

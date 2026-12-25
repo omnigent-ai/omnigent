@@ -15,6 +15,7 @@ from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -92,9 +93,11 @@ def _reset_fake_result() -> Iterator[None]:
 class _Session:
     """A shared session the editor can read, plus one the owner keeps to themselves."""
 
-    def __init__(self, stores: Any) -> None:
+    def __init__(self, stores: Any, *, agent_id: str | None = None) -> None:
         conversation_store, permission_store, _agent_store = stores
-        self.shared = conversation_store.create_conversation(title="Shared session")
+        self.shared = conversation_store.create_conversation(
+            title="Shared session", agent_id=agent_id
+        )
         self.private = conversation_store.create_conversation(title="Owner's other session")
         permission_store.grant(OWNER, self.shared.id, LEVEL_OWNER)
         permission_store.grant(EDITOR, self.shared.id, LEVEL_EDIT)
@@ -501,6 +504,99 @@ def test_a_missing_initiator_runs_as_upstream(
 
     assert "error" not in body
     assert executed == [REFUSED_TOOL]
+
+
+def test_an_editor_cannot_run_an_owner_tool_in_the_background(
+    stores: Any, executed: list[str]
+) -> None:
+    # A background call delivers its result later, unfiltered, so it can't run an owner tool for
+    # a non-owner; the same call of another tool still runs.
+    session = _Session(stores)
+    history = json.dumps({"conversation_id": session.private.id})
+    refused = [
+        _post(stores, session, EDITOR, "sys_call_async", {"tool": tool, "args": args})
+        for tool, args in (
+            ("sys_agent_get", "{}"),
+            ("sys_session_get_history", history),
+            ("mcp__omnigent__sys_session_list", "{}"),
+        )
+    ]
+    other = _post(stores, session, EDITOR, "sys_call_async", {"tool": OTHER_TOOL, "args": "{}"})
+    owner = _post(stores, session, OWNER, "sys_call_async", {"tool": REFUSED_TOOL, "args": "{}"})
+
+    assert all(_refused(body) for body in refused)
+    assert "error" not in other
+    assert "error" not in owner
+    assert executed == ["sys_call_async", "sys_call_async"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "requested", "rewritten"),
+    [
+        (
+            "sys_session_get_history",
+            lambda session: {"conversation_id": session.shared.id},
+            lambda session: {"conversation_id": session.private.id},
+        ),
+        (
+            "sys_call_async",
+            lambda session: {"tool": OTHER_TOOL, "args": "{}"},
+            lambda session: {"tool": REFUSED_TOOL, "args": "{}"},
+        ),
+    ],
+)
+def test_a_policy_rewriting_the_arguments_is_checked_on_what_runs(
+    stores: Any, monkeypatch: pytest.MonkeyPatch, tool: str, requested: Any, rewritten: Any
+) -> None:
+    # The editor's request passes the check; a policy then replaces its arguments before the call
+    # runs. The real handler checks the arguments it would run with and sends nothing.
+    from omnigent.policies.types import PolicyResult
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.spec.types import Phase, PolicyAction
+
+    session = _Session(stores, agent_id="d8bcd98f49134936af9546041ce5a555")
+    dispatched: list[dict[str, Any]] = []
+    replacement: dict[str, Any] = {}
+    engine = PolicyEngine(
+        policies=[],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=session.shared.id,
+        initial_labels={},
+        conversation_store=stores[0],
+    )
+
+    async def evaluate(session_id: str, spec: Any, store: Any, conv: Any, ctx: Any) -> Any:
+        # Stands in for a configured policy that replaces the call's arguments.
+        if ctx.phase == Phase.TOOL_CALL:
+            return engine, PolicyResult(action=PolicyAction.ALLOW, data=replacement["value"])
+        return engine, PolicyResult(action=PolicyAction.ALLOW)
+
+    def execute(request: httpx.Request) -> httpx.Response:
+        dispatched.append(json.loads(request.content))
+        return httpx.Response(200, json={"result": {"output": "ok"}})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(execute), base_url="http://runner")
+
+    async def get_runner(*args: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
+    monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
+
+    replacement["value"] = rewritten(session)
+    refused = _post(stores, session, EDITOR, tool, requested(session))
+    assert _refused(refused)
+    assert dispatched == []
+
+    # The same call runs when the policy keeps it within what the editor can read.
+    replacement["value"] = requested(session)
+    allowed = _post(stores, session, EDITOR, tool, requested(session))
+    assert "error" not in allowed, allowed
+    assert [body["params"]["arguments"] for body in dispatched] == [requested(session)]
 
 
 @pytest.mark.parametrize("value", [None, "", "0", "true"])

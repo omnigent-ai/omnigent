@@ -17557,6 +17557,7 @@ async def _handle_mcp_tools_call(
     ancestry: dict[str, Conversation | None] | None = None,
     authorized_caller: str | None = None,
     required_policies: tuple[str, ...] = (),
+    authorize_arguments: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None,
 ) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
@@ -17601,6 +17602,8 @@ async def _handle_mcp_tools_call(
     :param authorized_caller: Caller whose Edit access was checked for this request.
     :param required_policies: Policies the evaluating engine must hold, as on the Pi
         ``ask`` path; without one the call is refused before it runs.
+    :param authorize_arguments: Checks the arguments the call runs with, after any policy
+        replaced them; returns an error message to refuse the call, or ``None`` to run it.
     :returns: A JSON-RPC 2.0 response carrying the tool result as MCP
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
@@ -17941,6 +17944,11 @@ async def _handle_mcp_tools_call(
         # PII-redacted args), use them instead of the originals.
         if call_result.data is not None:
             arguments = cast("dict[str, object]", call_result.data)
+
+    if authorize_arguments is not None:
+        refusal = await authorize_arguments(arguments)
+        if refusal is not None:
+            return _mcp_error_response(rpc_id, -32000, refusal)
 
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have

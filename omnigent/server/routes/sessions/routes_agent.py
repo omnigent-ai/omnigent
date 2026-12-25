@@ -153,6 +153,8 @@ OWNER_CREDENTIALED_TOOL_NAMES = frozenset(
     }
 )
 _SESSION_LIST_TOOL = "sys_session_list"
+# Runs another tool in the background and delivers its result later, so the result can't be scoped.
+_ASYNC_CALL_TOOL = "sys_call_async"
 # The argument each session tool names its target with; get_info defaults to the calling session.
 _TARGET_SESSION_ARGUMENTS = {
     "sys_session_get_info": "session_id",
@@ -275,6 +277,13 @@ def _owner_tool_refusal(
     conversation_store: ConversationStore,
 ) -> str | None:
     """Return why a non-owner's owner-credentialed call is refused, or ``None`` when it may run."""
+    if tool_name == _ASYNC_CALL_TOOL:
+        target_tool = arguments.get("tool")
+        if isinstance(target_tool, str) and (
+            target_tool.rsplit("__", 1)[-1] in OWNER_CREDENTIALED_TOOL_NAMES
+        ):
+            return "its initiator is not an owner of the session"
+        return None
     if tool_name == _SESSION_LIST_TOOL:
         return None
     argument = _TARGET_SESSION_ARGUMENTS.get(tool_name)
@@ -1246,7 +1255,7 @@ def register_agent_routes(
             initiator_permissions = (
                 await asyncio.to_thread(_initiator_permissions, initiator, permission_store)
                 if isinstance(tool_name, str)
-                and tool_name in OWNER_CREDENTIALED_TOOL_NAMES
+                and (tool_name in OWNER_CREDENTIALED_TOOL_NAMES or tool_name == _ASYNC_CALL_TOOL)
                 and mcp_proxy_owner_tools_owner_only()
                 and permission_store is not None
                 and initiator is not None
@@ -1264,31 +1273,44 @@ def register_agent_routes(
                     conv,
                 )
             )
+            authorize_arguments: Callable[[dict[str, Any]], Awaitable[str | None]] | None = None
             if (
                 scoped
                 and isinstance(tool_name, str)
                 and initiator is not None
                 and initiator_permissions is not None
             ):
-                arguments = params.get("arguments")
-                refusal = await asyncio.to_thread(
-                    _owner_tool_refusal,
-                    tool_name,
-                    arguments if isinstance(arguments, dict) else {},
-                    session_id,
-                    initiator,
-                    initiator_permissions,
-                    conversation_store,
-                )
-                if refusal is not None:
-                    _logger.info("Refusing %s on session %s: %s", tool_name, session_id, refusal)
-                    return _mcp_error_response(
-                        rpc_id,
-                        -32000,
-                        f"{tool_name} reads the session owner's sessions, agents and projects, "
-                        "so only an owner of this session, or a reader of the session it names, "
-                        "can run it.",
+                scoped_tool: str = tool_name
+                scoped_initiator: str = initiator
+                scoped_permissions: PermissionStore = initiator_permissions
+
+                async def authorize_scoped_arguments(arguments: dict[str, Any]) -> str | None:
+                    refusal = await asyncio.to_thread(
+                        _owner_tool_refusal,
+                        scoped_tool,
+                        arguments,
+                        session_id,
+                        scoped_initiator,
+                        scoped_permissions,
+                        conversation_store,
                     )
+                    if refusal is None:
+                        return None
+                    _logger.info("Refusing %s on session %s: %s", scoped_tool, session_id, refusal)
+                    return (
+                        f"{scoped_tool} reads the session owner's sessions, agents and projects, "
+                        "so only an owner of this session, or a reader of the session it names, "
+                        "can run it."
+                    )
+
+                # Checked before any approval prompt, and again on the arguments the call runs with.
+                authorize_arguments = authorize_scoped_arguments
+                requested_arguments = params.get("arguments")
+                refusal_message = await authorize_scoped_arguments(
+                    requested_arguments if isinstance(requested_arguments, dict) else {}
+                )
+                if refusal_message is not None:
+                    return _mcp_error_response(rpc_id, -32000, refusal_message)
             response = await _handle_mcp_tools_call(
                 rpc_id,
                 session_id,
@@ -1302,6 +1324,7 @@ def register_agent_routes(
                 ancestry=ancestry,
                 authorized_caller=user_id,
                 required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
+                authorize_arguments=authorize_arguments,
             )
             if (
                 scoped
