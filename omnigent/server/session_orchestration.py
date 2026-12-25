@@ -165,7 +165,7 @@ def require_owned_session(
         if grant is None or not level_satisfies(grant.level, min_level):
             break
         if private:
-            # Owner-private data stays closed to editors of a shared session.
+            # Owner-private data stays closed to editors and commenters of a shared session.
             # Only the requested session can reuse the caller's project check.
             project_input_checked = (
                 checked_project_id is not None
@@ -294,8 +294,8 @@ def require_named_source_private(
     """
     Verify the named calling session as a private owned session for an agent-tool write.
 
-    With ``owner_private``, a session shared with editors is refused, because the
-    write reaches the owner's private data.
+    With ``owner_private``, a session shared with editors or commenters is refused,
+    because the write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.
