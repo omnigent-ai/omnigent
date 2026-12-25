@@ -2935,6 +2935,10 @@ async def test_transient_specialist_read_only_retries_standalone(
         assert key not in worker._mention_relays
         if primary == "held":
             assert result is None
+            worker._pass_roles.clear()
+            with recorded_statements(board.db_uri, own_work_only=True) as replay:
+                assert await worker._event(project, saved) is None
+            _assert_mention_budget(board, replay, 6, 0)
             for _ in range(2):
                 with recorded_statements(board.db_uri, own_work_only=True) as later:
                     await worker.run_pass()
@@ -2988,16 +2992,28 @@ async def test_standalone_mention_waits_for_lookup_backoff(board: _Board) -> Non
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
 
 
-@pytest.mark.parametrize("stage", ["in_progress", "done"])
+@pytest.mark.parametrize(
+    "stage", ["in_progress", "done", None], ids=["moved", "closed", "revoked"]
+)
 @pytest.mark.asyncio
-async def test_review_move_during_delivery_skips_mentions(board: _Board, stage: str) -> None:
-    """A worker's ask must not wake specialists after the ticket has left review."""
+async def test_review_context_change_during_delivery_skips_mentions(
+    board: _Board, stage: str | None
+) -> None:
+    """Ticket moves and revocations during primary delivery invalidate optional work."""
     project, ticket, author, reviewer = _legacy_review(board)
     board.role(project, "QA")
-    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+    board.share(project, EDITOR, LEVEL_EDIT)
+    editor = FactoryCaller(EDITOR, project, LEVEL_EDIT, author)
+    [change] = _written(
+        lambda: tickets.comment_on_ticket(
+            board.factory, editor, ticket, text="@QA pushed 4f9c2ab."
+        )
+    )
 
     async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
-        if session.id == reviewer:
+        if stage is None:
+            await asyncio.to_thread(board.share, project, EDITOR, None)
+        else:
             await asyncio.to_thread(
                 tickets.update_ticket, board.factory, board.person(project), ticket, stage_id=stage
             )
@@ -3012,9 +3028,64 @@ async def test_review_move_during_delivery_skips_mentions(board: _Board, stage: 
     result = await worker._event(project, change.events[0])
     assert result and result[1] == NOTIFICATION_QUEUED
     assert board.sent.attempts == [reviewer]
-    stored = board.factory.tickets.get_ticket(project.id, ticket)
-    assert stored and stored.stage_id == stage
+    if stage is None:
+        assert turn_level(board.factory, project, TurnActor(EDITOR)) is None
+    else:
+        stored = board.factory.tickets.get_ticket(project.id, ticket)
+        assert stored and stored.stage_id == stage
     assert ticket_store.AGENT_MENTIONS_KEY not in result[0].payload[ticket_store.BATCH_PAYLOAD_KEY]
+
+
+@pytest.mark.parametrize("review", [True, False], ids=["claim", "acceptance"])
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_optional_write_rollback_preserves_primary_settlement(
+    board: _Board, review: bool
+) -> None:
+    """A rolled-back optional write cannot undo a review or invent a standalone acceptance."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    await board.worker.run_pass()
+    board.sent.attempts.clear()
+    text = "@QA pushed 4f9c2ab." if review else "@QA check the logs."
+    [change] = _written(lambda: board.comment(project, ticket, text, by=author))
+    event = change.events[0]
+    engine = get_or_create_engine(board.db_uri)
+    writes_left = 3 if review else 2
+
+    def fail_write(_connection, _cursor, statement, *_args):
+        nonlocal writes_left
+        if (
+            statement.startswith("UPDATE")
+            and "project_ticket_events" in statement
+            and "payload" in statement
+        ):
+            writes_left -= 1
+            if not writes_left:
+                raise OperationalError("UPDATE", {}, Exception("optional write failed"))
+
+    sa.event.listen(engine, "after_cursor_execute", fail_write)
+    try:
+        result = await board.worker._event(project, event)
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", fail_write)
+    assert result and board.factory.tickets.set_notification_state(*result)
+    await board.worker.run_pass()
+    saved = board.factory.tickets.notification_event(event)
+    assert saved
+    metadata = saved.payload[ticket_store.BATCH_PAYLOAD_KEY]
+    if review:
+        assert saved.notification_state == NOTIFICATION_QUEUED
+        assert metadata["immediate_route"]["done"] == {reviewer: True}
+        assert ticket_store.AGENT_MENTIONS_KEY not in metadata
+        assert board.sent.attempts == [reviewer]
+    else:
+        assert saved.notification_state == NOTIFICATION_SKIPPED
+        assert metadata == {
+            ticket_store.AGENT_MENTIONS_KEY: {mention_delivery_id(event, qa): "spent"}
+        }
+        assert board.sent.attempts == [qa]
 
 
 @pytest.mark.parametrize("refused", [False, True])
@@ -3184,7 +3255,8 @@ async def test_mention_keeps_new_head_pending_for_reviewer(
 
 
 @pytest.mark.parametrize(
-    "scenario", ["refused", "replacement-refused", "replaced", "disabled", "full", "plain"]
+    "scenario",
+    ["refused", "replacement-refused", "replaced", "disabled", "full", "plain", "reviewer-only"],
 )
 @pytest.mark.asyncio
 async def test_reserved_review_refusal_is_final_per_session(
@@ -3240,8 +3312,10 @@ async def test_reserved_review_refusal_is_final_per_session(
         return sum("PAYLOAD" in sql for sql in updates)
 
     text = "Pushed 4f9c2ab." if scenario == "plain" else "@QA pushed 4f9c2ab."
+    if scenario == "reviewer-only":
+        text = "@Reviewer pushed 4f9c2ab."
     board.comment(project, ticket, text, by=author)
-    assert await route_updates() == (2 if scenario == "plain" else 3)
+    assert await route_updates() == (2 if scenario in ("plain", "reviewer-only") else 3)
     [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
     route = event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
     assert route["done"][first] is (scenario == "plain")
@@ -3263,13 +3337,15 @@ async def test_reserved_review_refusal_is_final_per_session(
     else:
         assert route == {"current": None, "done": {first: False}}
         assert event.notification_state == NOTIFICATION_PENDING
-        claims = event.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY]
-        if scenario == "full":
+        claims = event.payload[ticket_store.BATCH_PAYLOAD_KEY].get(ticket_store.AGENT_MENTIONS_KEY)
+        if scenario == "reviewer-only":
+            assert claims is None
+        elif scenario == "full":
             assert claims == {}
             monkeypatch.setattr(notifications, "MENTION_TICKETS_MAX", 1)
         else:
             assert claims == {mention_delivery_id(event, qa): "spent"}
-        initial = [first] if scenario == "full" else [first, qa]
+        initial = [first] if scenario in ("full", "reviewer-only") else [first, qa]
         if scenario == "disabled":
             enabled = False
         for _ in range(5):
@@ -3281,7 +3357,7 @@ async def test_reserved_review_refusal_is_final_per_session(
             board.sent.refused.add(replacement)
         assert await route_updates() == 2
         expected = [*initial, replacement]
-        accepted = [] if scenario in ("replaced", "full") else [qa]
+        accepted = [] if scenario in ("replaced", "full", "reviewer-only") else [qa]
         if scenario != "replacement-refused":
             accepted.append(replacement)
     state = NOTIFICATION_PENDING if scenario == "replacement-refused" else NOTIFICATION_QUEUED

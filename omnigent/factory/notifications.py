@@ -2958,7 +2958,24 @@ class FactoryNotifications:
         """Resolve the comment afresh without re-entering primary routing."""
         if not self._mentions_enabled():
             return None
+        roles = load_roles.read_so_far()
+        if roles is None:
+            return None
+        settings = factory_settings(project.config)
+        names = {role.id: role.name for role in roles.values()}
+        router = effective_router(settings, list(roles))
+        reviewers = reviewer_identities(settings)
+        author = event.actor.session_id
+        assert author is not None
+        text = str(event.payload.get("text") or "")
+        mentions = mentioned_roles(text, names, strict=True)
+        if not mentions:
+            return None
         if state is None:
+            # Only a review can hold an agent comment. Avoid polling for nonexistent work.
+            excluded = {router, *reviewers[:1]}
+            if all(r in excluded or roles[r].active_session_id == author for r in mentions):
+                return None
             # A held primary returns no event, even when it wrote a reservation or refusal.
             saved = self._runtime.tickets.notification_event(event)
             if saved is None or saved.notification_state != NOTIFICATION_PENDING:
@@ -2974,7 +2991,6 @@ class FactoryNotifications:
             or turn_level(self._runtime, project, TurnActor(event.actor.user_id)) is None
         ):
             return None
-        settings = factory_settings(project.config)
         stages = project_stages(settings)
         stage = stages.get(ticket.stage_id)
         if stage is None or stage.is_complete:
@@ -2985,14 +3001,9 @@ class FactoryNotifications:
             if latest and latest.position > event.position:
                 return None
 
-        roles = load_roles()
-        names = {role.id: role.name for role in roles.values()}
-        router = effective_router(settings, list(roles))
         review = review_stage(settings, stages)
-        reviewers = reviewer_identities(settings) if review and review.id == stage.id else []
-        author = event.actor.session_id
-        assert author is not None
-        text = str(event.payload.get("text") or "")
+        if review is None or review.id != stage.id:
+            reviewers = []
         kind = _relay_author(roles, author, router)
         standalone = True
         if reviewers:
@@ -3021,7 +3032,7 @@ class FactoryNotifications:
         if limit <= 0:
             return None
         targets = []
-        for identity_id in mentioned_roles(text, names, strict=True):
+        for identity_id in mentions:
             role = roles[identity_id]
             if identity_id in excluded or (
                 role.active_session_id and role.active_session_id in blocked
