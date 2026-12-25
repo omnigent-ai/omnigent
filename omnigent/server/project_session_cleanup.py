@@ -537,18 +537,15 @@ async def archive_project_member(
 class MissingHistoryStopUnavailable(OmnigentError):
     """An orphaned binding has no confirmed teardown evidence."""
 
-    def __init__(self, session_id: str, *, retryable: bool = False) -> None:
+    def __init__(self, session_id: str) -> None:
         super().__init__(
             f"Session '{session_id}' has missing history and its host can't confirm "
-            "that its runner exited; project cleanup can't proceed for it."
-            + (" Retry project cleanup once teardown can be confirmed." if retryable else ""),
+            "that its runner exited; retry project cleanup once teardown can be confirmed.",
             code=ErrorCode.CONFLICT,
             fields={
-                "cleanup_code": "partly_completed"
-                if retryable
-                else "missing_history_stop_unavailable",
+                "cleanup_code": "partly_completed",
                 "session_id": session_id,
-                "retryable": retryable,
+                "retryable": True,
             },
         )
 
@@ -557,12 +554,8 @@ async def verify_missing_project_members(
     request: Request,
     session_ids: list[str],
     conversation_store: ConversationStore,
-    *,
-    project_id: str,
 ) -> dict[str, tuple[str | None, str | None]]:
     """Keep orphan bindings only after exact-generation stop evidence is confirmed."""
-    from omnigent.server.routes._sessions.helpers import _collect_descendant_conversation_ids
-
     verified = {}
     registry = getattr(request.app.state, "host_registry", None)
     for session_id in session_ids:
@@ -576,35 +569,6 @@ async def verify_missing_project_members(
                 )
             except ConversationNotFoundError:
                 continue
-            if binding.runner_id is not None:
-                budget.reserve_full_preparation()
-                children = await _collect_descendant_conversation_ids(
-                    conversation_store, session_id, cleanup=True
-                )
-                budget.take(0)
-                budget.take(len(children))
-                targets = await asyncio.to_thread(
-                    conversation_store.get_conversations, children, label_keys=()
-                )
-                for child_id in children:
-                    child = targets.get(child_id)
-                    if child is None or child.project_id == project_id:
-                        raise MissingHistoryStopUnavailable(session_id, retryable=True)
-                    owner = child
-                    for _ in range(len(children)):
-                        if (
-                            owner.runner_id is not None
-                            or owner.parent_conversation_id == session_id
-                        ):
-                            break
-                        parent = targets.get(owner.parent_conversation_id or "")
-                        if parent is None:
-                            raise MissingHistoryStopUnavailable(session_id, retryable=True)
-                        owner = parent
-                    else:
-                        raise MissingHistoryStopUnavailable(session_id, retryable=True)
-                    if owner.runner_id is None or owner.runner_id == binding.runner_id:
-                        raise MissingHistoryStopUnavailable(session_id, retryable=True)
             if binding.runner_id is not None or binding.host_id is not None:
                 connection = (
                     registry.get(binding.host_id)
@@ -614,12 +578,12 @@ async def verify_missing_project_members(
                 if not binding.runner_id or not binding.host_id:
                     raise MissingHistoryStopUnavailable(session_id)
                 if registry is None or connection is None or connection.host_id != binding.host_id:
-                    raise MissingHistoryStopUnavailable(session_id, retryable=True)
+                    raise MissingHistoryStopUnavailable(session_id)
                 status = await _query_host_session_stop_status(
                     connection, registry, session_id, binding.runner_id
                 )
                 if status != "stopped":
-                    raise MissingHistoryStopUnavailable(session_id, retryable=status != "unknown")
+                    raise MissingHistoryStopUnavailable(session_id)
             verified[session_id] = (binding.runner_id, binding.host_id)
     return verified
 

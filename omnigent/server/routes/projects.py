@@ -520,7 +520,7 @@ def create_projects_router(
         try:
             for session_id, members in batches:
                 bindings = await verify_missing_project_members(
-                    request, missing_members[session_id], conversation_store, project_id=project.id
+                    request, missing_members[session_id], conversation_store
                 )
                 local[session_id], remote[session_id] = await preflight_project_family_archive(
                     request, members, conversation_store, reconcile_archived=True

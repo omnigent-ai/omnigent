@@ -883,10 +883,12 @@ async def test_factory_project_session_cleanup_and_delete(
             "timeout",
             "teardown_in_progress",
             "unknown",
+            "busy_host",
             "host_gone",
             "unbound_child",
             "unfiled_child",
             "inheriting_child",
+            "filed_child",
             "relaunch",
         )
     ],
@@ -897,9 +899,11 @@ async def test_project_cleanup_recovers_missing_family_history(
     import json
     from types import SimpleNamespace
 
+    from omnigent.host.connect import HostProcess, _RunnerHandle
     from omnigent.host.frames import HostHelloFrame
     from omnigent.host.session_stop_tracking import SessionStopTracking
     from omnigent.stores.host_store import HostStore
+    from tests._helpers.runner_lifetime import runner_lifetime_process
 
     enabled_users = {ALICE}
 
@@ -917,6 +921,9 @@ async def test_project_cleanup_recovers_missing_family_history(
     probes = []
     children = []
     raced = False
+    resources = contextlib.ExitStack()
+    busy_process = None
+    host = None
     try:
         async with _client(app) as client:
             created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
@@ -950,7 +957,8 @@ async def test_project_cleanup_recovers_missing_family_history(
                 app.state.host_store = hosts
                 sessions.set_host_id(root.id, host_id, workspace="/tmp/example")
                 sessions.set_runner_id(root.id, runner_id)
-                tracking = SessionStopTracking()
+                now = [0.0]
+                tracking = SessionStopTracking(timer=lambda: now[0])
                 if history != "unknown":
                     tracking.started(root.id, runner_id)
                 if history == "teardown_in_progress":
@@ -987,9 +995,11 @@ async def test_project_cleanup_recovers_missing_family_history(
                             ].set_result(
                                 {
                                     **frame,
-                                    "status": tracking.status(
+                                    "status": await host._session_stop_status(
                                         frame["session_id"], frame["runner_id"]
-                                    ),
+                                    )
+                                    if history == "busy_host"
+                                    else tracking.status(frame["session_id"], frame["runner_id"]),
                                 }
                             )
                         else:
@@ -1002,7 +1012,8 @@ async def test_project_cleanup_recovers_missing_family_history(
                 if history in {
                     "verified_stop",
                     "unfiled_child",
-                    "inheriting_child",
+                    "busy_host",
+                    "filed_child",
                     "relaunch",
                 }:
                     stopped = await client.post(
@@ -1012,6 +1023,34 @@ async def test_project_cleanup_recovers_missing_family_history(
                     )
                     assert stopped.status_code == 202, stopped.text
                     assert tracking.status(root.id, runner_id) == "stopped"
+                if history == "busy_host":
+                    host = HostProcess.__new__(HostProcess)
+                    host._session_stops = tracking
+                    host._runners = {}
+                    host._pending_runner_launches = {}
+                    host._runner_stop_tasks = set()
+                    host._maintenance_janitor = None
+                    now[0] = 3601
+                    assert tracking.status(root.id, runner_id) == "unknown"
+                    assert tracking.has_confirmed_exit(root.id, runner_id)
+                    busy_process = resources.enter_context(
+                        runner_lifetime_process(
+                            tmp_path / "unrelated-runner",
+                            "e" * 32,
+                            bootstrap=(
+                                "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                            ),
+                        )
+                    )
+                    tracking.started("f" * 32, "e" * 32)
+                    host._spawn_superseded_stop(
+                        "e" * 32,
+                        _RunnerHandle(busy_process, tmp_path / "runner.log", session_id="f" * 32),
+                        "f" * 32,
+                        stop_evidence=True,
+                    )
+                    assert host._runner_stop_tasks
+                    assert await host._session_stop_status(root.id, runner_id) == "unknown"
                 retained = sessions.get_profile_host_binding(root.id)
                 assert (retained.host_id, retained.runner_id) == (host_id, runner_id)
                 if history in {"offline", "unregistered", "host_gone"}:
@@ -1022,7 +1061,7 @@ async def test_project_cleanup_recovers_missing_family_history(
                         assert hosts.delete_host(host_id) is not None
                         assert sessions.get_profile_host_binding(root.id).host_id is None
 
-            if history in {"unbound_child", "unfiled_child", "inheriting_child"}:
+            if history in {"unbound_child", "unfiled_child", "inheriting_child", "filed_child"}:
                 child = sessions.create_conversation(
                     agent_id=AGENT_ID,
                     parent_conversation_id=root.id,
@@ -1030,10 +1069,11 @@ async def test_project_cleanup_recovers_missing_family_history(
                     runner_id="d" * 32 if history == "unfiled_child" else None,
                 )
                 permissions.grant(ALICE, child.id, LEVEL_OWNER)
-                unfiled = await client.patch(
-                    f"/v1/sessions/{child.id}", headers=AS_ALICE, json={"project_id": ""}
-                )
-                assert unfiled.status_code == 200, unfiled.text
+                if history != "filed_child":
+                    unfiled = await client.patch(
+                        f"/v1/sessions/{child.id}", headers=AS_ALICE, json={"project_id": ""}
+                    )
+                    assert unfiled.status_code == 200, unfiled.text
                 children.append(child.id)
                 if history == "unfiled_child":
                     grandchild = sessions.create_conversation(
@@ -1107,8 +1147,9 @@ async def test_project_cleanup_recovers_missing_family_history(
                 "upgrade_required": ("host_upgrade_required", True),
                 "timeout": ("partly_completed", True),
                 "teardown_in_progress": ("partly_completed", True),
-                "unknown": ("missing_history_stop_unavailable", False),
-                "host_gone": ("missing_history_stop_unavailable", False),
+                "unknown": ("partly_completed", True),
+                "busy_host": ("partly_completed", True),
+                "host_gone": ("partly_completed", True),
                 "inheriting_child": ("partly_completed", True),
                 "relaunch": ("partly_completed", True),
             }
@@ -1122,15 +1163,29 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert not sessions.get_conversation(sibling.id).archived
                 if history in {"unknown", "host_gone"}:
                     assert error["session_id"] == root.id and root.id in error["message"]
-                    assert "project cleanup can't proceed" in error["message"]
+                    assert "retry project cleanup" in error["message"]
                     assert "administrator" not in error["message"]
-                if history != "relaunch":
+                if history == "busy_host":
+                    assert busy_process is not None and busy_process.stdin is not None
+                    busy_process.stdin.close()
+                    await asyncio.wait_for(host._drain_runner_stop_tasks(), timeout=10)
+                    assert not host._runner_stop_tasks
+                    assert await host._session_stop_status(root.id, runner_id) == "stopped"
+                elif history == "inheriting_child":
+                    tracking.completed(root.id, runner_id)
+                    assert tracking.status(root.id, runner_id) == "stopped"
+                elif history == "relaunch":
+                    assert (
+                        raced and sessions.get_profile_host_binding(root.id).runner_id == "c" * 32
+                    )
+                    pending = await client.post(cleanup_url, headers=AS_ALICE)
+                    assert (
+                        pending.status_code == 409 and pending.json()["error"]["retryable"] is True
+                    )
+                    assert sessions.get_session_family_placements(anchor_id) == expected_placements
+                    tracking.completed(root.id, "c" * 32)
+                else:
                     return
-                assert raced and sessions.get_profile_host_binding(root.id).runner_id == "c" * 32
-                pending = await client.post(cleanup_url, headers=AS_ALICE)
-                assert pending.status_code == 409 and pending.json()["error"]["retryable"] is True
-                assert sessions.get_session_family_placements(anchor_id) == expected_placements
-                tracking.completed(root.id, "c" * 32)
                 response = await client.post(cleanup_url, headers=AS_ALICE)
 
             assert response.status_code == 200 and response.json()["remaining"] is False, (
@@ -1138,7 +1193,8 @@ async def test_project_cleanup_recovers_missing_family_history(
             )
             for child_id in children:
                 child = sessions.get_conversation(child_id)
-                assert child is not None and not child.archived and child.project_id is None
+                assert child is not None and child.archived is (history == "filed_child")
+                assert child.project_id is None
             if retained_binding:
                 status_queries = [
                     frame for frame in probes if frame["kind"] == "host.session_stop_status"
@@ -1170,6 +1226,15 @@ async def test_project_cleanup_recovers_missing_family_history(
         if peer is not None:
             peer.cancel()
             await asyncio.gather(peer, return_exceptions=True)
+        if (
+            busy_process is not None
+            and busy_process.stdin is not None
+            and not busy_process.stdin.closed
+        ):
+            busy_process.stdin.close()
+        if host is not None:
+            await asyncio.wait_for(host._drain_runner_stop_tasks(), timeout=10)
+        resources.close()
         app.state.factory.close()
 
 
