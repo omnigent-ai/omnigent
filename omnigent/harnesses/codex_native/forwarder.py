@@ -8534,11 +8534,7 @@ async def _inherited_turn_ids(
     response: CodexMessage,
 ) -> frozenset[str]:
     """
-    Return the turn ids a forked thread copied from the thread it forked from.
-
-    A Codex fork starts with its source thread's turns under the source's turn
-    ids. Codex names the source (``forkedFromId``, or ``parentThreadId`` for a
-    sub-agent) but not which turns were copied, so list the source's turns.
+    Return the turn ids a forked thread copied from its source thread.
 
     :param codex_client: Connected Codex app-server client.
     :param response: The forked thread's ``thread/resume`` or ``thread/read``

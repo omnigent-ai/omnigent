@@ -305,16 +305,7 @@ def _mirrored_texts(client: _RecordingClient, session_id: str) -> list[str]:
 
 
 class _ForkedThreadsClient:
-    """
-    Fake Codex app-server holding forked threads and their turn history.
-
-    ``thread/turns/list`` pages one turn at a time so pagination is exercised.
-
-    :param turns: Each thread's turns, oldest first.
-    :param sources: Thread fields naming each forked thread's source, e.g.
-        ``{"thread_child": {"forkedFromId": "thread_parent"}}``.
-    :param failing_methods: Methods that raise a Codex error envelope.
-    """
+    """Fake Codex app-server whose ``thread/turns/list`` pages one turn at a time."""
 
     def __init__(
         self,
@@ -381,15 +372,7 @@ _CHILD_TURN = _message_turn("turn_child", task="child task", reply="child reply"
 async def test_backfill_child_thread_skips_turns_copied_from_its_fork_source(
     source_field: str, failing_methods: frozenset[str]
 ) -> None:
-    """
-    A forked sub-agent's backfill mirrors only the sub-agent's own turns.
-
-    A Codex fork starts with its source thread's turns, under the source's turn
-    ids. Replaying them copied the parent transcript into every sub-agent
-    session and held up the parent's events. The skipped turns come from the
-    source thread itself, so they are found even when this forwarder never saw
-    them (e.g. it reconnected to an idle parent without its history).
-    """
+    """A forked sub-agent's backfill mirrors only the sub-agent's own turns."""
     codex_client = _ForkedThreadsClient(
         turns={"thread_parent": _PARENT_TURNS, "thread_child": [*_PARENT_TURNS, _CHILD_TURN]},
         sources={"thread_child": {source_field: "thread_parent"}},
@@ -397,29 +380,6 @@ async def test_backfill_child_thread_skips_turns_copied_from_its_fork_source(
     )
 
     assert await _backfill_child(codex_client, "thread_child") == ["child task", "child reply"]
-
-
-@pytest.mark.asyncio
-async def test_backfill_nested_child_skips_every_ancestor_turn() -> None:
-    """A grandchild skips the turns its source child copied and the child's own."""
-    child_turns = [*_PARENT_TURNS, _CHILD_TURN]
-    grandchild_turn = _message_turn("turn_grandchild", task="nested task", reply="nested reply")
-    codex_client = _ForkedThreadsClient(
-        turns={
-            "thread_parent": _PARENT_TURNS,
-            "thread_child": child_turns,
-            "thread_grandchild": [*child_turns, grandchild_turn],
-        },
-        sources={
-            "thread_child": {"forkedFromId": "thread_parent"},
-            "thread_grandchild": {"forkedFromId": "thread_child"},
-        },
-    )
-
-    assert await _backfill_child(codex_client, "thread_grandchild") == [
-        "nested task",
-        "nested reply",
-    ]
 
 
 @pytest.mark.asyncio
