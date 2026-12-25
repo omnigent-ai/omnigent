@@ -11588,27 +11588,32 @@ async def _auto_create_claude_terminal(
     given_project_instructions = latest_session_instructions(session_id)
     # A project config that changed since the check above can still refuse the launch here.
     try:
-        claude_args = await asyncio.to_thread(
-            augment_claude_args,
-            base_claude_args,
-            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
-            # Strict MCP discovery runs once the wrapper's cwd and environment are known.
-            defer_inherited_mcp_discovery=True,
-            bridge_dir=bridge_dir,
-            workspace=Path(workspace),
-            ap_server_url=server_url,
-            ap_auth_headers=_runner_headers,
-            bundle_dir=bundle_dir,
-            agent_name=agent_name,
-            skills_filter=skills_filter,
-            api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
-            model_overrides=claude_config.model_overrides if claude_config is not None else None,
-            subagent_router_dir=subagent_router_dir,
-            append_system_prompt=startup_instructions,
-            allowed_tools=routed_spawn_tools,
-            # The route-turn hook is registered only when this session can
-            # actually route; otherwise every submit would pay its round trip.
-            turn_routing=_claude_turn_router is not None,
+        # Settings writes are drained on cancellation so a retry's files are not overwritten.
+        claude_args = await _run_claude_settings_step(
+            functools.partial(
+                augment_claude_args,
+                base_claude_args,
+                active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                # Strict MCP discovery runs once the wrapper's cwd and environment are known.
+                defer_inherited_mcp_discovery=True,
+                bridge_dir=bridge_dir,
+                workspace=Path(workspace),
+                ap_server_url=server_url,
+                ap_auth_headers=_runner_headers,
+                bundle_dir=bundle_dir,
+                agent_name=agent_name,
+                skills_filter=skills_filter,
+                api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
+                model_overrides=claude_config.model_overrides
+                if claude_config is not None
+                else None,
+                subagent_router_dir=subagent_router_dir,
+                append_system_prompt=startup_instructions,
+                allowed_tools=routed_spawn_tools,
+                # The route-turn hook is registered only when this session can
+                # actually route; otherwise every submit would pay its round trip.
+                turn_routing=_claude_turn_router is not None,
+            )
         )
     except BaseException as augment_error:
         release_offer()
@@ -11697,11 +11702,13 @@ async def _auto_create_claude_terminal(
         )
         # The runner's environment sets the mode and the owner's records; the terminal's own config
         # (e.g. a CLAUDE_CONFIG_DIR wrapper) is one more approval source.
-        declined_servers = await asyncio.to_thread(
-            decline_project_mcp_servers_in_settings,
-            bridge_dir,
-            None if hides_cwd else launch_cwd,
-            terminal_env=launch_env,
+        declined_servers = await _run_claude_settings_step(
+            functools.partial(
+                decline_project_mcp_servers_in_settings,
+                bridge_dir,
+                None if hides_cwd else launch_cwd,
+                terminal_env=launch_env,
+            )
         )
         await _run_claude_settings_step(
             functools.partial(

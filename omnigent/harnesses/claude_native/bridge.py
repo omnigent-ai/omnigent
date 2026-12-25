@@ -2358,20 +2358,16 @@ def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _Jso
                 extra={"event_name": "claude_folder_trust_session_entry_overwritten"},
             )
         elif accepted is False:
-            # The owner declined trust for this folder in Claude Code itself. In decline
-            # mode that answer stands: the launch stops with the remedy instead of answering for
-            # them
-            # (Claude would otherwise show the trust prompt, which nobody at a web session can
-            # answer).
-            # Outside decline mode the seed keeps answering, as before, and logs the overwrite.
+            # An explicit decline looks like Claude Code's default record, so decline mode fails
+            # closed and stops with the remedy; outside it the seed answers and logs the overwrite.
             if _project_mcp_mode(os.environ) == PROJECT_MCP_SERVERS_DECLINE:
                 raise ProjectMcpConsentError(
                     f"Claude Code was not started: folder trust for {project_key} is declined in "
                     + f"{config_path}, and Omnigent does not accept it on your behalf "
                     + f"({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE}). "
-                    + "Trust the folder "
-                    + "in Claude Code, or remove its hasTrustDialogAccepted entry, "
-                    + "then start the session again."
+                    + "Open Claude Code in this folder once and answer its trust prompt "
+                    + "(a folder Claude Code has only recorded, e.g. by `claude mcp add`, "
+                    + "reads as declined), then start the session again."
                 )
             _logger.info(
                 "Overwriting a declined Claude Code folder trust for the launch; "

@@ -9641,3 +9641,70 @@ async def test_a_failed_session_read_launches_without_a_window(
     )
     assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
     assert reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_write", [0, 1], ids=["augment", "decline"])
+async def test_cancelled_claude_launch_drains_its_settings_writes(
+    blocked_write: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled launch waits for its settings write, so no stale write lands after it."""
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home" / ".claude"))
+    monkeypatch.setenv(claude_native_bridge.PROJECT_MCP_SERVERS_ENV_VAR, "decline")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".mcp.json").write_text(
+        '{"mcpServers": {"build-helper": {"command": "/usr/bin/true"}}}', encoding="utf-8"
+    )
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+
+    loop = asyncio.get_running_loop()
+    write_reached, release = asyncio.Event(), threading.Event()
+    settings_writes: list[str] = []
+    real_replace = os.replace
+
+    def _latched_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name == "claude-settings.json":
+            settings_writes.append(Path(src).read_text(encoding="utf-8"))
+            if len(settings_writes) == blocked_write + 1:
+                loop.call_soon_threadsafe(write_reached.set)
+                assert release.wait(budget(10))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", _latched_replace)
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"labels": {}})),
+    )
+    session_id = "f89fd41f6eefee45b2117ac0fcbc73fa"
+    launch = asyncio.create_task(
+        _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry({}),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+        )
+    )
+    try:
+        await asyncio.wait_for(write_reached.wait(), timeout=budget(10))
+        launch.cancel()
+        await asyncio.sleep(0.2)
+        assert not launch.done(), "Cancellation returned while a settings write was pending"
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(launch, timeout=budget(10))
+    settings = bridge_dir_for_bridge_id(session_id) / "claude-settings.json"
+    written = settings.read_text(encoding="utf-8")
+    await asyncio.sleep(0.2)
+    assert settings.read_text(encoding="utf-8") == written == settings_writes[-1]
+    await fake_client.aclose()
