@@ -126,7 +126,8 @@ class _ProviderLauncher(_Launcher):
             raise self._recording.selection_error
         if context.user_id not in self._recording.allowed_users:
             raise SandboxProfileAccessDenied("private membership was revoked")
-        if profile != self._recording.provider_profile:
+        # Saved references carry identity only, not discovery metadata like harnesses.
+        if profile != self._recording.provider_profile.model_copy(update={"harnesses": None}):
             raise SandboxProfileChanged("private profile configuration changed")
         self._owner = context.user_id
         self._profile = copy.deepcopy(_PROVIDER_CONFIG)

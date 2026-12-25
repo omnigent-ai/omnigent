@@ -7,6 +7,7 @@
  * removes one. A shared workflow offers Run and Clone; only its owner changes it.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useMemo, useState } from "react";
 import { Loader2Icon, SearchIcon, TriangleAlertIcon, WorkflowIcon } from "lucide-react";
 
@@ -35,6 +36,7 @@ import { cn } from "@/lib/utils";
 import { useCloneWorkflow, useCreateWorkflowDraft } from "@/hooks/useWorkflow";
 
 export function WorkflowsPage() {
+  useDocumentTitle("Workflows");
   const { workflows, isLoading, isError, refresh, pagination } = useSavedWorkflows();
   const shared = useSharedWorkflows();
   const createDraft = useCreateWorkflowDraft();

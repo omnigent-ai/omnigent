@@ -2182,7 +2182,9 @@ describe("useWorkspaceFileExists", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
     await relist();
     // The kept listing no longer proves a miss absent.
-    expect(result.current.sibling).toMatchObject({ exists: false, settled: false });
+    await waitFor(() =>
+      expect(result.current.sibling).toMatchObject({ exists: false, settled: false }),
+    );
     expect(result.current.cited).toMatchObject({ exists: true, settled: true });
     // A host known down disables the check, which leaves the answer standing.
     onlineMock.mockReturnValue(false);

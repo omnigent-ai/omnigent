@@ -7,6 +7,7 @@ Account deletion already removes a user's ``preferences`` rows.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
-from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.preference_rows import insert_preference_row_if_missing, upsert_preference_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -37,6 +38,21 @@ SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
+# The session the user last made their Main session.
+MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
+# A stored session id is a short JSON string; readers stop past this.
+_MAX_MAIN_SESSION_VALUE_BYTES = 512
+
+
+def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
+    """Decode a stored Main session id; ``None`` when missing or unreadable."""
+    if raw is None:
+        return None
+    try:
+        value = json.loads(decode(raw, max_decoded_bytes=_MAX_MAIN_SESSION_VALUE_BYTES) or "null")
+    except (ValueError, TypeError, zstandard.ZstdError):
+        return None
+    return value if isinstance(value, str) and value else None
 
 
 class UserSettingsStore:
@@ -159,6 +175,63 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
         return value or None
+
+    def read_main_session(self, *, user_id: str | None) -> str | None:
+        """Return the session the user last made their Main session, or ``None``.
+
+        It may since have been archived or deleted; callers check.
+        """
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_main_session") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == MAIN_SESSION_ID_KEY,
+                )
+            )
+        return _decode_main_session_id(raw)
+
+    def replace_main_session(
+        self, session_id: str, *, expected: str | None, user_id: str | None
+    ) -> str | None:
+        """Make *session_id* the user's Main session if it is still *expected*.
+
+        The caller decided from *expected* that the previous one may be
+        replaced; the swap happens only while the stored id still equals it,
+        so two concurrent requests can't both win.
+
+        :returns: ``None`` once stored, or the stored id that differed from
+            *expected*, for the caller to decide again.
+        """
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> str | None:
+            require_active_account(session, user_id)
+            insert_preference_row_if_missing(
+                session, user_id=preference_user_id, key=MAIN_SESSION_ID_KEY, value="null"
+            )
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary))
+                .where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == MAIN_SESSION_ID_KEY,
+                )
+                .with_for_update()
+            )
+            current = _decode_main_session_id(raw)
+            if current != expected:
+                return current
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=MAIN_SESSION_ID_KEY,
+                value=json.dumps(session_id),
+            )
+            return None
+
+        return run_write_transaction(self._session_immediate, "replace_main_session", write)
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

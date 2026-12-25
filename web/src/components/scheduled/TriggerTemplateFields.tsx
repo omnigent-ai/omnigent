@@ -120,6 +120,7 @@ export function TriggerTemplateFields({
   instructionsMaxChars = MAX_INSTRUCTIONS_CHARS,
   instructionsUpgradeHint = null,
   hideInstructions = false,
+  defaultInstructions,
 }: {
   source: TriggerSource;
   fields: TriggerFields;
@@ -136,6 +137,8 @@ export function TriggerTemplateFields({
   instructionsAreDetails?: boolean;
   /** Runs follow the chosen workflow as saved, so there are no instructions to edit. */
   hideInstructions?: boolean;
+  /** The original Factory preset, available to restore while creating an intake. */
+  defaultInstructions?: string;
   /** The matching MCP service, which replaces the warning that one is needed. */
   mcpService?: TriggerMcpService;
   /** From triggerMessageBudget: smaller where the server or host is older. */
@@ -690,6 +693,23 @@ export function TriggerTemplateFields({
               <div className="flex flex-col gap-1.5">
                 {instructionsAreDetails && (
                   <Label htmlFor="task-trigger-instructions">{WORKFLOW_DETAILS_LABEL}</Label>
+                )}
+                {defaultInstructions && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-sm text-muted-foreground">
+                      Factory wrote these default instructions. Edit them to customize.
+                    </p>
+                    {fields.instructions !== defaultInstructions && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => onChange({ ...fields, instructions: defaultInstructions })}
+                      >
+                        Reset to default
+                      </Button>
+                    )}
+                  </div>
                 )}
                 <Textarea
                   id="task-trigger-instructions"

@@ -202,7 +202,7 @@ describe("navigateAfterArchiving", () => {
 });
 
 describe("leaveSessionView", () => {
-  const conversation = { id: "a", labels: { omni_project: "Payments" }, project_id: null };
+  const conversation = { id: "a", labels: {}, project_id: null };
 
   it("starts New session in a filed session's project when it was the last one live", () => {
     // Filing sets project_id and clears the project label.
@@ -236,22 +236,18 @@ describe("leaveSessionView", () => {
 });
 
 describe("helpers", () => {
-  it("starts a new session in the archived session's project, by id or by its older label", () => {
+  it("starts a new session in the archived session's project, by project id", () => {
     queryClient.setQueryData(["projects"], [{ id: "p-7", name: "Q3 plans", icon: null }]);
     expect(newSessionPathFor(queryClient, { labels: {}, project_id: "p-7" })).toBe(
       "/?project=Q3%20plans",
     );
-    expect(
-      newSessionPathFor(queryClient, { labels: { omni_project: "Payments" }, project_id: null }),
-    ).toBe("/?project=Payments");
+    expect(newSessionPathFor(queryClient, { labels: {}, project_id: null })).toBe("/");
     expect(newSessionPathFor(queryClient, { labels: {}, project_id: null })).toBe("/");
   });
 
-  it("falls back to the label, then home, for a project the list doesn't have", () => {
+  it("returns home for a project the list does not have", () => {
     queryClient.setQueryData(["projects"], []);
-    expect(
-      newSessionPathFor(queryClient, { labels: { omni_project: "Payments" }, project_id: "p-9" }),
-    ).toBe("/?project=Payments");
+    expect(newSessionPathFor(queryClient, { labels: {}, project_id: "p-9" })).toBe("/");
     expect(newSessionPathFor(queryClient, { labels: {}, project_id: "p-9" })).toBe("/");
   });
 
