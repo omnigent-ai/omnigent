@@ -247,37 +247,37 @@ def create_comments_router(
         :returns: The created comment as a serialized dict.
         :raises OmnigentError: 401/403/404 if the user lacks edit permission.
         """
-        user_id = get_user_id(request, auth_provider)
-        await _require_session_access(user_id, session_id, LEVEL_EDIT)
-        # Store writes run in a worker thread so a slow database doesn't stall the
-        # event loop. Joined: a cancelled request still waits for its write to land.
-        comment = await to_thread_joined(
-            store.add,
-            conversation_id=session_id,
-            path=body.path,
-            body=body.body,
-            start_index=body.start_index,
-            end_index=body.end_index,
-            anchor_content=body.anchor_content,
-            anchor_metadata=body.anchor_metadata,
-            # Map the single-user "local" sentinel to None (matching the
-            # sessions/messages write paths) so single-user comments record
-            # no author and stay editable/deletable by any editor — both the
-            # author-only server gate (``_require_comment_author``) and the
-            # client's Edit/Delete affordances key off ``created_by is None``.
-            created_by=attribution_user(user_id),
-        )
-        session_triggers.notify("comment.created", session_id, occurrence=comment.id)
-        activity_reporting.report_activity(
+        with activity_reporting.activity_report(
             "comment.created",
             session_id=session_id,
-            actor_id=user_id,
             http_status=200,
             request=request,
             body=body,
-            result=comment,
-        )
-        return asdict(comment)
+        ) as report:
+            user_id = get_user_id(request, auth_provider)
+            report.actor_id = user_id
+            await _require_session_access(user_id, session_id, LEVEL_EDIT)
+            # Store writes run in a worker thread so a slow database doesn't stall the
+            # event loop. Joined: a cancelled request still waits for its write to land.
+            comment = await to_thread_joined(
+                store.add,
+                conversation_id=session_id,
+                path=body.path,
+                body=body.body,
+                start_index=body.start_index,
+                end_index=body.end_index,
+                anchor_content=body.anchor_content,
+                anchor_metadata=body.anchor_metadata,
+                # Map the single-user "local" sentinel to None (matching the
+                # sessions/messages write paths) so single-user comments record
+                # no author and stay editable/deletable by any editor — both the
+                # author-only server gate (``_require_comment_author``) and the
+                # client's Edit/Delete affordances key off ``created_by is None``.
+                created_by=attribution_user(user_id),
+            )
+            report.result = comment
+            session_triggers.notify("comment.created", session_id, occurrence=comment.id)
+            return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")
     async def list_comments(

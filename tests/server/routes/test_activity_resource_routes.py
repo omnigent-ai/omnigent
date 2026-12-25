@@ -3,8 +3,7 @@
 Each route reports once its outcome is known, to the observer an embedding
 application installs, with what the route has in hand: the stored comment, the
 stored file's resource, the shell request's body, the permission granted or
-revoked. A failed upload or shell command reports the error it raised; a refused
-comment or permission change isn't reported.
+revoked. A failed or refused operation reports the error it raised.
 """
 
 from __future__ import annotations
@@ -190,9 +189,20 @@ async def test_a_permission_change_reports_the_grantee_and_level(
     assert changed.error is None
 
 
-@pytest.mark.parametrize("change", ["comment", "grant", "revoke"])
-async def test_a_refused_comment_or_permission_change_reports_nothing(
-    auth_client: httpx.AsyncClient, db_uri: str, change: str
+@pytest.mark.parametrize(
+    ("change", "name", "attributes"),
+    [
+        ("comment", "comment.created", {}),
+        ("grant", "session.permission_changed", {}),
+        ("revoke", "session.permission_changed", {"grantee": _BOB, "level": None}),
+    ],
+)
+async def test_a_refused_comment_or_permission_change_reports_its_error(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    change: str,
+    name: str,
+    attributes: dict[str, object],
 ) -> None:
     # Alice holds no grant on this session.
     session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
@@ -205,7 +215,16 @@ async def test_a_refused_comment_or_permission_change_reports_nothing(
         response = await _change_permission(auth_client, session_id, change)
 
     assert response.status_code == 404
-    assert observer.reports == []
+    (refused,) = observer.reports
+    assert (refused.name, refused.session_id, refused.http_status, refused.actor_id) == (
+        name,
+        session_id,
+        404,
+        _ALICE,
+    )
+    assert type(refused.error) is OmnigentError
+    assert refused.result is None
+    assert refused.attributes == attributes
 
 
 # -- file uploads ---------------------------------------------------------------------

@@ -37,14 +37,14 @@ didn't reach is absent.
     ``turn_outcome``, ``turn_completed``, ``error_code`` (the turn error's code), and
     ``harness`` when the server resolved the session's harness to handle the status.
 ``comment.created``
-    ``POST /v1/sessions/{id}/comments`` stored a comment. A refused one isn't reported.
+    ``POST /v1/sessions/{id}/comments``.
 ``file.uploaded``
     ``POST /v1/sessions/{id}/resources/files``. ``size`` (bytes) and ``content_type``.
 ``shell.run``
     A shell command request against a session's environment. ``environment_id``.
 ``session.permission_changed``
-    A session permission was granted or revoked; a refused change isn't reported.
-    ``grantee``, and ``level``: the granted level, ``None`` on a revoke.
+    A session permission grant or revoke. ``grantee``, and ``level``: the granted
+    level, ``None`` on a revoke.
 ``session.updated``
     ``PATCH /v1/sessions/{id}``. When it set or cleared the model, once that change
     stands (a live one once the terminal applied it): ``model`` (the new model, ``None``
