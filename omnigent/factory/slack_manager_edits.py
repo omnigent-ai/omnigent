@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import (
     MANAGED_CONNECTION_MESSAGE,
+    UNVERIFIED,
     managed_run_problem,
     managed_task_message,
     managed_tasks,
@@ -53,7 +54,6 @@ def manager_mutation_guard(
         if not factory.beta_ready():
             raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
 
-        from omnigent.factory.beta.connection_rules import ConnectionRule
         from omnigent.factory.beta.watcher_ownership import OWNERSHIP_READ_ERRORS
 
         runtime = factory
@@ -79,21 +79,9 @@ def manager_mutation_guard(
             except OWNERSHIP_READ_ERRORS as error:
                 raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
             payload = documents.get(marker)
-            if marker in documents:
-                try:
-                    if payload is None or payload.get("provider") not in (
-                        "jira",
-                        "linear",
-                        "github",
-                        "pagerduty",
-                    ):
-                        raise ValueError("The connection rule is unreadable")
-                    ConnectionRule.from_payload(payload)
-                except (KeyError, TypeError, ValueError) as error:
-                    raise OmnigentError(
-                        MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT
-                    ) from error
             if ownership is not None:
+                if ownership["kind"] == UNVERIFIED:
+                    raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
                 problem = (
                     managed_run_problem(ownership, payload, current.id, opted_in)
                     if action == "run"
