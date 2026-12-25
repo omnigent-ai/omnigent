@@ -23,6 +23,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS, AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -569,6 +570,32 @@ async def test_with_factory_on_a_runner_token_call_without_a_source_header_is_sc
     assert alice["other_session"] in seen
     own = await client.get(f"/v1/sessions/{alice['own_session']}", headers=alice["agent"])
     assert own.status_code == 200, own.text
+
+    # A worker created by one caller remains reachable when its runner hosts both projects.
+    store.set_labels(saved.id, {CREATED_BY_SESSION_LABEL_KEY: source.id})
+    path = f"/v1/sessions/{saved.id}"
+    assert (await client.get(path, headers=token_only)).status_code == 404
+    assert (await client.get(path, headers=alice["agent"])).status_code == 200
+    client.headers.update(token_only)
+    results = {}
+    for tool_name, arguments in (
+        ("sys_session_get_info", {"session_id": saved.id}),
+        ("sys_session_update", {"session_id": saved.id, "title": "Updated worker"}),
+        ("sys_session_list", {"created_by_this_session": True}),
+    ):
+        results[tool_name] = json.loads(
+            await execute_tool(
+                tool_name=tool_name,
+                arguments=json.dumps(arguments),
+                conversation_id=source.id,
+                server_client=client,
+            )
+        )
+    assert not {name: result for name, result in results.items() if "error" in result}
+    assert results["sys_session_get_info"]["session_id"] == saved.id
+    assert results["sys_session_update"]["status"] == "updated"
+    assert store.get_conversation(saved.id).title == "Updated worker"
+    assert saved.id in {row["session_id"] for row in results["sys_session_list"]["sessions"]}
 
 
 async def test_with_factory_on_an_agent_is_refused_its_owners_unfiled_sessions(
