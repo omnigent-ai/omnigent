@@ -2333,16 +2333,20 @@ def _claude_internal_write_files() -> list[pathlib.Path]:
 
 
 def _sandbox_cwd_path(spec_cwd: str | None, *, selected_cwd: str | None = None) -> pathlib.Path:
-    """The sandbox root as named, before symlinks are resolved."""
-    base = pathlib.Path(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd()).resolve(
-        strict=False
+    """The sandbox root as named, before symlinks are resolved.
+
+    The runner workspace keeps its spelling too, so the pin sees a link in it.
+    """
+    base = pathlib.Path(
+        os.path.abspath(os.environ.get("OMNIGENT_RUNNER_WORKSPACE") or os.getcwd())
     )
+    resolved_base = base.resolve(strict=False)
     path = pathlib.Path(selected_cwd if selected_cwd is not None else spec_cwd or base)
     if (
         spec_cwd
         and pathlib.Path(spec_cwd) != pathlib.Path(".")
         and not pathlib.Path(spec_cwd).is_absolute()
-        and (base / path).resolve(strict=False) == base
+        and (base / path).resolve(strict=False) == resolved_base
     ):
         return base / spec_cwd
     return base / path

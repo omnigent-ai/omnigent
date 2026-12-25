@@ -75,7 +75,9 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> dict[str, SandboxPolicy]:
 
 def _os_env() -> OSEnvSpec:
     # The launch path reads the sandbox's write grants, so the fake carries them (empty).
-    sandbox = SimpleNamespace(type="linux_bwrap", write_path_specs=[], write_files=None)
+    sandbox = SimpleNamespace(
+        type="linux_bwrap", write_path_specs=[], cwd_allow_hidden=None, write_files=None
+    )
     return cast(OSEnvSpec, SimpleNamespace(sandbox=sandbox))
 
 

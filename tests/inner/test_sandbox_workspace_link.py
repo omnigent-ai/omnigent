@@ -447,6 +447,13 @@ def test_directory_targets_inside_the_grant_and_masked_names_are_judged_separate
     (grant / "dot").symlink_to(".cache")
     refused = find_refused_workspace_link(grant / "dot", [grant])
     assert refused is not None and "dot-named" in refused.reason
+    # Names the masker leaves visible: .venv by default, or the spec's cwd_allow_hidden.
+    (grant / "env").symlink_to(".venv/project")
+    assert find_refused_workspace_link(grant / "env", [grant]) is None
+    assert find_refused_workspace_link(grant / "dot", [grant], allow_hidden=[".cache"]) is None
+    assert find_refused_workspace_link(grant / "dot", [grant], allow_hidden=["*"]) is None
+    refused = find_refused_workspace_link(grant / "env", [grant], allow_hidden=[])
+    assert refused is not None and "dot-named" in refused.reason
 
 
 def test_benign_layouts_are_allowed(tmp_path: Path) -> None:
@@ -544,6 +551,29 @@ def test_a_new_claude_sdk_session_is_refused_after_a_link_swap_in_a_write_grant(
     # The harness reports the refusal as a preparation error that keeps the message.
     with pytest.raises(HarnessSandboxPreparationError, match=r"(?i)refus"):
         ClaudeSDKExecutor(cwd=str(work / "api"), os_env=spec)
+
+
+def test_a_claude_sdk_rebuild_keeps_a_link_in_the_runner_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The runner workspace is named through a link the sandbox could re-point, and the
+    # session's relative cwd is under it. Claude must pin it by that name, so a swap is seen.
+    home = tmp_path / "home"
+    (home / "ws" / "api").mkdir(parents=True)
+    (home / ".hidden" / "api").mkdir(parents=True)
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(home / "ws"))
+    spec = _spec(Path("api"), write_paths=[str(home)])
+    named = claude_sdk_executor._sandbox_cwd_path("api")
+    assert named == home / "ws" / "api"
+    pin_session_workspace(spec, named, policy=_policy([home]))
+    (home / "ws").rename(home / "ws.old")
+    (home / "ws").symlink_to(home / ".hidden")
+
+    assert claude_sdk_executor._sandbox_cwd_path("api") == home / "ws" / "api"
+    with pytest.raises(WorkspaceLinkRefused, match=r"(?i)refus"):
+        pin_session_workspace(
+            spec, claude_sdk_executor._sandbox_cwd_path("api"), policy=_policy([home])
+        )
 
 
 class _PinReached(BaseException):
@@ -788,7 +818,7 @@ def test_a_dotdot_after_a_link_is_refused_while_the_sandbox_is_active(tmp_path: 
         pin_session_workspace(spec, raw, policy=_policy([data]))
 
 
-def test_a_link_flipped_inside_a_write_grant_is_refused_on_a_rebuild_without_the_opt_out(
+def test_a_link_flipped_inside_a_write_grant_is_refused_on_a_rebuild_even_with_the_opt_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The target stays inside the grant, so only the pin's re-pin rule can refuse it.
@@ -801,8 +831,10 @@ def test_a_link_flipped_inside_a_write_grant_is_refused_on_a_rebuild_without_the
     (work / "api").symlink_to(work / "other")
     with pytest.raises(WorkspaceLinkRefused, match=r"(?i)refus"):
         pin_session_workspace(spec, work / "api", policy=policy)
+    # The opt-out covers only the session-start check; the established pin still holds.
     monkeypatch.setenv(WORKSPACE_LINK_OPT_OUT_ENV, "1")
-    assert pin_session_workspace(spec, work / "api", policy=policy) == (work / "other").resolve()
+    with pytest.raises(WorkspaceLinkRefused, match=r"(?i)refus"):
+        pin_session_workspace(spec, work / "api", policy=policy)
 
 
 @pytest.mark.parametrize("launch_path", sorted(_PIN_LAUNCH_PATHS))
@@ -947,8 +979,8 @@ def test_a_relative_name_is_still_resolved_against_the_process_cwd(
         pin_session_workspace(spec, work / "api", policy=policy)
 
 
-def test_the_moved_workspace_refusal_names_the_runner_opt_out(tmp_path: Path) -> None:
-    # The pin lives in the runner, so the refusal must name what clears it, not a new session.
+def test_the_moved_workspace_refusal_names_what_clears_the_pin(tmp_path: Path) -> None:
+    # The pin outlives sessions and the opt-out, so the refusal names what does clear it.
     home, work = _home(tmp_path)
     spec = _spec(work / "api", write_paths=[str(work)])
     policy = _policy([work])
@@ -956,4 +988,5 @@ def test_the_moved_workspace_refusal_names_the_runner_opt_out(tmp_path: Path) ->
     _swap_workspace_for_ssh_link(home, work)
     with pytest.raises(WorkspaceLinkRefused) as refused:
         pin_session_workspace(spec, work / "api", policy=policy)
-    assert f"{WORKSPACE_LINK_OPT_OUT_ENV}=1" in str(refused.value)
+    assert "restarting the runner" in str(refused.value)
+    assert WORKSPACE_LINK_OPT_OUT_ENV not in str(refused.value)

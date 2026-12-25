@@ -3649,10 +3649,8 @@ def _swapped_workspace_message(pin: WorkspacePin, detail: str, grant: Path | Non
     return (
         f"os_env workspace {pin.path} {detail}, but the session pinned it{where} when it "
         "started; the sandbox could have re-pointed that link. Refusing to launch: "
-        "restore the workspace directory. The pin is held by the runner, so a new session "
-        f"does not clear it. To launch anyway, set {WORKSPACE_LINK_OPT_OUT_ENV}=1 in the "
-        "runner's environment so the next launch re-pins it (operator opt-out; the guard is on "
-        "by default)."
+        "restore the workspace directory. The pin lasts as long as the process that "
+        "launches the sandbox, so a new session does not clear it; restarting the runner does."
     )
 
 
@@ -3682,7 +3680,11 @@ def verify_sandbox_workspace(sandbox: SandboxPolicy, cwd: str | os.PathLike[str]
 
 
 def find_refused_workspace_link(
-    raw_cwd: Path, grants: Sequence[Path], *, refuse_links_under_grants: bool = False
+    raw_cwd: Path,
+    grants: Sequence[Path],
+    *,
+    refuse_links_under_grants: bool = False,
+    allow_hidden: Sequence[str] = DEFAULT_CWD_ALLOW_HIDDEN,
 ) -> RefusedWorkspaceLink | None:
     """Return the first link on ``raw_cwd``'s path that a sandboxed session must not start on.
 
@@ -3690,7 +3692,8 @@ def find_refused_workspace_link(
     target is checked too (a user's link above a grant can be re-pointed by the agent). A
     link whose parent lies under a write grant is refused when its target leaves every
     grant, or when it lands on a dot-named path under the grant that the dotfile masker
-    hides. Links outside every grant are followed but not refused. With
+    hides (a name ``allow_hidden`` lists, or any with ``"*"``, is not hidden). Links outside
+    every grant are followed but not refused. With
     ``refuse_links_under_grants``, any link under a grant is refused, whatever its target,
     because the sandbox could have written it.
     """
@@ -3737,7 +3740,8 @@ def find_refused_workspace_link(
                 )
             grant = max(staying, key=lambda item: len(item.parts))
             relative = resolved.relative_to(grant)
-            if relative.parts and relative.parts[0].startswith("."):
+            top = relative.parts[0] if relative.parts else ""
+            if top.startswith(".") and "*" not in allow_hidden and top not in allow_hidden:
                 return RefusedWorkspaceLink(
                     candidate,
                     target,
@@ -3782,8 +3786,9 @@ def _session_write_grants(spec: OSEnvSpec, raw_cwd: Path) -> list[Path]:
 
 
 # Session workspace pins, keyed by the workspace path as written. A pin records the resolved
-# path a workspace had when a sandboxed launch first bound it. It lives for the runner process,
-# not on any spec object, so a clone, a re-dispatch or a harness encoding cannot drop it.
+# path a workspace had when a sandboxed launch first bound it. It lives for the launching
+# process, not on any spec object, so a clone, a re-dispatch or a harness encoding cannot drop
+# it. A harness in its own process (claude-sdk) starts empty when that process is replaced.
 _WORKSPACE_PINS: dict[str, WorkspacePin] = {}
 _WORKSPACE_PINS_LOCK = threading.Lock()
 
@@ -3831,13 +3836,11 @@ def _may_repin(spec: OSEnvSpec, workspace: Path) -> bool:
     """Whether a pinned name that now resolves elsewhere may be pinned to its new target.
 
     A link on the name's path under a declared write grant could have been re-pointed by the
-    sandbox, so it stays refused unless the runner opts out. A link that no grant covers is
-    one the user re-points, and it is followed as before.
+    sandbox, so it stays refused; the runner's opt-out covers only the session-start check.
+    A link that no grant covers is one the user re-points, and it is followed as before.
     """
     if not workspace.is_dir():
         return False
-    if _workspace_link_opt_out():
-        return True
     return (
         find_refused_workspace_link(
             workspace, _declared_write_grants(spec, workspace), refuse_links_under_grants=True
@@ -3892,7 +3895,9 @@ def pin_session_workspace(
             if not _may_repin(spec, absolute):
                 raise
     elif not _workspace_link_opt_out():
-        link = find_refused_workspace_link(absolute, _session_write_grants(spec, absolute))
+        link = find_refused_workspace_link(
+            absolute, _session_write_grants(spec, absolute), allow_hidden=_allowed_hidden(spec)
+        )
         if link is not None:
             raise WorkspaceLinkRefused(_pre_session_link_message(absolute, link))
     if not absolute.is_dir():
@@ -3905,6 +3910,14 @@ def pin_session_workspace(
         else:
             _WORKSPACE_PINS[key] = captured
     return Path(captured.path)
+
+
+def _allowed_hidden(spec: OSEnvSpec) -> Sequence[str]:
+    """The top-level dot-names the spec's sandbox leaves unmasked."""
+    sandbox = spec.sandbox or _default_sandbox_for_platform()
+    if sandbox.cwd_allow_hidden is not None:
+        return sandbox.cwd_allow_hidden
+    return DEFAULT_CWD_ALLOW_HIDDEN
 
 
 def _workspace_link_opt_out() -> bool:
