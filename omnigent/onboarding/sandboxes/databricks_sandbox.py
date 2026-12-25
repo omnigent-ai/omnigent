@@ -708,8 +708,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         workspace is prepared and the host is started detached under the
         standard restart supervisor.
         """
-        # Everything the host needs before it starts goes in one exec: each exec
-        # is a round trip to the sandbox API, and the host waits behind them all.
         before = [_STOP_PREVIOUS_HOST_COMMAND]
         prepare_envs: dict[str, str] = {}
         if self._proxy_bearer:

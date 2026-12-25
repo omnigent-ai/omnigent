@@ -599,7 +599,7 @@ def test_start_host_starts_a_waiting_host_before_cloning() -> None:
     """A host that can wait starts first, and is told to dial once the repos are cloned."""
     api = _FakeApi()
     api.exec_results = [
-        _stdout("/home/u\nhost-waits-for-workspace"),  # prepare exec + host capability
+        _stdout("/home/u\nhost-waits-for-workspace"),  # config write, $HOME, host capability
         _stdout("launched\n"),  # detached host launch
         _stdout(""),  # git clone
         _stdout(""),  # open the dial gate
@@ -703,7 +703,7 @@ def test_start_host_without_proxy_bearer_sets_no_bearer_env() -> None:
 def test_host_launch_logs_under_home_and_holds_a_lock() -> None:
     """$HOME survives a stop; the lock makes a replayed launch exit, not double-start."""
     api = _FakeApi()
-    api.exec_results = [_stdout("/home/u")]  # the prepare exec's $HOME
+    api.exec_results = [_stdout("/home/u")]
     _launcher(api).start_host(
         "sb-1",
         token="launch-token",
