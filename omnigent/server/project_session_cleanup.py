@@ -19,6 +19,14 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
+from omnigent.server.project_cleanup_walks import (
+    CleanupAncestry,
+    CleanupPending,
+    cleanup_teardown_scope,
+    cleanup_walk_scope,
+    current_cleanup_budget,
+    discard_cleanup_walks,
+)
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
 from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
@@ -86,7 +94,6 @@ def _completion_certificate_value(targets: Mapping[str, Conversation | None]) ->
 async def _completion_certificate_matches(
     member: Conversation, conversation_store: ConversationStore
 ) -> bool:
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget, discard_cleanup_walks
     from omnigent.server.routes._sessions.helpers import _collect_descendant_conversation_ids
 
     budget = current_cleanup_budget()
@@ -178,7 +185,6 @@ async def cleanup_descendant_stop_confirmed(
 ) -> bool:
     """Confirm this session's stop or the exact owning runner's exit."""
     from omnigent.runner.routing import routing_host_session
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
     from omnigent.server.routes._sessions.orchestration import _query_host_runner_status
 
@@ -244,7 +250,6 @@ async def cleanup_stop_bindings_unchanged(
     ancestry: dict[str, Conversation | None], conversation_store: ConversationStore
 ) -> bool:
     """Revalidate the stored routing and receipt snapshot after exit probes."""
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
     budget = current_cleanup_budget()
     assert budget is not None
@@ -299,7 +304,6 @@ async def query_session_stop_status(
         HostSessionStopStatusFrame,
         encode_host_frame,
     )
-    from omnigent.server.project_cleanup_walks import current_cleanup_budget
     from omnigent.server.routes import sessions as facade
     from omnigent.server.routes._sessions.helpers import _host_runner_owner
 
@@ -464,13 +468,6 @@ async def archive_project_member(
     options: dict[str, Any] = {"cleanup_project": project}
     if wait_for_stop:
         options["wait_for_stop"] = True
-    from omnigent.server.project_cleanup_walks import (
-        CleanupPending,
-        cleanup_teardown_scope,
-        cleanup_walk_scope,
-        current_cleanup_budget,
-        discard_cleanup_walks,
-    )
 
     certificate = bool(
         wait_for_stop and member.archived and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)
@@ -559,7 +556,6 @@ async def preflight_project_family_archive(
     for member in members:
         if reconcile_archived and member.runner_id is not None and member.host_id is None:
             from omnigent.runner.routing import routing_host_session
-            from omnigent.server.project_cleanup_walks import CleanupAncestry
 
             owner = await asyncio.to_thread(
                 routing_host_session,
@@ -597,11 +593,6 @@ async def preflight_project_family_archive(
             and member.archived
             and member.labels.get(_COMPLETION_CERTIFICATE_LABEL)
         ):
-            from omnigent.server.project_cleanup_walks import (
-                cleanup_teardown_scope,
-                current_cleanup_budget,
-            )
-
             parent = current_cleanup_budget()
             assert parent is not None
             async with cleanup_teardown_scope(certificate=True) as prepared:
@@ -613,7 +604,6 @@ async def preflight_project_family_archive(
         elif member.archived:
             if not reconcile_archived:
                 continue
-            from omnigent.server.project_cleanup_walks import current_cleanup_budget
 
             budget = current_cleanup_budget()
             if budget is not None:

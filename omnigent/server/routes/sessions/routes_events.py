@@ -24,6 +24,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
@@ -3270,9 +3271,12 @@ def register_events_routes(
                     and factory.enabled_for(user_id)
                 ):
                     # Exact host confirmation persists the receipt for another replica's walk.
-                    await query_session_stop_status(
-                        stop_conv, conversation_store, stop_host_registry, record_receipt=True
-                    )
+                    try:
+                        await query_session_stop_status(
+                            stop_conv, conversation_store, stop_host_registry, record_receipt=True
+                        )
+                    except (OmnigentError, OSError, SQLAlchemyError):
+                        _logger.debug("Optional session stop receipt could not be recorded")
                 if not host_stopped:
                     host_conn = (
                         stop_host_registry.get(stop_conv.host_id)

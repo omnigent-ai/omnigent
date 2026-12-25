@@ -202,6 +202,15 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
 )
+from omnigent.server.project_cleanup_walks import (
+    CLEANUP_WALK_MEMBER_CAP,
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    DescendantWalk,
+    current_cleanup_budget,
+    descendant_walks,
+    require_cleanup_collection_size,
+)
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -1866,15 +1875,6 @@ async def _collect_descendant_conversation_ids(
         has no sub-agent descendants.
     """
     if cleanup:
-        from omnigent.server.project_cleanup_walks import (
-            CLEANUP_WALK_MEMBER_CAP,
-            CleanupCollectionTooLarge,
-            DescendantWalk,
-            current_cleanup_budget,
-            descendant_walks,
-            require_cleanup_collection_size,
-        )
-
         budget = current_cleanup_budget()
         assert budget is not None
         walk = descendant_walks.setdefault(root_id, DescendantWalk([(root_id, None)], {root_id}))
@@ -7635,7 +7635,6 @@ def _host_runner_owner(
         conv = routed
     if not conv.host_id or not conv.runner_id:
         return None
-    from omnigent.server.project_cleanup_walks import CleanupPending, current_cleanup_budget
 
     budget = current_cleanup_budget()
     owner = conv

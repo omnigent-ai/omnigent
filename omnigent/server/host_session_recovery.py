@@ -11,6 +11,9 @@ from uuid import uuid4
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
+from omnigent.server.project_cleanup_walks import (
+    current_cleanup_budget,
+)
 from omnigent.server.runner_session_init import SESSION_HANDSHAKE_DEADLINE_S
 from omnigent.server.schemas import ErrorDetail
 from omnigent.session_recovery import (
@@ -190,8 +193,6 @@ def _stop_recovery(
         ) or current.host_id != previous.host_id:
             return None
         if cleanup_ack:
-            from omnigent.server.project_cleanup_walks import current_cleanup_budget
-
             budget = current_cleanup_budget()
             if budget is not None:
                 # Concurrent recovery replacement needs another bounded processing credit.

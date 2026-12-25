@@ -237,6 +237,23 @@ from omnigent.server.project_cleanup_walks import (
     require_cleanup_collection_size,
     runner_status_walks,
 )
+from omnigent.server.project_session_cleanup import (
+    _COMPLETION_CERTIFICATE_LABEL,
+    _MEMBER_TEARDOWN_LABEL,
+    _STOP_RECEIPT_LABEL,
+    STOP_EVIDENCE_LABEL_KEYS,
+    DescendantStopRequired,
+    HostUpgradeRequired,
+    RunnerExitEvidenceUnavailable,
+    _completion_certificate_value,
+    _member_teardown_value,
+    _stop_receipt_value,
+    cleanup_descendant_stop_confirmed,
+    cleanup_stop_bindings_unchanged,
+    project_fence_options,
+    query_session_stop_status,
+    runner_stop_receipt_host,
+)
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -1078,7 +1095,6 @@ async def _prepare_cleanup_descendant_stop(
     conversation_store: ConversationStore,
 ) -> list[str]:
     """Check descendant and runner-sharing cleanup limits before the archive write."""
-    from omnigent.server.project_session_cleanup import STOP_EVIDENCE_LABEL_KEYS
 
     budget = current_cleanup_budget()
     assert budget is not None
@@ -1208,11 +1224,6 @@ async def _best_effort_stop(
                     stopped = False
                     remote_error = error
                 if require_ack and not stopped:
-                    from omnigent.server.project_session_cleanup import (
-                        DescendantStopRequired,
-                        cleanup_descendant_stop_confirmed,
-                    )
-
                     if target is None or not await cleanup_descendant_stop_confirmed(
                         target,
                         conversation_store,
@@ -1280,8 +1291,6 @@ async def _best_effort_stop(
         elif _session_status_cache.get(descendant_id) in ("running", "waiting"):
             await _stop(descendant_id)
     if used_exit_evidence:
-        from omnigent.server.project_session_cleanup import cleanup_stop_bindings_unchanged
-
         budget = current_cleanup_budget()
         assert budget is not None
         if not await cleanup_stop_bindings_unchanged(
@@ -1686,17 +1695,10 @@ async def _archive_stop(
             exc_info=True,
             extra={"session_id": session_id},
         )
-    from omnigent.server.project_session_cleanup import (
-        HostUpgradeRequired,
-        RunnerExitEvidenceUnavailable,
-        query_session_stop_status,
-    )
 
     completion_labels: dict[str, str] = {}
     receipt_host = None
     if require_stop_ack and conv.runner_id:
-        from omnigent.server.project_session_cleanup import runner_stop_receipt_host
-
         receipt_host = await asyncio.to_thread(runner_stop_receipt_host, conv, conversation_store)
     teardown_host_id = conv.host_id
     if require_stop_ack and conv.runner_id and teardown_host_id is None:
@@ -1791,11 +1793,6 @@ async def _archive_stop(
                     except HostUpgradeRequired:
                         record_stop = False
                 if record_stop and runner_teardown_ok:
-                    from omnigent.server.project_session_cleanup import (
-                        _STOP_RECEIPT_LABEL,
-                        _stop_receipt_value,
-                    )
-
                     receipt_labels = {
                         _STOP_RECEIPT_LABEL: _stop_receipt_value(
                             session_id, conv.host_id, conv.runner_id
@@ -1864,13 +1861,6 @@ async def _archive_stop(
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
     if require_stop_ack and runner_teardown_ok:
-        from omnigent.server.project_session_cleanup import (
-            _COMPLETION_CERTIFICATE_LABEL,
-            _MEMBER_TEARDOWN_LABEL,
-            _completion_certificate_value,
-            _member_teardown_value,
-        )
-
         budget = current_cleanup_budget()
         assert budget is not None
         walk = budget.descendant_snapshots.get(session_id)
@@ -15934,7 +15924,6 @@ async def _create_session_from_existing_agent(
         )
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
-    from omnigent.server.project_session_cleanup import project_fence_options
 
     factory = getattr(request.app.state, "factory", None)
     if role_session is None:
@@ -17692,8 +17681,6 @@ def _create_session_from_bundle(
                 or {}
             }
         )
-
-    from omnigent.server.project_session_cleanup import project_fence_options
 
     factory = getattr(request.app.state, "factory", None) if request is not None else None
     if agent_store is not None and metadata.parent_session_id is None:

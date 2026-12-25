@@ -1053,13 +1053,18 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("remote_descendant", [False, True], ids=["sibling", "descendant"])
+@pytest.mark.parametrize(
+    ("remote_descendant", "legacy_host"),
+    [(False, False), (True, False), (True, True)],
+    ids=["sibling", "descendant", "descendant_old_host"],
+)
 async def test_project_cleanup_routes_each_family_member_to_its_host(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     remote_descendant: bool,
+    legacy_host: bool,
 ) -> None:
     import json
     from types import SimpleNamespace
@@ -1091,6 +1096,8 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
         pending_runner_status={},
     )
     remote_tunnel = SimpleNamespace(**{**vars(tunnel), "host_id": host_b})
+    if legacy_host:
+        remote_tunnel.hello = SimpleNamespace(version="test", name="legacy", capabilities=[])
     stopped: set[str] = set()
 
     def send(connection: Any, text: str) -> None:
@@ -1171,7 +1178,17 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                     json={"type": "stop_session"},
                 )
                 assert stopped_remote.status_code == 202, stopped_remote.text
+                assert stopped_remote.json() == {"queued": False}
                 assert runner_b in stopped
+                if legacy_host:
+                    from omnigent.server.project_session_cleanup import _STOP_RECEIPT_LABEL
+
+                    assert _STOP_RECEIPT_LABEL not in loaded(remote_member.id).labels
+                    retry = await a.post(url, headers=AS_ALICE)
+                    assert retry.status_code == 409, retry.text
+                    assert retry.json()["error"]["cleanup_code"] == "descendant_stop_required"
+                    assert loaded(root).project_id == project_id
+                    return
                 response = await a.post(url, headers=AS_ALICE)
                 assert response.status_code == 200 and response.json()["remaining"] is False, (
                     response.text

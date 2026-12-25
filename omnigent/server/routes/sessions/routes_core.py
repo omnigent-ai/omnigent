@@ -165,6 +165,12 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
+from omnigent.server.project_cleanup_walks import (
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    current_cleanup_budget,
+    discard_cleanup_walks,
+)
 from omnigent.server.project_session_cleanup import (
     factory_project_resolver,
     project_fence_options,
@@ -5352,8 +5358,6 @@ def register_core_routes(
         )
         cleanup_runner_ids: set[str] = set()
         if cleanup_descendant_ids is not None:
-            from omnigent.server.project_cleanup_walks import current_cleanup_budget
-
             budget = current_cleanup_budget()
             assert budget is not None
             budget.reserve_remaining_teardown(len(cleanup_descendant_ids))
@@ -5402,12 +5406,6 @@ def register_core_routes(
                     conversation_store.update_conversation, session_id, archived=archived
                 )
         if cleanup_descendant_ids is not None:
-            from omnigent.server.project_cleanup_walks import (
-                CleanupCollectionTooLarge,
-                current_cleanup_budget,
-                discard_cleanup_walks,
-            )
-
             lifecycle_id = normalize_uuid(session_id) or session_id
             for runner_id in cleanup_runner_ids:
                 discard_cleanup_walks(lifecycle_id, runner_id)
@@ -5454,10 +5452,6 @@ def register_core_routes(
             }
             if wait_for_stop:
                 from omnigent.db.db_models import current_workspace_id
-                from omnigent.server.project_cleanup_walks import (
-                    CleanupCollectionTooLarge,
-                    CleanupPending,
-                )
 
                 tasks = getattr(request.app.state, "project_cleanup_stop_tasks", None)
                 if tasks is None:
@@ -5508,8 +5502,6 @@ def register_core_routes(
                     **options,
                 )
         elif archived is False:
-            from omnigent.server.project_cleanup_walks import discard_cleanup_walks
-
             discard_cleanup_walks(
                 normalize_uuid(session_id) or session_id,
                 updated.runner_id if updated is not None else None,

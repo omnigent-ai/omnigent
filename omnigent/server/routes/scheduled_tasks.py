@@ -74,6 +74,9 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
+)
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
@@ -1868,7 +1871,6 @@ def create_scheduled_tasks_router(
         request: Request | None = None,
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
-        from omnigent.server.project_session_cleanup import project_fence_options
         from omnigent.server.scheduled.source_session import (
             SourceCopyIncompleteError,
             SourceHistoryUnsupportedError,
