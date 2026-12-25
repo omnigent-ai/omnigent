@@ -10,6 +10,7 @@
 // camelCase-friendly, but the project shape is already flat snake_case-free
 // (`id`, `name`), so no boundary conversion is needed.
 
+import { getCachedServerInfo } from "./capabilities";
 import { authenticatedFetch } from "./identity";
 import { ApiError } from "./apiError";
 import { apiErrorFromResponse } from "./sessionsApi";
@@ -224,8 +225,12 @@ export async function deleteProjectTickets(
   dryRun = false,
 ): Promise<TicketDeletionProgress> {
   if (dryRun) {
+    // A server without ticket cleanup has no tickets to preview. Otherwise a disabled board can
+    // still have tickets, so only a project with no Factory config skips cleanup.
+    if (getCachedServerInfo()?.factory_ticket_cleanup === false) {
+      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    }
     const project = await getProject(id);
-    // A disabled board can still have tickets. Only a project with no Factory config skips cleanup.
     if (project.config && !Object.hasOwn(project.config, "factory")) {
       return { deleted: 0, removed_rows: 0, remaining: 0 };
     }
