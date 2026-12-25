@@ -377,18 +377,19 @@ async def _side_chat_control(
     return observer, side_chat_id
 
 
+def _resolve_the_skill(request: httpx.Request) -> httpx.Response | None:
+    if request.url.path.endswith("/skills/resolve"):
+        skill = SkillSpec(**_SKILL)
+        return httpx.Response(200, json={"meta_text": format_skill_meta_text(skill, "")})
+    return None
+
+
 async def _skill_command_the_runner_takes(
     app: FastAPI, client: httpx.AsyncClient, db_uri: str
 ) -> tuple[RecordingObserver, str | None]:
-    def answer(request: httpx.Request) -> httpx.Response | None:
-        if request.url.path.endswith("/skills/resolve"):
-            skill = SkillSpec(**_SKILL)
-            return httpx.Response(200, json={"meta_text": format_skill_meta_text(skill, "")})
-        return None
-
     session_id = await _session(client, skills=[_SKILL])
     observer = observe_activity()
-    async with _runner(app, db_uri, session_id, answer):
+    async with _runner(app, db_uri, session_id, _resolve_the_skill):
         await _post(client, session_id, _SKILL_COMMAND)
     return observer, session_id
 
@@ -815,32 +816,45 @@ async def test_an_input_a_policy_denies_reports_the_verdict(
     _reported(observer, "session.input", session_id, 202, _DENIED)
 
 
+@pytest.mark.parametrize(
+    ("action", "verdict"),
+    [("decline", _DENIED), ("accept", {**_ACCEPTED, **_ALLOWED})],
+    ids=["decline", "accept"],
+)
 async def test_an_approval_reports_accepted(
-    policy_app: FastAPI, policy_client: httpx.AsyncClient, policy_handlers: None
+    policy_app: FastAPI,
+    policy_client: httpx.AsyncClient,
+    policy_handlers: None,
+    db_uri: str,
+    action: str,
+    verdict: dict[str, str],
 ) -> None:
     session_id = await _policy_session(policy_client, "ask")
     observer = observe_activity()
 
-    asked = asyncio.create_task(_post(policy_client, session_id, _SKILL_COMMAND))
-    try:
-        await poll_until_async(
-            lambda: asked.done() or pending_elicitations.snapshot_for(session_id)
-        )
-        [elicitation] = pending_elicitations.snapshot_for(session_id)
-        decline = {"elicitation_id": elicitation["elicitation_id"], "action": "decline"}
-        approval = await _post(policy_client, session_id, {"type": "approval", "data": decline})
-        response = await asyncio.wait_for(asked, 10)
-    finally:
-        asked.cancel()
-        await asyncio.gather(asked, return_exceptions=True)
+    async with _runner(policy_app, db_uri, session_id, _resolve_the_skill):
+        asked = asyncio.create_task(_post(policy_client, session_id, _SKILL_COMMAND))
+        try:
+            await poll_until_async(
+                lambda: asked.done() or pending_elicitations.snapshot_for(session_id)
+            )
+            [elicitation] = pending_elicitations.snapshot_for(session_id)
+            answer = {"elicitation_id": elicitation["elicitation_id"], "action": action}
+            approval = await _post(policy_client, session_id, {"type": "approval", "data": answer})
+            response = await asyncio.wait_for(asked, 10)
+        finally:
+            asked.cancel()
+            await asyncio.gather(asked, return_exceptions=True)
 
     assert approval.status_code == 202, approval.text
-    assert response.json()["denied"] is True
-    by_type = {r.body.type: r for r in observer.named("session.input")}
-    assert sorted(by_type) == ["approval", "slash_command"]
-    assert by_type["slash_command"].attributes == _DENIED
+    assert response.status_code == 202, response.text
+    assert response.json().get("denied", False) is (action == "decline")
+    reports = observer.named("session.input")
+    assert sorted(r.body.type for r in reports) == ["approval", "slash_command"]
+    by_type = {r.body.type: r for r in reports}
+    assert by_type["slash_command"].attributes == verdict
     assert by_type["approval"].attributes == _ACCEPTED
-    assert by_type["approval"].body.data["action"] == "decline"
+    assert by_type["approval"].body.data["action"] == action
 
 
 async def test_a_create_that_fails_once_stored_is_undone_before_it_is_reported(
@@ -984,8 +998,12 @@ _TOOL_CALL = {
             [("r1", 1, True), ("r2", 0, False)],
         ),
         ([_turn_end("r1")], [("r1", None, False)]),
-        # A restart times the turn's first token again, not from the earlier start's text.
-        ([_turn_start("r1"), _TEXT, _turn_start("r1"), _turn_end("r1")], [("r1", 0, False)]),
+        # A restart times the turn's first token and counts its calls again, not from the
+        # earlier start's text or calls.
+        (
+            [_turn_start("r1"), _TEXT, _TOOL_CALL, _turn_start("r1"), _turn_end("r1")],
+            [("r1", 0, False)],
+        ),
     ],
     ids=["turns", "no-start-seen", "restarted-after-text"],
 )

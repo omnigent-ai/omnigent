@@ -12874,6 +12874,7 @@ async def _relay_runner_stream_once(
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
                         _turn_first_token_s = None
+                        _turn_tool_calls = 0
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")

@@ -34,7 +34,9 @@ didn't reach is absent.
     event. A run of transcript items an events batch stores in one call reports each
     item once the run is stored; a run that fails reports none of its items. A batch
     entry the server handled reports ``http_status`` ``202``, even when a later entry
-    fails the request.
+    fails the request. An event saved while its session starts reports twice: when
+    the events route saves it (``202``, with no ``outcome``), and when the server
+    delivers it (its ``outcome``, with no ``http_status``).
 ``session.status``
     A status edge a session's harness reported, reported at once rather than with the
     ``session.input`` that carried it. A trailing idle that a failed session holds back
