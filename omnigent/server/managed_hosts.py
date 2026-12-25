@@ -5399,7 +5399,9 @@ async def resume_managed_host(
         registers, or ``None`` when no request waits on the wake.
     :raises SandboxGoneError: When the sandbox generation definitively no
         longer exists, allowing the caller to create a fresh one.
-    :raises HTTPException: 502 when the resume or host restart otherwise fails.
+    :raises HTTPException: 502 when the resume or host restart otherwise fails, or
+        when a caller that lost the claim runs out of claims or time before the host
+        heartbeats.
     """
     if config is None:
         return
@@ -5470,23 +5472,28 @@ async def resume_managed_host(
                     # heartbeat shows the winner woke the host.
                     await _wait_for_host_online(host_store, host_id, observed_after=observed_after)
             except TimeoutError:
-                _logger.warning(
-                    "Managed host %s is still being resumed after %ss; leaving it to that resume",
-                    host_id,
-                    MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
-                )
-                return
+                # The host never heartbeated after the wake began: fail rather than let the
+                # caller settle on a row that may predate the wake.
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        "managed host did not come online within "
+                        f"{MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S}s of another server's resume — "
+                        f"check {_HOST_LOG_PATH} inside the sandbox"
+                    ),
+                ) from None
             except HTTPException:
                 # The host didn't register, so that resume may have failed: claim again.
                 continue
             return
         else:
-            _logger.warning(
-                "Managed host %s stayed offline after %d resume claims; not resuming it",
-                host_id,
-                _RESUME_CLAIM_ATTEMPTS,
+            raise HTTPException(
+                status_code=502,
+                detail=(
+                    f"managed host did not come online after {_RESUME_CLAIM_ATTEMPTS} resume "
+                    f"claims — check {_HOST_LOG_PATH} inside the sandbox"
+                ),
             )
-            return
         async with _held_lifecycle_lease(
             host_store, host_id, lease_token, lease=MANAGED_RESUME_LEASE
         ):

@@ -5203,11 +5203,16 @@ async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
     assert current is not None and current.sandbox_id == "sb-new"
 
 
+@pytest.mark.parametrize(
+    "gives_up",
+    [None, "claims", "deadline"],
+    ids=["winner-registers-ready", "claims-exhausted-fails", "deadline-fails"],
+)
 @pytest.mark.usefixtures("resume_single_flight")
-async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_registers(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_registers(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, gives_up: str | None
 ) -> None:
-    """A losing wake waits out a winner slower than its reconnect poll instead of failing."""
+    """A losing wake waits out a slow winner, and fails if the host never heartbeats."""
     import omnigent.server.managed_hosts as managed
     from omnigent.server.routes import sessions as sessions_module
     from omnigent.server.routes._sessions import orchestration
@@ -5215,9 +5220,17 @@ async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_reg
     # The winner's resume outlasts the loser's reconnect poll.
     monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
     monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.05)
+    if gives_up == "claims":
+        # Each online wait gives up at once, so the wake makes all its claims.
+        monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.0)
+    elif gives_up == "deadline":
+        monkeypatch.setattr(managed, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.0)
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
-    host = _register_sleeping_host(host_store, "2b4d6f8a0c1e4a3c5e7a9c1e3a5c7e9b")
+    # A paused sandbox keeps a fresh online row, which isn't a sign of the winner's resume.
+    host = _register_sleeping_host(
+        host_store, "2b4d6f8a0c1e4a3c5e7a9c1e3a5c7e9b", online=gives_up is not None
+    )
     conv = conv_store.create_conversation(
         agent_id=None, host_id=host.host_id, workspace="/root/workspace"
     )
@@ -5243,20 +5256,23 @@ async def test_wake_that_loses_the_claim_settles_ready_once_the_winners_host_reg
             skip_if_running=True,
         )
     )
-    # Its host reads span longer than the reconnect poll, so the wait outlasted it.
-    await poll_until_async(
-        lambda: len(host_reads) >= 2 and host_reads[-1] - host_reads[0] >= 0.5, timeout_s=5
-    )
-    assert not wake.done()
-    # The winner's host registers on its replica, and its resume finishes.
-    winner.upsert_on_connect(host_id=host.host_id, name=host.name, user_id=_OWNER)
-    assert winner.update_managed_recovery(
-        host.host_id, "winner", finished=True, lease=MANAGED_RESUME_LEASE
-    )
+    if gives_up is None:
+        # Its host reads span longer than the reconnect poll, so the wait outlasted it.
+        await poll_until_async(
+            lambda: len(host_reads) >= 2 and host_reads[-1] - host_reads[0] >= 0.5, timeout_s=5
+        )
+        assert not wake.done()
+        # The winner's host registers on its replica, and its resume finishes.
+        winner.upsert_on_connect(host_id=host.host_id, name=host.name, user_id=_OWNER)
+        assert winner.update_managed_recovery(
+            host.host_id, "winner", finished=True, lease=MANAGED_RESUME_LEASE
+        )
     await asyncio.wait_for(wake, 10)
 
-    assert launch.settled.is_set() and launch.error is None
-    assert fake.resumed == []
+    assert launch.settled.is_set() and fake.resumed == []
+    assert (launch.error is None) is (gives_up is None)
+    if gives_up == "claims":
+        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
 
 
 @pytest.mark.usefixtures("resume_single_flight")
