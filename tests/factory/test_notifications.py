@@ -2679,12 +2679,21 @@ def enable_agent_mentions(board: _Board) -> None:
         "non-listed-reviewer-mention",
     ],
 )
-@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.parametrize("mentions_enabled", [False, True], ids=["mentions-off", "mentions-on"])
 @pytest.mark.asyncio
 async def test_review_relays_ask_for_action_only_when_there_is_some(
-    board: _Board, author: str, text: str, relayed: tuple[str, str, str] | None
+    board: _Board,
+    request: pytest.FixtureRequest,
+    mentions_enabled: bool,
+    author: str,
+    text: str,
+    relayed: tuple[str, str, str] | None,
 ) -> None:
-    """A relay asks for work only when the comment needs it; a worker's status doesn't wake."""
+    """Review prompts depend on the author's role and the action needed."""
+    if mentions_enabled:
+        request.getfixturevalue("enable_agent_mentions")
+    elif relayed and relayed[0] == "reliability":
+        relayed = None
     project = board.project()
     sessions = {"lead": board.lead(project)}
     roles = {
@@ -2763,36 +2772,6 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         ("@Lead @QA pushed 4f9c2ab", "live", ["Reviewer", "QA"]),
         ("@QA @Design @Docs pushed 4f9c2ab", "live", ["Reviewer", "QA", "Design"]),
         ("@Reliability Reviewer @QA @Design @Docs", "offline", ["QA", "Design"]),
-        ("See ``@Reviewer``", "live", ["Reviewer"]),
-        ("Example:\n\n    @Reviewer", "live", ["Reviewer"]),
-        pytest.param(
-            "- Gates\n    - @Reliability Reviewer please gate-ok",
-            "live",
-            ["Reliability Reviewer"],
-            id="four-space-bullet",
-        ),
-        pytest.param(
-            "- Gates\n  - @Reliability Reviewer please gate-ok",
-            "live",
-            ["Reliability Reviewer"],
-            id="two-space-bullet",
-        ),
-        pytest.param(
-            "- Gates\n\t- @Reliability Reviewer please gate-ok",
-            "live",
-            ["Reliability Reviewer"],
-            id="tab-bullet",
-        ),
-        pytest.param(
-            "```text\n    - @Reliability Reviewer please gate-ok\n```",
-            "live",
-            [],
-            id="fenced-bullet",
-        ),
-        ("Example:\n```text\n@Reviewer", "live", ["Reviewer"]),
-        ("Log:\n```\ntrace\nDone. @Reviewer can you check @QA", "live", ["Reviewer"]),
-        ("See https://example.org/@Reviewer", "live", ["Reviewer"]),
-        ("See @Reviewer@example.com", "live", ["Reviewer"]),
         ("``@Reviewer`` @QA check the logs.", "live", ["Reviewer", "QA"]),
         ("https://example.org/@Reviewer,@QA", "live", ["Reviewer", "QA"]),
         (
@@ -2871,6 +2850,35 @@ async def test_worker_mentions_in_review(
         assert [d["session"] for d in metadata["immediate_route"]["current"]["deliveries"]] == [
             primary
         ]
+
+
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_unreadable_specialist_cannot_hold_review(board: _Board) -> None:
+    """A failed optional session read must not block other recipients of a new head."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    qa = board.role(project, "QA").active_session_id
+    design = board.role(project, "Design").active_session_id
+    assert qa and design
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    board.comment(project, ticket, "@QA @Design pushed 4f9c2ab.", by=author)
+
+    def fail_qa_read(_connection, _cursor, statement, _parameters, context, _many):
+        if "FROM conversations" in statement and any(
+            values.get("conversation_id") in (qa, bytes.fromhex(qa))
+            for values in context.compiled_parameters or []
+        ):
+            raise OperationalError("SELECT", {}, Exception("specialist read failed"))
+
+    engine = get_or_create_engine(board.db_uri)
+    sa.event.listen(engine, "after_cursor_execute", fail_qa_read)
+    try:
+        await board.worker.run_pass()
+    finally:
+        sa.event.remove(engine, "after_cursor_execute", fail_qa_read)
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.sent.to() == [reviewer, design]
 
 
 @pytest.mark.parametrize(
@@ -3445,6 +3453,40 @@ async def test_agent_mentions_leave_review_budget_available(
     await board.worker.run_pass()
     assert board.sent.to() == [tester.active_session_id, reviewer.active_session_id]
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 3 + [NOTIFICATION_SKIPPED]
+
+
+@pytest.mark.parametrize(
+    ("text", "fallback"),
+    [
+        ("@QA pushed 4f9c2ab.", NOTIFICATION_SKIPPED),
+        ("@Lead @QA pushed 4f9c2ab.", NOTIFICATION_DIGEST_PENDING),
+    ],
+)
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_full_review_window_leaves_mention_budget_available(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, text: str, fallback: int
+) -> None:
+    """A specialist can still receive a new head without changing the exhausted relay's state."""
+    monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    project, ticket, author, reviewer = _legacy_review(board)
+    board.lead(project)
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    await board.worker.run_pass()
+    board.sent.turns.clear()
+    board.sent.attempts.clear()
+    board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
+    await board.worker.run_pass()
+    key = (0, project.id, ticket)
+    assert len(board.worker._relays[key]) == 1
+    assert key not in board.worker._mention_relays
+    board.comment(project, ticket, text, by=author)
+    await board.worker.run_pass()
+    await board.worker.run_pass()
+    assert board.sent.attempts == board.sent.to() == [reviewer, qa]
+    assert len(board.worker._relays[key]) == len(board.worker._mention_relays[key]) == 1
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED, fallback]
 
 
 @pytest.mark.usefixtures("enable_agent_mentions")
@@ -4742,9 +4784,9 @@ async def test_mention_windows_survive_ownership_and_expire_in_admission_order(
     assert list(windows) == [older, fresh]
     owned.add(project.id)
     now += notifications.RELAY_WINDOW_SECONDS - 1
-    if not push:
-        await worker.run_pass()
-        assert list(windows) == [fresh]
+    await poll.run_pass()
+    assert list(windows) == [older, fresh]
+    assert list(windows[fresh]) == active
     await mention(third)
     assert list(windows) == [fresh, blocked]
     assert list(windows[fresh]) == active

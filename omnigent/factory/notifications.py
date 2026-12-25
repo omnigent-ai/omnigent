@@ -250,7 +250,7 @@ RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 # Allow a few specialist gates without letting one relay wake the whole project.
 AGENT_MENTION_LIMIT = 3
-# Bound each notifier to 32,768 timestamps even if every ticket uses its entire window.
+# At most 32,768 timestamps remain idle per notifier until the next admission prunes them.
 MENTION_TICKETS_MAX = 1024
 _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
@@ -375,6 +375,7 @@ class _Plan:
     mentions: list[_Delivery] = field(default_factory=list)
     mentions_only: bool = False
     mentions_exhausted: bool = False
+    limited_relay_state: int | None = None
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -1033,7 +1034,6 @@ class FactoryNotifications:
         """
         again = False
         exhausted: set[int] = set()
-        self._expire_mentions(self._clock())
         self._pass_roles.clear()
         self._end_pass_sessions()
         self._attempted_batches.clear()
@@ -1980,6 +1980,8 @@ class FactoryNotifications:
             if not writes_enabled or not claim_mentions:
                 mentions = []
             if not tier and not current and not (claim_mentions and writes_enabled):
+                if plan.limited_relay_state is not None:
+                    return event, plan.limited_relay_state
                 if plan.mentions_only:
                     return event, NOTIFICATION_SKIPPED
                 continue
@@ -2004,7 +2006,7 @@ class FactoryNotifications:
                     self._runtime.tickets.reserve_notification_route,
                     event,
                     proposed if reserve_primary else None,
-                    # An empty claim keeps a held review from reviving a budget-skipped fan-out.
+                    # An empty claim keeps a held review from reviving a skipped fan-out.
                     mention_ids=[item.mention_id for item in mentions if item.mention_id]
                     if claim_mentions
                     else None,
@@ -2178,6 +2180,8 @@ class FactoryNotifications:
                 if accepted:
                     self._record_mention(event)
                     accepted_mentions.append(delivery.mention_id)
+            if plan.limited_relay_state is not None:
+                return event, plan.limited_relay_state
             if plan.mentions_only:
                 # Only a standalone mention needs its acceptance to recover a lost settlement.
                 if accepted_mentions and await asyncio.to_thread(self._batch_writes_enabled):
@@ -3025,10 +3029,11 @@ class FactoryNotifications:
             informational = kind in ("worker", "reviewer") and ask == "info"
             if informational and fallback == NOTIFICATION_DIGEST_PENDING:
                 return fallback
-            if not informational and not self._relay_allowed(event):
+            limited = not informational and not self._relay_allowed(event)
+            if limited and not mentions_enabled:
                 return fallback
             primary = []
-            if not informational and reviewer is not None:
+            if not informational and not limited and reviewer is not None:
                 turn = relay_turn(ticket, author, text, author=kind, ask=ask)
                 primary.append(_Delivery(reviewer, turn))
             if not mentions_enabled:
@@ -3044,11 +3049,25 @@ class FactoryNotifications:
                 primary=primary,
             )
             specialists = []
+            exhausted = targets is None
             for target in targets or ():
                 if target in reviewer_ids:
                     session = also_reviewing.get(roles[target].active_session_id or "")
                 else:
-                    session = self._role_session(project, roles[target])
+                    try:
+                        session = self._role_session(project, roles[target])
+                    except (
+                        SessionLookupUnavailableError,
+                        _SessionLookupBudgetError,
+                        SQLAlchemyError,
+                        EnvelopeDecodeError,
+                        EnvelopeCipherUnavailableError,
+                    ):
+                        # An unreadable specialist must not defer the primary review.
+                        if informational:
+                            raise
+                        exhausted = True
+                        continue
                 if session is not None:
                     turn = relay_turn(
                         ticket,
@@ -3058,14 +3077,19 @@ class FactoryNotifications:
                         ask="review" if target in reviewer_ids else "read",
                     )
                     specialists.append(_Delivery.mention(event, session, turn))
+            if limited:
+                # A specialist cannot replace the exhausted relay's skip or router digest.
+                if not specialists:
+                    return fallback
+                return _Plan([[]], mentions=specialists, limited_relay_state=fallback)
             if informational and not specialists:
                 return self._mention_fallback(event)
             return _Plan(
-                [primary] if primary or specialists or targets is None else [],
+                [primary] if primary or specialists or exhausted else [],
                 relay=True,
                 mentions=specialists,
                 mentions_only=informational,
-                mentions_exhausted=targets is None,
+                mentions_exhausted=exhausted,
             )
         if not self._relay_allowed(event):
             return fallback

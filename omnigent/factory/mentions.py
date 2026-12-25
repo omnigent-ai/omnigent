@@ -10,7 +10,7 @@ _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
 _URL = re.compile(r"https?://[^\s`,;)]+", re.IGNORECASE)
-_EMAIL_MENTION = re.compile(r"@[\w.+-]+@[\w.-]+")
+_EMAIL_MENTION = re.compile(r"@[\w.+-]+@[\w.-]+|(?<=[.+-])@[\w-]+\.[\w.-]+")
 _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
 
 
@@ -143,8 +143,9 @@ def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False
     """
     if "@" not in text:
         return []
+    # Blanking a URL first could turn a line inside a code block into a closing fence.
     visible = (
-        outside_markdown_code(_EMAIL_MENTION.sub(" ", _URL.sub(_after_url, text)))
+        _EMAIL_MENTION.sub(" ", _URL.sub(_after_url, outside_markdown_code(text)))
         if strict
         else outside_code(text)
     )

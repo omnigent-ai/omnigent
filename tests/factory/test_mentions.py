@@ -61,6 +61,51 @@ def test_role_mentions_keep_indented_list_continuations_routable() -> None:
     ) == ["reviewer"]
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "- Gates\n    - @Reliability Reviewer please gate-ok", ["gate"], id="four-space-bullet"
+        ),
+        pytest.param(
+            "- Gates\n  - @Reliability Reviewer please gate-ok", ["gate"], id="two-space-bullet"
+        ),
+        pytest.param(
+            "- Gates\n\t- @Reliability Reviewer please gate-ok", ["gate"], id="tab-bullet"
+        ),
+        pytest.param(
+            "```text\n    - @Reliability Reviewer please gate-ok\n```", [], id="fenced-bullet"
+        ),
+    ],
+)
+def test_strict_role_mentions_in_lists(text: str, expected: list[str]) -> None:
+    """Indentation keeps a list item actionable unless a code fence hides it."""
+    assert mentioned_roles(text, {"gate": "Reliability Reviewer"}, strict=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "loose", "strict"),
+    [
+        ("See ``@Reviewer``", ["reviewer"], []),
+        ("Example:\n\n    @Reviewer", ["reviewer"], ["reviewer"]),
+        ("Example:\n```text\n@Reviewer", ["reviewer"], []),
+        ("Log:\n```\ntrace\nDone. @Reviewer can you check @QA", ["reviewer", "qa"], []),
+        ("See https://example.org/@Reviewer", ["reviewer"], []),
+        ("See @Reviewer@example.com", ["reviewer"], []),
+        ("@QA@example.test", ["qa"], []),
+        ("alice+@QA.example.test", ["qa"], []),
+        ("~~~\n~~~https://example.org\n@QA\n~~~", ["qa"], []),
+    ],
+)
+def test_role_mentions_for_primary_and_optional_routes(
+    text: str, loose: list[str], strict: list[str]
+) -> None:
+    """Optional visibility rules must not change who receives primary review or digest work."""
+    roles = {"reviewer": "Reviewer", "qa": "QA"}
+    assert mentioned_roles(text, roles) == loose
+    assert mentioned_roles(text, roles, strict=True) == strict
+
+
 @pytest.mark.parametrize("separator", [",", ";", ")", " ", "`", ""])
 def test_strict_role_mentions_after_url(separator: str) -> None:
     """A path mention stays inside the URL while the following role remains addressable."""
