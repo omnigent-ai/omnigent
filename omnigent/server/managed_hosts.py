@@ -5315,9 +5315,8 @@ def host_sandbox_is_running(
 # a resume still holding it; one idle Lock per host woken is negligible.
 # custom-lint: disable-next=workspace-scoped-cache -- host_id lock; collision only serializes
 _resume_locks: dict[str, asyncio.Lock] = {}
-# How often a wake that lost the resume claim checks whether the winner still holds it.
-_RESUME_LEASE_POLL_S = 0.5
-# How many times a wake claims the resume lease, waiting out a winner between claims.
+# How many times a wake claims the resume lease. The shared wait deadline bounds the
+# claims too, but a short online timeout would otherwise allow one claim per timeout.
 _RESUME_CLAIM_ATTEMPTS = 3
 
 
@@ -5356,11 +5355,13 @@ async def resume_managed_host(
     host tunnel even though the cross-replica DB row is still fresh.
     Single-flight and idempotent: concurrent callers serialize on a per-host
     lock, then claim the host's resume lease, which other replicas share. A
-    caller that loses the claim waits until the winner finishes or its lease
-    expires. It returns if the host is then online, and otherwise claims again,
-    up to :data:`_RESUME_CLAIM_ATTEMPTS` claims, so one replica resumes at a
-    time and a failed winner doesn't leave the host asleep. A cancelled winner
-    keeps its lease until its resume, host start and registration wait finish.
+    caller that loses the claim waits for the host to heartbeat after the wake
+    began and returns once it does, even a forced wake. If the host doesn't
+    register in time, the caller claims again, so a failed winner doesn't leave
+    the host asleep. Every wait shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`
+    deadline, and there are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A
+    cancelled winner keeps its lease until its resume, host start and
+    registration wait finish.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
     + workspace are the user's and must survive for a retry.
@@ -5411,11 +5412,15 @@ async def resume_managed_host(
         if not force and await asyncio.to_thread(host_store.is_online, host_id):
             return
         # One resume per host across replicas: a wake that loses the claim waits for the
-        # winner, then claims again only if the host is still offline.
+        # host to heartbeat after the wake began, and claims again if it doesn't.
+        deadline = time.monotonic() + MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+        observed_after: int | None = None
         for _attempt in range(_RESUME_CLAIM_ATTEMPTS):
             host = await asyncio.to_thread(host_store.get_host, host_id)
             if host is None:
                 return
+            if observed_after is None:
+                observed_after = host.updated_at
             # Provider-matched launcher (None if config dropped / provider changed).
             # Non-resumable providers (e.g. Modal) fall through to a fresh relaunch.
             launcher = _launcher_for_teardown(host, config)
@@ -5450,16 +5455,22 @@ async def resume_managed_host(
             _logger.info(
                 "Managed host %s is already being resumed; waiting for that resume", host_id
             )
-            if not await _wait_out_resume_lease(host_store, host_id):
+            try:
+                async with asyncio.timeout(deadline - time.monotonic()):
+                    # A row read before the claim may predate the wake, so only a newer
+                    # heartbeat shows the winner woke the host.
+                    await _wait_for_host_online(host_store, host_id, observed_after=observed_after)
+            except TimeoutError:
                 _logger.warning(
                     "Managed host %s is still being resumed after %ss; leaving it to that resume",
                     host_id,
                     MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S,
                 )
                 return
-            # The winner woke the host, so even a forced wake leaves it alone.
-            if await asyncio.to_thread(host_store.is_online, host_id):
-                return
+            except HTTPException:
+                # The host didn't register, so that resume may have failed: claim again.
+                continue
+            return
         else:
             _logger.warning(
                 "Managed host %s stayed offline after %d resume claims; not resuming it",
@@ -5611,37 +5622,6 @@ async def _provider_reports_running(
         _logger.debug("Sandbox status lookup failed for host %s", host_id, exc_info=True)
         return False
     return running is True
-
-
-async def _wait_out_resume_lease(host_store: HostStore, host_id: str) -> bool:
-    """Wait while another replica holds the host's resume lease.
-
-    The winner renews its lease while it resumes, so a dead winner's lease expires and
-    ends the wait.
-
-    :returns: ``True`` once the lease is released, or ``False`` when the winner still
-        holds it after :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`.
-    """
-    try:
-        # The budget a parked message and a relaunch sibling give a wake to settle.
-        async with asyncio.timeout(MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S):
-            while True:
-                try:
-                    if (
-                        await asyncio.to_thread(
-                            host_store.managed_recovery_result,
-                            host_id,
-                            lease=MANAGED_RESUME_LEASE,
-                        )
-                        is not None
-                    ):
-                        return True
-                except ValueError:
-                    # The resume finished or its lease expired, or the host is gone.
-                    return True
-                await asyncio.sleep(_RESUME_LEASE_POLL_S)
-    except TimeoutError:
-        return False
 
 
 async def _resume_preserving_host(
