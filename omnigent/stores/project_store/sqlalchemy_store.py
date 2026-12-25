@@ -55,9 +55,10 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
-    PROJECT_FILES_DELETING,
+    ProjectAdmissionError,
     ProjectOrderPreference,
     ProjectStore,
+    require_project_admission,
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
@@ -447,15 +448,10 @@ def require_project_for_filing(
         # Inherited placement permits missing projects; existing rows still take the fence.
         if inherited:
             return
-        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
     if callable(fence_project) and not fence_project(row.user_id):
         return
-    settings = decode_config(row.config).get(FACTORY_CONFIG_KEY)
-    if isinstance(settings, dict) and settings.get(PROJECT_FILES_DELETING):
-        raise OmnigentError(
-            "Project deletion is in progress; choose another project.",
-            code=ErrorCode.CONFLICT,
-        )
+    require_project_admission(decode_config(row.config))
 
 
 def require_project_empty(session: Session, project_id: str) -> None:

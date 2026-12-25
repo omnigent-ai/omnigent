@@ -1203,10 +1203,10 @@ async def _best_effort_stop(
     if not cleanup and status != "running" and not has_background_tasks:
         return descendant_ids
 
-    used_exit_evidence = False
+    recheck_bindings = False
 
     async def _stop(target_id: str, *, require_ack: bool = False) -> None:
-        nonlocal used_exit_evidence
+        nonlocal recheck_bindings
         try:
             if cleanup:
                 budget = current_cleanup_budget()
@@ -1248,7 +1248,8 @@ async def _best_effort_stop(
                             "Descendant stop was not confirmed; retry project cleanup.",
                             code=ErrorCode.CONFLICT,
                         )
-                    used_exit_evidence = True
+                if require_ack:
+                    recheck_bindings = True
             else:
                 await _stop_session_via_runner(target_id, runner_router)
         except Exception:
@@ -1290,7 +1291,7 @@ async def _best_effort_stop(
                 await _stop(descendant_id, require_ack=True)
         elif _session_status_cache.get(descendant_id) in ("running", "waiting"):
             await _stop(descendant_id)
-    if used_exit_evidence:
+    if recheck_bindings:
         budget = current_cleanup_budget()
         assert budget is not None
         if not await cleanup_stop_bindings_unchanged(

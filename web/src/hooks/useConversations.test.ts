@@ -5371,6 +5371,10 @@ describe("useDeleteProject", () => {
     "routing",
     "delete-race",
     "ticketed",
+    "delete-rate-recovery",
+    "delete-rate-exhaustion",
+    "ticket-refusal-recovery",
+    "ticket-refusal-exhaustion",
     "older-server",
     "factory-off",
   ] as const)("accounts for the combined deletion flow (%s)", async (fault) => {
@@ -5384,11 +5388,11 @@ describe("useDeleteProject", () => {
           ? 3
           : fault === "slow-progress"
             ? 2
-            : fault === "ticketed"
+            : fault === "ticketed" || fault.startsWith("ticket-refusal")
               ? 0
               : 1;
     let remaining = members;
-    let tickets = fault === "ticketed" ? 3 : 0;
+    let tickets = fault === "ticketed" || fault.startsWith("ticket-refusal") ? 3 : 0;
     const limit = 3 * members + 1 + (tickets > 0 ? 10 : 0);
     const requests: { path: string; method: string; at: number }[] = [];
     let stalls = 0;
@@ -5396,6 +5400,8 @@ describe("useDeleteProject", () => {
     let deleted = false;
     let resumed = false;
     let raced = false;
+    let finalDeletes = 0;
+    let ticketPosts = 0;
     fetchMock.mockImplementation(async (input: string, init?: RequestInit) => {
       const path = String(input);
       const method = init?.method ?? "GET";
@@ -5435,10 +5441,33 @@ describe("useDeleteProject", () => {
           remaining = 1;
         }
         if (remaining > 0 || tickets > 0) return refused();
+        if (
+          fault.startsWith("delete-rate") &&
+          !resumed &&
+          (finalDeletes++ === 0 || fault.endsWith("exhaustion"))
+        )
+          return new Response(
+            JSON.stringify({ error: { code: "rate_limited", message: "Wait" } }),
+            {
+              status: 429,
+              headers: { "Retry-After": "1" },
+            },
+          );
         deleted = true;
         return json({ deleted: true });
       }
       if (path.endsWith("tickets:delete-all")) {
+        if (
+          fault.startsWith("ticket-refusal") &&
+          !resumed &&
+          (ticketPosts++ === 0 || fault.endsWith("exhaustion"))
+        )
+          return json(
+            { error: { code: "wrong_replica", slice_key: "host-b", replay_safe: true } },
+            400,
+          );
+        if (fault.startsWith("ticket-refusal") && !resumed)
+          expect(new Headers(init?.headers).get("X-Databricks-Omnigent-Slice-Key")).toBe("host-b");
         const removed = tickets;
         tickets = 0;
         return json({ deleted: removed, removed_rows: removed, remaining: 0 });
@@ -5503,15 +5532,22 @@ describe("useDeleteProject", () => {
       });
     });
     expect(requests.length).toBeLessThanOrEqual(limit);
-    if (fault === "stalled" || fault === "rate-limited" || fault === "delete-race") {
+    if (
+      fault === "stalled" ||
+      fault === "rate-limited" ||
+      fault === "delete-race" ||
+      fault.endsWith("exhaustion")
+    ) {
       expect(outcome!).toMatchObject({
         status: "cleanup_paused",
-        remainingMembers: 1,
+        remainingMembers: fault.endsWith("exhaustion") ? 0 : 1,
         requestsMade: requests.length,
         requestLimit: limit,
       });
       expect(deleted).toBe(false);
-      expect(requests).toHaveLength(fault === "delete-race" ? 2 : 3);
+      expect(requests).toHaveLength(
+        fault === "delete-race" ? 2 : fault === "delete-rate-exhaustion" ? 4 : 3,
+      );
       const beforeResume = requests.length;
       resumed = true;
       await act(async () => {
@@ -5520,7 +5556,7 @@ describe("useDeleteProject", () => {
             .status,
         ).toBe("deleted");
       });
-      expect(requests.length - beforeResume).toBe(2);
+      expect(requests.length - beforeResume).toBe(fault === "delete-rate-exhaustion" ? 1 : 2);
     } else {
       expect(outcome!.status).toBe("deleted");
       const expected =
@@ -5539,6 +5575,12 @@ describe("useDeleteProject", () => {
       const posts = requests.filter((request) => request.path.endsWith("sessions:cleanup"));
       expect(posts[1].at - posts[0].at).toBeGreaterThanOrEqual(200);
       expect(posts[2].at - posts[1].at).toBeGreaterThanOrEqual(400);
+    }
+    if (fault.startsWith("delete-rate")) {
+      const deletes = requests.filter((request) => request.method === "DELETE");
+      expect(deletes[1].at - deletes[0].at).toBeGreaterThanOrEqual(1000);
+      if (fault.endsWith("exhaustion"))
+        expect(deletes[2].at - deletes[1].at).toBeGreaterThanOrEqual(1000);
     }
     expect(deleted).toBe(true);
     expect(remaining).toBe(0);

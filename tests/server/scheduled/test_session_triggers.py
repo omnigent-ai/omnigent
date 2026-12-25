@@ -1479,6 +1479,9 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
 
     matching = stores.task(events=["session.archived"], labels={"env": "prod"})
     excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    stores.task(
+        events=["session.archived"], agent_id=uuid.uuid4().hex, labels={"unneeded": "value"}
+    )
     creator = stores.session()
     creator_only = stores.task(events=["session.archived"], created_by_session_id=creator.id)
     continued = stores.session(project_id=uuid.uuid4().hex)
@@ -1493,11 +1496,13 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
     assert conv.parent_conversation_id is None and conv.root_conversation_id != creator.id
     engine = get_or_create_engine(db_uri)
     reads: list[str] = []
+    keys_read: list[str] = []
 
     def record(_conn, _cursor, statement, _params, _ctx, _many):
         sql = " ".join(statement.lower().replace('"', "").split())
         if sql.startswith("select") and "conversation_labels" in sql:
             reads.append(sql)
+            keys_read.extend(value for value in _params if isinstance(value, str))
 
     sa.event.listen(engine, "before_cursor_execute", record)
     try:
@@ -1513,6 +1518,8 @@ def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_ur
     ] == [{"type": "session.archived", "session_id": conv.id}]
     assert reads
     assert all(".key in (" in sql for sql in reads), reads
+    assert keys_read.count("env") == 1, keys_read
+    assert "unneeded" not in keys_read
 
 
 @pytest.mark.parametrize("bounded_labels", [False, True])

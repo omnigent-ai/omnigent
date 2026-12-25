@@ -76,7 +76,11 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.conversation_store import ConversationAlreadyExistsError
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import (
+    ProjectAdmissionError,
+    ProjectStore,
+    require_project_admission,
+)
 from omnigent.tools.browser_agent_tools import browser_agent_tools_creation_labels
 
 _logger = logging.getLogger(__name__)
@@ -1238,25 +1242,52 @@ def create_imports_router(
             # keeping its host binding; any other prior row is dropped once this
             # import has landed (below).
             if replace_conversation_id == conversation_id:
+                precheck = project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    user_id,
+                )
+                project = resolved_create.project
+                fence = precheck.get("fence_project")
+                if (
+                    project is not None
+                    and fence
+                    and (not callable(fence) or fence(project.user_id))
+                ):
+                    require_project_admission(project.config)
                 await conversation_store.delete_conversation(
                     conversation_id, preserve_host_binding=resolved_host_id
                 )
             try:
-                conversation = await asyncio.to_thread(
-                    conversation_store.create_conversation,
-                    title=title,
-                    agent_id=agent_id,
-                    host_id=resolved_host_id,
-                    workspace=workspace,
-                    conversation_id=conversation_id,
-                    project_id=resolved_create.project_id,
-                    **project_fence_options(
-                        getattr(request.app.state, "factory", None)
-                        if request is not None
-                        else None,
-                        user_id,
-                    ),
-                )
+                try:
+                    conversation = await asyncio.to_thread(
+                        conversation_store.create_conversation,
+                        title=title,
+                        agent_id=agent_id,
+                        host_id=resolved_host_id,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        project_id=resolved_create.project_id,
+                        **project_fence_options(
+                            getattr(request.app.state, "factory", None)
+                            if request is not None
+                            else None,
+                            user_id,
+                        ),
+                    )
+                except ProjectAdmissionError:
+                    if replace_conversation_id != conversation_id:
+                        raise
+                    # A fence refusal after replacement deletion must not lose the import.
+                    _logger.debug("Import replacement destination refused; saving unfiled")
+                    conversation = await asyncio.to_thread(
+                        conversation_store.create_conversation,
+                        title=title,
+                        agent_id=agent_id,
+                        host_id=resolved_host_id,
+                        workspace=workspace,
+                        conversation_id=conversation_id,
+                        project_id=None,
+                    )
             except ConversationAlreadyExistsError as exc:
                 # Taken by a finished import, or by one that never got its external id.
                 existing = await asyncio.to_thread(

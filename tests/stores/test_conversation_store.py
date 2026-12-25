@@ -9194,7 +9194,35 @@ def test_fork_conversation_files_into_project(
             source.id, continue_source=continue_source, fence_project=True
         )
         assert unfiled.project_id is None
+        unrelated_history = conversation_store.list_items(unfiled.id, limit=len(history)).data
         rejected_id = uuid.uuid4().hex
+        inserted_after = False
+
+        def insert_unrelated_after(connection, _cursor, sql, *_args, conversation_id=unfiled.id):
+            nonlocal inserted_after
+            if not inserted_after and sql.startswith("DELETE FROM conversation_items_fts "):
+                inserted_after = True
+                connection.execute(
+                    text(
+                        "INSERT INTO conversation_items_fts"
+                        "(item_id, conversation_id, search_text) "
+                        "VALUES ('after-copy', :id, 'Unrelated history')"
+                    ),
+                    {"id": conversation_id},
+                )
+
+        event.listen(
+            conversation_store._conv_engine, "before_cursor_execute", insert_unrelated_after
+        )
+        request.addfinalizer(
+            lambda listener=insert_unrelated_after: (
+                event.remove(conversation_store._conv_engine, "before_cursor_execute", listener)
+                if event.contains(
+                    conversation_store._conv_engine, "before_cursor_execute", listener
+                )
+                else None
+            )
+        )
         with (
             recorded_statements(engines=[conversation_store._conv_engine]) as statements,
             pytest.raises(OmnigentError, match="Project not found"),
@@ -9244,12 +9272,27 @@ def test_fork_conversation_files_into_project(
                     ),
                     {"id": source.id},
                 ) == len(history)
+                unrelated_fts = connection.execute(
+                    text(
+                        "SELECT item_id, search_text FROM conversation_items_fts "
+                        "WHERE conversation_id = :id"
+                    ),
+                    {"id": unfiled.id},
+                ).all()
+                assert len(unrelated_fts) == len(history) + 1
+                assert set(unrelated_fts) == {
+                    (item.id, "Saved source history") for item in unrelated_history
+                } | {("after-copy", "Unrelated history")}
                 fts_deletes = [
                     sql
                     for sql in statements
                     if sql.startswith("DELETE FROM conversation_items_fts ")
                 ]
-                assert len(fts_deletes) == 1
+                assert len(fts_deletes) == 2
+                assert all("rowid BETWEEN" in sql for sql in fts_deletes)
+        event.remove(
+            conversation_store._conv_engine, "before_cursor_execute", insert_unrelated_after
+        )
 
 
 def test_fork_copies_terminal_launch_args_by_default(

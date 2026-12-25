@@ -174,6 +174,7 @@ async def test_cleanup_does_not_archive_a_session_moved_before_write(
         pytest.param(race, 4, id=race)
         for race in (
             "spawn",
+            "rebind",
             "pause",
             "overflow",
             "reserve",
@@ -296,6 +297,74 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
             no_client_case = race == "unregistered_child" or runnerless_case
             set_runner_client(None if no_client_case else runner_client)
             roots.append(root)
+            if race == "rebind":
+                from unittest.mock import AsyncMock
+
+                from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+
+                set_runner_client(None)
+                generations = ("b" * 32, "c" * 32)
+                child = store.create_conversation(
+                    agent_id=AGENT_ID, parent_conversation_id=root, runner_id=generations[0]
+                )
+                store.set_host_id(child.id, "a" * 32, workspace="/tmp/demo")
+                children.append(child.id)
+                observed = []
+
+                def acknowledge(request: httpx.Request) -> httpx.Response:
+                    assert request.url.path == f"/v1/sessions/{child.id}/events"
+                    generation = request.headers["X-Runner-Generation"]
+                    observed.append(generation)
+                    if generation == generations[0]:
+                        store.clear_runner_id(child.id)
+                        assert store.set_runner_id(child.id, generations[1])
+                    return httpx.Response(200)
+
+                async with (
+                    httpx.AsyncClient(
+                        transport=httpx.MockTransport(acknowledge),
+                        base_url="https://runner.example.com",
+                        headers={"X-Runner-Generation": generations[0]},
+                    ) as first_runner,
+                    httpx.AsyncClient(
+                        transport=httpx.MockTransport(acknowledge),
+                        base_url="https://runner.example.com",
+                        headers={"X-Runner-Generation": generations[1]},
+                    ) as replacement_runner,
+                ):
+                    for generation, control in zip(
+                        generations, (first_runner, replacement_runner), strict=True
+                    ):
+                        app.state.runner_router._clients[generation] = control
+                        app.state.tunnel_registry.register(
+                            generation,
+                            AsyncMock(),
+                            HelloFrame(
+                                runner_version="test",
+                                frame_protocol_version=1,
+                                harnesses=["claude-sdk"],
+                                envs=["os_sandbox"],
+                                capabilities=[],
+                            ),
+                        )
+                    try:
+                        url = f"/v1/projects/{project}/sessions:cleanup"
+                        refused = await client.post(url, headers=AS_ALICE)
+                        assert refused.status_code == 409, refused.text
+                        assert store.get_conversation(root).project_id == project
+                        assert store.get_conversation(child.id).runner_id == generations[1]
+                        assert observed == [generations[0]]
+                        retried = await client.post(url, headers=AS_ALICE)
+                        assert retried.status_code == 200 and not retried.json()["remaining"], (
+                            retried.text
+                        )
+                        assert observed == list(generations)
+                        assert store.get_conversation(root).project_id is None
+                    finally:
+                        for generation in generations:
+                            app.state.runner_router._clients.pop(generation, None)
+                            app.state.tunnel_registry.deregister(generation, retire=False)
+                return
             if race == "hostless_runner":
                 store.set_runner_id(root, "a" * 32)
                 response = await client.post(

@@ -236,6 +236,8 @@ export class ProjectDeletionAttempt {
   limit = 2;
   private lowestRemaining = 0;
   private stalled = 0;
+  private ticketRequests = 0;
+  private sliceKey?: string;
 
   private readonly onProgress?: (remaining: number, truncated?: boolean) => void;
 
@@ -271,15 +273,49 @@ export class ProjectDeletionAttempt {
     this.onProgress?.(members, this.remainingTruncated);
   }
 
-  async request(path: string, init: RequestInit): Promise<Response> {
-    if (this.requests >= this.limit) throw new ProjectCleanupPaused(this);
+  async request(path: string, init: RequestInit, ticket = false): Promise<Response> {
+    if (
+      this.requests >= this.limit ||
+      (ticket && this.ticketRequests >= TICKET_CLEANUP_REQUESTS_PER_CLICK)
+    )
+      throw new ProjectCleanupPaused(this);
     this.requests++;
-    return authenticatedFetch(path, {
+    if (ticket) this.ticketRequests++;
+    const headers = new Headers(init.headers);
+    if (this.sliceKey !== undefined) headers.set(SLICE_KEY_HEADER, this.sliceKey);
+    const res = await authenticatedFetch(path, {
       ...init,
+      headers,
       redirect: "error",
       retryRouting: false,
       retryRateLimited: false,
     });
+    if (res.ok) return res;
+    const refusal = await routingRefusal(res, true);
+    if (refusal !== null) {
+      await this.noProgress();
+      this.sliceKey = refusal.slice_key ?? "";
+      return this.request(path, init, ticket);
+    }
+    const error = await apiErrorFromResponse(res);
+    if (
+      error.status !== 429 &&
+      !(
+        error.status === 409 &&
+        error.errorFields.cleanup_code === "partly_completed" &&
+        error.retryable
+      )
+    )
+      throw error;
+    if (error.errorFields.remaining_members !== undefined)
+      await this.observe(
+        error.errorFields.remaining_members,
+        error.errorFields.remaining_members_truncated,
+        false,
+        error.retryAfterMs ?? 0,
+      );
+    else await this.noProgress(error.retryAfterMs ?? 0);
+    return this.request(path, init, ticket);
   }
 
   get remainingLabel(): string {
@@ -333,37 +369,11 @@ export async function cleanupProjectSessions(
   id: string,
   attempt: ProjectDeletionAttempt,
 ): Promise<void> {
-  async function cleanupNextBatch(sliceKey?: string): Promise<void> {
+  async function cleanupNextBatch(): Promise<void> {
     if (attempt.remainingMembers <= 0) return;
     const res = await attempt.request(`/v1/projects/${encodeURIComponent(id)}/sessions:cleanup`, {
       method: "POST",
-      headers: sliceKey === undefined ? undefined : { [SLICE_KEY_HEADER]: sliceKey },
     });
-    if (!res.ok) {
-      const refusal = await routingRefusal(res, true);
-      if (refusal !== null) {
-        await attempt.noProgress();
-        return cleanupNextBatch(refusal.slice_key ?? "");
-      }
-      const error = await apiErrorFromResponse(res);
-      if (
-        error.status === 429 ||
-        (error.status === 409 &&
-          error.errorFields.cleanup_code === "partly_completed" &&
-          error.retryable)
-      ) {
-        if (error.errorFields.remaining_members !== undefined)
-          await attempt.observe(
-            error.errorFields.remaining_members,
-            error.errorFields.remaining_members_truncated,
-            false,
-            error.retryAfterMs ?? 0,
-          );
-        else await attempt.noProgress(error.retryAfterMs ?? 0);
-        return cleanupNextBatch(sliceKey);
-      }
-      throw error;
-    }
     const progress = (await res.json()) as {
       remaining?: unknown;
       remaining_members?: unknown;
@@ -381,7 +391,7 @@ export async function cleanupProjectSessions(
       progress.remaining_members_truncated,
       progress.progressed === true,
     );
-    return cleanupNextBatch(sliceKey);
+    return cleanupNextBatch();
   }
   return cleanupNextBatch();
 }
@@ -408,7 +418,7 @@ export async function deleteProjectTickets(
   }
   const path = `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`;
   const res = attempt
-    ? await attempt.request(path, { method: "POST" })
+    ? await attempt.request(path, { method: "POST" }, true)
     : await authenticatedFetch(path, { method: "POST", retryRateLimited: true });
   if (dryRun && res.status === 404) {
     // API-only and bundled-UI servers have different missing-route response bodies.
@@ -432,6 +442,7 @@ export async function deleteProjectTickets(
   ) {
     throw new Error("Invalid ticket cleanup response; the project was not deleted.");
   }
+  if (attempt && progress.remaining === 0) attempt.ticketsRemaining = false;
   return progress;
 }
 
@@ -446,7 +457,7 @@ export async function clearProjectTickets(
   attempt?: ProjectDeletionAttempt,
 ): Promise<void> {
   async function clearNextBatch(requests: number): Promise<void> {
-    if (requests >= TICKET_CLEANUP_REQUESTS_PER_CLICK)
+    if (!attempt && requests >= TICKET_CLEANUP_REQUESTS_PER_CLICK)
       throw new Error(
         "Ticket cleanup is incomplete. The project was not deleted. Click Delete again to continue.",
       );

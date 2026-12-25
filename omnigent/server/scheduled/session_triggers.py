@@ -1276,6 +1276,11 @@ def _record(
     projects: dict[str, str | None] = {}
     grants: dict[tuple[str, str], bool] = {}
     conversations: dict[str, Conversation | None] = {conv.id: conv, root.id: root}
+    label_cache = (
+        {key: conv.labels.get(key) for key in _MATCHING_SESSION_LABEL_KEYS}
+        if bounded_labels
+        else None
+    )
     for task, config in matched:
         if not enabled():
             return
@@ -1294,6 +1299,7 @@ def _record(
                 grants,
                 conversations,
                 bounded_labels=bounded_labels,
+                label_cache=label_cache,
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -1320,6 +1326,7 @@ def _record_for_task(
     conversations: dict[str, Conversation | None] | None = None,
     *,
     bounded_labels: bool = False,
+    label_cache: dict[str, str | None] | None = None,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
@@ -1327,6 +1334,7 @@ def _record_for_task(
         {conv.id: conv, root.id: root} if conversations is None else conversations
     )
 
+    event_labels = {} if label_cache is None else label_cache
     known_labels: dict[str, str] | None = None
     snapshot_keys: set[str] = set()
 
@@ -1334,20 +1342,23 @@ def _record_for_task(
         nonlocal known_labels
         candidate = conv
         if bounded_labels:
+            if not config.model_copy(update={"labels": None}).matches(event.type, conv, root):
+                return False
+            if not config.include_own_sessions and (
+                from_automation or _is_own_session(task, conv, root)
+            ):
+                return False
             required_keys = tuple(config.labels or ())
             if known_labels is None:
                 snapshot_keys.update(required_keys)
+                missing = tuple(key for key in required_keys if key not in event_labels)
+                if missing:
+                    labels = wiring.conversation_store.get_labels(conv.id, missing)
+                    event_labels.update((key, labels.get(key)) for key in missing)
                 known_labels = {
-                    **{
-                        key: conv.labels[key]
-                        for key in _MATCHING_SESSION_LABEL_KEYS
-                        if key in conv.labels
-                    },
-                    **(
-                        wiring.conversation_store.get_labels(conv.id, required_keys)
-                        if required_keys
-                        else {}
-                    ),
+                    key: value
+                    for key in (*_MATCHING_SESSION_LABEL_KEYS, *required_keys)
+                    if (value := event_labels.get(key)) is not None
                 }
             # An edited filter cannot combine this snapshot with later label values.
             if not snapshot_keys.issuperset(required_keys):
