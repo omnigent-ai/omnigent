@@ -1335,12 +1335,10 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         """
         Create ``<HOME>/workspace`` and say whether the host can start before the clones.
 
-        :param repos: The repositories about to be cloned.
-        :param config_write: The host config write to run first in the same exec,
-            from :func:`render_host_config_write_command`. Giving it also asks the
-            installed host whether it can wait for the workspace.
+        :param config_write: A host config write to run in the same exec; giving it
+            also asks whether the installed host can wait for the workspace.
         :returns: The workspace root, e.g. ``"/home/agent/workspace"``, and whether
-            the installed host waits for :data:`HOST_DIAL_GATE_ENV_VAR`'s file.
+            the installed host waits for the dial gate.
         """
         if any(repo.git_clone != _sandbox_types.GitCloneOptions() for repo in repos):
             if not self.capabilities.git_clone_options:
