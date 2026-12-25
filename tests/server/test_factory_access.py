@@ -885,6 +885,7 @@ async def test_factory_project_session_cleanup_and_delete(
             "unknown",
             "busy_host",
             "host_gone",
+            "missing_runner",
             "unbound_child",
             "unfiled_child",
             "inheriting_child",
@@ -1053,6 +1054,13 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert await host._session_stop_status(root.id, runner_id) == "unknown"
                 retained = sessions.get_profile_host_binding(root.id)
                 assert (retained.host_id, retained.runner_id) == (host_id, runner_id)
+                if history == "missing_runner":
+                    unbound = await client.patch(
+                        f"/v1/sessions/{root.id}", headers=AS_ALICE, json={"runner_id": ""}
+                    )
+                    assert unbound.status_code == 200, unbound.text
+                    binding = sessions.get_profile_host_binding(root.id)
+                    assert (binding.host_id, binding.runner_id) == (host_id, None)
                 if history in {"offline", "unregistered", "host_gone"}:
                     assert app.state.host_registry.deregister(host_id)
                     if history == "offline":
@@ -1143,13 +1151,14 @@ async def test_project_cleanup_recovers_missing_family_history(
             refusals = {
                 "stop_unavailable": ("partly_completed", True),
                 "offline": ("partly_completed", True),
-                "unregistered": ("partly_completed", True),
+                "unregistered": ("missing_history_stop_unavailable", False),
                 "upgrade_required": ("host_upgrade_required", True),
                 "timeout": ("partly_completed", True),
                 "teardown_in_progress": ("partly_completed", True),
                 "unknown": ("partly_completed", True),
                 "busy_host": ("partly_completed", True),
-                "host_gone": ("partly_completed", True),
+                "host_gone": ("missing_history_stop_unavailable", False),
+                "missing_runner": ("missing_history_stop_unavailable", False),
                 "inheriting_child": ("partly_completed", True),
                 "relaunch": ("partly_completed", True),
             }
@@ -1161,9 +1170,15 @@ async def test_project_cleanup_recovers_missing_family_history(
                 if history != "relaunch":
                     assert not any(map(is_write_statement, statements))
                     assert not sessions.get_conversation(sibling.id).archived
-                if history in {"unknown", "host_gone"}:
+                if history in {"unregistered", "host_gone", "missing_runner"}:
+                    assert error["session_id"] == root.id
+                    assert error["message"] == (
+                        f"Session '{root.id}' has missing history and its host can't confirm "
+                        "that its runner exited; project cleanup can't proceed for it."
+                    )
+                if history == "unknown":
                     assert error["session_id"] == root.id and root.id in error["message"]
-                    assert "retry project cleanup" in error["message"]
+                    assert "Retry project cleanup" in error["message"]
                     assert "administrator" not in error["message"]
                 if history == "busy_host":
                     assert busy_process is not None and busy_process.stdin is not None

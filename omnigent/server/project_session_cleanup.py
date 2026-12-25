@@ -537,15 +537,18 @@ async def archive_project_member(
 class MissingHistoryStopUnavailable(OmnigentError):
     """An orphaned binding has no confirmed teardown evidence."""
 
-    def __init__(self, session_id: str) -> None:
+    def __init__(self, session_id: str, *, retryable: bool = False) -> None:
         super().__init__(
             f"Session '{session_id}' has missing history and its host can't confirm "
-            "that its runner exited; retry project cleanup once teardown can be confirmed.",
+            "that its runner exited; project cleanup can't proceed for it."
+            + (" Retry project cleanup once teardown can be confirmed." if retryable else ""),
             code=ErrorCode.CONFLICT,
             fields={
-                "cleanup_code": "partly_completed",
+                "cleanup_code": "partly_completed"
+                if retryable
+                else "missing_history_stop_unavailable",
                 "session_id": session_id,
-                "retryable": True,
+                "retryable": retryable,
             },
         )
 
@@ -578,12 +581,18 @@ async def verify_missing_project_members(
                 if not binding.runner_id or not binding.host_id:
                     raise MissingHistoryStopUnavailable(session_id)
                 if registry is None or connection is None or connection.host_id != binding.host_id:
-                    raise MissingHistoryStopUnavailable(session_id)
+                    host_store = getattr(request.app.state, "host_store", None)
+                    if host_store is not None:
+                        budget.take(1)
+                        host = await asyncio.to_thread(host_store.get_host, binding.host_id)
+                        if host is None:
+                            raise MissingHistoryStopUnavailable(session_id)
+                    raise MissingHistoryStopUnavailable(session_id, retryable=True)
                 status = await _query_host_session_stop_status(
                     connection, registry, session_id, binding.runner_id
                 )
                 if status != "stopped":
-                    raise MissingHistoryStopUnavailable(session_id)
+                    raise MissingHistoryStopUnavailable(session_id, retryable=True)
             verified[session_id] = (binding.runner_id, binding.host_id)
     return verified
 
