@@ -217,15 +217,24 @@ def seal(value: Any, *, domain: str = DEFAULT_ENVELOPE_DOMAIN) -> bytes:
     return _wrap(framed, domain=domain)
 
 
-def open_envelope(stored: bytes | memoryview, *, domain: str = DEFAULT_ENVELOPE_DOMAIN) -> Any:
+def open_envelope(
+    stored: bytes | memoryview,
+    *,
+    domain: str = DEFAULT_ENVELOPE_DOMAIN,
+    max_decoded_bytes: int | None = None,
+) -> Any:
     """Return the JSON value inside an envelope written by :func:`seal`.
 
+    :param max_decoded_bytes: Largest JSON text to decompress, below the default limit.
     :raises ValueError: If *stored* is not a known envelope.
     :raises EnvelopeCipherUnavailableError: If it is ciphertext and no cipher
         is registered.
     """
     return _decode_frame(
-        _unwrap(stored, domain=domain), text=False, max_stored_bytes=_MAX_DECODED_BYTES
+        _unwrap(stored, domain=domain),
+        text=False,
+        max_stored_bytes=_MAX_DECODED_BYTES,
+        max_decoded_bytes=max_decoded_bytes,
     )
 
 
@@ -253,14 +262,22 @@ def open_text(
     )
 
 
-def _decode_frame(framed: bytes, *, text: bool, max_stored_bytes: int) -> Any:
+def _decode_frame(
+    framed: bytes, *, text: bool, max_stored_bytes: int, max_decoded_bytes: int | None = None
+) -> Any:
     if framed[:1] != b"\x00":
         raise EnvelopeDecodeError("storage envelope holds no compression frame")
+    limit = max_stored_bytes if text else max_decoded_bytes or _MAX_DECODED_BYTES
     try:
-        value = decode(framed, max_decoded_bytes=max_stored_bytes if text else _MAX_DECODED_BYTES)
+        # The limit applies while decompressing, before any JSON is parsed.
+        value = decode(framed, max_decoded_bytes=limit)
         return (value or "") if text else json.loads(value or "")
     except (ValueError, zstandard.ZstdError, RecursionError) as exc:
         raise EnvelopeDecodeError("storage envelope holds unreadable content") from exc
+
+
+def _decoded_limit(column: EnvelopedJSON | EnvelopedText) -> int | None:
+    return column.max_decoded_bytes if isinstance(column, EnvelopedJSON) else None
 
 
 def _check_workspace(workspace_id: int) -> None:
@@ -338,6 +355,7 @@ def open_envelope_values(
                     parsed,
                     text=isinstance(column, EnvelopedText),
                     max_stored_bytes=column.max_stored_bytes,
+                    max_decoded_bytes=_decoded_limit(column),
                 )
             else:
                 groups.setdefault(column.domain, []).append((index, parsed))
@@ -379,6 +397,7 @@ def open_envelope_values(
                         frame,
                         text=isinstance(column, EnvelopedText),
                         max_stored_bytes=column.max_stored_bytes,
+                        max_decoded_bytes=_decoded_limit(column),
                     )
                 )
             except EnvelopeDecodeError as exc:
@@ -421,10 +440,15 @@ def open_envelopes(
 
 
 def open_json_envelope_page(
-    workspace_id: int, stored: Sequence[bytes | memoryview], *, max_stored_bytes: int, domain: str
+    workspace_id: int,
+    stored: Sequence[bytes | memoryview],
+    *,
+    max_stored_bytes: int,
+    domain: str,
+    max_decoded_bytes: int | None = None,
 ) -> list[Any | EnvelopeDecodeError]:
     """Open JSON values, retaining per-item damage for readers that skip it."""
-    column = EnvelopedJSON(max_stored_bytes, domain=domain)
+    column = EnvelopedJSON(max_stored_bytes, domain=domain, max_decoded_bytes=max_decoded_bytes)
     return open_envelope_values(workspace_id, [(value, column) for value in stored])
 
 
@@ -447,12 +471,18 @@ class EnvelopedJSON(BoundedBinary):
 
     cache_ok = True
 
-    def __init__(self, max_stored_bytes: int, domain: str = DEFAULT_ENVELOPE_DOMAIN) -> None:
+    def __init__(
+        self,
+        max_stored_bytes: int,
+        domain: str = DEFAULT_ENVELOPE_DOMAIN,
+        max_decoded_bytes: int | None = None,
+    ) -> None:
         super().__init__(max_stored_bytes)
         # SQLAlchemy's type cache key reads constructor arguments by name, so
         # two differently bounded columns must not share one bind processor.
         self.max_stored_bytes = max_stored_bytes
         self.domain = domain
+        self.max_decoded_bytes = max_decoded_bytes
 
     def process_bind_param(self, value: Any, dialect: Dialect) -> bytes | None:
         return (
@@ -463,7 +493,11 @@ class EnvelopedJSON(BoundedBinary):
 
     def process_result_value(self, value: bytes | memoryview | None, dialect: Dialect) -> Any:
         del dialect
-        return None if value is None else open_envelope(value, domain=self.domain)
+        return (
+            None
+            if value is None
+            else open_envelope(value, domain=self.domain, max_decoded_bytes=self.max_decoded_bytes)
+        )
 
 
 class EnvelopedText(BoundedBinary):

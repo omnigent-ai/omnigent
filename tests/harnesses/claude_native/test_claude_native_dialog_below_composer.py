@@ -35,7 +35,17 @@ def _mounted_composer(*rows: str) -> str:
 def test_box_drawn_in_preview_keeps_dialog_pending() -> None:
     pane = _permission_dialog(["   echo ok", PREVIEW_RULE, "   ❯ ", PREVIEW_RULE])
 
+    # Indented preview rules are ignored when the dialog's column-0 top rule is on screen.
+    assert bridge._composer_row(pane) is None
+    assert bridge.claude_pane_input_box_shown(pane) is False
+    assert bridge._user_prompt_visible(pane) is True
+
+
+def test_column_zero_box_drawn_in_preview_keeps_dialog_pending_and_hides_input_box() -> None:
+    pane = _permission_dialog(["   echo ok", RULE, "   ❯ ", RULE])
+
     assert bridge._composer_row(pane) is not None
+    assert bridge.claude_pane_input_box_shown(pane) is False
     assert bridge._user_prompt_visible(pane) is True
 
 
@@ -122,11 +132,11 @@ def _file_dialog(header: str, question: str, preview: list[str]) -> str:
 
 
 def test_box_drawn_in_a_write_preview_keeps_the_create_file_dialog_pending() -> None:
-    # File content drawn as an input box reads as a composer above the dialog's controls.
+    # Indented preview rules are excluded by column-0 frame anchoring; dialog stays pending.
     preview = ["   notes.md", "   # Notes", PREVIEW_RULE, "   ❯ ", PREVIEW_RULE]
     pane = _file_dialog("Create file", "Do you want to create notes.md?", preview)
 
-    assert bridge._composer_row(pane) is not None
+    assert bridge.claude_pane_input_box_shown(pane) is False
     assert bridge._user_prompt_visible(pane) is True
 
 
@@ -193,7 +203,7 @@ def test_scrolled_box_drawn_in_a_preview_keeps_the_dialog_pending() -> None:
 def test_shell_mode_box_drawn_in_a_preview_keeps_the_dialog_pending() -> None:
     pane = _permission_dialog(["   echo ok", PREVIEW_RULE, "   ! ls", PREVIEW_RULE])
 
-    assert bridge._composer_row(pane) is not None
+    assert bridge.claude_pane_input_box_shown(pane) is False
     assert bridge._user_prompt_visible(pane) is True
 
 
@@ -224,3 +234,85 @@ def test_billing_prompt_check_still_defers_to_a_mounted_composer() -> None:
     assert (
         bridge._auto_mode_billing_prompt_matches(pane, bridge._AUTO_MODE_BILLING_CONSENT) is False
     )
+
+
+def test_indented_box_below_selected_option_in_ask_user_question_stays_pending() -> None:
+    pane = "\n".join(
+        [
+            RULE,
+            " Which option do you want?",
+            " ❯ 1. First choice",
+            "   2. Second choice",
+            "     " + "─" * 24,
+            "     ❯ ",
+            "     " + "─" * 24,
+            " Enter to select · Esc to cancel",
+        ]
+    )
+
+    assert bridge._composer_row(pane) is None
+    assert bridge.claude_pane_input_box_shown(pane) is False
+    assert bridge._user_prompt_visible(pane) is True
+
+
+def test_column_zero_box_below_selected_option_in_ask_user_question_stays_pending() -> None:
+    pane = "\n".join(
+        [
+            RULE,
+            " Which option do you want?",
+            " ❯ 1. First choice",
+            "   2. Second choice",
+            RULE,
+            "❯ ",
+            RULE,
+            " Enter to select · Esc to cancel",
+        ]
+    )
+
+    assert bridge.claude_pane_input_box_shown(pane) is False
+    assert bridge._user_prompt_visible(pane) is True
+
+
+def test_column_zero_box_below_selected_option_in_permission_dialog_stays_pending() -> None:
+    pane = "\n".join(
+        [
+            RULE,
+            " Do you want to proceed?",
+            " ❯ 1. Yes",
+            "   2. Option with wrapped box",
+            RULE,
+            "❯ ",
+            RULE,
+            " Esc to cancel",
+        ]
+    )
+
+    assert bridge.claude_pane_input_box_shown(pane) is False
+    assert bridge._user_prompt_visible(pane) is True
+
+
+def test_indented_frame_after_earlier_rule_is_still_the_input_box() -> None:
+    # An indented box below scrollback is the mounted input box: no dialog chrome sits outside it.
+    pane = "──────\nold output\n  ──────\n  ❯ one\n    ──────\n    four\n  ──────\n"
+
+    assert bridge._composer_box(pane) == bridge._ComposerBox(
+        ["  ❯ one", "    ──────", "    four"], framed=True
+    )
+    assert bridge._composer_row(pane) == "  ❯ one"
+
+
+@pytest.mark.parametrize(
+    "footer_rows",
+    [
+        ["  Enter to select · Esc to cancel"],
+        ["  Enter to select", "  Esc to cancel"],
+        ["  ⎿ Enter to submit · Esc to cancel"],
+    ],
+    ids=["one-row", "split-across-rows", "sub-agent-row"],
+)
+def test_footer_hints_quoted_under_a_live_box_are_not_a_pending_prompt(
+    footer_rows: list[str],
+) -> None:
+    pane = "\n".join(["● Done.", "", RULE, "❯ ", RULE, "  ⏸ manual mode on", *footer_rows])
+
+    assert bridge._user_prompt_visible(pane) is False

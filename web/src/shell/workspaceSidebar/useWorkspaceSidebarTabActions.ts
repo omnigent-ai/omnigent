@@ -7,6 +7,7 @@ import type { KeyboardEvent } from "react";
 
 import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
+import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
@@ -32,6 +33,7 @@ import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import { isPinnedTab } from "../workspaceTabs/pinnedTabs";
 import { groupClosesOf, type TabGroupId } from "../workspaceTabs/tabGroups";
 import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabStepping";
+import { setPinnedForEverySession } from "../workspaceTabs/workspaceTabSettings";
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
@@ -93,6 +95,8 @@ export interface WorkspaceSidebarTabActionsOptions {
   };
   /** Offers Pin and Unpin, for a strip that shows pinned tabs; `refusalFor` says why a tab can't. */
   pinning?: { refusalFor?: (tabId: TabId) => string | undefined };
+  /** Offers pinning a settings page's tab for every session, for a strip that follows Settings. */
+  settingsPins?: { pinned: readonly DefaultWorkspaceTab[] };
   /**
    * Offers closing a group of tabs at once, for a tab list that groups them: the group each
    * tab is listed under, and whether a pull request tab's PR has merged.
@@ -144,6 +148,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     moveEntry,
     offers = {},
     pinning,
+    settingsPins,
     tabGroups,
     onReveal,
     isHidden = () => false,
@@ -393,6 +398,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedSwitchAppRefusal: switchAppRefusalForId(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
+    const settingsPage = settingsPins ? store.settingsPageOf(tabId) : undefined;
+    const pinnedInSettings =
+      settingsPage !== undefined && settingsPins?.pinned.includes(settingsPage) === true;
     const menuLabel = (action: WorkspaceTabAction) =>
       tabActionCommandFor(rowCommands, action).menuLabel;
     return [
@@ -443,6 +451,17 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
               disabled: false,
               onSelect: () => togglePin(tabId),
               separatorBefore: true,
+            },
+          ]
+        : []),
+      // A page with a Sidebar tabs setting changes that setting, as Settings does.
+      ...(settingsPage !== undefined
+        ? [
+            {
+              id: "toggle-settings-pin",
+              label: pinnedInSettings ? "Unpin for every session" : "Pin for every session",
+              disabled: false,
+              onSelect: () => setPinnedForEverySession(settingsPage, !pinnedInSettings),
             },
           ]
         : []),

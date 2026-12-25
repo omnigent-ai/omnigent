@@ -47,9 +47,13 @@ from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._content_type import require_json_content_type
-from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
+from omnigent.server.routes._host_launch import (
+    host_absent_error,
+    host_liveness_ttl_s,
+    resolve_host_owner,
+)
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
-from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, LazyImportSessionPayload
+from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
@@ -585,7 +589,12 @@ def _host_offline_error(host: Host) -> LocalImportError:
         seen = ""
     status = getattr(host, "status", None)
     command = _host_command()
-    if isinstance(status, str) and isinstance(updated_at, int) and host_is_live(host):
+    # The deployment's liveness window, as the host list uses.
+    if (
+        isinstance(status, str)
+        and isinstance(updated_at, int)
+        and host_is_live(host, ttl_s=host_liveness_ttl_s())
+    ):
         message = (
             f"{label} isn't connected right now{seen}. It usually reconnects within a "
             f"minute — try again shortly, or restart `{command}` on that machine."
@@ -645,13 +654,20 @@ async def _stream_local_sessions_from_host(
 
     :param ping_interval_s: The tunnel's ping cadence. When given, a tunnel that
         has been silent for :data:`_HOST_STALE_PING_MULTIPLE` intervals fails
-        fast with ``host_unreachable`` instead of being waited on.
+        fast with ``host_unreachable`` instead of being waited on. The interval is
+        the connection's ping gap (:attr:`HostConnection.ping_gap_s`) once it has
+        one, and this cadence before then.
     :param skip_external_session_ids: Sessions the server already has, sent to a
         host that advertises :data:`CAP_IMPORT_SKIP_KNOWN` with a batch request.
     :raises LocalImportError: If the host is unreachable, disconnects, stops
         responding, reports a read failure, or the stream deadline passes.
     """
     if ping_interval_s is not None:
+        # The pings the tunnel is actually sending: a cadence change applies once
+        # they follow it.
+        ping_gap_s = getattr(host_conn, "ping_gap_s", None)
+        if isinstance(ping_gap_s, (int, float)):
+            ping_interval_s = ping_gap_s
         # Monotonic, as the registry's own liveness checks: a wall-clock jump is not silence.
         last_frame = getattr(host_conn, "last_frame_monotonic", None)
         if isinstance(last_frame, (int, float)):
@@ -1418,8 +1434,7 @@ def create_imports_router(
 
     def _ping_interval_s(request: Request) -> float:
         """The host tunnel's ping cadence as this deployment configured it."""
-        interval_fn = getattr(request.app.state, "host_ping_interval_s", None)
-        return float(interval_fn()) if interval_fn is not None else PING_INTERVAL_S
+        return host_ping_interval_s(request.app.state)
 
     def _local_import_concurrency(request: Request) -> int:
         """Saves one local import may run at once, as the deployment configured them.

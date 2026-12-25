@@ -208,9 +208,12 @@ async def test_bundle_edit_is_guarded_and_removing_registry_service_is_allowed(
 
 
 async def test_guards_use_app_stores_without_runtime_globals(
-    client, app, launch_registry, register_worktree_host, monkeypatch
+    client, app, launch_registry, register_worktree_host, monkeypatch, db_uri
 ):
+    from omnigent.host.frames import CAP_TCP_EGRESS
     from omnigent.runtime import _globals
+    from omnigent.server.runtime_compatibility import RuntimeSupportError
+    from tests._helpers.statements import recorded_statements
 
     register_worktree_host(capabilities=[])
     plain = await create_test_session(client, name="plain-agent")
@@ -241,6 +244,22 @@ async def test_guards_use_app_stores_without_runtime_globals(
                 await app.state.host_registry.admit_launch(host, sid)
             with pytest.raises(OmnigentError, match="MCP registry support"):
                 app.state.runner_router.require_runtime_support(store.get_conversation(sid))
+        agents = app.state.agent_store
+        broken = agents.update(session["agent_id"], "missing-bundle")
+        assert broken is not None
+        conversation = store.get_conversation(sid)
+        for preloaded in (None, {broken.id: broken}):
+            with pytest.raises(RuntimeSupportError, match="Cannot verify runtime support"):
+                app.state.runner_router.require_runtime_support(
+                    conversation, agents_by_id=preloaded
+                )
+        connection.hello.capabilities.extend([CAP_MCP_REGISTRY, CAP_TCP_EGRESS])
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            for preloaded in (None, {broken.id: broken}):
+                app.state.runner_router.require_runtime_support(
+                    conversation, agents_by_id=preloaded
+                )
+        assert statements == []
     finally:
         app.state.tunnel_registry.deregister("old-runner", session=connection)
 
