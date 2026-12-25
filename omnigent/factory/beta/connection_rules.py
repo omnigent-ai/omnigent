@@ -97,6 +97,30 @@ class ConnectionRule:
         return rule
 
 
+#: The ``source_scope`` field holding each provider's stable source id.
+SOURCE_ID_FIELDS = {
+    "jira": "project_id",
+    "linear": "team_id",
+    "github": "repository_id",
+    "pagerduty": "service_id",
+}
+
+
+def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:
+    """A rule's ``scope_key``: ``<provider>:<source id>``, or ``None`` without a usable id.
+
+    Only the provider's stable id counts, never names, URLs or account data, so
+    renaming a source keeps its key.
+    """
+    field_name = SOURCE_ID_FIELDS.get(provider)
+    source_id = source_scope.get(field_name) if field_name is not None else None
+    if (type(source_id) is int and source_id > 0) or (
+        isinstance(source_id, str) and source_id != "" and source_id.strip() == source_id
+    ):
+        return f"{provider}:{source_id}"
+    return None
+
+
 def _within_depth(value: Any, depth: int = RULE_MAX_DEPTH) -> bool:
     """Whether *value*'s objects and lists nest at most *depth* levels, checked to that depth."""
     if isinstance(value, dict):
