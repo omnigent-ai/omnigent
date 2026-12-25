@@ -9,11 +9,23 @@ _NAME_SPLIT = re.compile(r"[._\-+]+")
 _LEGACY_CODE = re.compile(r"```[\s\S]*?```|`[^`\n]*`")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _BACKTICK_RUN = re.compile(r"(?<!`)`+(?!`)")
-# Keep userinfo and /@handle inside the URL, but allow a role after a PR path.
-_AGENT_NON_MENTIONS = re.compile(
-    r"https?://[^\s`,;)/]+(?:/@|/)?[^\s`,;)@]*|@[\w.+-]+@[\w.-]+", re.IGNORECASE
-)
+_URL = re.compile(r"https?://[^\s`,;)]+", re.IGNORECASE)
+_EMAIL_MENTION = re.compile(r"@[\w.+-]+@[\w.-]+")
 _PYTHON_IGNORECASE_I = str.maketrans({"ı": "i", "İ": "i"})
+
+
+def _after_url(match: re.Match[str]) -> str:
+    # Only @ after a non-separator path character can start a role beside a link.
+    url = match.group()
+    in_path = False
+    for index in range(url.index("://") + 3, len(url)):
+        if url[index] in "?#":
+            break
+        if url[index] == "/":
+            in_path = True
+        elif in_path and url[index] == "@" and url[index - 1] not in "/=&":
+            return " " + url[index:]
+    return " "
 
 
 def outside_code(text: str) -> str:
@@ -135,7 +147,9 @@ def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False
     if "@" not in text:
         return []
     visible = (
-        outside_markdown_code(_AGENT_NON_MENTIONS.sub(" ", text)) if strict else outside_code(text)
+        outside_markdown_code(_EMAIL_MENTION.sub(" ", _URL.sub(_after_url, text)))
+        if strict
+        else outside_code(text)
     )
     return _first_mentions(visible, {name.casefold(): role_id for role_id, name in roles.items()})
 

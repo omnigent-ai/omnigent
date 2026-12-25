@@ -1,4 +1,6 @@
-"""Safe display metadata for person mentions."""
+"""Safe display metadata for person mentions and strict role-mention parsing."""
+
+import time
 
 import pytest
 
@@ -75,11 +77,28 @@ def test_strict_role_mentions_after_url(separator: str) -> None:
         ("https://example.org/pr/1@Reliability", ["gate"]),
         ("see https://example.org/pr/1 @Reliability", ["gate"]),
         ("https://user-@Reliability.test/pr/1", []),
+        ("https://www.example.org/package/@QA/core", []),
+        ("https://example.org/x?u=@QA", []),
+        ("https://example.org/pr/1#@QA", []),
+        ("https://example.org/x?a=1&b=@QA", []),
+        ("https://example.org/x#frag@QA", []),
+        ("https://example.org/x/@QA/y", []),
+        ("https://example.org/x=@QA", []),
+        ("https://example.org/x&@QA", []),
+        ("https://example.org?u=@QA", []),
     ],
 )
 def test_strict_role_mentions_at_url_path_boundaries(text: str, expected: list[str]) -> None:
     """A role can follow a PR path directly while URL userinfo stays inside the URL."""
-    assert mentioned_roles(text, {"gate": "Reliability"}, strict=True) == expected
+    assert mentioned_roles(text, {"gate": "Reliability", "qa": "QA"}, strict=True) == expected
+
+
+def test_strict_role_mentions_scan_long_url_once() -> None:
+    # Rescanning the remaining path for each handle would make long links quadratic.
+    text = "https://example.org" + "/@QA" * 10_000 + "/1@Reliability"
+    started = time.perf_counter()
+    assert mentioned_roles(text, {"qa": "QA", "gate": "Reliability"}, strict=True) == ["gate"]
+    assert time.perf_counter() - started < 0.5
 
 
 # The text the board's Wake button posts: the router's name alone on its line, then the note.
