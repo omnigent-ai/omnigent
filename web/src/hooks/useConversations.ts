@@ -76,6 +76,7 @@ import {
   conversationDisplayLabel,
   isPinOrderUnit,
   readPinnedConversationIds,
+  sessionBelongsToProject,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
 import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
@@ -656,10 +657,31 @@ export { markRecentlyCreated };
 export { clearRecentlyCreated } from "@/lib/sessionListCache";
 
 /**
+ * Resolve a project folder name to the `{ id, name }` that
+ * {@link sessionBelongsToProject} expects, from the cached `["projects"]` list.
+ * A folder missing from that list resolves `id: null`, which matches no session.
+ */
+function projectFolderByName(
+  queryClient: QueryClient,
+  name: string,
+): { id: string | null; name: string } {
+  const summary = queryClient
+    .getQueryData<ProjectSummary[]>(["projects"])
+    ?.find((p) => p.name === name);
+  return { id: summary?.id ?? null, name };
+}
+
+/**
  * Prepend recently-created rows the first page doesn't yet include (the index
- * hasn't caught up). Only the unfiltered, unsearched first page — a create sorts
+ * hasn't caught up). Only the unsearched first page — a create sorts
  * newest-first. Once the fetch returns the row itself, the keep-alive is dropped.
  * Applied before `applySessionTombstones`, so a create-then-delete stays gone.
+ *
+ * Covers both the global sidebar list (`project` unset) and a project folder's
+ * own `?project=` fetch (`project` = the folder name), so a session created in
+ * a folder, or a fork that inherits its source's project, stays in that folder
+ * while the folder's fetch lags. A folder fetch injects only that folder's
+ * members, so a create in one project never shows in another's list.
  */
 function withRecentlyCreated(
   page: ConversationsPage,
@@ -674,17 +696,22 @@ function withRecentlyCreated(
   // sessions newly shared with you. Shared fetches skip injection so a share
   // that has since ended can't be restored over the server's answer, and the
   // "mine" tab takes only the viewer's own rows.
+  // A `project` + `includeArchived` list is the Archived view's per-project
+  // filter, never a live folder, so skip it too.
   if (
     after !== undefined ||
     searchQuery ||
-    project ||
     visibility === "shared" ||
     visibility === "archived" ||
+    (project && includeArchived) ||
     recentlyCreatedSessions.size === 0
   ) {
     return page;
   }
-  const viewerId = visibility ? getCurrentUserId() : null;
+  // A folder fetch injects only that folder's members; the global list
+  // (no project) injects every recently-created row.
+  const folder = project ? projectFolderByName(queryClient, project) : null;
+  const viewerId = folder || visibility ? getCurrentUserId() : null;
   const present = new Set(page.data.map((c) => c.id));
   const inject: Conversation[] = [];
   for (const [id, snapshot] of recentlyCreatedSessions) {
@@ -696,8 +723,12 @@ function withRecentlyCreated(
     // beats the frozen snapshot, so a WS-confirmed title — or archive flag —
     // isn't reverted by re-injecting stale data.
     const row = findCachedConversationRow(queryClient, id) ?? snapshot;
+    // Sub-agent sessions are never listed in the sidebar; mirror the exclusion
+    // insertNewRowsIntoPages applies.
+    if (row.parent_session_id != null) continue;
     if (row.archived && !includeArchived) continue;
     if (visibility === "mine" && sessionVisibility(row, viewerId) !== "mine") continue;
+    if (folder && !sessionBelongsToProject(row, folder, viewerId)) continue;
     inject.push(row);
   }
   if (inject.length === 0) return page;
@@ -1483,6 +1514,10 @@ export function useArchiveConversation() {
       if (archived && context?.marked !== undefined) {
         expireSessionsArchiving(context.marked, [updated.id]);
       }
+      // An archived session is no longer a pending create, so drop its
+      // keep-alive entry instead of leaving it to the timer. Only on archive:
+      // unarchive returns the session to the list.
+      if (archived) unmarkRecentlyCreated(updated.id);
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
       // Archiving/unarchiving the last (or first) non-archived member of a
       // project removes/restores it from the server's project list, and adds
@@ -1614,6 +1649,8 @@ function finalizeDeletedConversations(
   for (const id of ids) {
     queryClient.removeQueries({ queryKey: ["conversation-backfill", id] });
     queryClient.removeQueries({ queryKey: ["session", id] });
+    // A deleted session is no longer a pending create; drop its keep-alive entry.
+    unmarkRecentlyCreated(id);
   }
   expireSessionsDeleting([...ids]);
   if (snapshot?.family) invalidateFamilyLists(queryClient);
@@ -1856,6 +1893,9 @@ export function useBulkArchiveConversations() {
       }
       // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
       const done = new Set(data.map((row) => row.id));
+      // Archived sessions are no longer pending creates, so drop their keep-alive
+      // entries. Only on archive: unarchive returns them to the list.
+      if (archived) for (const id of ids) if (done.has(id)) unmarkRecentlyCreated(id);
       for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
@@ -3244,6 +3284,7 @@ export async function fetchProjectSessionIds(project: string, limit = 2): Promis
 /** One page of the viewer's sessions in a project, newest-first. */
 export async function fetchProjectSessionsPage(
   project: string,
+  queryClient: QueryClient,
   after?: string,
   limit = 20,
   sortBy: SessionSortBy = "updated_at",
@@ -3274,8 +3315,16 @@ export async function fetchProjectSessionsPage(
     // eslint-disable-next-line no-await-in-loop
     const fetched = (await res.json()) as ConversationsPage;
     const reconciled = applyStreamedListState(fetched, sincePendingOrder, sinceLivenessOrder);
-    const page = applySessionTombstones(reconciled, readMarker, !archived, reconciled, project);
-    if (!archived) return page;
+    if (!archived) {
+      return applySessionTombstones(
+        withRecentlyCreated(reconciled, after, "", project, false, queryClient),
+        readMarker,
+        true,
+        reconciled,
+        project,
+      );
+    }
+    const page = applySessionTombstones(reconciled, readMarker, false, reconciled, project);
     const data = page.data.filter((row) => row.archived === true);
     if (data.length || !page.has_more || !page.last_id) return { ...page, data };
     // Skip live-only pages so an empty folder can still reach later archives.
@@ -3300,6 +3349,7 @@ export function useProjectSessions(
   sortBy: SessionSortBy = "updated_at",
   archived = false,
 ) {
+  const queryClient = useQueryClient();
   const queryKey = ["project-sessions", project, sortBy, archived];
   const query = useInfiniteQuery({
     queryKey,
@@ -3307,6 +3357,7 @@ export function useProjectSessions(
     queryFn: ({ pageParam, signal }) =>
       fetchProjectSessionsPage(
         project,
+        queryClient,
         pageParam as string | undefined,
         20,
         sortBy,
