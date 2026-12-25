@@ -12,7 +12,6 @@ an injected ``client_factory`` (tests), a running
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from pathlib import Path
@@ -27,6 +26,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     update_last_applied_model,
 )
 from omnigent.harnesses.opencode_native.client import OpenCodeClient
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.native.native_server_transport import (
     NativeEvent,
     NativeLaunchConfig,
@@ -275,7 +275,8 @@ class OpenCodeHttpTransport:
         )
         self._last_applied_model = model
         if self._bridge_dir is not None:
-            await asyncio.to_thread(update_last_applied_model, self._bridge_dir, model)
+            # Joined: a cancelled turn must not let a later switch land before this write.
+            await to_thread_joined(update_last_applied_model, self._bridge_dir, model)
 
     async def abort(self, session_id: str) -> bool:
         """Interrupt active work via ``POST /api/session/{id}/interrupt``."""
