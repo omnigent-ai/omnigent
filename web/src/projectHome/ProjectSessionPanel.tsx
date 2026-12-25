@@ -1,11 +1,12 @@
 import type { ReactNode } from "react";
-import { Maximize2Icon, XIcon } from "lucide-react";
+import { ArrowLeftIcon, Maximize2Icon, XIcon } from "lucide-react";
 import { FullSessionChat } from "@/components/chat/FullSessionChat";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSession } from "@/hooks/useSession";
 import { Link } from "@/lib/routing";
+import { cn } from "@/lib/utils";
 
 const HEADER_HEIGHT = "2.75rem";
 
@@ -15,10 +16,13 @@ export function ProjectSessionPanel({
   panelTitle,
   notice,
   emptyStatus,
+  back,
   onClose,
 }: {
   sessionId: string;
   panelTitle?: string;
+  /** Returns to the chat the panel showed before this one, named in *label*. */
+  back?: { label: string; onBack: () => void };
   /** Shown under the header, above the transcript, such as a prompt to set up the project. */
   notice?: ReactNode;
   /** Shown with a spinner in place of "No messages yet", such as a queued brief's progress. */
@@ -38,9 +42,29 @@ export function ProjectSessionPanel({
     >
       {/* Laid over the transcript, which scrolls under its glass. */}
       <header
-        className="session-header-glass absolute inset-x-0 top-0 z-10 flex items-center gap-0.5 pr-1.5 pl-3"
+        className={cn(
+          "session-header-glass absolute inset-x-0 top-0 z-10 flex items-center gap-0.5 pr-1.5",
+          back ? "pl-1.5" : "pl-3",
+        )}
         style={{ height: HEADER_HEIGHT }}
       >
+        {back && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                aria-label={back.label}
+                className="text-muted-foreground"
+                onClick={back.onBack}
+              >
+                <ArrowLeftIcon />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">{back.label}</TooltipContent>
+          </Tooltip>
+        )}
         <h2 className="min-w-0 flex-1 truncate font-medium">{title}</h2>
         <Tooltip>
           <TooltipTrigger asChild>

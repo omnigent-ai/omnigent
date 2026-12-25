@@ -437,8 +437,14 @@ async def test_session_projects_ignores_retired_labels(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": both["id"], "name": "Both", "icon": None, "muted": False},
-        {"id": empty["id"], "name": "Empty FC", "icon": None, "muted": False},
+        {"id": both["id"], "name": "Both", "icon": None, "muted": False, "factory_enabled": False},
+        {
+            "id": empty["id"],
+            "name": "Empty FC",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+        },
     ]
 
     unfiled = await project_client.get("/v1/sessions", params={"project": ""})
@@ -467,8 +473,14 @@ async def test_session_projects_surfaces_config_icon(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False},
-        {"id": plain["id"], "name": "Plain", "icon": None, "muted": False},
+        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False, "factory_enabled": False},
+        {
+            "id": plain["id"],
+            "name": "Plain",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+        },
     ]
 
 
@@ -487,8 +499,8 @@ async def test_session_projects_surfaces_config_muted(
     resp = await project_client.get("/v1/sessions/projects")
     assert resp.status_code == 200
     assert resp.json() == [
-        {"id": muted["id"], "name": "A", "icon": None, "muted": True},
-        {"id": truthy["id"], "name": "B", "icon": None, "muted": False},
+        {"id": muted["id"], "name": "A", "icon": None, "muted": True, "factory_enabled": False},
+        {"id": truthy["id"], "name": "B", "icon": None, "muted": False, "factory_enabled": False},
     ]
 
 

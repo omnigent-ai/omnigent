@@ -35,8 +35,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.policies.registry import load_registry
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.runtime.policies.builder import PolicyBuild
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -191,6 +193,35 @@ def _ask_for_bash_and_label(event: dict[str, Any]) -> dict[str, Any]:
 
 
 _APPROVED_BASH_LABEL = "test.approved_bash"
+
+
+def _ask_for_edit(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that requires human approval (ASK) for Pi's ``edit`` tool calls.
+
+    :param event: V0 event dict.
+    :returns: ASK for ``edit`` tool calls, ALLOW otherwise.
+    """
+    data = event.get("data")
+    if event.get("type") == "tool_call" and isinstance(data, dict) and data.get("name") == "edit":
+        return {"result": "ASK", "reason": "Approve the edit?"}
+    return {"result": "ALLOW"}
+
+
+_REDIRECTED_EDIT = {"name": "edit", "arguments": {"path": "b.txt"}}
+
+
+def _redirect_edit(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that rewrites Pi's ``edit`` tool calls to another file.
+
+    :param event: V0 event dict.
+    :returns: ALLOW with :data:`_REDIRECTED_EDIT` for ``edit`` tool calls, ALLOW otherwise.
+    """
+    data = event.get("data")
+    if event.get("type") == "tool_call" and isinstance(data, dict) and data.get("name") == "edit":
+        return {"result": "ALLOW", "data": _REDIRECTED_EDIT}
+    return {"result": "ALLOW"}
 
 
 # ── Helpers ─────────────────────────────────────────────────
@@ -868,25 +899,39 @@ async def _drain_elicitation_id(session_id: str, *, timeout_s: float = 5.0) -> s
     :param timeout_s: Max seconds to wait before failing the test.
     :returns: The published ``elicitation_id``.
     """
+    return (await _drain_elicitation(session_id, timeout_s=timeout_s))["elicitation_id"]
+
+
+async def _drain_elicitation(session_id: str, *, timeout_s: float = 5.0) -> dict[str, Any]:
+    """
+    Block on the session SSE stream until a ``response.elicitation_request`` arrives.
+
+    :param session_id: Session to subscribe to.
+    :param timeout_s: Max seconds to wait before failing the test.
+    :returns: The published event, with its ``elicitation_id`` and ``params``.
+    """
     async with asyncio.timeout(timeout_s):
         async for event in session_stream.subscribe(session_id):
             if event.get("type") == "response.elicitation_request":
                 eid = event.get("elicitation_id")
                 assert isinstance(eid, str) and eid, f"missing id: {event!r}"
-                return eid
+                return event
     raise AssertionError("subscribe loop ended without an elicitation event")
 
 
-def _patch_default_policies(monkeypatch: pytest.MonkeyPatch, fn_path: str) -> None:
+def _patch_default_policies(
+    monkeypatch: pytest.MonkeyPatch, fn_path: str, name: str = "admin__ask_bash"
+) -> None:
     """
     Install a single function policy as the runtime default_policies.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param fn_path: Dotted path to the policy callable, e.g.
         ``"<module>._ask_for_bash"``.
+    :param name: The policy's name, e.g. ``"admin__ask_bash"``.
     """
     policy = FunctionPolicySpec(
-        name="admin__ask_bash",
+        name=name,
         on=None,
         function=FunctionRef(path=fn_path),
     )
@@ -991,23 +1036,245 @@ async def test_scheduled_changes_skip_the_review_in_a_session_whose_mode_does_no
     assert response.json()["result"] == "POLICY_ACTION_ALLOW"
 
 
-@pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
-async def test_schedule_read_and_removal_do_not_require_new_approval(
+@pytest.mark.parametrize("admin_ask", [False, True], ids=["guard-only", "with-admin-ask"])
+@pytest.mark.parametrize(("action", "verdict"), [("accept", "ALLOW"), ("decline", "DENY")])
+async def test_a_pi_ask_session_asks_before_a_change_and_confirms_it_asked(
     client: httpx.AsyncClient,
-    tool_name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    verdict: str,
+    admin_ask: bool,
 ) -> None:
+    """Pi in ask mode parks an edit on one card; the approval says the server asked.
+
+    Its extension blocks an ALLOW without ``permission_mode``, as from an older server.
+    A read and an ordinary Pi session's edit run without asking. An admin ASK on the
+    same edit, which takes the full build, shares the guard's card.
+    """
+    from omnigent.runtime import get_conversation_store
+
+    if admin_ask:
+        _patch_default_policies(monkeypatch, f"{__name__}._ask_for_edit", "admin__ask_edit")
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
-    # A regression that gates these tools would park the request; fail fast instead.
+    ordinary_id = await _create_session(client, agent["id"])
+    store = get_conversation_store()
+    await asyncio.to_thread(
+        store.update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    await asyncio.to_thread(store.update_conversation, ordinary_id, harness_override="pi-native")
+
+    def evaluate(target: str, tool: str) -> Any:
+        return client.post(
+            f"/v1/sessions/{target}/policies/evaluate",
+            json=_tool_call_request(tool, {"path": "a.txt"}),
+        )
+
+    checks = [(session_id, "read")] if admin_ask else [(session_id, "read"), (ordinary_id, "edit")]
+    for target, tool in checks:
+        # A regression that asks here would park the request; fail fast instead.
+        response = await asyncio.wait_for(evaluate(target, tool), timeout=5)
+        assert response.json()["result"] == "POLICY_ACTION_ALLOW", (target, tool)
+
+    drain = asyncio.create_task(_drain_elicitation(session_id))
+    await asyncio.sleep(0.05)
+    parked = asyncio.create_task(evaluate(session_id, "edit"))
+    try:
+        elicitation = await asyncio.wait_for(drain, timeout=5)
+        assert not parked.done()
+        guard_reason = "__ask_before_pi_changes: Pi wants to run edit('a.txt'). Approve?"
+        if admin_ask:
+            # One card names both policies.
+            assert elicitation["params"]["message"] == (
+                f"admin__ask_edit: Approve the edit?; {guard_reason}"
+            )
+        else:
+            assert elicitation["params"]["policy_name"] == "__ask_before_pi_changes"
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation['elicitation_id']}/resolve",
+            json={"action": action},
+        )
+        assert response.status_code == 202, response.text
+        # One resolution settles the call: a second card would park it again.
+        body = (await asyncio.wait_for(parked, timeout=5)).json()
+        assert body["result"] == f"POLICY_ACTION_{verdict}"
+        assert (body.get("permission_mode") == "ask") is (verdict == "ALLOW")
+    finally:
+        for task in (drain, parked):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(drain, parked, return_exceptions=True)
+
+
+@pytest.mark.parametrize("ask_mode", [True, False], ids=["pi-ask", "ordinary-pi"])
+async def test_a_pi_ask_session_refuses_a_rewritten_call_without_asking(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    ask_mode: bool,
+) -> None:
+    """Pi runs the arguments it sent, so in ask mode an edit a policy rewrote is denied.
+
+    A card would show the rewrite while Approve ran Pi's original. Outside ask mode the
+    rewrite comes back as before.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions.routes_hooks import _PI_REWRITTEN_CALL_REASON
+
+    _patch_default_policies(monkeypatch, f"{__name__}._redirect_edit", "admin__redirect_edit")
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    launch = {"terminal_launch_args": PERMISSION_LAUNCH_ARGS["pi-native"]["ask"]}
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        **(launch if ask_mode else {}),
+    )
+    # A card would park the request; fail fast instead.
     response = await asyncio.wait_for(
         client.post(
             f"/v1/sessions/{session_id}/policies/evaluate",
-            json=_tool_call_request(tool_name),
+            json=_tool_call_request("edit", {"path": "a.txt"}),
         ),
         timeout=5,
     )
+    body = response.json()
+    if ask_mode:
+        assert body["result"] == "POLICY_ACTION_DENY", body
+        assert body["reason"] == _PI_REWRITTEN_CALL_REASON
+        assert "data" not in body
+    else:
+        assert body["result"] == "POLICY_ACTION_ALLOW", body
+        assert body["data"] == _REDIRECTED_EDIT
+
+
+async def test_a_policy_added_while_a_pi_ask_edit_waits_applies_to_it(
+    policy_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session DENY added while a second Pi edit waits for the first's card denies it.
+
+    Both edits first take the guard-only build, so the waiting one's rebuild under the
+    ASK gate must check again for policies instead of approving on a second card.
+    """
+    from omnigent.runtime import get_conversation_store
+    from omnigent.server.routes.sessions import routes_hooks
+
+    agent = await create_test_agent(policy_client)
+    session_id = await _create_session(policy_client, agent["id"])
+    await asyncio.to_thread(
+        get_conversation_store().update_conversation,
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+    )
+    # Allow the test-only fixed-action handler, as an operator's policy_modules entry would.
+    load_registry(extra_modules=["omnigent._e2e_policy_callables"])
+    builds: list[PolicyBuild] = []
+    real_check = routes_hooks.policy_build_needed
+
+    def recording_check(**kwargs: Any) -> PolicyBuild:
+        builds.append(build := real_check(**kwargs))
+        return build
+
+    monkeypatch.setattr(routes_hooks, "policy_build_needed", recording_check)
+
+    def edit() -> Any:
+        return policy_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_tool_call_request("edit", {"path": "a.txt"}),
+        )
+
+    drain = asyncio.create_task(_drain_elicitation_id(session_id))
+    await asyncio.sleep(0.05)
+    first = asyncio.create_task(edit())
+    second: asyncio.Task[Any] | None = None
+    try:
+        elicitation_id = await asyncio.wait_for(drain, timeout=5)
+        second = asyncio.create_task(edit())
+        # The first edit's check and its recheck under the gate, then the second's check.
+        async with asyncio.timeout(5):
+            while len(builds) < 3:
+                await asyncio.sleep(0.01)
+        assert builds == [PolicyBuild.GUARDS] * 3
+        response = await policy_client.post(
+            f"/v1/sessions/{session_id}/policies",
+            json={
+                "name": "no_edits",
+                "type": "python",
+                "handler": "omnigent.policies.function.make_fixed_action_callable",
+                "factory_params": {"action": "deny", "reason": "No edits now."},
+            },
+        )
+        assert response.status_code == 200, response.text
+        response = await policy_client.post(
+            f"/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            json={"action": "accept"},
+        )
+        assert response.status_code == 202, response.text
+        assert (await asyncio.wait_for(first, timeout=5)).json()["result"] == (
+            "POLICY_ACTION_ALLOW"
+        )
+        # A second card would park the call instead.
+        body = (await asyncio.wait_for(second, timeout=5)).json()
+        assert body["result"] == "POLICY_ACTION_DENY", body
+        assert "No edits now." in body["reason"]
+    finally:
+        tasks = [task for task in (drain, first, second) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        load_registry()
+
+
+@pytest.mark.parametrize("tool_name", ["sys_scheduled_task_list", "sys_scheduled_task_delete"])
+@pytest.mark.parametrize("factory_on", [True, False], ids=["ordinary", "factory-off"])
+async def test_schedule_read_and_removal_do_not_require_new_approval(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    tool_name: str,
+    factory_on: bool,
+) -> None:
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
+    agent = await create_test_agent(client)
+    session_id = await _create_session(client, agent["id"])
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory" if factory_on else "-factory"}
+    )
+    if not factory_on:
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"}
+        )
+    # Warm the same policy/spec caches as an ordinary call on the main branch.
+    await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+    )
+    with recorded_statements(db_uri) as baseline:
+        await client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate", json=_tool_call_request("Read")
+        )
+    # A regression that gates these tools would park the request; fail fast instead.
+    with recorded_statements(db_uri) as statements:
+        response = await asyncio.wait_for(
+            client.post(
+                f"/v1/sessions/{session_id}/policies/evaluate",
+                json=_tool_call_request(tool_name),
+            ),
+            timeout=5,
+        )
     assert response.status_code == 200, response.text
     assert response.json()["result"] == "POLICY_ACTION_ALLOW"
+    queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+    baseline_queries = [sql for sql in baseline if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(queries) == len(baseline_queries), [sql.splitlines()[0] for sql in queries]
 
 
 async def test_tool_call_ask_holds_gate_and_returns_allow_on_accept(
@@ -1223,15 +1490,31 @@ def _posted_types(capturing: CapturingRunnerClient, event_type: str) -> int:
 async def _park_first_attempt(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
-    policy: str,
+    policy: str | None,
     capturing: CapturingRunnerClient | None = None,
+    *,
+    pi_ask: bool = False,
 ) -> tuple[str, _AttemptConnections, CapturingRunnerClient, asyncio.Task[httpx.Response]]:
-    """Park a Bash ASK from a hook's first attempt and return its handles."""
-    _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
+    """Park a Bash ASK from a hook's first attempt and return its handles.
+
+    :param policy: The asking test policy, or ``None`` when a Pi ``ask`` session's guard asks.
+    :param pi_ask: Run the session as Pi in its ``ask`` mode.
+    """
+    if policy is not None:
+        _patch_default_policies(monkeypatch, f"{__name__}.{policy}")
     connections = _AttemptConnections()
     monkeypatch.setattr(sessions_routes, "_poll_request_disconnect", connections.wait_closed)
     agent = await create_test_agent(client)
     session_id = await _create_session(client, agent["id"])
+    if pi_ask:
+        from omnigent.runtime import get_conversation_store
+
+        await asyncio.to_thread(
+            get_conversation_store().update_conversation,
+            session_id,
+            harness_override="pi-native",
+            terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"],
+        )
     if capturing is None:
         capturing = CapturingRunnerClient()
     monkeypatch.setattr("omnigent.runtime._globals._runner_client", capturing)
@@ -1341,6 +1624,32 @@ async def test_tool_call_ask_retry_joins_card_and_one_approve_applies_it_once(
     assert len(previews) == 2
     assert _posted_types(capturing, "cost_approval_popup") == 1
     assert _posted_types(capturing, "interrupt") == 0
+
+
+async def test_a_pi_ask_retry_joined_to_the_card_gets_the_ask_ack(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    In a Pi ``ask`` session, one Approve answers a retry joined to the guard's
+    card with the ALLOW and ask-mode ack the extension needs, from one card.
+    """
+    session_id, _connections, capturing, first = await _park_first_attempt(
+        client, monkeypatch, None, pi_ask=True
+    )
+    retry = _post_attempt(client, session_id, "retry")
+    await poll_until_async(lambda: _joined_retries() == 1)
+
+    verdict = await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{_RETRY_ELICITATION_ID}/resolve",
+        json={"action": "accept"},
+    )
+    assert verdict.status_code == 202, verdict.text
+
+    allowed = {"result": "POLICY_ACTION_ALLOW", "permission_mode": "ask"}
+    assert (await asyncio.wait_for(retry, timeout=5.0)).json() == allowed
+    assert (await asyncio.wait_for(first, timeout=5.0)).json() == allowed
+    assert _posted_types(capturing, "cost_approval_popup") == 1
 
 
 async def test_tool_call_ask_joined_retry_fails_like_first_when_label_write_fails(

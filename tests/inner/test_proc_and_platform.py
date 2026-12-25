@@ -377,6 +377,58 @@ def test_process_create_time_is_stable_for_a_live_process() -> None:
         proc.wait(timeout=5)
 
 
+def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+    raise AssertionError("listed children by scanning every process on the machine")
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_direct_child_pids_reads_only_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Children spawned from the main and a worker thread are listed without a machine scan."""
+    import threading
+
+    procs = [subprocess.Popen(_spin_cmd())]
+    worker = threading.Thread(target=lambda: procs.append(subprocess.Popen(["true"])))
+    worker.start()
+    worker.join()
+    procs[1].wait(timeout=5)  # an exited, reaped child must drop out
+    zombie = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 5
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, "child never exited"
+        time.sleep(0.01)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+    try:
+        child_pids = _proc.direct_child_pids()
+        assert procs[0].pid in child_pids
+        assert zombie.pid in child_pids
+        assert procs[1].pid not in child_pids
+    finally:
+        procs[0].kill()
+        procs[0].wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["no_children_lists", "read_error"])
+def test_direct_child_pids_falls_back_to_psutil(
+    monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    if unreadable == "no_children_lists":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: "/proc")
+        monkeypatch.setattr(_proc, "_proc_child_pids", lambda _procfs, _pid: None)
+    proc = subprocess.Popen(_spin_cmd())
+    try:
+        assert proc.pid in _proc.direct_child_pids()
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
 def test_process_create_time_is_none_for_a_bogus_pid() -> None:
     assert _proc.process_create_time(2_000_000_000) is None
 
@@ -981,17 +1033,136 @@ def test_resolve_cli_binary_falls_back_to_global_dir(monkeypatch, tmp_path):
     """A binary off PATH is still found in a common global install dir.
 
     This is the nvm case: the host daemon's frozen PATH omits the bin dir,
-    but the binary is present on disk.
+    but the binary is present on disk. It is a POSIX scenario: Windows never
+    resolves an extensionless file.
     """
     fallback_dir = tmp_path / "bin"
     fallback_dir.mkdir()
     tool = fallback_dir / "tool"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
     monkeypatch.delenv("OMNIGENT_TESTCLI_PATH", raising=False)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
     assert _platform.resolve_cli_binary("tool", env_var="OMNIGENT_TESTCLI_PATH") == str(tool)
+
+
+@pytest.mark.parametrize(("name", "ext"), [("claude", ".exe"), ("codex", ".cmd")])
+def test_resolve_cli_binary_fallback_applies_pathext_on_windows(
+    monkeypatch, tmp_path, name: str, ext: str
+):
+    """Windows installs the CLI as ``claude.exe`` / ``codex.cmd``, so the off-PATH
+    fallback must match it the way ``shutil.which`` applies ``PATHEXT`` on PATH.
+    A single lowercase PATHEXT entry keeps the probe meaningful on a
+    case-sensitive POSIX filesystem."""
+    fallback_dir = tmp_path / ".local" / "bin"
+    fallback_dir.mkdir(parents=True)
+    installed = fallback_dir / f"{name}{ext}"
+    installed.write_text("")
+    installed.chmod(0o755)
+    frozen_path = tmp_path / "daemon-path"
+    frozen_path.mkdir()
+    monkeypatch.setenv("PATH", str(frozen_path))
+    monkeypatch.setenv("PATHEXT", ext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary(name) == str(installed)
+
+
+def test_resolve_cli_binary_windows_fallback_prefers_pathext_match_over_bare_name(
+    monkeypatch, tmp_path
+):
+    """npm drops a bare ``codex`` sh shim beside ``codex.cmd``; like ``shutil.which``,
+    the Windows ladder must return the launchable ``.cmd`` rather than the shim."""
+    fallback_dir = tmp_path / "npm-global" / "bin"
+    fallback_dir.mkdir(parents=True)
+    for shim in ("codex", "codex.cmd"):
+        (fallback_dir / shim).write_text("")
+        (fallback_dir / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary("codex") == str(fallback_dir / "codex.cmd")
+
+
+def test_resolve_cli_binary_windows_bare_name_never_shadows_a_later_dir(monkeypatch, tmp_path):
+    """A bare ``codex`` shim in an earlier fallback dir must not hide ``codex.cmd`` in a
+    later one: ``shutil.which`` with ``X_OK`` never returns an extensionless file."""
+    early_dir = tmp_path / ".local" / "bin"
+    late_dir = tmp_path / ".npm-global" / "bin"
+    for directory, shim in ((early_dir, "codex"), (late_dir, "codex.cmd")):
+        directory.mkdir(parents=True)
+        (directory / shim).write_text("")
+        (directory / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (early_dir, late_dir))
+    assert _platform.resolve_cli_binary("codex") == str(late_dir / "codex.cmd")
+
+
+@pytest.mark.parametrize("pathext", [".COM;.EXE;.BAT;.CMD", ".COM;.EXE.;."])
+def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(
+    monkeypatch, tmp_path, pathext
+):
+    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it.
+    Trailing dots in ``PATHEXT`` are ignored, and a lone ``.`` admits no extensionless shim."""
+    installed = tmp_path / "claude.exe"
+    for path in (installed, tmp_path / "claude.exe.EXE", tmp_path / "codex"):
+        path.write_text("")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude.exe") == str(installed)
+    assert _platform.resolve_cli_binary("codex") is None
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_cli_fallback_dirs_skip_drive_root_dirs_on_windows(monkeypatch, tmp_path, windows: bool):
+    """On Windows ``/usr/local/bin`` is ``C:\\usr\\local\\bin``, which any local user can
+    create, so only home-based dirs are probed there; POSIX keeps both system dirs."""
+    monkeypatch.setattr(_platform, "IS_WINDOWS", windows)
+    monkeypatch.setattr(_platform.Path, "home", lambda: tmp_path)
+    dirs = _platform._cli_fallback_dirs()
+    system_dirs = {Path("/usr/local/bin"), Path("/opt/homebrew/bin")}
+    if windows:
+        assert all(directory.is_relative_to(tmp_path) for directory in dirs)
+    else:
+        assert system_dirs <= set(dirs)
+
+
+@pytest.mark.parametrize("pathext", [None, ""])
+def test_resolve_cli_binary_windows_fallback_defaults_pathext(monkeypatch, tmp_path, pathext):
+    """An unset or empty ``PATHEXT`` falls back to the standard executable
+    extensions, as ``shutil.which`` does."""
+    installed = tmp_path / "claude.EXE"
+    installed.write_text("")
+    installed.chmod(0o755)
+    if pathext is None:
+        monkeypatch.delenv("PATHEXT", raising=False)
+    else:
+        monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") == str(installed)
+
+
+def test_resolve_cli_binary_posix_fallback_keeps_bare_name(monkeypatch, tmp_path):
+    """The ``PATHEXT`` expansion is Windows-only: on POSIX a ``claude.EXE`` with no
+    bare ``claude`` beside it stays unresolved."""
+    shim = tmp_path / "claude.EXE"
+    shim.write_text("")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.CMD")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") is None
 
 
 def test_resolve_cli_binary_returns_none_when_absent(monkeypatch, tmp_path):
