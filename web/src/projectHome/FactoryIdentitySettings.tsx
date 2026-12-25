@@ -20,6 +20,7 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
   AGY_NATIVE_SKIP_MODES,
+  ANTIGRAVITY_ACP_PERMISSION_MODES,
   APPROVAL_SKIPPING_PERMISSION_MODES,
   CODEX_NATIVE_APPROVAL_MODES,
   CURSOR_NATIVE_EXEC_MODES,
@@ -67,7 +68,7 @@ const OWNER_SETTING_LABELS: Record<string, string> = {
 export const APPROVAL_SKIPPING_MODES = APPROVAL_SKIPPING_PERMISSION_MODES;
 
 /**
- * The modes offered for each native harness, from most to least careful. Auto, or
+ * The modes offered for each native or ACP harness, from most to least careful. Auto, or
  * the harness's own reviewer, is the most hands-off; a harness not listed offers none.
  * A ``declared`` harness offers its modes only once the server declares its role mode.
  */
@@ -93,6 +94,12 @@ const OFFERED_MODES: Record<
   },
   "antigravity-native": { modes: AGY_NATIVE_SKIP_MODES, offer: [] },
   "pi-native": { modes: PI_NATIVE_PERMISSION_MODES, offer: ["ask"], declared: true },
+  // The ACP mode rides on the session's label; a server that doesn't declare it sets none.
+  "antigravity-acp": {
+    modes: ANTIGRAVITY_ACP_PERMISSION_MODES,
+    offer: ["default", "plan", "acceptEdits"],
+    declared: true,
+  },
 };
 
 /**

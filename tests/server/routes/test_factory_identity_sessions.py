@@ -47,6 +47,7 @@ from omnigent.native.native_coding_agents import (
     CODEX_NATIVE_CODING_AGENT,
 )
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODE_LABEL_KEY,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
@@ -118,6 +119,7 @@ SDK_BYPASS_AGENT_ID = "687b7cb7ac30abf4debfaa578d052ec6"
 NATIVE_PARENT_AGENT_ID = "787b7cb7ac30abf4debfaa578d052ec6"
 BROKEN_AGENT_ID = "b87b7cb7ac30abf4debfaa578d052ec6"
 SDK_PARENT_AGENT_ID = "887b7cb7ac30abf4debfaa578d052ec6"
+ACP_AGENT_ID = "987b7cb7ac30abf4debfaa578d052ec6"
 # The sub-agents each parent agent declares.
 SUB_AGENTS = {
     "careful": "harness: claude-sdk\n    permission_mode: default",
@@ -5500,6 +5502,72 @@ async def test_role_launch_permission_mode(
     applied = json.loads(session.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
     assert applied["harness"] == "claude-native"
     assert session.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == expected
+
+
+@pytest.mark.parametrize(
+    ("spec_mode", "project_mode", "lead_mode", "label", "effective"),
+    [
+        pytest.param(None, None, None, "default", "default", id="factory-default"),
+        pytest.param(None, "plan", None, "plan", "plan", id="project-mode"),
+        pytest.param(None, "plan", "acceptEdits", "acceptEdits", "acceptEdits", id="lead-mode"),
+        # The spec's own mode reaches agy through its spawn env, so no label is needed.
+        pytest.param("acceptEdits", None, None, None, "acceptEdits", id="spec-mode"),
+        pytest.param("bypassPermissions", None, None, None, None, id="spec-skips"),
+    ],
+)
+async def test_an_acp_lead_starts_in_an_acp_mode_that_asks(
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    spec_mode: str | None,
+    project_mode: str | None,
+    lead_mode: str | None,
+    label: str | None,
+    effective: str | None,
+) -> None:
+    executor = "harness: antigravity-acp"
+    if spec_mode is not None:
+        executor += f"\n    permission_mode: {spec_mode}"
+    monkeypatch.setitem(AGENT_SPECS, ACP_AGENT_ID, ("agy-lead", executor))
+    client = client_for("factory")
+    config = {"agent_id": ACP_AGENT_ID, "workspace": "/work/p"}
+    if project_mode is not None:
+        config |= {"harness": "antigravity-acp", "permission_mode": project_mode}
+    created = await client.post(
+        "/v1/projects", json={"name": "Board", "config": config}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"enabled": True}
+    )
+    lead_url = f"/v1/projects/{project_id}/identities/orchestrator"
+    refused = await client.patch(
+        lead_url,
+        json={"session_overrides": {"permission_mode": "bypassPermissions"}},
+        headers=HEADERS,
+    )
+    assert refused.status_code == 400, refused.text
+    if lead_mode is not None:
+        saved = await client.patch(
+            lead_url, json={"session_overrides": {"permission_mode": lead_mode}}, headers=HEADERS
+        )
+        assert saved.status_code == 200, saved.text
+
+    started = await _start(client, project_id, "orchestrator")
+    if spec_mode == "bypassPermissions":
+        assert started.status_code == 400, started.text
+        assert "skipping approval" in started.text
+        return
+    assert started.status_code == 200, started.text
+    session = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["session_id"])
+    assert session is not None
+    assert session.labels.get(ACP_PERMISSION_MODE_LABEL_KEY) == label
+    view = await client.get(lead_url, headers=HEADERS)
+    assert view.status_code == 200, view.text
+    assert view.json()["effective_harness"] == "antigravity-acp"
+    assert view.json()["available_permission_modes"] == ["default", "acceptEdits", "plan"]
+    assert view.json()["effective_permission_mode"] == effective
 
 
 async def _project_without_agents(

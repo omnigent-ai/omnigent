@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.role_launch import role_acp_permission_modes
 from omnigent.factory.ticket_store import parse_id
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
@@ -33,7 +34,11 @@ _SDK_ROLE_PERMISSION_MODES: dict[str, frozenset[str | None]] = {
     "claude-sdk": frozenset({"default", "acceptEdits", "plan"}),
     "cursor": frozenset({"ask"}),
     "acp": _ACP_ROLE_MODES,
-    **dict.fromkeys(ACP_CLI_HARNESSES, _ACP_ROLE_MODES),
+    # An ACP harness with its own modes also keeps approval in those that don't skip it.
+    **{
+        name: _ACP_ROLE_MODES | frozenset(role_acp_permission_modes(name))
+        for name in ACP_CLI_HARNESSES
+    },
     **dict.fromkeys(
         ("copilot", "goose", "qwen", "pi", "hermes", "openai-agents"),
         _DEFAULT_SDK_ROLE_MODES,

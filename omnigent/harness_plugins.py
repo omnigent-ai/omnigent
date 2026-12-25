@@ -820,10 +820,12 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
 for _acp_cli_name in ACP_CLI_HARNESSES:
     _BUILTIN_CAPABILITIES[_acp_cli_name] = _BUILTIN_CAPABILITIES["acp"]
 # agy receives the composed instructions once, appended to its system prompt.
+# A Factory role's session starts in agy's ACP "default" mode, which asks.
 _BUILTIN_CAPABILITIES["antigravity-acp"] = dataclasses.replace(
     _BUILTIN_CAPABILITIES["acp"],
     instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
     shell_tool_name="run_command",
+    factory_role_mode="default",
 )
 
 
@@ -1434,11 +1436,12 @@ def harness_setup_steps_by_spelling() -> dict[str, list[dict[str, str | None]]]:
 
 
 def factory_role_modes() -> dict[str, str]:
-    """Map each native harness that can run a Factory role to its default launch mode.
+    """Map each harness whose Factory roles take a permission mode to its default one.
 
     Native wrappers aren't :func:`harness_catalog` rows, so the web reads this to
-    offer a role's modes. A harness missing here may still run a role without a
-    launch mode, as ``claude-sdk`` does.
+    offer a role's modes; an ACP harness with modes, such as ``antigravity-acp``, is
+    listed too. A harness missing here may still run a role without a mode, as
+    ``claude-sdk`` does.
 
     :returns: ``{harness: mode}``, e.g. ``{"pi-native": "ask"}``.
     """

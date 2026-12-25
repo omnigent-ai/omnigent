@@ -5290,7 +5290,7 @@ function NewChatLandingContent({
     }
     if (acpPermissionHarness) {
       setAcpPermissionMode(mode);
-      rememberPickerOptions(acpPermissionHarness, { mode });
+      if (remember) rememberPickerOptions(acpPermissionHarness, { mode });
       return;
     }
     if (!permissionHarness) return;
@@ -5317,22 +5317,27 @@ function NewChatLandingContent({
   };
   const selectedDirectMode = smartRoutingHarnessSelected
     ? smartRoutingApproval
-    : isGenieAgent
-      ? approvalMode
-      : selectedNativeHarness === "claude-native"
-        ? permissionMode
-        : selectedNativeHarness === "codex-native"
-          ? bypassSandbox
-            ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
-            : approvalMode
-          : selectedNativeHarness === "cursor-native"
-            ? cursorExecMode
-            : selectedNativeHarness === "antigravity-native"
-              ? agySkipMode
-              : selectedNativeHarness === "devin-native"
-                ? devinPermissionMode
-                : undefined;
-  const projectLeadHarness = smartRoutingHarnessSelected ? null : selectedNativeHarness;
+    : acpPermissionHarness
+      ? acpPermissionMode
+      : isGenieAgent
+        ? approvalMode
+        : selectedNativeHarness === "claude-native"
+          ? permissionMode
+          : selectedNativeHarness === "codex-native"
+            ? bypassSandbox
+              ? CODEX_NATIVE_BYPASS_APPROVAL_VALUE
+              : approvalMode
+            : selectedNativeHarness === "cursor-native"
+              ? cursorExecMode
+              : selectedNativeHarness === "antigravity-native"
+                ? agySkipMode
+                : selectedNativeHarness === "devin-native"
+                  ? devinPermissionMode
+                  : undefined;
+  // An ACP harness with session modes runs a Lead in one, as a native harness does.
+  const projectLeadHarness = smartRoutingHarnessSelected
+    ? null
+    : (selectedNativeHarness ?? acpPermissionHarness);
   const projectModesSaved = info !== "loading" && info.factory_project_permission_modes === true;
   // Read while the starter cards show, so a card's project rarely waits on them.
   const factoryRoleModes = useFactoryRoleModes(showFactoryIdeas || homeProjectDraft !== null);
@@ -5367,9 +5372,9 @@ function NewChatLandingContent({
   const projectReplacedModeRef = useRef<{ harness: string; mode: string } | null>(null);
   const applyProjectFallbackMode = useStableCallback(() => {
     if (projectFallbackMode === null || selectedDirectMode === undefined) return;
-    if (!selectedNativeHarness) return;
+    if (!projectLeadHarness) return;
     const replaced = directModeOptions.find((option) => option.value === selectedDirectMode);
-    projectReplacedModeRef.current = { harness: selectedNativeHarness, mode: selectedDirectMode };
+    projectReplacedModeRef.current = { harness: projectLeadHarness, mode: selectedDirectMode };
     selectDirectMode(projectFallbackMode, false);
     homeProject.setModeReset(replaced?.label ?? selectedDirectMode);
   });
@@ -5398,7 +5403,7 @@ function NewChatLandingContent({
     if (replaced === null) return;
     projectReplacedModeRef.current = null;
     homeProject.setModeReset(null);
-    if (replaced.harness === selectedNativeHarness) selectDirectMode(replaced.mode, false);
+    if (replaced.harness === projectLeadHarness) selectDirectMode(replaced.mode, false);
   });
   // Project mode also ends when a flag turns off, and that exit puts the mode back as ✕ does.
   const projectModeOn = homeProjectDraft !== null;
@@ -9223,8 +9228,9 @@ function NewChatLandingContent({
                           }
                           harness={acpPermissionHarness}
                           selectedValue={acpPermissionMode}
-                          options={directModeOptions}
-                          onSelect={selectDirectMode}
+                          disabled={homeProjectSaved}
+                          options={permissionOptions}
+                          onSelect={selectPermissionOption}
                           testIdPrefix="new-chat-landing"
                         />
                       ) : null}

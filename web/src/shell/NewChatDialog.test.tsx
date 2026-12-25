@@ -16090,6 +16090,58 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
   });
 
+  it("starts a Lead on an ACP agent in an asking mode the server declares", async () => {
+    mockAgents([
+      testAgent("a_agy", "antigravity-acp", {
+        display_name: "Antigravity ACP",
+        harness: "antigravity-acp",
+      }),
+    ]);
+    authenticatedFetchMock.mockImplementation(((input: RequestInfo | URL) =>
+      String(input) === "/v1/harnesses"
+        ? Promise.resolve(
+            new Response(
+              JSON.stringify({
+                object: "list",
+                data: [],
+                factory_role_modes: { "antigravity-acp": "default" },
+              }),
+            ),
+          )
+        : undefined) as unknown as typeof authenticatedFetch);
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "antigravity-acp": { mode: "bypassPermissions" } }),
+    );
+    factoryProject.create.mockResolvedValue(null);
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    const chip = screen.getByTestId("new-chat-landing-permission-chip");
+    await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Ask every time"));
+    expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      "Projects don’t skip approvals, so it uses Ask every time instead of Skip permissions.",
+    );
+    // Ordinary sessions keep the skip picked last.
+    expect(
+      JSON.parse(localStorage.getItem(HARNESS_OPTIONS_KEY) ?? "{}")["antigravity-acp"],
+    ).toEqual({ mode: "bypassPermissions" });
+    openPermissions();
+    expect(
+      screen.getByTestId("new-chat-landing-permission-option-bypassPermissions"),
+    ).toHaveAttribute("data-disabled");
+    fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-acceptEdits"));
+
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
+      agentId: "a_agy",
+      harness: "antigravity-acp",
+      permissionMode: "acceptEdits",
+    });
+  });
+
   it("waits for the server's role modes, then starts a Lead on a harness it declares one for", async () => {
     mockAgents([testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" })]);
     let answerCatalog: () => void = () => {};
