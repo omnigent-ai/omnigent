@@ -4132,9 +4132,19 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        # Skip per-item liveness (runner_online / host_online) to keep connectivity
-        # and host queries off GET /v1/sessions; web clients get liveness from WS
-        # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
+        # A dead runner's prompts died with it, but nothing clears its stored
+        # count or this replica's index, so check rows still counting a prompt.
+        counting = [item for item in items if item.runner_id and item.pending_elicitations_count]
+        if liveness_lookup is not None and counting:
+            liveness = await asyncio.to_thread(liveness_lookup, [item.id for item in counting])
+            for item in counting:
+                live = liveness.get(item.id)
+                if live is not None and not live.runner_online:
+                    item.pending_elicitations_count = 0
+        # Apart from the bounded probes above, skip per-item liveness (runner_online /
+        # host_online) to keep connectivity and host queries off GET /v1/sessions;
+        # web clients get liveness from WS /v1/sessions/updates (preserved across
+        # HTTP refreshes) and /health.
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
             listed = [conv for batch in reads.batches for conv in batch.conversations]
