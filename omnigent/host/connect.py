@@ -2997,6 +2997,8 @@ class HostProcess:
             result, _ = await self._finish_claimed_stop(frame, handle)
             return result
         handle.stop_in_progress = True
+        # A stop can opt in after launch; its watcher must retain a later witnessed exit.
+        handle.stop_evidence = True
         self._session_stops.started(handle.session_id or "", frame.runner_id)
         self._session_stops.stopping(handle.session_id or "", frame.runner_id)
         try:

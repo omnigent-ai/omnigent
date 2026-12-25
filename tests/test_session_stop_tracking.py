@@ -157,11 +157,14 @@ async def _unconfirmed_teardown() -> bool:
     + [
         pytest.param("ordinary", "cancelled", False, id="ordinary-evidence-off-cancelled"),
         pytest.param("ordinary", "reaped", False, id="ordinary-stop-after-tracked-launch"),
+        pytest.param("ordinary", "late_exit", True, id="evidence-stop-after-untracked-launch"),
+        pytest.param("ordinary", "replaced_exit", True, id="late-exit-after-replacement"),
     ],
 )
 async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     stop_kind: str,
     outcome: str,
     stop_evidence: bool,
@@ -190,11 +193,14 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     process.pid = 12345
     process.poll.return_value = None
     process.terminate.side_effect = terminate
+    late_exit = outcome in {"late_exit", "replaced_exit"}
     process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
-        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0) if outcome == "timeout" else 0,
+        subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0)
+        if outcome == "timeout" or late_exit
+        else 0,
     ]
-    launch_evidence = stop_evidence or outcome == "reaped"
+    launch_evidence = not late_exit and (stop_evidence or outcome == "reaped")
     handle = _RunnerHandle(
         process, tmp_path / "runner.log", session_id="session", stop_evidence=launch_evidence
     )
@@ -209,6 +215,141 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     host._pending_runner_launches = {}
     if stop_kind != "abandoned":
         assert await host._session_stop_status("other", "runner") == "unknown"
+
+    if late_exit:
+        from types import SimpleNamespace
+
+        from omnigent.host.frames import (
+            HostHelloFrame,
+            HostSessionStopStatusFrame,
+            HostSessionStopStatusResultFrame,
+        )
+        from omnigent.process_logging import process_log_dir
+        from omnigent.runner.lifetime_lock import runner_lifetime_lock_path
+        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+        from omnigent.stores.host_store import HostStore
+        from tests.server.test_factory_access import ALICE, AS_ALICE, _app, _client, _seed
+
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "runner-state"))
+        db_uri = f"sqlite:///{tmp_path / 'cleanup.db'}"
+        store = SqlAlchemyConversationStore(db_uri)
+        app, _ = _app(db_uri, tmp_path, "factory", conversation_store=store)
+        watcher = peer = cleanup = None
+        try:
+            async with _client(app) as client:
+                session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+                host_id, runner_id = "a" * 32, "b" * 32
+                hosts = HostStore(db_uri)
+                hosts.upsert_on_connect(host_id, "example", ALICE)
+                app.state.host_store = hosts
+                store.set_host_id(session_id, host_id, workspace="/tmp/example")
+                assert store.set_runner_id(session_id, runner_id)
+                handle.session_id = session_id
+                host._runners = {runner_id: handle}
+                assert not handle.stop_evidence
+                lock_path = runner_lifetime_lock_path(process_log_dir("runner"), runner_id)
+                assert not lock_path.exists()
+                connection = app.state.host_registry.register(
+                    host_id,
+                    SimpleNamespace(),
+                    HostHelloFrame(
+                        version="test",
+                        frame_protocol_version=1,
+                        name="example",
+                        capabilities=["session_stop_status"],
+                    ),
+                    ALICE,
+                )
+                stop_results = []
+
+                async def answer_host():
+                    while (outbound := await connection.outbound_queue.get()) is not None:
+                        frame = decode_host_frame(outbound.data)
+                        if isinstance(frame, HostStopRunnerFrame):
+                            assert frame.stop_evidence and frame.runner_id == runner_id
+                            result = await host._handle_stop(frame)
+                            stop_results.append(result)
+                            connection.pending_stops[frame.request_id].set_result(vars(result))
+                        elif isinstance(frame, HostRunnerStatusFrame):
+                            result = await host._handle_runner_status(frame)
+                            connection.pending_runner_status[frame.request_id].set_result(
+                                vars(result)
+                            )
+                        else:
+                            assert isinstance(frame, HostSessionStopStatusFrame)
+                            result = HostSessionStopStatusResultFrame(
+                                request_id=frame.request_id,
+                                session_id=frame.session_id,
+                                runner_id=frame.runner_id,
+                                status=await host._session_stop_status(
+                                    frame.session_id, frame.runner_id
+                                ),
+                            )
+                            connection.pending_session_stop_status[frame.request_id].set_result(
+                                vars(result)
+                            )
+
+                polled = threading.Event()
+
+                def poll():
+                    polled.set()
+                    return process.returncode
+
+                process.returncode = None
+                process.poll.side_effect = poll
+                watcher = asyncio.create_task(host._watch_runner(runner_id))
+                assert await asyncio.to_thread(polled.wait, 5)
+                peer = asyncio.create_task(answer_host())
+                url = f"/v1/projects/{project_id}/sessions:cleanup"
+                cleanup = asyncio.create_task(client.post(url, headers=AS_ALICE))
+                await asyncio.wait_for(entered.wait(), timeout=5)
+                assert host._session_stops.status(session_id, runner_id) == "teardown_in_progress"
+                release.set()
+                refused = await asyncio.wait_for(cleanup, timeout=10)
+                assert refused.status_code == 409, refused.text
+                assert len(stop_results) == 1 and stop_results[0].exit_confirmed is False
+                assert host._session_stops.status(session_id, runner_id) == "unknown"
+                assert host._session_stops.runner_may_be_running(runner_id)
+                assert store.get_conversation(session_id).project_id == project_id
+                host._session_stops.started(session_id, "replacement")
+                if outcome == "replaced_exit":
+                    host._runners[runner_id] = _RunnerHandle(
+                        Mock(spec=subprocess.Popen),
+                        tmp_path / "replacement.log",
+                        session_id="replacement",
+                        stop_evidence=True,
+                    )
+                    host._session_stops.started("replacement", runner_id)
+                process.returncode = 0
+                await asyncio.wait_for(watcher, timeout=5)
+                assert host._session_stops.status(session_id, "replacement") == "running"
+                assert not host._session_stops.has_confirmed_exit(session_id, "replacement")
+                assert host._session_stops.status("other", runner_id) == "unknown"
+                if outcome == "replaced_exit":
+                    assert host._session_stops.status(session_id, runner_id) == "unknown"
+                    assert host._session_stops.status("replacement", runner_id) == "running"
+                    assert not host._session_stops.has_confirmed_exit("replacement", runner_id)
+                    assert store.get_conversation(session_id).project_id == project_id
+                    return
+                assert await host._session_stop_status(session_id, runner_id) == "stopped"
+                assert not host._session_stops.runner_may_be_running(runner_id)
+                assert not lock_path.exists()
+                retried = await client.post(url, headers=AS_ALICE)
+                assert retried.status_code == 200 and not retried.json()["remaining"], retried.text
+                archived = store.get_conversation(session_id)
+                assert archived is not None and archived.archived and archived.project_id is None
+        finally:
+            release.set()
+            process.returncode = 0
+            if cleanup is not None:
+                await asyncio.wait_for(asyncio.gather(cleanup, return_exceptions=True), timeout=10)
+            if watcher is not None:
+                await asyncio.wait_for(asyncio.gather(watcher, return_exceptions=True), timeout=5)
+            if peer is not None:
+                peer.cancel()
+                await asyncio.gather(peer, return_exceptions=True)
+            app.state.factory.close()
+        return
 
     if outcome == "cancelled":
         from types import SimpleNamespace
