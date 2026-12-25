@@ -40,6 +40,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
@@ -145,11 +146,7 @@ def register_items_routes(
         """
         if permission_store is None:
             return True
-        if (
-            parent.parent_conversation_id is None
-            and displayed_level is not None
-            and displayed_level >= LEVEL_OWNER
-        ):
+        if parent.parent_conversation_id is None and level_satisfies(displayed_level, LEVEL_OWNER):
             return True
         return await asyncio.to_thread(
             check_session_access,

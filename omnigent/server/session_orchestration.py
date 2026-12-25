@@ -14,7 +14,13 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    level_satisfies,
+)
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
@@ -46,7 +52,8 @@ def _shared_with_editors(
             grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
         else:
             grants, cursor = permissions.list_for_session(session_id, limit=page_limit)
-        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
+        # A commenter adds input too: the agent reads their comments.
+        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_COMMENT) for g in grants):
             return True
         if cursor is None:
             return False
@@ -155,10 +162,10 @@ def require_owned_session(
             grant = permissions.get(user_id, current.id)
             if grant_cache is not None:
                 grant_cache[current.id] = grant
-        if grant is None or grant.level < min_level:
+        if grant is None or not level_satisfies(grant.level, min_level):
             break
         if private:
-            # Owner-private data stays closed to editors of a shared session.
+            # Owner-private data stays closed to editors and commenters of a shared session.
             # Only the requested session can reuse the caller's project check.
             project_input_checked = (
                 checked_project_id is not None
@@ -178,8 +185,8 @@ def require_owned_session(
                     not project_input_checked and project_input_check(user_id, current)
                 ):
                     raise OmnigentError(
-                        "Sessions shared with edit access cannot send messages, launch "
-                        "independent sessions or organize other sessions and projects",
+                        "Sessions shared with edit access or comment access cannot send messages, "
+                        "launch independent sessions or organize other sessions and projects",
                         code=ErrorCode.FORBIDDEN,
                     )
             # Same-project messages record their author here. Grants still gate access.
@@ -287,8 +294,8 @@ def require_named_source_private(
     """
     Verify the named calling session as a private owned session for an agent-tool write.
 
-    With ``owner_private``, a session shared with editors is refused, because the
-    write reaches the owner's private data.
+    With ``owner_private``, a session shared with editors or commenters is refused,
+    because the write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.

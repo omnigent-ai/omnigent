@@ -15,7 +15,8 @@ Routes, under ``/v1``, each scoped to the caller:
 Another user's workflow answers 404, unless it is shared with the caller: then
 they can read it and its runs in sessions they can read, and run it. Every
 change stays with its owner. A write from an agent tool whose session is shared
-with edit access is refused, as project writes are.
+with edit access is refused, as project writes are, and so is one whose session is
+shared with comment access.
 """
 
 from __future__ import annotations
@@ -301,7 +302,7 @@ def create_workflows_router(
         It also resolves the calling session an agent tool names.
     :param auth_provider: Identifies the caller; ``None`` in single-user mode.
     :param permission_store: Checks whether that calling session is shared
-        with edit access, and keeps who each workflow is shared with; ``None``
+        with edit or comment access, and keeps who each workflow is shared with; ``None``
         disables the check and sharing.
     :param scheduled_task_store: Names the automation whose scheduled run started
         each listed run; ``None`` names none.

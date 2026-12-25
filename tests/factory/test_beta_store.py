@@ -17,6 +17,7 @@ from omnigent.db.beta_factory_models import (
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.store import (
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
@@ -98,6 +99,24 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "note", "d", {"text": "unversioned"})
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "unknown", "d", {"v": 1})
+
+
+def test_generic_locked_reads_apply_the_kind_decode_limit(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """A connection rule over its kind's decoded limit never reaches an update callback."""
+    seen: list[dict[str, Any]] = []
+
+    def change(current: dict[str, Any]) -> None:
+        seen.append(current)
+
+    small = {"v": 1, "filters": {}}
+    oversized = {"v": 1, "filters": {"padding": "x" * CONNECTION_RULE_MAX_BYTES}}
+    for key, payload in (("a" * 32, small), ("b" * 32, oversized)):
+        assert store.put_doc(project, "connection_rule", key, payload)
+    for key in ("a" * 32, "b" * 32):
+        assert not store.update_doc(project, "connection_rule", key, change)
+    assert seen == [small]
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(

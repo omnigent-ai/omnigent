@@ -6207,7 +6207,7 @@ def test_update_conversation_share_workspace_files_round_trips(
 ) -> None:
     """The share-workspace-files opt-in persists as a two-state flag.
 
-    ``True`` stores the share, ``False`` clears it back to the edit-only
+    ``True`` stores the share, ``False`` clears it back to the unshared
     default, and ``None`` (the default arg) leaves whatever was stored
     untouched — the same "None = unchanged" contract as the other
     per-session overrides. A fresh session starts unshared.
@@ -6233,7 +6233,7 @@ def test_update_conversation_share_workspace_files_round_trips(
     assert untouched is not None
     assert untouched.share_workspace_files is True
 
-    # False clears it back to edit-only.
+    # False clears it back to the default.
     cleared = conversation_store.update_conversation(conv_id, share_workspace_files=False)
     assert cleared is not None
     assert cleared.share_workspace_files is False

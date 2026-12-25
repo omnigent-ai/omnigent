@@ -2132,6 +2132,7 @@ export function FactoryTicketBoard({
                   cancelled={false}
                   selected={false}
                   desktopPresentation
+                  dragPreview
                 />
               </div>
             )}
