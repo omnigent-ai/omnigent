@@ -472,6 +472,12 @@ class SandboxPolicy:
         scanning them is both pointless and harmful (masking
         ``.egress.sock`` breaks the egress relay). ``None`` is treated
         identically to an empty list.
+    :param read_only_paths: Existing paths re-bound read-only over the write
+        grants, so a writable directory can still hold entries a sandboxed
+        process must not change. The bwrap backend binds them ``--ro-bind``
+        after the write grants; the seatbelt backend denies writes to them
+        after the write-grant allows. Set with :func:`with_read_only_paths`.
+        ``None`` is treated identically to an empty list.
 
     Historical note: a previous revision carried an
     ``egress_auth_token`` field shared between the parent (embedded
@@ -521,6 +527,9 @@ class SandboxPolicy:
     # Framework scratch roots must survive launcher serialization without
     # masking their private runtime files, including the egress socket.
     mask_scan_skip_roots: list[Path] | None = None
+    # Existing paths re-bound read-only over the write grants, so a
+    # writable directory can still hold entries the helper must not change.
+    read_only_paths: list[Path] | None = None
     docker_build: bool = False
 
     def to_jsonable(self) -> dict[str, JsonValue]:
@@ -593,6 +602,7 @@ class SandboxPolicy:
                 else None
             ),
             "mask_scan_skip_roots": _json_string_list(self.mask_scan_skip_roots or []),
+            "read_only_paths": _json_string_list(self.read_only_paths or []),
         }
         if self.docker_build:
             result["docker_build"] = True
@@ -680,6 +690,11 @@ class SandboxPolicy:
             not isinstance(path, str) for path in mask_scan_skip_data
         ):
             raise ValueError("Invalid mask_scan_skip_roots")
+        read_only_data = data.get("read_only_paths", [])
+        if not isinstance(read_only_data, list) or any(
+            not isinstance(p, str) for p in read_only_data
+        ):
+            raise ValueError("Invalid read_only_paths")
         cow_roots = data.get("copy_on_write_roots", [])
         if not isinstance(cow_roots, list) or any(not isinstance(p, str) for p in cow_roots):
             raise ValueError("Invalid copy_on_write_roots")
@@ -716,6 +731,7 @@ class SandboxPolicy:
             deny_unix_socket_paths=deny_unix_socket_paths,
             credential_source_paths=credential_source_paths,
             mask_scan_skip_roots=[Path(str(path)) for path in mask_scan_skip_data] or None,
+            read_only_paths=[Path(str(path)) for path in read_only_data] or None,
         )
 
 
@@ -1703,6 +1719,7 @@ def _clone_policy_with(
                 else None
             )
         ),
+        read_only_paths=list(policy.read_only_paths) if policy.read_only_paths else None,
     )
 
 
@@ -1787,6 +1804,19 @@ def with_additional_write_files(
         write_roots=list(policy.write_roots),
         write_files=write_files,
     )
+
+
+def with_read_only_paths(policy: SandboxPolicy, paths: Sequence[Path]) -> SandboxPolicy:
+    """Return a copy of *policy* that re-binds *paths* read-only over its write grants.
+
+    Only the bwrap and seatbelt backends apply them; each path should exist.
+    """
+    existing = list(policy.read_only_paths or [])
+    for path in paths:
+        resolved = path.resolve(strict=False)
+        if resolved not in existing:
+            existing.append(resolved)
+    return replace(policy, read_only_paths=existing)
 
 
 def with_spawn_env_allowlist(

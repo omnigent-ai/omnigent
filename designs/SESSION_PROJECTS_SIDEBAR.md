@@ -2,7 +2,7 @@
 
 - Issue: [#863](https://github.com/omnigent-ai/omnigent/issues/863)
 - Builds on: PR [#869](https://github.com/omnigent-ai/omnigent/pull/869) (community implementation of "collections")
-- Status: Draft
+- Status: Superseded by first-class projects (`designs/PROJECTS_PRD.md`); the label path described here was removed in 0.27.0.
 - Author: Serena Ruan
 
 ## 1. Summary

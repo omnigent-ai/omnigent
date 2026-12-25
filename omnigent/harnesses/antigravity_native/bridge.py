@@ -20,13 +20,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
+from omnigent.harnesses.antigravity_native.rpc import _RPC_CALL_TIMEOUT_S
 from omnigent.install_ledger import atomic_write_json
 from omnigent.native import native_bridge_common
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
     from omnigent.inner.terminal import TerminalInstance
 
 _logger = logging.getLogger(__name__)
@@ -36,6 +39,9 @@ ANTIGRAVITY_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_BRIDGE_DIR"
 ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_ANTIGRAVITY_NATIVE_REQUEST_SESSION_ID"
 
 _STATE_FILE = "state.json"
+_TURN_COMPLETION_FILE = "turn_completion.json"
+_INTERRUPT_CONFIRMATION_FILE = "interrupt_confirmation.json"
+_INTERRUPT_PENDING_FILE = "interrupt_pending.json"
 # Advertises the runner-owned tmux pane (socket + target) hosting agy, so the
 # executor can deliver a FIRST web turn into the idle agy TUI via send-keys (see
 # the tmux/TUI section at the end of this module). Written by the runner after
@@ -1613,7 +1619,15 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     :returns: None.
     """
     with _STATE_UPDATE_LOCK:
-        for runtime_file in (_STATE_FILE, _TMUX_FILE, _TRUST_PENDING_FILE, _LAUNCH_ID_FILE):
+        for runtime_file in (
+            _STATE_FILE,
+            _TURN_COMPLETION_FILE,
+            _INTERRUPT_CONFIRMATION_FILE,
+            _INTERRUPT_PENDING_FILE,
+            _TMUX_FILE,
+            _TRUST_PENDING_FILE,
+            _LAUNCH_ID_FILE,
+        ):
             with contextlib.suppress(FileNotFoundError):
                 (bridge_dir / runtime_file).unlink()
 
@@ -1658,6 +1672,138 @@ def read_bridge_state(bridge_dir: Path) -> AntigravityNativeBridgeState | None:
         conversation_id=conversation_id,
         active_turn_id=parsed_active_turn_id,
     )
+
+
+def record_completed_agy_turn(
+    bridge_dir: Path, *, cascade_id: str, last_user_input_time: str
+) -> None:
+    """Record the reader's completed cascade input for the web-turn observer."""
+    if not cascade_id or not last_user_input_time:
+        return
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _TURN_COMPLETION_FILE,
+                {"cascade_id": cascade_id, "last_user_input_time": last_user_input_time},
+            )
+        except OSError:
+            _logger.warning(
+                "Could not record agy turn completion for %s", bridge_dir, exc_info=True
+            )
+
+
+def read_completed_agy_turn(bridge_dir: Path) -> tuple[str, str] | None:
+    """Read the last completed cascade id and its user-input timestamp."""
+    path = bridge_dir / _TURN_COMPLETION_FILE
+    try:
+        data = _read_owned_json_object(path)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    return cascade_id, last_user_input_time
+
+
+def record_confirmed_agy_interrupt(
+    bridge_dir: Path,
+    *,
+    cascade_id: str,
+    last_user_input_time: str,
+    interrupted_at: str,
+) -> bool:
+    """Record the cascade and request time only after its RPC stop is confirmed."""
+    if not cascade_id or not last_user_input_time or not interrupted_at:
+        return False
+    with _STATE_UPDATE_LOCK:
+        try:
+            _write_private_json(
+                bridge_dir / _INTERRUPT_CONFIRMATION_FILE,
+                {
+                    "cascade_id": cascade_id,
+                    "last_user_input_time": last_user_input_time,
+                    "interrupted_at": interrupted_at,
+                },
+            )
+        except OSError:
+            _logger.warning(
+                "Could not record agy interrupt confirmation for %s", bridge_dir, exc_info=True
+            )
+            return False
+    return True
+
+
+def record_pending_agy_interrupt(
+    bridge_dir: Path,
+    *,
+    cascade_id: str,
+    last_user_input_time: str,
+    interrupted_at: str,
+    expires_at: str,
+) -> bool:
+    """Let the reader defer a planner error while this cancellation is confirmed."""
+    try:
+        _write_private_json(
+            bridge_dir / _INTERRUPT_PENDING_FILE,
+            {
+                "cascade_id": cascade_id,
+                "last_user_input_time": last_user_input_time,
+                "interrupted_at": interrupted_at,
+                "expires_at": expires_at,
+            },
+        )
+    except OSError:
+        _logger.warning("Could not record pending agy interrupt for %s", bridge_dir, exc_info=True)
+        return False
+    return True
+
+
+def read_pending_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str, str] | None:
+    """Return the pending cancellation and its expiration, if readable."""
+    try:
+        data = _read_owned_json_object(bridge_dir / _INTERRUPT_PENDING_FILE)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    values = tuple(
+        data.get(key)
+        for key in ("cascade_id", "last_user_input_time", "interrupted_at", "expires_at")
+    )
+    if len(values) != 4 or any(not isinstance(value, str) or not value for value in values):
+        return None
+    return cast("tuple[str, str, str, str]", values)
+
+
+def clear_pending_agy_interrupt(bridge_dir: Path) -> None:
+    """Finish a pending cancellation after its result has been recorded."""
+    with contextlib.suppress(FileNotFoundError):
+        (bridge_dir / _INTERRUPT_PENDING_FILE).unlink()
+
+
+def read_confirmed_agy_interrupt(bridge_dir: Path) -> tuple[str, str, str] | None:
+    """Read the confirmed cascade id, input time, and interrupt request time."""
+    try:
+        data = _read_owned_json_object(bridge_dir / _INTERRUPT_CONFIRMATION_FILE)
+    except FileNotFoundError:
+        return None
+    if data is None:
+        return None
+    cascade_id = data.get("cascade_id")
+    last_user_input_time = data.get("last_user_input_time")
+    interrupted_at = data.get("interrupted_at")
+    if not isinstance(cascade_id, str) or not cascade_id:
+        return None
+    if not isinstance(last_user_input_time, str) or not last_user_input_time:
+        return None
+    if not isinstance(interrupted_at, str) or not interrupted_at:
+        return None
+    return cascade_id, last_user_input_time, interrupted_at
 
 
 def update_conversation_id(
@@ -1772,6 +1918,15 @@ _SUBMIT_VERIFY_TIMEOUT_S = 5.0
 _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
+# How long agy's input box is re-read while agy may still be redrawing it: a draft it is
+# clearing before a paste, or a box a redraw hid after one.
+_DRAFT_RECHECK_TIMEOUT_S = 1.0
+# Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
+_MIN_HIDDEN_BOX_REREADS = 2
+# How much of a refused draft's first row its error quotes, cut at a word.
+_DRAFT_QUOTE_CHARS = 40
+# A run this long in a quoted draft may be a token of a shape the secret patterns lack.
+_DRAFT_QUOTE_LONG_RUN_RE = re.compile(r"\S{20,}")
 # Named tmux buffer used to stream the paste (avoids the ~16KB send-keys argv cap).
 _PASTE_BUFFER = "omnigent-agy-paste"
 # agy TUI footer when idle (input box mounted, ready for a turn).
@@ -1794,16 +1949,90 @@ _AGY_ACTIVITY_ROW_RE = re.compile(
 )
 # agy's bare generating label, which counts only on the row right above the composer.
 _AGY_GENERATING_ROW_RE = re.compile(r"^Generating\.\.\.(?:\s|$)")
+# agy's status row while it thinks, e.g. ``Thinking... (Enter/Esc to cancel)``.
+_AGY_THINKING_ROW_PREFIX = "Thinking..."
+# agy's row after a cancelled turn, which it can draw above the prompt in the box.
+_AGY_INTERRUPTED_ROW_RE = re.compile(r"^Interrupted\.?$")
+# A message queued behind a turn, drawn above the prompt with or without the
+# "send immediately" hint, e.g. ``▸ fix lint`` in an idle box after a failed turn.
+_AGY_QUEUED_CHIP_PREFIX = "▸ "
+# The hint closing a queued chip, on its own row when agy wraps a long chip.
+_AGY_SEND_IMMEDIATELY_HINT = "(alt+m to send immediately)"
 # Rows above the composer's top rule that can hold agy's activity rows.
 _AGY_ACTIVITY_WINDOW_ROWS = 3
 # Bottom rows that can hold agy's footer when no prompt box is visible.
 _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
+# agy 1.6 draws its mode hint on the prompt row of a fresh composer that has no draft, e.g.
+# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these exact
+# texts are the empty composer; any other text after the ``>`` is a draft.
+_AGY_MODE_PLACEHOLDERS = frozenset(
+    {
+        "Plan mode: research & plan only (shift+tab to cycle)",
+        "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+        "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+        "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)",
+    }
+)
 _AGY_APPROVAL_CHOICE_RE = re.compile(r"^>?\s*\d+\.\s+(?:Yes|No)\b")
 # agy's "send immediately" key: Alt+M delivers a draft into the running turn, while
 # Enter only queues it until agy finishes its current step. Idle, it submits like Enter.
 _AGY_STEER_KEY = "M-m"
+# agy's own commands that open a panel or picker, change a setting, or switch the
+# conversation, without running the agent (from agy 1.5.31). Skills also resolve as
+# ``/name`` but run a turn.
+_AGY_NO_TURN_COMMANDS = frozenset(
+    {
+        "add-dir",
+        "agent",
+        "agents",
+        "artifact",
+        "changelog",
+        "clear",
+        "codesearch",
+        "config",
+        "context",
+        "copy",
+        "credentials",
+        "credits",
+        "cs",
+        "diff",
+        "effort",
+        "feedback",
+        "fork",
+        "help",
+        "hooks",
+        "keybindings",
+        "logout",
+        "memory",
+        "model",
+        "open",
+        "permissions",
+        "plugins",
+        "projects",
+        "remote-control",
+        "resume",
+        "rewind",
+        "search",
+        "settings",
+        "skills",
+        "statusline",
+        "tasks",
+        "thinking",
+        "threads",
+        "title",
+        "upgrade",
+        "usage",
+        "voice",
+    }
+)
+# ``/plugin``'s own subcommands; other text after ``/plugin`` runs agy's plugin skill.
+_AGY_PLUGIN_SUBCOMMANDS = frozenset(
+    {"disable", "disconnect", "enable", "install", "list", "uninstall"}
+)
+# ``/btw <question>`` answers a side question outside the conversation, so runs no turn.
+_AGY_SIDE_QUESTION_COMMAND = "btw"
 # agy collapses a paste carrying many line breaks into a single placeholder row
 # (``[Pasted text #1 +17 lines]``) instead of echoing the text into the composer.
 # The threshold is line-count based — ~13+ line breaks; total length does not
@@ -1825,8 +2054,11 @@ _AGY_VERIFYING_MARKER = "verifying your account eligibility"
 # agy's workspace-trust menu, shown until the user answers it. It replaces the composer,
 # so no footer marker is drawn while it is up (see _agy_trust_prompt_shown).
 _AGY_TRUST_PROMPT_MARKER = "Do you trust the contents of this project?"
+# agy's key hints under a menu, and a menu's numbered cursor row such as ``> 1. Yes``.
+_AGY_MENU_KEY_HINTS = ("↑/↓ Navigate", "enter Confirm")
+_AGY_MENU_CURSOR_RE = re.compile(r"^>\s*\d+\.\s")
 # Text under the question on the live menu: its "Yes" choice and agy's menu key hints.
-_AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", "↑/↓ Navigate", "enter Confirm")
+_AGY_TRUST_MENU_CHOICE_MARKERS = ("Yes, I trust this folder", *_AGY_MENU_KEY_HINTS)
 # Bottom rows that hold the live menu, with room for a description under the question.
 _AGY_MENU_ROWS = 10
 # How long after a submit to watch for a running turn before reading the pane for
@@ -1849,6 +2081,7 @@ _SECRET_RES = (
     re.compile(r"\bya29\.[A-Za-z0-9._-]{10,}"),  # Google OAuth access tokens
     re.compile(r"\bAIza[A-Za-z0-9_-]{30,}"),  # Google API keys
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),  # AWS access key ids
+    re.compile(r"\bdapi[0-9a-f]{32}(?:-\d+)?"),  # Databricks personal access tokens
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}"),  # JWTs
     re.compile(r"(?i)\b(?:bearer|token|api[_-]?key|secret|password)\b\s*[:=]?\s*\S{6,}"),
 )
@@ -1970,17 +2203,22 @@ def _agy_launch_id(bridge_dir: Path) -> str | None:
     return launch_id if isinstance(launch_id, str) and launch_id else None
 
 
-def _wait_for_tmux_info(bridge_dir: Path, *, timeout_s: float) -> dict[str, str]:
+def _wait_for_tmux_info(
+    bridge_dir: Path, *, timeout_s: float, stop: threading.Event | None = None
+) -> dict[str, str]:
     """
     Block until the agy terminal's tmux target is advertised, or raise.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param timeout_s: Maximum seconds to wait for ``tmux.json``.
+    :param stop: Set when the turn is interrupted, which ends the wait at once.
     :returns: The advertised ``{socket_path, tmux_target}``.
+    :raises AgyDeliveryStoppedError: When *stop* is set while waiting.
     :raises RuntimeError: When the target is not advertised within *timeout_s*.
     """
     deadline = time.monotonic() + timeout_s
     while True:
+        _raise_if_stopped(stop)
         info = read_tmux_info(bridge_dir)
         if info is not None:
             return info
@@ -2041,17 +2279,95 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str | None:
     return proc.stdout if proc.returncode == 0 else None
 
 
+class AgyMessageNotSentError(RuntimeError):
+    """Delivery stopped before any submit key reached agy, so agy cannot have recorded it."""
+
+
+class AgyExistingDraftError(AgyMessageNotSentError):
+    """Delivery was refused because agy's input box still holds an earlier draft."""
+
+
+class _AgyMessageMaybeSentError(RuntimeError):
+    """Delivery failed in a way that agy may still have taken the message, e.g. as a turn."""
+
+
+@contextlib.contextmanager
+def _before_submit() -> Iterator[None]:
+    """Report a delivery failure raised before the submit key as a message agy never got."""
+    try:
+        yield
+    except (AgyMessageNotSentError, _AgyMessageMaybeSentError):
+        raise
+    except (RuntimeError, OSError) as exc:
+        raise AgyMessageNotSentError(str(exc)) from exc
+
+
+class AgyDeliveryStoppedError(AgyMessageNotSentError):
+    """The turn was stopped before any submit key reached agy, so agy never got its message."""
+
+
+class AgyDeliveryStoppedWithDraftError(AgyDeliveryStoppedError):
+    """The turn was stopped after its message was pasted into agy, before any submit key."""
+
+
+_STOPPED_WITH_DRAFT = (
+    "Stopped before sending. Your message is still in agy's input box; open the Terminal "
+    "and clear it (or press Enter there to send it) before sending another message."
+)
+
+
+class AgyDeliveryStoppedAfterSubmitError(_AgyMessageMaybeSentError):
+    """The turn was stopped after a submit key reached agy, which may hold its message."""
+
+
+def _raise_if_stopped(stop: threading.Event | None, *, submitted: bool = False) -> None:
+    """
+    Stop a delivery the user interrupted, before another key reaches agy.
+
+    :param stop: Set when the turn being delivered is interrupted, or ``None``.
+    :param submitted: Whether a submit key already reached agy for this message.
+    :raises AgyDeliveryStoppedError: When *stop* is set before any submit key.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after one.
+    """
+    if stop is None or not stop.is_set():
+        return
+    if submitted:
+        raise AgyDeliveryStoppedAfterSubmitError(
+            "the turn was stopped after its message reached agy"
+        )
+    raise AgyDeliveryStoppedError("the turn was stopped before its message was sent")
+
+
 # Why typing stopped on an unreadable pane, by what Omnigent had typed so far.
 _UNREADABLE_BEFORE_TYPING = (
     "could not read the agy terminal, so Omnigent typed nothing into it; try again"
 )
-_UNREADABLE_BEFORE_SUBMIT = (
-    "could not read the agy terminal after clearing its input box, so the message was "
-    "not sent; try again"
+_UNREADABLE_AFTER_PASTE = (
+    "could not read the agy terminal after pasting the message, so it was not sent; "
+    "clear agy's input box in the Terminal, then resend"
 )
 _UNREADABLE_AFTER_SUBMIT = (
     "agy's screen couldn't be read after sending; check the Terminal before resending"
 )
+# Why a submit key was held back from a screen without agy's input box, e.g. a tool menu.
+_NO_INPUT_BOX_BEFORE_TYPING = "agy's input box is not showing, so the message was not typed"
+# agy's idle footer with no input box above it: a screen agy did not redraw after a resize.
+_NO_INPUT_BOX_STALE_SCREEN = (
+    "agy's input box is off screen, so the message was not typed: its screen looks stale, "
+    "often after the terminal was resized. Open or resize the Terminal so agy redraws, "
+    "then resend"
+)
+_NO_INPUT_BOX_AFTER_PASTE = (
+    "agy's input box is not showing after the paste, so the message was not sent; "
+    "check the Terminal, clear agy's input box, then resend"
+)
+_NO_INPUT_BOX_AFTER_SUBMIT = (
+    "agy's input box is not showing after sending; check the Terminal before resending"
+)
+
+
+class _AgyInputBoxHiddenError(RuntimeError):
+    """agy's pane was read, but showed a menu or another screen instead of its input box."""
 
 
 def _pane_before_typing(
@@ -2060,18 +2376,28 @@ def _pane_before_typing(
     tmux_target: str,
     *,
     unreadable: str = _UNREADABLE_BEFORE_TYPING,
+    no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
+    pasted: str = "",
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
+
+    Keys typed into a menu shown instead of agy's input box, or under it, would answer it,
+    so only an answer to a menu agy's RPC reported (*interaction*) may type into one.
 
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param unreadable: Error when the capture fails, saying what was already typed,
         e.g. :data:`_UNREADABLE_AFTER_SUBMIT` once a submit key went out.
+    :param no_input_box: Error when agy's input box is not on screen,
+        e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
     :returns: The pane text, which does not show agy's trust menu.
+    :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
+        screen or a menu is drawn in or under it.
     :raises RuntimeError: When the capture fails, since keys sent blind could answer the
         trust menu, or when the menu is up.
     """
@@ -2079,12 +2405,98 @@ def _pane_before_typing(
     if pane is None:
         raise RuntimeError(unreadable)
     _raise_if_agy_trust_prompt(bridge_dir, socket_path, tmux_target, pane)
-    if not interaction and not _agy_composer_ready(pane):
-        raise RuntimeError(
-            "agy's input box is not showing, so delivery stopped; "
-            f"pane_tail:\n{_format_pane_debug_tail(pane)}"
+    if not interaction and not _agy_input_box_showing(pane, pasted=pasted):
+        if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
+            pane
+        ):
+            no_input_box = _NO_INPUT_BOX_STALE_SCREEN
+        raise _AgyInputBoxHiddenError(
+            f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
         )
     return pane
+
+
+def _agy_idle_footer_without_input_box(pane: str) -> bool:
+    """Return whether agy's idle footer shows with no rule or prompt row of its input box."""
+    lines = pane.splitlines()
+    if any(_agy_separator_line(line) for line in lines) or _agy_input_box_rows(pane):
+        return False
+    return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
+
+
+def _pane_after_paste(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    draft_seen: bool,
+    needle: str = "",
+    baseline_region: str = "",
+    extra_needles: tuple[str, ...] = (),
+    pasted: str = "",
+    stop: threading.Event | None = None,
+) -> str:
+    """
+    Read agy's pane before the first submit key, re-reading a screen without its input box.
+
+    agy can draw a blank frame while redrawing a draft it already showed. From the first
+    such frame, a seen draft gets :data:`_DRAFT_RECHECK_TIMEOUT_S`, and at least
+    :data:`_MIN_HIDDEN_BOX_REREADS` re-reads, for the box to come back. A box that comes
+    back must show the draft on two reads in a row, since a menu can still be drawing in
+    the first. With no hidden frame, the first read is returned as is. Every read keeps
+    :func:`_pane_before_typing`'s trust-menu, menu and unreadable-pane checks.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param draft_seen: Whether the pasted draft showed in agy's input box.
+    :param needle: See :func:`_draft_in_input_region`.
+    :param baseline_region: See :func:`_draft_in_input_region`.
+    :param extra_needles: See :func:`_draft_in_input_region`.
+    :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :param stop: Set when the turn is interrupted; checked between reads.
+    :returns: A pane that shows agy's input box with no menu in or under it. After a hidden
+        frame it shows the draft too, unless the draft was still missing at the deadline.
+    :raises AgyDeliveryStoppedError: When *stop* is set between reads.
+    :raises _AgyInputBoxHiddenError: When agy's input box is still not showing at the deadline.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    deadline: float | None = None  # set at the first hidden frame
+    rereads = 0
+    confirming = False  # the last read, after a hidden frame, showed the box with the draft
+    while True:
+        try:
+            pane = _pane_before_typing(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                unreadable=_UNREADABLE_AFTER_PASTE,
+                no_input_box=_NO_INPUT_BOX_AFTER_PASTE,
+                pasted=pasted,
+            )
+            _raise_if_stopped(stop)
+        except _AgyInputBoxHiddenError:
+            if not draft_seen:
+                raise
+            if deadline is None:
+                deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                raise
+            confirming = False
+        else:
+            if deadline is None:
+                return pane
+            if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+                if confirming:
+                    return pane
+                confirming = True
+            elif rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                return pane  # the draft is gone; the caller reports it as maybe sent
+            else:
+                confirming = False
+        _raise_if_stopped(stop)
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        rereads += 1
 
 
 def _drop_agy_trust_note(bridge_dir: Path) -> None:
@@ -2122,6 +2534,62 @@ def _type_into_agy(bridge_dir: Path, socket_path: str, *args: str) -> None:
         _drop_agy_trust_note(bridge_dir)
 
 
+@dataclass
+class AgyFenceWaitBudget:
+    """Share a bound across lock waits without charging readiness or typing."""
+
+    remaining_s: float
+
+    def start_wait(self) -> float:
+        return time.monotonic()
+
+    def charge_wait(self, began: float) -> None:
+        self.remaining_s = max(0.0, self.remaining_s - (time.monotonic() - began))
+
+
+def agy_interrupt_lock(bridge_dir: Path, *, timeout: float) -> FileLock:
+    """Serialize cancellation and programmatic key sends across processes."""
+    return FileLock(str(bridge_dir / "interrupt.lock"), mode=0o600, timeout=timeout)
+
+
+def _fenced_type_into_agy(
+    bridge_dir: Path,
+    socket_path: str,
+    *args: str,
+    stop: threading.Event | None,
+    fence_budget: AgyFenceWaitBudget | None,
+    submitted: bool = False,
+    draft: bool = False,
+) -> None:
+    """Recheck Stop and send one key without a concurrent cancellation RPC."""
+    budget = fence_budget or AgyFenceWaitBudget(_RPC_CALL_TIMEOUT_S + 1.0)
+    lock = agy_interrupt_lock(bridge_dir, timeout=budget.remaining_s)
+
+    def failure() -> RuntimeError:
+        if submitted:
+            return AgyDeliveryStoppedAfterSubmitError("agy cancellation is still pending")
+        if draft:
+            return AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
+        return AgyMessageNotSentError("agy cancellation is still pending")
+
+    began = budget.start_wait()
+    try:
+        if budget.remaining_s <= 0:
+            raise Timeout(str(bridge_dir / "interrupt.lock"))
+        lock.acquire()
+    except (OSError, Timeout) as exc:
+        raise failure() from exc
+    finally:
+        budget.charge_wait(began)
+    try:
+        if budget.remaining_s <= 0:
+            raise failure()
+        _raise_if_stopped(stop, submitted=submitted)
+        _type_into_agy(bridge_dir, socket_path, *args)
+    finally:
+        lock.release()
+
+
 def _session_alive(socket_path: str, tmux_target: str) -> bool:
     """
     Return whether the tmux session/pane still exists (the agy TUI is running).
@@ -2141,6 +2609,51 @@ def _session_alive(socket_path: str, tmux_target: str) -> bool:
     except (subprocess.TimeoutExpired, OSError):
         return False
     return proc.returncode == 0
+
+
+def agy_terminal_alive(bridge_dir: Path) -> bool:
+    """
+    Return whether the advertised agy terminal is still running.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``False`` when no terminal is advertised or its tmux pane is gone.
+    """
+    info = read_tmux_info(bridge_dir)
+    return info is not None and _session_alive(info["socket_path"], info["tmux_target"])
+
+
+def agy_no_turn_command(text: str) -> bool:
+    """
+    Return whether *text* is one of agy's own commands, which run no agent turn.
+
+    :param text: The message typed into agy, e.g. ``"/clear"`` or ``"/btw why?"``.
+    :returns: ``False`` for anything else, including a skill or a path such as
+        ``"/path/to/file is broken"``, or ``"/theme make it blue"``, which runs agy's
+        theme skill. ``/theme <scheme>`` takes one word.
+    """
+    words = text.split()
+    if not words or not words[0].startswith("/"):
+        return False
+    name = words[0][1:]
+    if name == "plugin":
+        return len(words) == 1 or words[1] in _AGY_PLUGIN_SUBCOMMANDS
+    if name == "theme":
+        return len(words) <= 2
+    return name in _AGY_NO_TURN_COMMANDS or name == _AGY_SIDE_QUESTION_COMMAND
+
+
+def agy_turn_on_screen(bridge_dir: Path) -> bool | None:
+    """
+    Return whether agy's pane shows a running turn.
+
+    :param bridge_dir: Native Antigravity bridge directory holding ``tmux.json``.
+    :returns: ``None`` when no terminal is advertised or its pane cannot be read.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return None
+    pane = _capture_pane(info["socket_path"], info["tmux_target"])
+    return None if pane is None else _agy_turn_running(pane)
 
 
 def _paste_payload_bytes(text: str) -> bytes:
@@ -2234,11 +2747,12 @@ def _agy_input_region(pane: str) -> str:
     above a fresh empty composer, so checking the full pane would falsely think
     the draft is still present. Scans candidate separator sections from the bottom
     up looking for the active prompt box (> ...), properly skipping any background
-    task or subagent status widgets below it.
+    task or subagent status widgets below it. Only the box's rows from the prompt
+    row down count, so a queued message agy shows above the prompt is not the draft.
     """
-    prompt_box = _agy_prompt_box(pane)
-    if prompt_box is not None:
-        return prompt_box
+    box_rows = _agy_input_box_rows(pane)
+    if box_rows is not None:
+        return box_rows
     lines = pane.splitlines()
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(separator_indexes) >= 2:
@@ -2248,28 +2762,93 @@ def _agy_input_region(pane: str) -> str:
     return "\n".join(lines[-8:])
 
 
-def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
-    """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt.
+def _agy_shows_pasted_line(row: str, pasted: str) -> bool:
+    """Return whether a ``>`` *row* shows the first line Omnigent pasted, e.g. ``1. Yes``."""
+    stripped = row.strip()
+    shown = _collapse_ws(stripped[1:])
+    return (
+        stripped.startswith(">")
+        and bool(shown and pasted)
+        and (_collapse_ws(pasted).startswith(shown))
+    )
 
-    ``None`` means no composer is structurally visible (agy still booting, or a
-    layout this detector does not know).
+
+def _agy_prompt_row_at(rows: list[str], index: int, *, opens_box: bool = False) -> bool:
+    """
+    Return whether ``rows[index]`` is agy's ``>`` prompt row.
+
+    A numbered ``> 1. Yes`` row is a menu's cursor unless no menu key hints are drawn
+    from it down and it opens agy's ruled box. A matching pasted line is not enough:
+    an approval menu may replace the composer with the same text.
+
+    :param rows: Screen rows.
+    :param index: Row to check.
+    :param opens_box: Whether the row is inside agy's ruled composer box.
+    :returns: Whether the row is agy's prompt row.
+    """
+    stripped = rows[index].strip()
+    if _AGY_UNFRAMED_PROMPT_RE.match(stripped):
+        return True
+    if not _AGY_MENU_CURSOR_RE.match(stripped) or any(
+        hint in row for row in rows[index:] for hint in _AGY_MENU_KEY_HINTS
+    ):
+        return False
+    return opens_box
+
+
+def _agy_input_box_marker_at(rows: list[str], index: int, *, opens_box: bool = False) -> bool:
+    """Return whether ``rows[index]`` is agy's prompt row, a paste placeholder or a scroll row."""
+    line = rows[index]
+    return bool(
+        _agy_prompt_row_at(rows, index, opens_box=opens_box)
+        or _AGY_PASTE_PLACEHOLDER_RE.search(line)
+        or _AGY_SCROLL_INDICATOR_RE.match(line.strip())
+    )
+
+
+def _agy_composer_context_row(line: str) -> bool:
+    """Recognize only agy's own status rows that can precede a composer prompt."""
+    stripped = line.strip()
+    return bool(
+        _AGY_PASTE_PLACEHOLDER_RE.search(line)
+        or _AGY_SCROLL_INDICATOR_RE.match(stripped)
+        or stripped.startswith((_AGY_THINKING_ROW_PREFIX, _AGY_QUEUED_CHIP_PREFIX))
+        or _AGY_GENERATING_ROW_RE.match(stripped)
+        or _AGY_ACTIVITY_ROW_RE.match(stripped)
+        or _AGY_INTERRUPTED_ROW_RE.match(stripped)
+        or stripped.endswith(_AGY_SEND_IMMEDIATELY_HINT)
+    )
+
+
+def _agy_prompt_box(lines: list[str]) -> tuple[int, int, int] | None:
+    """
+    Find the bottom-most ruled box holding agy's ``>`` prompt.
+
+    A tall draft can scroll the prompt row away, leaving its ``↑ 3 more lines`` row.
+
+    :param lines: Screen rows.
+    :returns: The indexes of the top rule, the bottom rule and the box's first prompt,
+        placeholder or scroll row, or ``None`` when no composer is structurally visible
+        (agy still booting, or a layout this detector does not know).
     """
     separator_indexes = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     for index in range(len(separator_indexes) - 2, -1, -1):
         top, bottom = separator_indexes[index], separator_indexes[index + 1]
-        if any(
-            line.strip().startswith(">") or _AGY_PASTE_PLACEHOLDER_RE.search(line)
-            for line in lines[top + 1 : bottom]
-        ):
-            return top, bottom
+        filled = [row for row in range(top + 1, bottom) if lines[row].strip()]
+        for filled_index, row in enumerate(filled):
+            earlier_rows = filled[:filled_index]
+            opens_box = not earlier_rows or all(
+                _agy_composer_context_row(lines[earlier]) for earlier in earlier_rows
+            )
+            if _agy_input_box_marker_at(lines, row, opens_box=opens_box):
+                return top, bottom, row
     return None
 
 
-def _agy_prompt_box(pane: str) -> str | None:
-    """Return the bottom-most separator-bounded section holding agy's ``>`` prompt, if any."""
-    lines = pane.splitlines()
-    bounds = _agy_prompt_box_bounds(lines)
-    return None if bounds is None else "\n".join(lines[bounds[0] + 1 : bounds[1]])
+def _agy_prompt_box_bounds(lines: list[str]) -> tuple[int, int] | None:
+    """Return the indexes of the rules around the bottom-most box holding agy's ``>`` prompt."""
+    box = _agy_prompt_box(lines)
+    return None if box is None else (box[0], box[1])
 
 
 def _agy_footer_rows(lines: list[str], box: tuple[int, int] | None) -> list[str]:
@@ -2309,23 +2888,20 @@ def _agy_turn_running(pane: str) -> bool:
     return any(_AGY_ACTIVITY_ROW_RE.match(row) for row in [*above, *footer])
 
 
-def _agy_composer_ready(pane: str) -> bool:
+def _agy_composer_ready(pane: str, *, pasted: str = "") -> bool:
     """Return whether agy's composer is mounted and can take a paste, idle or mid-turn.
 
     Accepts a structurally visible prompt box, so a footer replaced by a status line
     does not stall delivery, or the idle footer in agy's footer rows. A running footer
     counts only under an unframed ``>`` prompt row, never under a menu such as a tool
     approval. agy's trust menu is never ready, even when it is boxed like a composer.
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
     """
     if _agy_trust_prompt_shown(pane):
         return False
     lines = pane.splitlines()
     box = _agy_prompt_box_bounds(lines)
-    # A boxed approval also has a '>' cursor. Check the menu and any rows below
-    # an old composer, leaving quoted choices in the transcript alone.
-    bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
-    choices = [line.strip() for line in bottom if _AGY_APPROVAL_CHOICE_RE.match(line.strip())]
-    if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
+    if _agy_menu_on_screen(lines, box, pasted=pasted):
         return False
     if box is not None:
         return True
@@ -2335,8 +2911,57 @@ def _agy_composer_ready(pane: str) -> bool:
         return True
     for index in range(len(rows) - 1, len(rows) - 1 - len(footer), -1):
         if any(marker in rows[index] for marker in _AGY_RUNNING_FOOTER_MARKERS):
-            return index > 0 and _AGY_UNFRAMED_PROMPT_RE.match(rows[index - 1]) is not None
+            return index > 0 and (
+                _agy_prompt_row_at(rows, index - 1)
+                or _agy_unframed_draft_row_at(rows, index - 1, pasted)
+            )
     return False
+
+
+def _agy_menu_on_screen(
+    lines: list[str], box: tuple[int, int] | None, *, pasted: str = ""
+) -> bool:
+    """
+    Return whether a menu that would take a submit key is drawn in or under agy's input box.
+
+    A boxed approval shows ``> 1. Yes`` and ``2. No`` choices, and any menu can be drawn
+    under a box still on screen, with a numbered cursor row or agy's key hints. Rows above
+    the box are not read, since agy echoes earlier prompts there as ``> …`` rows.
+
+    :param lines: Screen rows.
+    :param box: Rules around agy's prompt box, or ``None`` when none is visible.
+    :param pasted: First line of the message Omnigent pasted; a ``>`` row showing it is
+        that message, not a menu's cursor.
+    :returns: Whether such a menu is on screen.
+    """
+    bottom = lines[box[0] + 1 :] if box else lines[-_AGY_MENU_ROWS:]
+    choices = [
+        row
+        for row in (line.strip() for line in bottom)
+        if _AGY_APPROVAL_CHOICE_RE.match(row) and not _agy_shows_pasted_line(row, pasted)
+    ]
+    if len(choices) >= 2 and any(choice.startswith(">") for choice in choices):
+        return True
+    if box is not None:
+        below = lines[box[1] + 1 :]
+    else:
+        prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
+        below = lines[prompt_rows[-1] + 1 :] if prompt_rows else []
+    return any(
+        _AGY_MENU_CURSOR_RE.match(row.strip()) or any(hint in row for hint in _AGY_MENU_KEY_HINTS)
+        for row in below
+    )
+
+
+def _agy_input_box_showing(pane: str, *, pasted: str = "") -> bool:
+    """Return whether agy's input box is on screen to type into, with no menu in or under it.
+
+    *pasted* is the first line Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    """
+    return (
+        _agy_composer_ready(pane, pasted=pasted)
+        and _agy_input_box_rows(pane, pasted=pasted) is not None
+    )
 
 
 def _agy_separator_line(line: str) -> bool:
@@ -2405,7 +3030,8 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
     """Return composer lines that can represent editable draft text.
 
     A line carrying agy's ``>`` prompt glyph is editable draft content and is
-    kept verbatim (after the glyph is stripped) even when the user's own text
+    kept verbatim (after the glyph is stripped), except agy's mode placeholder on an
+    empty composer (:data:`_AGY_MODE_PLACEHOLDERS`), even when the user's own text
     contains a word like ``Generating`` or a footer phrase — otherwise a
     legitimate message would be filtered out and misread as "never rendered".
     Status/footer rows (idle/active/"Generating …") carry no ``>`` prompt, so the
@@ -2418,12 +3044,15 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft:
+            if draft and draft not in _AGY_MODE_PLACEHOLDERS:
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
             continue
         if "Generating" in line:
+            continue
+        # A running turn's status rows can be drawn inside the box, e.g. a queued chip.
+        if _AGY_ACTIVITY_ROW_RE.match(line) or line.startswith(_AGY_THINKING_ROW_PREFIX):
             continue
         candidates.append(line)
     return candidates
@@ -2555,7 +3184,12 @@ def _raise_if_agy_trust_prompt(
 
 
 def _wait_for_agy_prompt_ready(
-    bridge_dir: Path, socket_path: str, tmux_target: str, *, timeout_s: float
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    timeout_s: float,
+    stop: threading.Event | None = None,
 ) -> None:
     """
     Best-effort wait until agy's input box is mounted.
@@ -2574,12 +3208,14 @@ def _wait_for_agy_prompt_ready(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param timeout_s: Maximum seconds to wait for a footer to render.
+    :param stop: Set when the turn is interrupted, which ends the wait at once.
     :returns: None.
     :raises RuntimeError: When agy is waiting on its workspace-trust menu.
     """
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and not (stop is not None and stop.is_set()):
         pane = _capture_pane(socket_path, tmux_target)
+        _raise_if_stopped(stop)
         if pane is None:
             time.sleep(_TMUX_POLL_INTERVAL_S)
             continue
@@ -2598,17 +3234,58 @@ def _draft_left_composer(
     baseline_region: str,
     extra_needles: tuple[str, ...],
     timeout_s: float,
+    stop: threading.Event | None = None,
 ) -> bool:
     """Poll until the submitted draft is gone from agy's composer, up to *timeout_s*."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        _raise_if_stopped(stop, submitted=True)
         pane = _capture_pane(socket_path, tmux_target)
+        _raise_if_stopped(stop, submitted=True)
         if pane and not _draft_in_input_region(
             pane, needle, baseline_region, extra_needles=extra_needles
         ):
             return True
         time.sleep(_TMUX_POLL_INTERVAL_S)
     return False
+
+
+def _type_first_submit_key(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    key: str,
+    *,
+    stop: threading.Event | None,
+    fence_budget: AgyFenceWaitBudget | None = None,
+) -> None:
+    """
+    Type the first submit key; a failure before tmux types it leaves the message unsent.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param key: The submit key, ``"Enter"`` or :data:`_AGY_STEER_KEY`.
+    :param stop: Set when the turn is interrupted, or ``None``.
+    :raises AgyMessageNotSentError: When the trust-menu note cannot be dropped first.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the key is typed.
+    :raises RuntimeError: When tmux fails to type the key.
+    """
+    with _before_submit():
+        _drop_agy_trust_note(bridge_dir)
+        # Checked last, so a stop during any blocking probe before this key still counts.
+        _raise_if_stopped(stop)
+    _fenced_type_into_agy(
+        bridge_dir,
+        socket_path,
+        "send-keys",
+        "-t",
+        tmux_target,
+        key,
+        stop=stop,
+        fence_budget=fence_budget,
+        draft=True,
+    )
 
 
 def _submit_and_verify(
@@ -2620,6 +3297,9 @@ def _submit_and_verify(
     baseline_region: str = "",
     draft_seen: bool = False,
     extra_needles: tuple[str, ...] = (),
+    pasted: str = "",
+    stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Submit the pasted draft (Enter idle, Alt+M mid-turn), verifying by composer state.
@@ -2642,79 +3322,182 @@ def _submit_and_verify(
     re-sends beyond that or hard-fails — the forwarder is the system-of-record for
     whether the message registered as a ``USER_INPUT``.
 
+    **Menus.** Every submit key needs agy's input box on screen, since a tool-approval
+    menu in its place would take Enter as its highlighted choice. Enter also needs the
+    draft on screen; a steer whose paste never showed gets only Alt+M. A seen draft's box
+    is re-read for a short while first, since agy can draw a blank frame while redrawing.
+
     :param bridge_dir: Native Antigravity bridge directory.
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
+    :param pasted: First line of the pasted message, see :func:`_agy_prompt_row_at`.
+    :param stop: Set when the turn is interrupted; checked before each submit key.
     :returns: None.
-    :raises RuntimeError: When agy's trust menu is up or the pane cannot be read before
-        a key, the agy TUI exits mid-submit, or the visible draft remains in the
-        composer after :data:`_MAX_SUBMIT_ATTEMPTS` attempts.
+    :raises AgyMessageNotSentError: When delivery stops before the first submit key.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the first submit key.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set before a later one.
+    :raises RuntimeError: When agy's trust menu or another screen without its input box
+        is up or the pane cannot be read before a key, the agy TUI exits mid-submit, or
+        the visible draft remains in the composer after :data:`_MAX_SUBMIT_ATTEMPTS`
+        attempts.
     """
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal exited before the message could be submitted; restart the session"
+    with _before_submit():
+        alive = _session_alive(socket_path, tmux_target)
+        _raise_if_stopped(stop)
+        if not alive:
+            raise RuntimeError(
+                "the agy terminal exited before the message could be submitted; "
+                "restart the session"
+            )
+        # A submit key on agy's trust menu or a tool menu would answer its highlighted "Yes".
+        pane = _pane_after_paste(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            draft_seen=draft_seen,
+            needle=needle,
+            baseline_region=baseline_region,
+            extra_needles=extra_needles,
+            pasted=pasted,
+            stop=stop,
         )
-    # A submit key on agy's trust menu would answer its highlighted "Yes".
-    pane = _pane_before_typing(
-        bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
-    )
+        running = _agy_turn_running(pane)
+        shown = _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles)
+        if draft_seen and not shown:
+            # The draft went without a key from Omnigent; something else on screen has the box.
+            raise _AgyMessageMaybeSentError(
+                "the pasted message left agy's input box before Omnigent sent it; "
+                "check the Terminal before resending"
+            )
+        if not running and not shown:
+            # A steer's paste never showed and the turn has ended; Enter needs the draft on screen.
+            raise RuntimeError(
+                "agy never showed the pasted message in its input box, so it was not sent; "
+                "check the Terminal, clear agy's input box, then resend"
+            )
     # Mid-turn steer: send the draft into the running turn with Alt+M (see the docstring).
-    if _agy_turn_running(pane):
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, _AGY_STEER_KEY)
-        if draft_seen and not _draft_left_composer(
+    if running:
+        _type_first_submit_key(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            _AGY_STEER_KEY,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+        if not draft_seen or _draft_left_composer(
             socket_path,
             tmux_target,
             needle=needle,
             baseline_region=baseline_region,
             extra_needles=extra_needles,
             timeout_s=_STEER_VERIFY_TIMEOUT_S,
+            stop=stop,
         ):
-            # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
-            _pane_before_typing(
-                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
+            return
+        # An agy build without Alt+M leaves the draft in place; Enter at least queues it.
+        _raise_if_stopped(stop, submitted=True)
+        pane = _pane_before_typing(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            unreadable=_UNREADABLE_AFTER_SUBMIT,
+            no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+            pasted=pasted,
+        )
+        _raise_if_stopped(stop, submitted=True)
+        if _draft_in_input_region(pane, needle, baseline_region, extra_needles=extra_needles):
+            _raise_if_stopped(stop, submitted=True)
+            _fenced_type_into_agy(
+                bridge_dir,
+                socket_path,
+                "send-keys",
+                "-t",
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+                submitted=True,
             )
-            _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
         return
-    if not draft_seen:
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
-        return
-    last_pane = pane
+    # Only a screen read after the latest Enter shows what agy did with it.
+    seen_after_enter: str | None = None
     for attempt in range(_MAX_SUBMIT_ATTEMPTS):
         # Re-check liveness each attempt: if the TUI exited between the paste and
         # now, every capture fails and the draft never clears — so fail
         # fast with the real cause instead of spinning the full budget and then
         # blaming paste-coalescing.
-        if not _session_alive(socket_path, tmux_target):
-            raise RuntimeError(
+        alive = _session_alive(socket_path, tmux_target)
+        _raise_if_stopped(stop, submitted=attempt > 0)
+        if not alive:
+            # Before the first Enter, agy cannot have recorded the message.
+            exited = AgyMessageNotSentError if attempt == 0 else RuntimeError
+            raise exited(
                 "the agy terminal exited before the message could be submitted; "
                 "restart the session"
             )
         if attempt:
-            last_pane = _pane_before_typing(
-                bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_AFTER_SUBMIT
+            _raise_if_stopped(stop, submitted=True)
+            pane = _pane_before_typing(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                unreadable=_UNREADABLE_AFTER_SUBMIT,
+                no_input_box=_NO_INPUT_BOX_AFTER_SUBMIT,
+                pasted=pasted,
             )
-        _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "Enter")
+            _raise_if_stopped(stop, submitted=True)
+            if not _draft_in_input_region(
+                pane, needle, baseline_region, extra_needles=extra_needles
+            ):
+                return  # agy took the earlier Enter just after the last look
+            _raise_if_stopped(stop, submitted=True)
+            _fenced_type_into_agy(
+                bridge_dir,
+                socket_path,
+                "send-keys",
+                "-t",
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+                submitted=True,
+            )
+        else:
+            _type_first_submit_key(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                "Enter",
+                stop=stop,
+                fence_budget=fence_budget,
+            )
+        seen_after_enter = None
         deadline = time.monotonic() + _SUBMIT_VERIFY_TIMEOUT_S
         while time.monotonic() < deadline:
-            if not _session_alive(socket_path, tmux_target):
+            alive = _session_alive(socket_path, tmux_target)
+            _raise_if_stopped(stop, submitted=True)
+            if not alive:
                 raise RuntimeError(
                     "the agy terminal exited before the message could be submitted; "
                     "restart the session"
                 )
             pane = _capture_pane(socket_path, tmux_target)
-            last_pane = pane or last_pane
-            if pane and not _draft_in_input_region(
-                pane, needle, baseline_region, extra_needles=extra_needles
-            ):
-                return
+            _raise_if_stopped(stop, submitted=True)
+            if pane:
+                seen_after_enter = pane
+                if not _draft_in_input_region(
+                    pane, needle, baseline_region, extra_needles=extra_needles
+                ):
+                    return
             time.sleep(_TMUX_POLL_INTERVAL_S)
-    draft_visible = _draft_in_input_region(
-        last_pane, needle, baseline_region, extra_needles=extra_needles
-    )
+    if seen_after_enter is None:
+        raise RuntimeError(_UNREADABLE_AFTER_SUBMIT)
+    # agy may still read an Enter it was sent, so a draft on screen does not prove it unsent.
     raise RuntimeError(
-        "agy did not accept the submitted message; the draft is still visible "
-        "in the input box; "
-        f"draft_visible={draft_visible}; pane_tail:\n{_format_pane_debug_tail(last_pane)}"
+        "agy did not accept the submitted message; the draft is still visible in the "
+        "input box; check the Terminal before resending; "
+        f"pane_tail:\n{_format_pane_debug_tail(seen_after_enter)}"
     )
 
 
@@ -2747,15 +3530,29 @@ def _account_verification_rejected(socket_path: str, tmux_target: str) -> bool:
         time.sleep(_TMUX_POLL_INTERVAL_S)
 
 
+@dataclass(frozen=True)
+class _PastedDraft:
+    """A draft pasted into agy's composer, with what :func:`_submit_and_verify` checks."""
+
+    needle: str
+    baseline_region: str
+    draft_seen: bool
+    extra_needles: tuple[str, ...]
+    # The message's first line, which agy's prompt row shows, e.g. ``1. run the tests``.
+    pasted: str
+
+
 def _paste_and_submit(
     bridge_dir: Path,
     socket_path: str,
     tmux_target: str,
     *,
     content: str,
+    stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
-    Clear the composer, paste *content* through a tmux buffer, and submit it.
+    Paste *content* into agy's empty input box through a tmux buffer, and submit it.
 
     One delivery attempt, factored out of :func:`inject_user_message_via_tui` so
     a turn agy rejected while verifying the account can be re-delivered verbatim.
@@ -2767,20 +3564,246 @@ def _paste_and_submit(
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     :param content: User text to deliver. Must be non-empty.
+    :param stop: Set when the turn is interrupted; checked before the paste, while it
+        renders, and before each submit key. A stop after the paste leaves the draft in
+        agy's input box.
     :returns: None.
+    :raises AgyMessageNotSentError: When delivery stops before the submit key.
+    :raises AgyDeliveryStoppedError: When *stop* is set before the paste.
+    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set after the paste was
+        typed, before the submit.
     :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
         menu or no composer, the TUI has exited, a tmux command fails, the pasted
         draft never renders, or the submit never starts a turn.
     """
-    _pane_before_typing(bridge_dir, socket_path, tmux_target)
-    # Clear any leftover draft before typing: Home (C-a) + kill-to-end (C-k).
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-a")
-    _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, "C-k")
-    baseline_region = _agy_input_region(
-        _pane_before_typing(
-            bridge_dir, socket_path, tmux_target, unreadable=_UNREADABLE_BEFORE_SUBMIT
+    with _before_submit():
+        _raise_if_stopped(stop)
+        draft = _paste_draft(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            content=content,
+            stop=stop,
+            fence_budget=fence_budget,
         )
-    )
+    try:
+        _submit_and_verify(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            needle=draft.needle,
+            baseline_region=draft.baseline_region,
+            draft_seen=draft.draft_seen,
+            extra_needles=draft.extra_needles,
+            pasted=draft.pasted,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+    except AgyDeliveryStoppedError as exc:
+        # The paste was typed, so a re-run would find this message in agy's input box.
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT) from exc
+
+
+def _agy_unframed_draft_row_at(lines: list[str], index: int, pasted: str) -> bool:
+    """
+    Return whether ``lines[index]`` is agy's unframed prompt row showing a numbered *pasted* line.
+
+    Without rules, ``> 1. run the tests`` reads like a menu's cursor row. It counts as the
+    prompt row only when it shows the line Omnigent just pasted, is not shaped like an
+    approval's ``1. Yes`` or ``1. No`` choice, and agy's footer follows it with nothing
+    between but that line wrapped. Any other row, such as a menu's ``2. Always allow``,
+    or a menu key hint below it, keeps it a menu's cursor.
+
+    :param lines: Screen rows.
+    :param index: Row to check.
+    :param pasted: First line of the message Omnigent pasted, or ``""`` before a paste.
+    :returns: Whether the row is agy's prompt row holding the pasted line.
+    """
+    stripped = lines[index].strip()
+    if (
+        not _AGY_MENU_CURSOR_RE.match(stripped)
+        or _AGY_APPROVAL_CHOICE_RE.match(stripped)
+        or not _agy_shows_pasted_line(stripped, pasted)
+        or any(hint in row for row in lines[index:] for hint in _AGY_MENU_KEY_HINTS)
+    ):
+        return False
+    footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
+    shown = stripped[1:]
+    for line in lines[index + 1 :]:
+        row = line.strip()
+        if any(marker in row for marker in footer_markers):
+            return True
+        shown = f"{shown} {row}"
+        if row and not _collapse_ws(pasted).startswith(_collapse_ws(shown)):
+            return False
+    return False
+
+
+def _agy_unframed_prompt_rows(lines: list[str], *, pasted: str = "") -> list[int]:
+    """
+    Return the indexes of agy's ``>`` prompt rows on a screen drawn without rules.
+
+    :param lines: Screen rows.
+    :param pasted: First line of the message Omnigent pasted, see
+        :func:`_agy_unframed_draft_row_at`.
+    :returns: The prompt rows' indexes, top to bottom.
+    """
+    return [
+        index
+        for index in range(len(lines))
+        if _agy_prompt_row_at(lines, index) or _agy_unframed_draft_row_at(lines, index, pasted)
+    ]
+
+
+def _agy_input_box_rows(pane: str, *, pasted: str = "") -> str | None:
+    """
+    Return the rows of agy's input box that can hold a draft: its prompt row and below.
+
+    In a framed box the rows start at the first prompt, paste-placeholder or scroll row,
+    so status rows agy draws above the prompt, such as a queued message, are left out.
+
+    :param pane: Pane text.
+    :param pasted: First line of the message Omnigent pasted, see
+        :func:`_agy_unframed_draft_row_at`.
+    :returns: The box rows, or ``None`` when no prompt row is visible.
+    """
+    lines = pane.splitlines()
+    box = _agy_prompt_box(lines)
+    if box is not None:
+        return "\n".join(lines[box[2] : box[1]])
+    prompt_rows = _agy_unframed_prompt_rows(lines, pasted=pasted)
+    if not prompt_rows:
+        return None
+    footer_markers = (_AGY_IDLE_MARKER, *_AGY_RUNNING_FOOTER_MARKERS)
+    rows: list[str] = []
+    for line in lines[prompt_rows[-1] :]:
+        if any(marker in line for marker in footer_markers):
+            break
+        rows.append(line)
+    return "\n".join(rows)
+
+
+def _redact_wrapped_rows(rows: list[str]) -> list[str]:
+    """
+    Redact emails and secret shapes in *rows*, including ones agy wrapped onto the next row.
+
+    A wrap can split a secret from its label or cut a token in two, so each pattern runs
+    over the rows joined with spaces and joined without, and the matched characters are
+    redacted in the rows they came from. Any run of 20 or more non-space characters
+    counts as a secret too, since it may be a token of a shape the patterns lack.
+
+    :param rows: Draft rows without agy's prompt glyph or indent.
+    :returns: The rows, each run of secret characters replaced by ``[REDACTED]``.
+    """
+    secret = [[False] * len(row) for row in rows]
+    for separator in (" ", ""):
+        joined = ""
+        origin: list[tuple[int, int] | None] = []
+        for row_index, row in enumerate(rows):
+            if row_index:
+                joined += separator
+                origin.extend([None] * len(separator))
+            joined += row
+            origin.extend((row_index, column) for column in range(len(row)))
+        for pattern in (_EMAIL_RE, *_SECRET_RES, _DRAFT_QUOTE_LONG_RUN_RE):
+            for match in pattern.finditer(joined):
+                for position in range(match.start(), match.end()):
+                    if (row_column := origin[position]) is not None:
+                        secret[row_column[0]][row_column[1]] = True
+    redacted: list[str] = []
+    for row, flags in zip(rows, secret, strict=True):
+        parts: list[str] = []
+        for column, char in enumerate(row):
+            if not flags[column]:
+                parts.append(char)
+            elif column == 0 or not flags[column - 1]:
+                parts.append("[REDACTED]")
+        redacted.append("".join(parts))
+    return redacted
+
+
+def _quote_draft_opening(rows: list[str]) -> str:
+    """Quote a refused draft's opening words, redacted, so the person can find it."""
+    first = _redact_wrapped_rows(rows)[0]
+    if len(first) <= _DRAFT_QUOTE_CHARS:
+        opening = first
+    else:
+        cut = first.rfind(" ", 0, _DRAFT_QUOTE_CHARS)
+        opening = first[: cut if cut > 0 else _DRAFT_QUOTE_CHARS]
+    return opening + ("…" if opening != first or len(rows) > 1 else "")
+
+
+def _pane_with_empty_input_box(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    pane: str,
+    *,
+    stop: threading.Event | None = None,
+) -> str:
+    """
+    Return agy's pane once its input box shows no draft, without typing anything.
+
+    A draft is never cleared: agy would submit it with the message, and the clearing
+    keys are bound to other actions, Ctrl+K to approving a waiting sub-agent's step.
+    agy may still be redrawing a box it just emptied, so the box is read again for up
+    to :data:`_DRAFT_RECHECK_TIMEOUT_S` before a draft still in it is refused.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param pane: A pane :func:`_pane_before_typing` read, which shows agy's input box.
+    :returns: The pane with an empty input box.
+    :raises AgyMessageNotSentError: When a draft is still in agy's input box at the deadline.
+    :raises RuntimeError: When the pane cannot be read, shows agy's trust menu, or no
+        longer shows agy's input box.
+    """
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+    while True:
+        _raise_if_stopped(stop)
+        draft_rows = _agy_draft_candidate_lines(_agy_input_box_rows(pane) or "")
+        if not draft_rows:
+            return pane
+        if time.monotonic() >= deadline:
+            raise AgyExistingDraftError(
+                "agy's input box still holds an earlier draft; open the Terminal and clear it "
+                "(or press Enter there to send it) before sending another message. "
+                f"It shows: {_quote_draft_opening(draft_rows)}"
+            )
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+        _raise_if_stopped(stop)
+
+
+def _paste_draft(
+    bridge_dir: Path,
+    socket_path: str,
+    tmux_target: str,
+    *,
+    content: str,
+    stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
+) -> _PastedDraft:
+    """
+    Paste *content* into agy's empty input box through a tmux buffer, without submitting it.
+
+    :param bridge_dir: Native Antigravity bridge directory (holds the temp paste file).
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param content: User text to paste. Must be non-empty.
+    :param stop: Set when the turn is interrupted; checked while the paste renders.
+    :returns: The pasted draft.
+    :raises AgyMessageNotSentError: When agy's input box still holds an earlier draft.
+    :raises AgyDeliveryStoppedWithDraftError: When *stop* is set while the paste renders.
+    :raises RuntimeError: When the pane cannot be read, shows agy's workspace-trust
+        menu or no composer, a tmux command fails, or the pasted draft never renders.
+    """
+    pane = _pane_before_typing(bridge_dir, socket_path, tmux_target)
+    _raise_if_stopped(stop)
+    # No clearing keys: agy's chat view binds Ctrl+K to approving a waiting sub-agent's step.
+    empty_pane = _pane_with_empty_input_box(bridge_dir, socket_path, tmux_target, pane, stop=stop)
+    _raise_if_stopped(stop)
+    baseline_region = _agy_input_region(empty_pane)
     # ``delete=False`` + name captured BEFORE the write, so a write failure still
     # leaves a path the finally can unlink (no leaked temp file in the bridge dir).
     paste_path: str | None = None
@@ -2791,8 +3814,10 @@ def _paste_and_submit(
             paste_path = paste_file.name
             # Trailing newline absorbs any trailing backslash so it can't escape Enter.
             paste_file.write(_paste_payload_bytes(content + "\n"))
+        _raise_if_stopped(stop)
         _run_tmux(socket_path, "load-buffer", "-b", _PASTE_BUFFER, paste_path)
-        _type_into_agy(
+        _raise_if_stopped(stop)
+        _fenced_type_into_agy(
             bridge_dir,
             socket_path,
             "paste-buffer",
@@ -2802,11 +3827,15 @@ def _paste_and_submit(
             _PASTE_BUFFER,
             "-t",
             tmux_target,
+            stop=stop,
+            fence_budget=fence_budget,
         )
     finally:
         if paste_path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(paste_path)
+    if stop is not None and stop.is_set():
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
     # Wait until the paste is visibly committed to the input box before Enter, so
     # the submit is not folded into the paste burst (see _submit_and_verify). This
     # runs for EVERY message — including short ones with no stable needle — so a
@@ -2815,6 +3844,7 @@ def _paste_and_submit(
     needles = _submit_needles(content)
     needle = needles[0] if needles else ""
     extra_needles = tuple(needles[1:]) if len(needles) > 1 else ()
+    pasted = content.replace("\r\n", "\n").replace("\r", "\n").split("\n", 1)[0]
     # A mid-turn steer (agy already running a turn) is delivered best-effort: agy
     # may not surface the draft in the composer the same way an idle turn does,
     # so a non-render is NOT a swallowed message here.
@@ -2822,11 +3852,18 @@ def _paste_and_submit(
     # that never lands in the composer (e.g. eaten by an unhooked modal such as
     # the first-run trust gate) must fail loudly instead of vanishing.
     mid_turn = _agy_turn_running(_capture_pane(socket_path, tmux_target) or "")
+    if stop is not None and stop.is_set():
+        raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
     draft_seen = False
     last_commit_pane = ""
     commit_deadline = time.monotonic() + _PASTE_COMMIT_TIMEOUT_S
     while time.monotonic() < commit_deadline:
+        if stop is not None and stop.is_set():
+            # The paste was typed, so the message may sit in agy's box even if not yet shown.
+            raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         commit_pane = _capture_pane(socket_path, tmux_target)
+        if stop is not None and stop.is_set():
+            raise AgyDeliveryStoppedWithDraftError(_STOPPED_WITH_DRAFT)
         last_commit_pane = commit_pane or last_commit_pane
         if commit_pane is not None and _draft_in_input_region(
             commit_pane, needle, baseline_region, extra_needles=extra_needles
@@ -2835,20 +3872,18 @@ def _paste_and_submit(
             break
         time.sleep(_TMUX_POLL_INTERVAL_S)
     if not draft_seen and not mid_turn:
+        if _agy_turn_running(last_commit_pane):
+            # agy may have taken the paste itself as a submitted turn.
+            raise _AgyMessageMaybeSentError(
+                "agy started a turn without showing the pasted message in its input box; "
+                "check the Terminal before resending"
+            )
         raise RuntimeError(
             "agy did not render the pasted message in its input box before submit; "
             f"pane_tail:\n{_format_pane_debug_tail(last_commit_pane)}"
         )
     time.sleep(_PASTE_SETTLE_S)
-    _submit_and_verify(
-        bridge_dir,
-        socket_path,
-        tmux_target,
-        needle=needle,
-        baseline_region=baseline_region,
-        draft_seen=draft_seen,
-        extra_needles=extra_needles,
-    )
+    return _PastedDraft(needle, baseline_region, draft_seen, extra_needles, pasted)
 
 
 def inject_user_message_via_tui(
@@ -2856,6 +3891,8 @@ def inject_user_message_via_tui(
     *,
     content: str,
     timeout_s: float = _TMUX_READY_TIMEOUT_S,
+    stop: threading.Event | None = None,
+    fence_budget: AgyFenceWaitBudget | None = None,
 ) -> None:
     """
     Deliver a user message into the agy TUI via a tmux bracketed paste + submit key.
@@ -2869,9 +3906,9 @@ def inject_user_message_via_tui(
 
     Steps: wait for the advertised tmux target and the agy input box (idle OR a
     running turn — agy accepts a mid-turn paste), then deliver via
-    :func:`_paste_and_submit` (clear the draft, stream the content through a named
-    tmux buffer, wait for the draft to render, submit and verify it left the live
-    composer).
+    :func:`_paste_and_submit` (refuse a box that still holds a draft, stream the
+    content through a named tmux buffer, wait for the draft to render, submit and
+    verify it left the live composer).
 
     **Account-verification re-delivery.** A verified submit does not prove a turn
     started: agy also consumes a turn submitted before its startup eligibility
@@ -2886,7 +3923,15 @@ def inject_user_message_via_tui(
         (``tmux.json`` advertised, then the input box mounted) so the worst case
         is one ``timeout_s``, not two stacked. Does NOT cover the
         account-verification re-delivery budget.
+    :param stop: Set when the turn is interrupted; checked while waiting for agy's input
+        box, before each paste, each submit key, and each re-delivery, so a pending stop
+        keeps the message unsent.
+    :param fence_budget: Shared allowance for time spent waiting on delivery fences.
     :returns: None.
+    :raises AgyMessageNotSentError: When delivery stops before any submit key reached
+        agy, e.g. on its workspace-trust menu, so agy cannot have recorded the message.
+    :raises AgyDeliveryStoppedError: When *stop* is set before a submit.
+    :raises AgyDeliveryStoppedAfterSubmitError: When *stop* is set after one.
     :raises RuntimeError: When the tmux target is never advertised, the pane cannot be
         read or shows no composer, agy is waiting on its workspace-trust menu, the agy
         TUI has exited, a tmux command fails, the submit never starts a turn, or agy
@@ -2894,31 +3939,55 @@ def inject_user_message_via_tui(
     """
     if not content:
         raise RuntimeError("antigravity-native TUI injection requires non-empty content")
+    if fence_budget is None:
+        fence_budget = AgyFenceWaitBudget(_RPC_CALL_TIMEOUT_S + 1.0)
     # One shared deadline across both readiness gates: the prompt-ready gate gets
     # only the budget the tmux-target gate did not consume, capping total
     # readiness latency at timeout_s (the gates were previously each given a full
     # timeout_s, so a stuck launch cost 2x before delivery even began).
     deadline = time.monotonic() + timeout_s
-    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
-    socket_path = info["socket_path"]
-    tmux_target = info["tmux_target"]
-    # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
-    # dead pane for the full timeout and the web message is silently lost. A clear
-    # error lets the executor surface an ExecutorError so the UI can say "restart".
-    if not _session_alive(socket_path, tmux_target):
-        raise RuntimeError(
-            "the agy terminal is no longer running (the TUI exited); restart the session"
+    with _before_submit():
+        info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s, stop=stop)
+        socket_path = info["socket_path"]
+        tmux_target = info["tmux_target"]
+        # Fast-fail if the TUI already exited: otherwise the readiness gate polls a
+        # dead pane for the full timeout and the web message is silently lost. A clear
+        # error lets the executor surface an ExecutorError so the UI can say "restart".
+        if not _session_alive(socket_path, tmux_target):
+            raise RuntimeError(
+                "the agy terminal is no longer running (the TUI exited); restart the session"
+            )
+        _wait_for_agy_prompt_ready(
+            bridge_dir,
+            socket_path,
+            tmux_target,
+            timeout_s=max(0.0, deadline - time.monotonic()),
+            stop=stop,
         )
-    _wait_for_agy_prompt_ready(
-        bridge_dir, socket_path, tmux_target, timeout_s=max(0.0, deadline - time.monotonic())
-    )
     # Deliver, then re-deliver for as long as agy keeps answering with its
     # account-verification notice (see ``_account_verification_rejected``). The
     # happy path costs one extra pane capture: a started turn is detected on the
     # first poll and returns immediately.
     retry_deadline = time.monotonic() + _VERIFY_RETRY_TIMEOUT_S
+    submitted = False
     while True:
-        _paste_and_submit(bridge_dir, socket_path, tmux_target, content=content)
+        _raise_if_stopped(stop, submitted=submitted)
+        try:
+            _paste_and_submit(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                content=content,
+                stop=stop,
+                fence_budget=fence_budget,
+            )
+        except AgyMessageNotSentError as exc:
+            if not submitted:
+                raise
+            # agy took an earlier submit while verifying and may have recorded it.
+            _raise_if_stopped(stop, submitted=True)
+            raise RuntimeError(str(exc)) from exc
+        submitted = True
         if not _account_verification_rejected(socket_path, tmux_target):
             return
         if time.monotonic() >= retry_deadline:
@@ -2930,7 +3999,7 @@ def inject_user_message_via_tui(
             "agy rejected the turn while verifying the account; re-delivering in %.0fs",
             _VERIFY_RETRY_INTERVAL_S,
         )
-        time.sleep(_VERIFY_RETRY_INTERVAL_S)
+        (stop or threading.Event()).wait(_VERIFY_RETRY_INTERVAL_S)
 
 
 def send_interaction_keys_via_tui(
@@ -2979,6 +4048,35 @@ def send_interaction_keys_via_tui(
         )
     _pane_before_typing(bridge_dir, socket_path, tmux_target, interaction=True)
     _type_into_agy(bridge_dir, socket_path, "send-keys", "-t", tmux_target, *keys)
+
+
+def interrupt_turn_via_tui(
+    bridge_dir: Path,
+    *,
+    timeout_s: float = 2.0,
+    should_send: Callable[[], bool] | None = None,
+    interrupted_at: str | None = None,
+    deadline: float | None = None,
+    wait_for_running: bool = True,
+) -> bool:
+    """Cancel the bridge's running cascade over RPC, never through terminal keys.
+
+    :param wait_for_running: Pass True only while a submitted turn may not have
+        started yet. When False, an idle agy with nothing running confirms at once.
+    """
+    from omnigent.harnesses.antigravity_native.interrupt import stop_running_agy_turn
+
+    return (
+        stop_running_agy_turn(
+            bridge_dir,
+            deadline=deadline if deadline is not None else time.monotonic() + max(0.0, timeout_s),
+            wait_for_running=wait_for_running,
+            idle_stop_confirmed=not wait_for_running,
+            interrupted_at=interrupted_at,
+            should_cancel=should_send,
+        )
+        is not None
+    )
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:

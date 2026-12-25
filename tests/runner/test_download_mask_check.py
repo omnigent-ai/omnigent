@@ -381,6 +381,60 @@ def test_sandboxed_download_reads_a_case_variant_of_an_unmasked_path(
     assert _download(fs, "LIB/notes.txt") == b"workspace notes"
 
 
+def _case_variant(path: Path) -> Path:
+    return path.with_name(path.name.upper())
+
+
+@pytest.mark.parametrize("backend", _SANDBOX_BACKENDS)
+def test_download_refuses_a_dotfile_under_a_case_variant_of_the_workspace(
+    masked_workspace: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An ancestor read grant admits the case-varied spelling, whose scan
+    # reaches only the non-hidden workspace name; the workspace scan must
+    # still recognize its root.
+    target = masked_workspace / ".env"
+    fs = _sandboxed_filesystem(
+        masked_workspace, backend, target, read_roots=[masked_workspace.parent]
+    )
+    _case_insensitive_filesystem(fs, monkeypatch)
+    with pytest.raises(FilesystemPathNotFound):
+        _download(fs, str(_case_variant(masked_workspace) / ".env"))
+    fs._helper_stat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", _SANDBOX_BACKENDS)
+def test_download_refuses_a_dotfile_under_a_case_variant_of_a_nested_grant(
+    masked_workspace: Path, granted_dir: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The outer grant's top-level scan sees only `SUB`; the nested grant's
+    # scan masks `.env` and must recognize its root under the other spelling.
+    target = granted_dir / "sub" / ".env"
+    fs = _sandboxed_filesystem(
+        masked_workspace,
+        backend,
+        target,
+        read_roots=[granted_dir],
+        extra_write_roots=[granted_dir / "sub"],
+    )
+    _case_insensitive_filesystem(fs, monkeypatch)
+    with pytest.raises(FilesystemPathNotFound):
+        _download(fs, str(granted_dir / "SUB" / ".env"))
+    fs._helper_stat.assert_not_awaited()
+
+
+@pytest.mark.parametrize("backend", _SANDBOX_BACKENDS)
+def test_download_reads_an_ordinary_file_under_a_case_variant_of_the_workspace(
+    masked_workspace: Path, backend: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = masked_workspace / "lib" / "notes.txt"
+    fs = _sandboxed_filesystem(
+        masked_workspace, backend, target, read_roots=[masked_workspace.parent]
+    )
+    _case_insensitive_filesystem(fs, monkeypatch)
+    variant = _case_variant(masked_workspace) / "lib" / "notes.txt"
+    assert _download(fs, str(variant)) == b"workspace notes"
+
+
 def test_mask_check_switch_restores_the_previous_check(
     masked_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

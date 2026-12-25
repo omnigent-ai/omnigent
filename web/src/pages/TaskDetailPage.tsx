@@ -16,6 +16,7 @@
  * an invented summary line.
  */
 
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   CalendarOffIcon,
@@ -197,6 +198,7 @@ function TaskDetailContent({
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
   const { data: task, isLoading, isError, error, refetch } = taskQuery;
+  useDocumentTitle(joinTitle(task?.name, "Automations"));
   const watcher = useFactoryWatcher();
   // Run history only fetches once we have a real id.
   const {
