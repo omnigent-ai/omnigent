@@ -178,6 +178,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_reporting import report_activity
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -12493,6 +12494,13 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
+    # When that turn's first text delta arrived, and how many tool calls it made.
+    _turn_first_token_s: float | None = None
+    _turn_tool_calls = 0
+    # The ended turn's latency, time to first token and tool calls, set at its end.
+    _latency_ms: float | None = None
+    _first_token_ms: float | None = None
+    _tool_calls: int | None = None
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -12890,6 +12898,12 @@ async def _relay_runner_stream_once(
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
+                    elif (
+                        evt_type == "response.output_text.delta"
+                        and _turn_start_s is not None
+                        and _turn_first_token_s is None
+                    ):
+                        _turn_first_token_s = time.monotonic()
                     # A late tool output keeps the response id of its own call.
                     _persist_rid = conversation_events.item_response_id(event)
 
@@ -13139,9 +13153,16 @@ async def _relay_runner_stream_once(
                             ),
                         )
                         _latency_ms: float | None = None
+                        _first_token_ms: float | None = None
+                        _tool_calls: int | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
+                            _tool_calls = _turn_tool_calls
+                            if _turn_first_token_s is not None:
+                                _first_token_ms = (_turn_first_token_s - _turn_start_s) * 1000
                         _turn_start_s = None
+                        _turn_first_token_s = None
+                        _turn_tool_calls = 0
                         _response = event.get("response")
                         _resp_usage = (
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
@@ -13289,6 +13310,22 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
+                        report_activity(
+                            "session.turn_ended",
+                            session_id=session_id,
+                            body=event,
+                            response_id=turn_response_id,
+                            latency_ms=_latency_ms,
+                            first_token_ms=_first_token_ms,
+                            tool_calls=_tool_calls,
+                        )
+                    if (
+                        _turn_start_s is not None
+                        and evt_type == "response.output_item.done"
+                        and isinstance(event.get("item"), dict)
+                        and event["item"].get("type") == "function_call"
+                    ):
+                        _turn_tool_calls += 1
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

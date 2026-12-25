@@ -66,6 +66,7 @@ from tests.server.routes.test_factory_identity_sessions import (
 from tests.server.routes.test_factory_identity_sessions import (
     client_for as client_for,
 )
+from tests.server.routes.test_sessions_runner_relay import _ScriptedRunnerClient
 from tests.server.test_factory_tools import restart_case as restart_case
 
 _CLAUDE_SDK = {"type": "omnigent", "config": {"harness": "claude-sdk"}}
@@ -934,6 +935,69 @@ async def test_a_rewind_reports_its_one_new_session(
     assert report.conversation is not None and report.conversation.id == source_id
     # The fork that made it isn't reported on its own.
     assert observer.named("session.forked") == []
+
+
+def _turn_start(response_id: str) -> dict[str, Any]:
+    return {"type": "response.in_progress", "response": {"id": response_id, "model": "test"}}
+
+
+def _turn_end(response_id: str) -> dict[str, Any]:
+    return {"type": "response.completed", "response": {"id": response_id, "status": "completed"}}
+
+
+_TEXT = {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hi"}
+_TOOL_CALL = {
+    "type": "response.output_item.done",
+    "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ls"},
+}
+
+
+@pytest.mark.parametrize(
+    ("events", "ended"),
+    [
+        # The second turn starts its timing and its count over.
+        (
+            [
+                _turn_start("r1"),
+                _TEXT,
+                _TOOL_CALL,
+                _turn_end("r1"),
+                _turn_start("r2"),
+                _turn_end("r2"),
+            ],
+            [("r1", 1, True), ("r2", 0, False)],
+        ),
+        ([_turn_end("r1")], [("r1", None, False)]),
+    ],
+    ids=["turns", "no-start-seen"],
+)
+async def test_a_relayed_turn_reports_its_end(
+    db_uri: str, events: list[dict[str, Any]], ended: list[tuple[str, int | None, bool]]
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    release = asyncio.Event()
+    release.set()
+    observer = observe_activity()
+
+    await orchestration._relay_runner_stream_once(
+        session_id,
+        _ScriptedRunnerClient(release, [*events, {"type": "session.status", "status": "idle"}]),
+        store,  # type: ignore[arg-type]
+    )
+
+    reports = observer.named("session.turn_ended")
+    assert len(reports) == len(ended)
+    for report, (response_id, tool_calls, texted) in zip(reports, ended, strict=True):
+        assert (report.session_id, report.request, report.http_status) == (session_id, None, None)
+        assert report.body == _turn_end(response_id)
+        attributes = dict(report.attributes)
+        latency, first_token = attributes.pop("latency_ms"), attributes.pop("first_token_ms")
+        assert attributes == {"response_id": response_id, "tool_calls": tool_calls}
+        assert (latency is None) is (tool_calls is None)
+        assert (first_token is not None) is texted
+        if texted:
+            assert 0 <= first_token <= latency
 
 
 async def test_a_role_start_reports_its_session_with_no_request(

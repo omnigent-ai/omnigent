@@ -36,6 +36,13 @@ didn't reach is absent.
     the ``session.input`` that carried it. ``status``, ``response_id``,
     ``turn_outcome``, ``turn_completed``, ``error_code`` (the turn error's code), and
     ``harness`` when the server resolved the session's harness to handle the status.
+``session.turn_ended``
+    A turn relayed from a session's runner ended, reported once the relay has stored
+    its terminal event; ``body`` is that event. ``response_id`` (the turn's),
+    ``latency_ms`` (from the turn's ``response.in_progress`` to its end),
+    ``first_token_ms`` (to its first text delta, ``None`` without one) and
+    ``tool_calls`` (its function calls); all three are ``None`` when the relay saw no
+    start of the turn.
 ``comment.created``
     ``POST /v1/sessions/{id}/comments``.
 ``file.uploaded``
@@ -53,7 +60,8 @@ didn't reach is absent.
 
 With no observer passed, nothing is reported.
 
-The observer is process-wide: the most recent ``create_app`` call installs it.
+The observer is process-wide, since the relay reports with no request or app to hand:
+the most recent ``create_app`` call installs it.
 """
 
 from __future__ import annotations
@@ -84,7 +92,8 @@ class ActivityReport:
         carries when the operation failed; ``None`` when there is none, as for an
         operation with no response of its own.
     :param request: The request, or the context the server submitted an event with.
-    :param body: The request's body, or the submitted event.
+    :param body: The request's body, the submitted event, or the event that ended a
+        relayed turn.
     :param result: What the operation returns. A failed create's session that stands
         is kept here too.
     :param conversation: The stored session the operation worked on.
