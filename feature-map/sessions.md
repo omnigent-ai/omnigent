@@ -103,13 +103,14 @@ the header menu), and each place is a separate entry point.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
-  It still offers Pin and Archive for a Factory role's current session, which
-  the header menu leaves out. The QuickPick palette (`quick_pick_palette`)
-  always lists them; the default palette lists them where `workspace_sidebar_v2`
-  shows feature commands. They're offered to the session's owner, as the header menu is; one that can't run
-  stays listed with the reason, and a dialog such as Rename opens with focus in
-  it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
-  the session switcher; Escape returns focus to where ⌘K was opened.
+  Like the header menu, it leaves out Pin and Archive for a Factory role's
+  current session. The QuickPick palette (`quick_pick_palette`) always lists
+  them; the default palette lists them where `workspace_sidebar_v2` shows
+  feature commands. They're offered to the session's owner, as the header menu
+  is; one that can't run stays listed with the reason, and a dialog such as
+  Rename opens with focus in it. With `quick_pick_palette`, **Go to Session…**
+  turns the open palette into the session switcher; Escape returns focus to
+  where ⌘K was opened.
 - `palette-session-actions`: with `quick_pick_palette` on, ⌘↵ (Ctrl+Enter) on
   any session's ⌘K row lists that session's row-menu actions, such as Open in
   new window, Pin, Rename, Add to project, Mute, Archive and Delete; Back
@@ -396,6 +397,17 @@ the header menu), and each place is a separate entry point.
   when project Factory or beta storage is off. The server's ownership, channel
   uniqueness and route gating contracts are covered by
   `tests/server/test_factory_beta_slack_link.py`.
+  Jira, Linear, GitHub and PagerDuty connection rules are read-only through the server
+  for now: `GET /v1/projects/{project_id}/connections/rules` (optional `provider`,
+  `after` and `limit` up to 50, filtered by provider before paging) and
+  `GET /v1/projects/{project_id}/connections/rules/{rule_id}`. Every member sees each
+  rule's source label, events, destination kind, desired state, whether **Post a link to
+  the Factory ticket** is on (off unless saved on), and its watcher health state. Only the
+  project owner, not Managers, also gets the provider instance, scope, filters,
+  destination stage, revision, the connecting account and health's action and reason
+  (`can_manage: true`). Non-members, opted-out projects and Factory off get 404, and
+  rules that can't be read are left out of the list. The reads never change a rule or
+  its watcher (`tests/server/test_factory_connection_rule_reads.py`).
   Managers, the owner included, also get **Share** in the project's ⋯ menu to
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
@@ -552,6 +564,18 @@ the header menu), and each place is a separate entry point.
   have owner-level access, because the session response carries no owner.
 - `delete`: confirmed, then removed from the list and the server.
 - `export`: Export in the header menu saves the transcript as a local file.
+- `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
+  role menu on the add form and each person's role menu offer Viewer and Editor.
+  With the server's `comment_sharing` feature on, both also offer **Commenter**
+  between them: a Commenter reads the session and its files and can leave
+  comments, but can't send messages or change files. With the feature off,
+  Commenter isn't offered, but an existing Commenter grant still shows as
+  Commenter. Under read-only sharing the add form drops Editor, so it offers
+  Viewer, plus Commenter with the feature on, and each person's role shows as a
+  fixed label. General access offers only Viewer and Editor. The info button
+  beside **Viewers can see files** explains file access by role: Commenters
+  always see files and can comment, and Editors can also change files
+  (`tests/e2e_ui/collaboration/test_comment_permission_level.py`).
 - `unread`: Mark as unread flags a session to revisit and survives a reload,
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
@@ -581,13 +605,14 @@ the header menu), and each place is a separate entry point.
   [session orchestration](session-orchestration.md)). With live Factory availability,
   canonical Factory role rows show their project as information and hide direct
   project/nest reassignment in the header, sidebar, drag actions, bulk filing and
-  session palette. Rename and reorder remain available. For a role's current
-  session, the header and row menus, the row's quick buttons and Kanban card menus
-  also hide global Pin and Archive. A role's replaced old session keeps them once
-  the project's roster is cached; they stay hidden while it isn't cached or the
-  role has no active session. The project Team pin is separate and unchanged. The
-  palette, shortcuts and bulk archive still offer them, and dragging a row into
-  Pinned still pins it. Factory off restores the normal actions. This is a UI
+  session palette. Rename and reorder remain available. A role's current session
+  also offers no global Pin or Archive: the header and row menus, the row's quick
+  buttons, ⌘K and the Pin and Archive shortcuts leave them out, bulk archive skips
+  it and archives the rest, and dragging it into Pinned doesn't pin it. Kanban card
+  menus never offered Pin, so they only hide Archive. A role's replaced old session
+  keeps both once the project's roster is cached; they stay hidden while it isn't
+  cached or the role has no active session. The project Team pin is separate and
+  unchanged. Factory off restores the normal actions. This is a UI
   convenience: an ordinary nest representative can still file its whole family,
   including a hidden role member; API and CLI filing rules are unchanged.
   `omnigent claude|codex --project NAME` files a new native session at creation,
@@ -1348,10 +1373,11 @@ Other rows retain pin/custom ordering. Removal targets appear over the sidebar
 footer, keeping session rows in place and available as drop targets. While Factory
 is available, canonical role rows offer no project/nest reassignment or nest drop
 target, and selecting a role row disables bulk filing. Their project display has
-no picker; rename and pin/custom ordering still work, but their menus offer no
-global Pin or Archive while the row is the role's current session. Factory off
-uses the normal controls. This does not enforce family-wide restrictions on
-ordinary representative rows or change server/API authority.
+no picker; rename and pin/custom ordering still work, but while the row is the
+role's current session no menu, shortcut, bulk archive or drag into Pinned pins
+or archives it. Factory off uses the normal controls. This does not enforce
+family-wide restrictions on ordinary representative rows or change server/API
+authority.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;

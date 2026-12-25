@@ -499,7 +499,8 @@ class FactoryNotifications:
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
     :param owner_scope: Binds an owner for notification passes, request pushes and BoardScan.
-    :param default_owner_scope: Scope for pushes and BoardScan when no owner hook is supplied.
+        Without it, passes and BoardScan bind the owner's tickets-store generation.
+    :param default_owner_scope: Scope for request pushes when no owner hook is supplied.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
@@ -571,7 +572,7 @@ class FactoryNotifications:
         self._board_deliveries = 0
         self._board_scan = BoardScan(
             runtime,
-            self._owner_scope,
+            self._project_owner_scope,
             batch_writes_enabled,
             self._scan_router,
             clock=clock,
