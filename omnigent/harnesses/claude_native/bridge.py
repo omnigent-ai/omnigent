@@ -370,6 +370,10 @@ _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
 )
+# Codex thread that made the relayed call, from the MCP request's ``_meta.threadId``.
+_RELAY_CALLER_THREAD_ID: ContextVar[str | None] = ContextVar(
+    "relay_caller_thread_id", default=None
+)
 # Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
 # the relay separately enforces active execution time and cancels disconnected calls.
 _TOOL_RELAY_POST_TIMEOUT_S = _TOOL_CALL_TIMEOUT_S + 30.0
@@ -10103,6 +10107,7 @@ def _tool_relay_handler_factory(
                 return
             name = payload.get("name")
             arguments = payload.get("arguments")
+            caller_thread_id = payload.get("caller_thread_id")
             if not isinstance(name, str) or not name:
                 self._send_json(_mcp_error("tool relay request missing name"))
                 return
@@ -10154,6 +10159,9 @@ def _tool_relay_handler_factory(
                     name,
                     arguments,
                     keep_alive=keep_alive,
+                    caller_thread_id=caller_thread_id
+                    if isinstance(caller_thread_id, str) and caller_thread_id
+                    else None,
                     ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
@@ -10579,6 +10587,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    caller_thread_id: str | None = None,
     ask_only: bool = False,
 ) -> _JsonObject:
     """
@@ -10590,6 +10599,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param caller_thread_id: Harness thread that made the call, exposed to the
+        executor through :func:`relay_caller_thread_id`.
     :param ask_only: Send the call to the server's ask-only MCP path, which runs it
         only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
@@ -10601,6 +10612,7 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
+        _RELAY_CALLER_THREAD_ID.set(caller_thread_id)
         with (
             bind_tool_call_deadline(deadline),
             ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
@@ -10635,6 +10647,11 @@ def _run_relay_tool(
         if not future.done():
             future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+def relay_caller_thread_id() -> str | None:
+    """The Codex thread id of the relayed tool call being executed, if it sent one."""
+    return _RELAY_CALLER_THREAD_ID.get()
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:
@@ -11084,7 +11101,14 @@ def _call_mcp_tool(
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
+    meta = params.get("_meta")
+    thread_id = meta.get("threadId") if isinstance(meta, dict) else None
+    return _call_relay_tool(
+        bridge_dir,
+        name,
+        arguments,
+        caller_thread_id=thread_id if isinstance(thread_id, str) and thread_id else None,
+    )
 
 
 def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
@@ -11187,6 +11211,8 @@ def _call_relay_tool(
     bridge_dir: Path,
     name: str,
     arguments: _JsonObject,
+    *,
+    caller_thread_id: str | None = None,
 ) -> _JsonObject:
     """
     Call the active harness turn's tool relay.
@@ -11195,6 +11221,8 @@ def _call_relay_tool(
         ``tool_relay.json``.
     :param name: Tool name, e.g. ``"sys_terminal_launch"``.
     :param arguments: Decoded tool arguments.
+    :param caller_thread_id: Codex thread that made the call, e.g. a side
+        chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
     cancelled = _MCP_CALL_CANCEL_EVENT.get()
@@ -11209,7 +11237,10 @@ def _call_relay_tool(
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
         return _mcp_error(_LOST_CONNECTION_MESSAGE)
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
+    body: _JsonObject = {"name": name, "arguments": arguments}
+    if caller_thread_id is not None:
+        body["caller_thread_id"] = caller_thread_id
+    payload = json.dumps(body).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
         data=payload,
