@@ -876,10 +876,7 @@ class _CheckoutWalker:
 
 
 def _with_literal_variables(command: str) -> str:
-    """Return *command* with each ``$NAME`` replaced by the one literal value it is assigned.
-
-    Agents often run ``M=/path; cd $M && git push``. A name given two values is left alone.
-    """
+    """Return *command* with each ``$NAME`` replaced by the one literal value it is assigned."""
     if "=" not in command or "$" not in command:
         return command
     values: dict[str, set[str]] = {}
@@ -1042,11 +1039,7 @@ def observe_hook(session_id: str, payload: dict[str, object]) -> None:
 
 
 def observe_task_notification(session_id: str, text: str) -> None:
-    """Observe a background shell call once Claude's ``<task-notification>`` says it ended.
-
-    Only a call this process saw move to the background counts, and only when it exited 0.
-    The output file it names is read on the lookup pool, so the caller never waits.
-    """
+    """Observe a background shell call once Claude's ``<task-notification>`` says it exited 0."""
     fields = dict(_NOTIFICATION_FIELD.findall(text))
     tool_use_id = fields.get("tool-use-id", "")
     with _background_calls_lock:
