@@ -323,7 +323,7 @@ class _Standby:
 
 def _standby_enabled() -> bool:
     value = os.environ.get(HOST_STANDBY_ENV_VAR, "").strip().lower()
-    return hasattr(os, "fork") and value not in {"0", "false", "no", "off"}
+    return value not in {"0", "false", "no", "off"}
 
 
 def _adopt_login_environment() -> None:
@@ -419,10 +419,7 @@ def _standby_loaded(standby: _Standby, signals: _Signals) -> bool:
 
 
 def _hand_off(standby: _Standby, activation: Activation, signals: _Signals) -> bool:
-    """Give a live standby its assignment; ``False`` means start the host cold.
-
-    The token travels over the pipe, never through argv.
-    """
+    """Give a live standby its assignment; ``False`` means start the host cold."""
     from omnigent.onboarding.sandboxes.kubernetes import host_arguments
 
     identity = (HOST_ID_ENV_VAR, HOST_NAME_ENV_VAR, HOST_TOKEN_ENV_VAR)
