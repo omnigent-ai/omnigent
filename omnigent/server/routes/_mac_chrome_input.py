@@ -3,16 +3,16 @@
 The desktop's Mac Chrome is signed in as the session's owner, so it serves only sessions
 nobody else can post into. Two rules decide that, and both must hold:
 
-- **Access:** no one but the owner can add input now. That means no editor, manager or
-  public-edit grant, no project share, and no shared side-chat source, using the existing
-  owner-private boundary with a bounded grant read.
+- **Access:** no one but the owner can add input now. That means no commenter, editor,
+  manager or public-edit grant, no project share, and no shared side-chat source, using the
+  existing owner-private boundary with a bounded grant read.
 - **Provenance:** no input from anyone else ever reached the session's tree. Input that
   isn't the owner's own marks the session and its tree's root for good
   (:data:`FOREIGN_INPUT_LABEL_KEY`), since a child's results reach its parents, so Mac
   Chrome is off for the whole tree from then on, while the embedded browser keeps working.
-  That covers any write to the session by someone with edit access who isn't its owner,
-  admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`); a
-  runner-attributed author who isn't the owner, or a peer message from a session that
+  That covers any write to the session by someone with comment or edit access who isn't its
+  owner, admins included, of any event type or route (:class:`ForeignSessionWriteMiddleware`);
+  a runner-attributed author who isn't the owner, or a peer message from a session that
   isn't itself eligible; writable terminal input from anyone but the owner; a session
   launched by one that isn't; and a child created by one, or by someone else.
 
@@ -44,7 +44,7 @@ from omnigent.chrome_browser_desktop_binding import (
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider, level_satisfies
 from omnigent.server.feature_flags import Feature, FeatureFlags, deployment_gate_enabled
 from omnigent.server.permissions import authorized_write_hook
 from omnigent.server.routes._auth_helpers import is_session_owner
@@ -163,10 +163,10 @@ def session_takes_only_owner_input(
     and no session its input comes through (it, its parents, a side chat's source) is
     marked for input from anyone else.
 
-    The access rule is the existing owner-private boundary: no one else holds edit access
-    (a grant, public edit or a project share) to its root, nor to the source of a side chat
-    it belongs to. Grants are read one bounded page at a time, failing closed. The marks
-    are read in the same walk, so they cost no extra query.
+    The access rule is the existing owner-private boundary: no one else holds comment or
+    edit access (a grant, public edit or a project share) to its root, nor to the source of
+    a side chat it belongs to. Grants are read one bounded page at a time, failing closed.
+    The marks are read in the same walk, so they cost no extra query.
 
     :param multi_user: Whether the server has signed-in users (an auth provider).
     :param conversation_cache: Rows this request already read, with the ownership labels
@@ -369,8 +369,8 @@ class ForeignSessionWriteMiddleware:
     The one choke point for every session write route (events of any type and role,
     approvals, comments, uploads, settings, and so on). For a caller who isn't the root
     owner it arms :func:`~omnigent.server.permissions.authorized_write_hook` around the
-    route: when the route's own authorization lets them act on the session at edit level
-    or above, admins included, the session is marked right then, before the route stores
+    route: when the route's own authorization lets them act on the session at comment
+    level or above, admins included, the session is marked right then, before the route stores
     the input, so its runner can't act on it first. The decision is the route's, from the
     same read, so a write it accepts is always marked and one it refuses never is: a reader
     can't take Mac Chrome away by trying. The owner's own writes, the runner's event posts
@@ -471,7 +471,7 @@ class ForeignSessionWriteMiddleware:
         # writes, the runner's event posts among them, are theirs, and ownership doesn't
         # change, so it's remembered.
         grant = await asyncio.to_thread(self._permissions.get, user_id, root_id)
-        if grant is not None and grant.level >= LEVEL_OWNER:
+        if grant is not None and level_satisfies(grant.level, LEVEL_OWNER):
             self._owners[(session_id, user_id)] = True
             return None
         return _PendingForeignWrite(self._conversations, session, user_id, root_labels=root_labels)
@@ -496,7 +496,7 @@ class _PendingForeignWrite:
         self.marked = False
 
     def authorized(self, user_id: str | None, conversation_id: str, level: int) -> None:
-        """Mark the session when the route lets this caller act on it at edit level.
+        """Mark the session when the route lets this caller act on it at comment level or above.
 
         Called from the route's authorization, usually in its worker thread, before the
         route stores anything.

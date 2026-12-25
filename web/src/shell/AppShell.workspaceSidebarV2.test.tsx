@@ -718,8 +718,10 @@ describe("workspace_sidebar_v2", () => {
   it("reserves the header's room for the rail only while the rail sits inline", async () => {
     setViewport(1000);
     renderShell(withFlag(true));
-    const column = () => document.querySelector<HTMLElement>("[data-main-view]")!;
-    const offset = () => column().style.getPropertyValue("--workspace-panel-offset");
+    const offset = () =>
+      document
+        .querySelector<HTMLElement>(".chat-header")!
+        .style.getPropertyValue("--workspace-panel-offset");
     expect(await screen.findByTestId("tabs-host")).toBeInTheDocument();
     expect(tabs.host).toMatchObject({ placement: "drawer" });
     expect(offset()).toBe("0px");
@@ -742,11 +744,11 @@ describe("workspace_sidebar_v2", () => {
     setViewport(DESKTOP);
     act(() => useProjectToolsColumnStore.getState().setWidth("calc(448px + 3.25rem)"));
     onTestFinished(() => useProjectToolsColumnStore.getState().setWidth(null));
-    // The header's column, which sets the room the header leaves on its right.
+    // The header itself leaves room on its right for the tools column.
     const offset = () =>
       document
-        .querySelector(".chat-header")!
-        .parentElement!.style.getPropertyValue("--workspace-panel-offset");
+        .querySelector<HTMLElement>(".chat-header")!
+        .style.getPropertyValue("--workspace-panel-offset");
     const project = renderShell(withFlag(true), `/projects/Payments?${PROJECT_ID_PARAM}=p1`);
     expect(await screen.findByText("Project home")).toBeInTheDocument();
     expect(offset()).toBe("calc(448px + 3.25rem)");
