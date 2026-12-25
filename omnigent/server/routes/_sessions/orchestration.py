@@ -7418,6 +7418,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
 ) -> bool:
@@ -7440,6 +7441,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
     :param request: The client request that triggered the wake, or ``None``.
+    :param request_driven: Whether a client request started this wake, when a caller
+        already decided it; see :func:`_maybe_relaunch_managed_sandbox`.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
@@ -7519,7 +7522,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         app_state=app_state,
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
-        request_driven=isinstance(request, Request),
+        request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
     )
@@ -7534,6 +7537,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
@@ -7579,6 +7583,8 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param request_driven: Whether a client request started any wake, for a caller
+        that has one but passes no *request*; ``None`` decides it from *request*.
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
@@ -7616,6 +7622,7 @@ async def ensure_runner_connected(
         app_state=app_state,
         conversation_store=conversation_store,
         request=request,
+        request_driven=request_driven,
         unattended=unattended,
     ):
         conv = await _reread()
@@ -7718,6 +7725,7 @@ async def ensure_runner_connected(
             app_state=app_state,
             conversation_store=conversation_store,
             request=request,
+            request_driven=request_driven,
             unattended=unattended,
         ):
             conv = await _reread()
@@ -7864,6 +7872,8 @@ async def _recover_side_chat_runner_via_source(
             source_client = await _get_runner_client(source_id, runner_router, conversation=source)
         reuse_existing = source_client is not None
         if not reuse_existing:
+            # Passing *request* would apply its routing key to the source's wake; a client
+            # request still marks the wake request-driven.
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,
@@ -7871,6 +7881,7 @@ async def _recover_side_chat_runner_via_source(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 raise_host_refusal=raise_host_refusal,
+                request_driven=isinstance(request, Request),
             )
         if source_client is None or source.runner_id is None:
             return None, side_chat

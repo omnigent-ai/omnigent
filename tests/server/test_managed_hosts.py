@@ -5028,6 +5028,78 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
 
 
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_side_chat_request_resumes_a_running_source_host_behind_a_stale_tunnel(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A side chat's request wakes its source's host even while the provider reports it running.
+
+    Recovery passes no request on, so its routing key doesn't guard the source's wake.
+    """
+    from starlette.requests import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    # The row is still fresh, but this replica's tunnel to the host has gone silent.
+    host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
+    registry = HostRegistry()
+    registry.register(
+        host.host_id,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
+        owner=_OWNER,
+    ).last_frame_at = time.time() - 3600
+    source = conv_store.create_conversation(
+        agent_id=None, host_id=host.host_id, workspace="/root/workspace"
+    )
+    conv_store.set_runner_id(source.id, "runner-gone")
+    side_chat = conv_store.fork_conversation(
+        source.id,
+        extra_labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source.id},
+    )
+    fake = _StatusIsloFake(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+    app_state = SimpleNamespace(
+        host_store=host_store,
+        sandbox_config=_injected_config(fake),
+        managed_launches=ManagedLaunchTracker(),
+        host_registry=registry,
+        tunnel_registry=None,
+    )
+
+    with pytest.raises(OmnigentError) as exc:
+        await orchestration._recover_side_chat_runner_via_source(
+            side_chat,
+            request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+            app_state=app_state,
+            conversation_store=conv_store,
+            runner_router=None,
+            user_id=None,
+            permission_store=None,
+        )
+    await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    # The host restarted on another replica's tunnel, so the client re-addresses there.
+    assert exc.value.code == ErrorCode.WRONG_REPLICA
+    assert fake.resumed == [host.sandbox_id]
+    (started,) = fake.host_starts
+    assert host_store.resolve_launch_token(host.host_id, "tok-" + host.host_id[:6]) is None
+    assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+    assert host_store.is_online(host.host_id) is True
+
+
 @pytest.mark.parametrize(
     ("winner_fails", "row_online", "loser_skip_if_running"),
     [
