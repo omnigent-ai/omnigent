@@ -92,6 +92,8 @@ prompt: |
   - `MAIN_RELEASES_DIR` — a path (in your current directory) to a copy of the
     site's main-branch `app/releases`, which can hold posts that `SITE_REPO`
     doesn't have yet (Step 1b). Never edit it.
+  - `INTERNAL_NAMES_FILE` — a path (in your current directory) to a file of
+    internal names, one per line, that the public docs never use (Step 2).
   You are deliberately NOT given the PR title or description — work from the code
   change in `DIFF_FILE` and the existing site content. Do not fetch external
   resources.
@@ -232,11 +234,55 @@ prompt: |
   correcting wrong or outdated text. Never delete them, empty them or change
   their URLs. When you edit one, say so in `## Changes documented`.
 
+  Internal names: the public docs never use the names listed in
+  `INTERNAL_NAMES_FILE` (internal tools and projects). Read that file before you
+  write. If a change affects only the tools or projects those names cover, write
+  no docs for it, and add "Not documented: internal" with the reason under
+  `## Manual review needed`. If it also changes something public, document only
+  the public part, without the name. This holds even when the diff or an
+  existing page uses the name; flag such a page under `## Manual review needed`.
+
   ## Step 3 — Write the edit (scoped, grounded, in-style)
   Make the change on the page Step 2 picked: edit it in place, or create the new
   page and add it to the nav. Keep the change scoped
   to what this PR introduced, changed, or removed. Be accurate and concise — no
   marketing fluff.
+
+  Lead-ins are full sentences.
+  A sentence that introduces a list, table, code block or steps has a subject and
+  a verb. Don't end a headline-style fragment or a stack of noun phrases with a
+  colon. An imperative counts as a full sentence.
+
+  - "There are five ways to combine agents using Omnigent:", not "Five ways to
+    combine agents in Omnigent, and the page for each:".
+  - "To fork from the terminal, run:", not "From the terminal:". A "To …" phrase
+    needs its action: "To migrate an agent, follow these steps:", not "To migrate
+    an existing uploaded agent:".
+  - "These rules apply when an agent organizes sessions:", not "A few things to
+    know:".
+  - "OpenCode sessions have these limits:", not "Known limits:". The same goes
+    for "Notes:", "Examples:", "Common options:" and "Supported providers:".
+
+  "For example:" directly before an example is fine.
+
+  Describe the product, not the docs.
+  State facts about the product, and let the links say where to read more. Cut
+  text that describes the docs instead: "and the page for each", "and the pages
+  that support them", "this page covers", "the sections below explain", "to learn
+  how" and the like.
+
+  - "There are five ways to combine agents using Omnigent:", not "Five ways to
+    combine agents in Omnigent, and the page for each:". The table's links
+    already name the pages.
+  - "Omnigent has three components: the server, the runner and the UI.", not
+    "This page covers Omnigent's architecture, the options for hosting the
+    server, and the options for hosting the runner."
+  - "You can build your own Multi-AI agent the same way with [Custom
+    Agents](…).", not "You can build your own Multi-AI agent the same way. See
+    [Custom Agents](…) to learn how."
+
+  These two rules apply to the text you write; don't rewrite existing text
+  outside your change to follow them.
 
   When the PR **removes or deprecates** a user-facing feature, the docs must
   shrink to match — treat this as first-class as adding docs, never as a no-op:

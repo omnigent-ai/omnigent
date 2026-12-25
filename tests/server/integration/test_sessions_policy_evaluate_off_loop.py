@@ -182,7 +182,7 @@ class _GatedBuilds:
     def __init__(self, real_build: Any, real_lock_factory: Any) -> None:
         self._real_build = real_build
         self._real_lock_factory = real_lock_factory
-        self._entered = threading.Condition()
+        self._entered = threading.Lock()
         self.releases: list[threading.Event] = []
         self.lock_requests = 0
         self.lock_grants = 0
@@ -194,7 +194,6 @@ class _GatedBuilds:
         release = threading.Event()
         with self._entered:
             self.releases.append(release)
-            self._entered.notify_all()
         if not release.wait(timeout=10):
             raise TimeoutError("test never released this build")
         return self._real_build(*args, **kwargs)
@@ -202,11 +201,12 @@ class _GatedBuilds:
     async def wait_for_started(self, count: int) -> None:
         """Wait (bounded) until ``count`` builds have started."""
 
-        def wait() -> bool:
+        def started() -> bool:
             with self._entered:
-                return self._entered.wait_for(lambda: len(self.releases) >= count, timeout=5)
+                return len(self.releases) >= count
 
-        assert await asyncio.to_thread(wait), f"expected {count} builds to start"
+        # Leave the executor's workers free for the builds being awaited.
+        await poll_until_async(started, timeout_s=5)
 
     async def assert_blocked_behind(self, started: int) -> None:
         """Wait until a competing request is blocked on the build lock, with ``started`` builds."""

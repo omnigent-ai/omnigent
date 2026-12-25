@@ -2635,6 +2635,12 @@ _WORKER = "the ticket's worker"
         ),
         ("reliability", "Blocking: 4f9c2ab loops.", ("worker", "another reviewer", _ADDRESS)),
         ("lead", "Status: waiting on CI.", ("reviewer", "the Lead", _INFO)),
+        ("other_reviewer", "gate-ok set, no reply needed.", None),
+        (
+            "other_reviewer",
+            "@Reviewer the log is attached.",
+            ("reviewer", "another reviewer", _RE_REVIEW),
+        ),
     ],
     ids=[
         "status",
@@ -2644,6 +2650,8 @@ _WORKER = "the ticket's worker"
         "mention-of-worker",
         "co-reviewer",
         "lead",
+        "non-listed-reviewer-info",
+        "non-listed-reviewer-mention",
     ],
 )
 @pytest.mark.asyncio
@@ -2658,6 +2666,7 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
         "reviewer": board.role(project, "Reviewer"),
         "reliability": board.role(project, "Reliability Reviewer"),
         "preview": board.role(project, "Preview Engineer"),
+        "other_reviewer": board.role(project, "Quality Reviewer"),
     }
     for key, role in roles.items():
         assert role.active_session_id is not None
@@ -5891,6 +5900,8 @@ _WOKEN = {"now": (True, True, True), "window": (False, False, True), "never": (F
     [
         ("agent comment", "never"),
         ("agent move to review", "never"),
+        ("agent move from review to the check stage", "never"),
+        ("agent move from the check stage to the human stage", "window"),
         ("agent move to done", "window"),
         ("person comment", "now"),
         ("needs-human change", "window"),
@@ -5912,6 +5923,20 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     project = board.project()
+    board.factory.settings.update_stages(
+        project.id,
+        actor=EventActor(user_id=OWNER),
+        actor_level=LEVEL_MANAGE,
+        document={
+            "stages": [
+                {"id": stage_id, "name": stage_id.title()}
+                for stage_id in ("open", "in_progress", "review", "checks", "human_review", "done")
+            ]
+        },
+        moves={},
+    )
+    project = board.factory.project(project.id)
+    assert project is not None
     router = board.lead(project)
     worker = board.session(project)
     ticket = board.ticket(project, worker)
@@ -5922,6 +5947,10 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     acts = {
         "agent comment": lambda: comment(text="Hi."),
         "agent move to review": lambda: update(stage_id="review"),
+        "agent move from review to the check stage": lambda: update(stage_id="checks"),
+        "agent move from the check stage to the human stage": lambda: update(
+            stage_id="human_review"
+        ),
         "agent move to done": lambda: update(stage_id="done"),
         "person comment": lambda: person(text="Check?"),
         "needs-human change": lambda: update(add_labels=[{"key": "needs-human", "value": "Why?"}]),
@@ -5949,6 +5978,10 @@ async def test_only_people_needs_human_and_escalations_wake_the_router(
     }
     if event == "agent clears needs-human":
         update(add_labels=[{"key": "needs-human", "value": "Which?"}])
+    if event == "agent move from review to the check stage":
+        update(stage_id="review")
+    elif event == "agent move from the check stage to the human stage":
+        update(stage_id="checks")
     clock[0] += notifications.BACKGROUND_DIGEST_SECONDS
     await board.worker.run_pass()
     board.sent.turns.clear()

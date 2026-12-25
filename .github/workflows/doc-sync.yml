@@ -574,7 +574,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -u <<'PYEOF'
-          import os, pathlib
+          import os, pathlib, runpy
           ws = os.environ["GITHUB_WORKSPACE"]
           truncated = pathlib.Path("/tmp/diff_truncated").read_text().strip() == "true"
           trunc_note = ("\n> NOTE: the diff was truncated at 512 KB — document only what the visible "
@@ -584,6 +584,11 @@ jobs:
           # split mid-codepoint can't leave a tail sys_os_read chokes on.
           diff = pathlib.Path("/tmp/pr_diff.txt").read_text(encoding="utf-8", errors="replace")
           (pathlib.Path(ws) / "_pr_diff.txt").write_text(diff, encoding="utf-8")
+          # Internal names the public docs never use: the repository's own reference
+          # policy list, written to a file so this workflow and the prompt don't
+          # repeat the names.
+          names = runpy.run_path(f"{ws}/dev/lint/lint_reference_policy.py")["PROHIBITED_NAMES"]
+          (pathlib.Path(ws) / "_internal_names.txt").write_text("".join(n + "\n" for n in sorted(names)))
           # No PR title/description by design — author-controlled prose / injection surface.
           prompt = f"""SITE_REPO={ws}/omnigent-site
           PR_NUMBER={os.environ['PR_NUMBER']}
@@ -591,6 +596,7 @@ jobs:
           FLAGS_FILE=./_feature_flags.json
           ANNOUNCED_FILE=./_announced_flags.txt
           MAIN_RELEASES_DIR=./_site_main_releases
+          INTERNAL_NAMES_FILE=./_internal_names.txt
 
           Read DIFF_FILE first — it holds the merged PR's full diff and is your only
           source of truth (there is no PR title or description, by design). Then
@@ -656,6 +662,32 @@ jobs:
               exit 1
             fi
           fi
+
+      # The public docs never use the internal names in the repository's
+      # reference policy (dev/lint/lint_reference_policy.py). The drafter's
+      # prompt says so too; this catches a draft that uses one anyway, before
+      # anything is pushed. Names only: the policy's host rule would flag the
+      # docs' example workspace URLs.
+      - name: Keep internal names out of drafted docs
+        if: steps.sitechanges.outputs.changed == 'true'
+        working-directory: omnigent-site
+        run: |
+          set -euo pipefail
+          { git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true
+            git ls-files --others --exclude-standard -z | xargs -0 cat 2>/dev/null || true
+          } > /tmp/drafted_added.txt
+          python3 - <<'PYEOF'
+          import os, re, runpy, sys
+          ws = os.environ["GITHUB_WORKSPACE"]
+          names = runpy.run_path(f"{ws}/dev/lint/lint_reference_policy.py")["PROHIBITED_NAMES"]
+          rx = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(names))) + r")\b", re.IGNORECASE)
+          text = open("/tmp/drafted_added.txt", encoding="utf-8", errors="replace").read()
+          found = [line for line in text.splitlines() if rx.search(line)]
+          if found:
+              print("\n".join(found[:20]))
+              print("::error::Drafted docs use an internal name from the reference policy; not opening a PR.")
+              sys.exit(1)
+          PYEOF
 
       # Mint the omnigent-site write-token ONLY now — after the drafter has run and
       # produced changes. It never coexists with the (PR-influenced) drafter.
@@ -799,6 +831,23 @@ jobs:
                 --body "doc-sync: this branch's HEAD isn't the automated bot commit — skipping the automated re-draft for ${CODE_REPO}#${PR_NUMBER} to avoid overwriting manual edits." || true
               exit 0
             fi
+          fi
+
+          # A redraft is built on $DOCS_BRANCH. If the open PR for this branch now
+          # has another base (docs-leftovers.yml moves PRs off published X.Y-docs
+          # branches to main), pushing would add that branch's unpublished commits
+          # to the PR. Fails closed: if the PR's base can't be read, skip.
+          if ! OPEN_BASE="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open \
+              --json baseRefName --jq '.[0].baseRefName // empty')"; then
+            echo "::warning::Could not read the open site PR for $BRANCH — skipping (fail-closed)."
+            exit 0
+          fi
+          if [ -n "$OPEN_BASE" ] && [ "$OPEN_BASE" != "$DOCS_BRANCH" ]; then
+            echo "::warning::The open site PR for $BRANCH targets '$OPEN_BASE', not $DOCS_BRANCH — skipping the redraft."
+            SITE_PR="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+            [ -n "$SITE_PR" ] && gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
+              --body "doc-sync skipped the redraft for ${CODE_REPO}#${PR_NUMBER}: this PR targets \`${OPEN_BASE}\`, not \`${DOCS_BRANCH}\`. Close this PR to let doc-sync open a new one against \`${DOCS_BRANCH}\`." || true
+            exit 0
           fi
 
           git checkout -B "$BRANCH"

@@ -16397,12 +16397,11 @@ describe("starter card project mode", () => {
       await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
 
-      // The project's sandboxes use the default, which the picker shows and can't change.
-      const picker = await screen.findByRole("button", { name: "Sandbox profile: Standard" });
-      expect(picker).toBeDisabled();
-      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      // The project's sandboxes use the default, which the user can't change, so no picker shows.
+      expect(await screen.findByTestId("home-project-note")).toHaveTextContent(
         "Projects use the sandbox provider’s default profile.",
       );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
       expect(factoryProject.create).toHaveBeenCalledWith(
@@ -16411,6 +16410,27 @@ describe("starter card project mode", () => {
         }),
         expect.anything(),
       );
+    });
+
+    it("brings back the composer's profile pick after ✕", async () => {
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        default_profile_ids: { agent_sandbox: "standard" },
+        next_cursor: null,
+      });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(screen.getByText("Large workspace"));
+      await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+      await screen.findByTestId("home-project-note");
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+
+      fireEvent.click(screen.getByTestId("home-project-close"));
+      expect(
+        await screen.findByRole("button", { name: "Sandbox profile: Large workspace" }),
+      ).toBeEnabled();
     });
 
     // A default the provider no longer lists, which its by-id lookup doesn't find, counts as none.
@@ -16431,9 +16451,7 @@ describe("starter card project mode", () => {
       expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
         "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
       );
-      expect(
-        screen.getByRole("button", { name: "Sandbox profile: No default profile" }),
-      ).toBeDisabled();
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       expect(screen.queryByTestId("home-project-note")).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await act(async () => {});
