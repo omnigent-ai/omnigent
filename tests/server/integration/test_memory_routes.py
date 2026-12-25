@@ -441,6 +441,7 @@ async def test_tool_call_in_a_session_shared_with_editors_is_refused_but_readers
     permissions.grant("bob", session["id"], LEVEL_EDIT)
     refused = await _write(auth_client, headers, "/b", "y")
     assert refused.status_code == 403
+    assert "cannot use the owner's private tools or data" in refused.text
     # Direct use of the API (no calling session) is the owner's own call and still works.
     assert (await _write(auth_client, ALICE, "/c", "z")).status_code == 200
 
