@@ -1241,14 +1241,29 @@ describe("⇧⌘F and ⌘K's full screen row", () => {
     setViewport(DESKTOP);
     renderShell(withFlag(true));
     await screen.findByTestId("tabs-host");
+    // The macOS window regions skip header controls only while the workspace covers them.
+    const coveredHeader = () => document.querySelector("[data-workspace-maximized] > .chat-header");
     // The row and the chord load with the tabs sidebar's code.
     await waitFor(() => expect(fullScreenRow()).toBeDefined());
+    expect(coveredHeader()).toBeNull();
     expect(pressFullScreen().defaultPrevented).toBe(true);
     expect(tabs.host).toMatchObject({ maximized: true });
+    expect(coveredHeader()).not.toBeNull();
     expect(fullScreenRow()?.label).toBe("Exit workspace full screen");
     pressFullScreen();
     expect(tabs.host).toMatchObject({ maximized: false });
+    expect(coveredHeader()).toBeNull();
     expect(fullScreenRow()?.label).toBe("Make the workspace full screen");
+
+    pressFullScreen();
+    expect(coveredHeader()).not.toBeNull();
+    act(() => tabs.host!.onHide!());
+    expect(coveredHeader()).toBeNull();
+    pressFullScreen();
+    expect(coveredHeader()).not.toBeNull();
+    resizeTo(NARROW_DESKTOP);
+    await waitFor(() => expect(tabs.host).toMatchObject({ placement: "drawer" }));
+    expect(coveredHeader()).toBeNull();
   });
 
   it("opens a closed sidebar straight into full screen from ⌘K", async () => {
