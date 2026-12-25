@@ -7,6 +7,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -15,9 +16,15 @@ import httpx
 import pytest
 import sqlalchemy as sa
 
+from omnigent.db.account_authority import (
+    account_authority_scope,
+    account_generation,
+    current_account_user,
+)
 from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketEvent, current_workspace_id
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background, board_scan, ticket_store, tickets
 from omnigent.factory.assignees import Roles
 from omnigent.factory.board_scan import (
@@ -37,10 +44,12 @@ from omnigent.factory.work_rules import software_template, work_rules_fingerprin
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server import github_pr_status
+from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -1505,6 +1514,67 @@ def test_reminder_identity_is_workspace_scoped():
     assert reminder_id(1, project, ticket, generation) != reminder_id(
         2, project, ticket, generation
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied_scope", [False, True], ids=["no-owner-hook", "owner-hook"])
+async def test_scan_binds_the_project_owner_as_the_outbox_does(
+    scan_board, monkeypatch, supplied_scope
+):
+    # The default scope stands in for a deployment that reads users only inside a request.
+    # Without an owner hook the scan never calls it: it binds the owner's tickets-store
+    # generation, as the outbox's passes do. A supplied hook still binds the owner.
+    board, clock = scan_board
+    owner = SqlAlchemyAccountStore(board.db_uri).create_user_with_password(OWNER, "initial")
+    project = board.project()
+    board.lead(project)
+    ticket = _ticket(board, project, board.role(project, "Engineer"))
+    hook_owners: list[str | None] = []
+
+    def request_only_scope(_owner_id: str | None):
+        raise RuntimeError("no request is bound")
+
+    @contextmanager
+    def owner_scope(owner_id: str | None) -> Iterator[None]:
+        hook_owners.append(owner_id)
+        with account_authority_scope(owner_id, owner.account_generation):
+            yield
+
+    bound: list[tuple[str | None, str | None]] = []
+    append = board.factory.tickets.append_scan_reminder
+
+    def recorded_append(*args, **kwargs):
+        bound.append((current_account_user(), account_generation(OWNER)))
+        return append(*args, **kwargs)
+
+    monkeypatch.setattr(board.factory.tickets, "append_scan_reminder", recorded_append)
+    board.worker = _worker(
+        board,
+        clock,
+        default_owner_scope=request_only_scope,
+        owner_scope=owner_scope if supplied_scope else None,
+    )
+    clock.now += 1801
+    await board.worker._board_scan.maybe_scan(leased=False)
+    assert len(_reminders(board, project, ticket)) == 1
+    assert bound == [(OWNER, owner.account_generation)]
+    assert hook_owners == ([OWNER] if supplied_scope else [])
+
+
+def test_scan_owner_scope_is_revoked_when_the_owner_generation_rotates(scan_board):
+    # The scope the scan binds without a hook is the outbox's: a generation rotated after it
+    # was bound fails the authority check, as test_poll_binds_owner_generation's revoke row does.
+    board, _ = scan_board
+    accounts = SqlAlchemyAccountStore(board.db_uri)
+    permissions = SqlAlchemyPermissionStore(board.db_uri)
+    accounts.create_user_with_password(OWNER, "initial")
+    project = board.project()
+    with asyncio.run(background.project_owner_scope(board.factory, project)):
+        permissions.validate_account_authority(OWNER)
+        accounts.update_password(OWNER, "rotated", revoke_sessions=True)
+        with pytest.raises(OmnigentError) as revoked:
+            permissions.validate_account_authority(OWNER)
+    assert revoked.value.code == ErrorCode.UNAUTHORIZED
 
 
 @pytest.mark.asyncio
