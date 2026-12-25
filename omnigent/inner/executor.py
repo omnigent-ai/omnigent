@@ -85,6 +85,14 @@ class _ClosableIterator(Protocol):
     def close(self) -> None: ...
 
 
+class InterruptOutcome(enum.Enum):
+    """Distinguish an interrupted turn from one that had already finished."""
+
+    FAILED = "failed"
+    INTERRUPTED = "interrupted"
+    ALREADY_FINISHED = "already_finished"
+
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -847,6 +855,16 @@ class Executor:
 
     async def interrupt_session(self, session_key: str) -> bool:  # noqa: ARG002 — default no-op; subclasses override to support interruption
         """Ask the executor to interrupt a currently running turn, if supported."""
+        return False
+
+    async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+        """Report whether a confirmed stop interrupted a turn or found it finished."""
+        if await self.interrupt_session(session_key):
+            return InterruptOutcome.INTERRUPTED
+        return InterruptOutcome.FAILED
+
+    def interrupt_requires_confirmation(self) -> bool:
+        """Whether an interrupt must fail unless the native harness confirms its stop."""
         return False
 
     def resumes_after_interrupt(self) -> bool:

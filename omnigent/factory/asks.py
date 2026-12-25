@@ -92,9 +92,10 @@ class Ask:
             "options": list(self.options),
         }
 
-    def view(self) -> dict[str, Any]:
+    def view(self, *, owner: str | None = None) -> dict[str, Any]:
         return {
             **self.payload(),
+            **({"deciders": [owner]} if self.reason == APPROVED_LABEL and owner else {}),
             "position": self.position,
             "raised_at": self.raised_at,
             "raised_by_user_id": self.asker,

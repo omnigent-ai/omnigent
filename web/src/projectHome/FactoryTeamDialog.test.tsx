@@ -3348,7 +3348,6 @@ describe("Factory routing and opt-in", () => {
     });
   });
 
-  // The server permits agent-created first reviewers, but only person-created extras.
   it("keeps selections on a pending or rejected write and filters eligible extras", async () => {
     let rejectWrite: ((reply: Reply) => void) | undefined;
     const agentRole = identity({
@@ -3380,8 +3379,9 @@ describe("Factory routing and opt-in", () => {
       "Choose a role…",
       "Lead",
       "Designer",
+      "Agent role",
     ]);
-    await pickOption(reviewers, "Add reviewer", "Designer");
+    await pickOption(reviewers, "Add reviewer", "Agent role");
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).toBeDisabled());
     expect(within(reviewers).getByRole("status")).toHaveTextContent("Saving reviewers…");
     expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);
@@ -3394,6 +3394,9 @@ describe("Factory routing and opt-in", () => {
       expect(screen.queryByRole("listbox")).toBeNull();
     });
     expect(writes(recorded)).toHaveLength(1);
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      identity_ids: [REVIEWER_ID, "agent-role"],
+    });
     await act(async () =>
       rejectWrite!([400, { error: { message: "Reviewer is no longer eligible" } }]),
     );
@@ -3442,7 +3445,6 @@ describe("Factory routing and opt-in", () => {
     await waitFor(() => expect(within(reviewers).getByRole("combobox")).not.toBeDisabled());
   });
 
-  // Agent-created roles are eligible as the first reviewer, unlike additional reviewers.
   it("offers an agent-created role as the first reviewer", async () => {
     const recorded = serve({
       owned: true,
@@ -4099,7 +4101,7 @@ describe("the Team's layout", () => {
     },
   );
 
-  it("creates a member from a template, renames it in place, retires and restores it, and routes to it", async () => {
+  it("creates a member from a template with custom settings", async () => {
     const recorded = serve({ owned: true });
     renderHome();
     const dialog = await openTeam({ unfold: false });
@@ -4162,14 +4164,41 @@ describe("the Team's layout", () => {
       session_overrides: { model: "local-model" },
     });
 
-    // The new member opens with its name editable in its header.
+    const name = await within(dialog).findByRole("textbox", { name: "Name" });
+    expect(name).toHaveValue("Builder");
+    expect(within(dialog).getByText("Team member")).toBeInTheDocument();
+    expect(within(nav).getByRole("button", { name: "Builder" })).toHaveAttribute(
+      "aria-current",
+      "true",
+    );
+  });
+
+  it("renames a member in place", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        REVIEWER,
+        DESIGNER,
+        identity({
+          id: CREATED_ID,
+          name: "Builder",
+          instructions: ENGINEER.instructions,
+          session_overrides: { model: "local-model" },
+        }),
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    const nav = within(dialog).getByRole("navigation", { name: "Team" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Builder" }));
     const name = await within(dialog).findByRole("textbox", { name: "Name" });
     expect(name).toHaveValue("Builder");
     expect(within(dialog).getByText("Team member")).toBeInTheDocument();
     fireEvent.change(name, { target: { value: "Build engineer" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-    expect(writes(recorded)[1]).toEqual({
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(writes(recorded)[0]).toEqual({
       method: "PATCH",
       path: `${PROJECT}/identities/${CREATED_ID}`,
       body: JSON.stringify({ name: "Build engineer" }),
@@ -4179,8 +4208,27 @@ describe("the Team's layout", () => {
       "aria-current",
       "true",
     );
+  });
 
-    // Retiring moves it to the Retired group, which restores it in place.
+  it("retires and restores a member in place and routes to it", async () => {
+    const recorded = serve({
+      owned: true,
+      identities: [
+        LEAD,
+        REVIEWER,
+        DESIGNER,
+        identity({
+          id: CREATED_ID,
+          name: "Build engineer",
+          instructions: ENGINEER.instructions,
+          session_overrides: { model: "local-model" },
+        }),
+      ],
+    });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    const nav = within(dialog).getByRole("navigation", { name: "Team" });
+    fireEvent.click(within(nav).getByRole("button", { name: "Build engineer" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Retire" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Why retire this role" }), {
       target: { value: "Paused" },
@@ -4193,7 +4241,7 @@ describe("the Team's layout", () => {
     expect(within(dialog).getAllByRole("button", { name: /^Restore/ })).toHaveLength(1);
     fireEvent.click(within(retired).getByRole("button", { name: "Restore Build engineer" }));
     await waitFor(() => expect(within(nav).queryByRole("group", { name: "Retired" })).toBeNull());
-    expect(writes(recorded).slice(2)).toEqual([
+    expect(writes(recorded)).toEqual([
       {
         method: "POST",
         path: `${PROJECT}/identities/${CREATED_ID}/retire`,
