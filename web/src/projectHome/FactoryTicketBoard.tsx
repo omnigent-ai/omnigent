@@ -972,6 +972,7 @@ function FactoryProjectHome({
   // Suggest a Home space only once setup is known to be done, so one prompt shows at a time.
   const homeSpaceNotice =
     setupVisible === false &&
+    !mandateNotice &&
     owner &&
     spacesEnabled &&
     settings.data?.beta_available === true &&

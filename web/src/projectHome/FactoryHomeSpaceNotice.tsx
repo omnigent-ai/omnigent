@@ -10,6 +10,16 @@ import { ApiError } from "@/lib/sessionsApi";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import type { Space } from "@/spaces/api/spaceApi";
 
+/** A conflict over the Home space names the current one; other 409s are shown inline. */
+function homeSpaceTaken(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 409 &&
+    error.responseDetails !== null &&
+    "home_space_id" in error.responseDetails
+  );
+}
+
 export function FactoryHomeSpaceNotice({
   projectId,
   candidates,
@@ -37,7 +47,7 @@ export function FactoryHomeSpaceNotice({
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
     },
     onError: (error) => {
-      if (error instanceof ApiError && error.status === 409) {
+      if (homeSpaceTaken(error)) {
         void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
         toast("The Home space was already set. Showing the current Home space.");
       }
@@ -81,12 +91,12 @@ export function FactoryHomeSpaceNotice({
           variant="ghost"
           size="icon-sm"
           aria-label="Dismiss Home space suggestion"
-          title="Not now"
+          title="Hide for this project in this browser"
           onClick={() => dismissal.write(true)}
         >
           <XIcon aria-hidden className="size-4" />
         </Button>
-        {save.isError && !(save.error instanceof ApiError && save.error.status === 409) && (
+        {save.isError && !homeSpaceTaken(save.error) && (
           <p role="alert" className="w-full text-sm text-destructive">
             Couldn’t set the Home space: {writeErrorMessage(save.error)}
           </p>

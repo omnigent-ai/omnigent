@@ -1820,18 +1820,14 @@ export async function setHomeSpace(
       ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
     }),
   });
-  if (
-    spaceId === null &&
-    expectedHomeSpaceId !== undefined &&
-    (await refusesExpectedHomeSpace(res))
-  ) {
-    return setHomeSpace(projectId, null);
+  if (expectedHomeSpaceId !== undefined && (await refusesExpectedHomeSpace(res))) {
+    return setHomeSpace(projectId, spaceId);
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return normalizeFactoryResponse((await res.json()) as FactorySettings);
 }
 
-/** Older servers reject the conditional unlink field before applying any changes. */
+/** Older servers reject the conditional link or unlink field before applying any changes. */
 async function refusesExpectedHomeSpace(res: Response): Promise<boolean> {
   if (res.status !== 422) return false;
   const body = (await res
