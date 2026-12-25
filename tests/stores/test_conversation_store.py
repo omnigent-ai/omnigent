@@ -5795,8 +5795,10 @@ def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
         assert conversation_store.list_project_conversation_ids_page(project) == [foreign.id]
 
 
+@pytest.mark.parametrize("keyset", [False, True])
 def test_child_conversation_page_uses_parent_index_for_first_and_next_page(
     conversation_store: SqlAlchemyConversationStore,
+    keyset: bool,
 ) -> None:
     if conversation_store._engine.dialect.name != "sqlite":
         pytest.skip("SQLite query-plan assertion")
@@ -5813,9 +5815,11 @@ def test_child_conversation_page_uses_parent_index_for_first_and_next_page(
 
     event.listen(conversation_store._engine, "before_cursor_execute", capture)
     try:
-        first = conversation_store.list_child_conversation_ids_page(parent.id, limit=1)
+        first = conversation_store.list_child_conversation_ids_page(
+            parent.id, limit=1, keyset=keyset
+        )
         following = conversation_store.list_child_conversation_ids_page(
-            parent.id, after=(first[0][1], first[0][0]), limit=1
+            parent.id, after=(first[0][1], first[0][0]), limit=1, keyset=keyset
         )
     finally:
         event.remove(conversation_store._engine, "before_cursor_execute", capture)

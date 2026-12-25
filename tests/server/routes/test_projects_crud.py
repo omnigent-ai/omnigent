@@ -408,12 +408,17 @@ async def test_patch_empty_config_clears_it(project_client: httpx.AsyncClient) -
     assert resp.json()["config"] == {}
 
 
-@pytest.mark.parametrize("strict_cleanup", [False, True], ids=["ordinary", "cached_cleanup"])
+@pytest.mark.parametrize(
+    ("strict_cleanup", "gate_on"),
+    [(False, False), (True, False), (True, True)],
+    ids=["ordinary", "cached_cleanup", "strict_gate_on"],
+)
 async def test_delete_project(
     project_client: httpx.AsyncClient,
     project_app: FastAPI,
     db_uri: str,
     strict_cleanup: bool,
+    gate_on: bool,
 ) -> None:
     """Ordinary DELETE leaves members untouched, even when a family spans projects."""
     created = (await project_client.post("/v1/projects", json={"name": "Disposable"})).json()
@@ -444,15 +449,24 @@ async def test_delete_project(
             ]
             is True
         )
-        project_app.state.feature_flags = FeatureFlags()
+        if not gate_on:
+            project_app.state.feature_flags = FeatureFlags()
         refused = await project_client.delete(
             f"/v1/projects/{created['id']}", params={"require_session_cleanup": "true"}
         )
         assert refused.status_code == 409, refused.text
-        assert refused.json()["error"]["cleanup_code"] == "factory_off"
-        assert "archive and unfile sessions individually" in refused.json()["error"]["message"]
+        error = refused.json()["error"]
+        if gate_on:
+            assert error["cleanup_code"] == "members_remaining"
+            assert error["remaining_members"] == 1
+            assert error["remaining_members_truncated"] is False
+            assert error["cleanup_batch_size"] == 100
+        else:
+            assert error["cleanup_code"] == "factory_off"
+            assert "archive and unfile sessions individually" in error["message"]
         assert (await project_client.get(f"/v1/projects/{created['id']}")).status_code == 200
         assert {sid: sessions.get_conversation(sid) for sid in before} == before
+        project_app.state.feature_flags = FeatureFlags()
     resp = await project_client.delete(f"/v1/projects/{created['id']}")
     assert resp.status_code == 200 and resp.json()["deleted"] is True
     kept = sessions.get_conversation(member.id)

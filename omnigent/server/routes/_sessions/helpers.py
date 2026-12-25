@@ -1888,6 +1888,7 @@ async def _collect_descendant_conversation_ids(
                     parent_id,
                     after=after,
                     limit=limit,
+                    keyset=after is not None,
                 )
                 budget.read(len(page), limit)
                 if len(page) < limit:

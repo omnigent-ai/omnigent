@@ -712,7 +712,11 @@ def create_projects_router(
                     if not await asyncio.to_thread(
                         factory.prepare_project_deletion,
                         project,
-                        require_empty=live_cleanup or require_session_cleanup,
+                        **(
+                            {"require_empty": True}
+                            if live_cleanup or require_session_cleanup
+                            else {}
+                        ),
                     ):
                         raise OmnigentError(
                             "Project cleanup is incomplete; retry deletion",
@@ -722,11 +726,11 @@ def create_projects_router(
                     project_store.delete,
                     project_id,
                     user_id=user_id,
-                    require_empty=live_cleanup or require_session_cleanup,
+                    **({"require_empty": True} if live_cleanup or require_session_cleanup else {}),
                 )
             except OmnigentError as exc:
                 if live_cleanup and exc.fields.get("cleanup_code") == "members_remaining":
-                    exc.fields = {**cleanup_fields, **exc.fields}
+                    exc.fields = {**exc.fields, **cleanup_fields}
                 raise
             if not deleted:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)

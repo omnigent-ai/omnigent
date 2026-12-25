@@ -3202,6 +3202,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         after: tuple[int, str] | None = None,
         limit: int = 128,
+        keyset: bool = False,
     ) -> list[tuple[str, int]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
@@ -3217,6 +3218,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     after,
                     descending=True,
                 )
+                if keyset
+                else tuple_(SqlConversation.created_at, SqlConversation.id) < after
             )
         with self._conv_session("list_child_conversation_ids_page") as ap_sess:
             return [

@@ -5401,6 +5401,8 @@ describe("useDeleteProject", () => {
       const method = init?.method ?? "GET";
       requests.push({ path, method, at: Date.now() });
       const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+      if (fault === "factory-off" && method === "GET" && path === "/v1/sessions/projects")
+        return json([{ id: "p_1", name: "Board", project_sessions_cleanup: false }]);
       const refused = () =>
         json(
           {
@@ -5473,13 +5475,19 @@ describe("useDeleteProject", () => {
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    const projects = fault === "factory-off" ? renderHook(() => useProjects(), { wrapper }) : null;
     await act(async () => {
       const preview = result.current.mutateAsync({ id: "p_1", name: "Board" });
       if (fault === "older-server") await expect(preview).rejects.toThrow("Upgrade the server");
       else if (fault === "factory-off") await expect(preview).rejects.toThrow("Factory is off");
       else expect((await preview).status).toBe("needs_cleanup_confirmation");
     });
-    expect(requests).toHaveLength(1);
+    if (projects) {
+      await waitFor(() =>
+        expect(projects.result.current.data?.[0]?.project_sessions_cleanup).toBe(false),
+      );
+    }
+    expect(requests).toHaveLength(fault === "factory-off" ? 2 : 1);
     if (fault === "older-server" || fault === "factory-off") {
       expect(deleted).toBe(false);
       expect(result.current.isSuccess).toBe(false);

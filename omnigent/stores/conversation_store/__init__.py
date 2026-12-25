@@ -1420,11 +1420,13 @@ class ConversationStore(ABC):
         *,
         after: tuple[int, str] | None = None,
         limit: int = 128,
+        keyset: bool = False,
     ) -> list[tuple[str, int]]:
         """Return one parent's children as (ID, creation time) in descending key order.
 
         Pass the last row's (creation time, ID) as *after* to continue via
         the workspace/parent/creation-time/ID index.
+        Cleanup continuations opt into dialect-aware keyset predicates with *keyset*.
         """
         ...
 
