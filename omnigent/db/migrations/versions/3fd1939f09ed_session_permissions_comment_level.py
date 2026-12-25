@@ -31,6 +31,7 @@ from typing import Any
 import sqlalchemy as sa
 from alembic import op
 
+from omnigent.db.dialects import is_cloudflare_d1, is_sqlite_family
 from omnigent.db.keyset import keyset_after
 
 revision: str = "3fd1939f09ed"
@@ -69,7 +70,7 @@ def _publish(bind: sa.Connection) -> None:
 def _commit_batch(bind: sa.Connection) -> None:
     if bind.dialect.name == "cockroachdb":
         _publish(bind)
-    else:
+    elif not is_cloudflare_d1(bind):
         # Entering autocommit_block commits the batch; the block body is unused.
         with op.get_context().autocommit_block():
             pass
@@ -122,8 +123,10 @@ def _demote_comment_grants(bind: sa.Connection) -> None:
 
 
 def _begin_sqlite_transaction(bind: sa.Connection) -> None:
-    if bind.dialect.name == "sqlite" and not getattr(
-        bind.connection.driver_connection, "in_transaction", False
+    if (
+        is_sqlite_family(bind)
+        and not is_cloudflare_d1(bind)
+        and not getattr(bind.connection.driver_connection, "in_transaction", False)
     ):
         # Legacy sqlite3 transaction control otherwise commits DDL and outermost savepoints.
         bind.exec_driver_sql("BEGIN")
@@ -132,7 +135,7 @@ def _begin_sqlite_transaction(bind: sa.Connection) -> None:
 def _replace_check(sqltext: str) -> None:
     bind = op.get_bind()
     _begin_sqlite_transaction(bind)
-    if bind.dialect.name == "sqlite":
+    if is_sqlite_family(bind):
         with op.batch_alter_table(_TABLE, recreate="always") as batch_op:
             batch_op.drop_constraint(_CHECK, type_="check")
             batch_op.create_check_constraint(_CHECK, sqltext)
