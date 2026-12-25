@@ -6,7 +6,11 @@ from typing import Any
 
 from fastapi import APIRouter, Request
 
-from omnigent.harness_plugins import harness_catalog, harness_setup_steps_by_spelling
+from omnigent.harness_plugins import (
+    factory_role_modes,
+    harness_catalog,
+    harness_setup_steps_by_spelling,
+)
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 
@@ -27,6 +31,8 @@ def create_harnesses_router(*, auth_provider: AuthProvider | None = None) -> API
         return {
             "data": harness_catalog(),
             "setup_steps": harness_setup_steps_by_spelling(),
+            # Each native harness's default Factory role mode, keyed by harness.
+            "factory_role_modes": factory_role_modes(),
         }
 
     return router

@@ -360,6 +360,14 @@ describe("FactoryProjectAutomations", () => {
     expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
   });
 
+  it("lets the owner create another automation with this project preselected", async () => {
+    serve({ own: [task()] });
+    renderPanel();
+    await screen.findByTestId("factory-automation-row");
+    fireEvent.click(screen.getByRole("button", { name: "New automation" }));
+    expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
+  });
+
   it("offers no New automation to a member who does not own the project", async () => {
     serve({ own: [] });
     renderPanel({ owner: false });

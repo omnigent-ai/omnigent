@@ -2,22 +2,26 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type ProjectIdentity } from "@/lib/factoryApi";
+import { projectByIdKey } from "@/lib/projectsApi";
 import {
+  useFactoryRoleTabTitle,
   useFactorySessionTeam,
   useSidebarSharedTeamSessions,
   useSidebarTeamSessions,
 } from "./useFactorySessionRole";
 import { useFactoryLead } from "./useFactoryLead";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+  localStorage.clear();
 });
 
 it("shares one summary-enabled roster request between the reader and board", async () => {
@@ -55,14 +59,36 @@ it("shares one summary-enabled roster request between the reader and board", asy
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
-  const { result, unmount } = renderHook(
-    () => ({
-      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com"),
+  const { result, rerender, unmount } = renderHook(
+    ({ loaded }: { loaded: Conversation[] }) => ({
+      reader: useSidebarSharedTeamSessions(projectId, true, "owner@example.com", loaded),
       board: useFactoryLead(projectId),
     }),
-    { wrapper },
+    { wrapper, initialProps: { loaded: [] as Conversation[] } },
   );
   await waitFor(() => expect(result.current.reader.sessions[0]?.id).toBe("lead"));
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    "omnigent.project_identity_id": "orchestrator",
+  });
+  rerender({
+    loaded: [
+      {
+        id: "lead",
+        object: "conversation",
+        title: "Loaded lead",
+        created_at: 1,
+        updated_at: 1,
+        permission_level: 1,
+        project_id: projectId,
+        owner: "owner@example.com",
+        labels: { custom: "kept" },
+      },
+    ],
+  });
+  expect(result.current.reader.sessions[0].labels).toEqual({
+    custom: "kept",
+    "omnigent.project_identity_id": "orchestrator",
+  });
   expect(result.current.board.lead?.active_session_id).toBe("lead");
   const request = `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`;
   expect(requests).toEqual([request]);
@@ -74,7 +100,7 @@ it("shares one summary-enabled roster request between the reader and board", asy
 });
 
 it.each([true, false])(
-  "keeps the Lead and supported awaiting roles flat, with session summaries %s",
+  "keeps roles flat and deduplicates pinned attention roles, with session summaries %s",
   async (includeSessions) => {
     const projectId = "example-project";
     const role = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
@@ -155,13 +181,31 @@ it.each([true, false])(
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
+    const pinControls = renderHook(() => useFactoryRolePins([projectId], "viewer", true), {
+      wrapper,
+    });
     const { result, rerender, unmount } = renderHook(
-      ({ sessions }) => useSidebarTeamSessions(sessions),
+      ({ sessions }) => useSidebarTeamSessions(sessions, "viewer"),
       { initialProps: { sessions: rows }, wrapper },
     );
     await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }));
     const ids = () => result.current.map((row) => row.id);
     await waitFor(() => expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]));
+    const awaitingRole = roster.find((identity) => identity.id === "question")!;
+    act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    act(() => pinControls.result.current.togglePin(projectId, awaitingRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    const idleRole = roster.find((identity) => identity.id === "idle")!;
+    act(() => pinControls.result.current.togglePin(projectId, idleRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "idle", "ordinary"]);
+    act(() => pinControls.result.current.togglePin(projectId, idleRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    const leadRole = roster.find((identity) => identity.is_lead)!;
+    act(() => pinControls.result.current.togglePin(projectId, leadRole));
+    expect(ids()).toEqual(["question", "approval", "ordinary"]);
+    act(() => pinControls.result.current.togglePin(projectId, leadRole));
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
     for (const row of result.current) {
       expect(row.family).toBeUndefined();
       expect(row.parent_session_id ?? null).toBeNull();
@@ -169,6 +213,42 @@ it.each([true, false])(
     expect(requests).toEqual([
       `/v1/projects/${projectId}/identities?limit=100&include_sessions=true`,
     ]);
+    rerender({
+      sessions: rows.map((row) => (row.id === "idle" ? { ...row, status: "failed" } : row)),
+    });
+    expect(ids()).toEqual(["lead", "question", "approval", "idle", "ordinary"]);
+    rerender({
+      sessions: rows.map((row) =>
+        row.id === "idle"
+          ? { ...row, labels: { ...row.labels, "omnigent.latest_activity_error": "error" } }
+          : row,
+      ),
+    });
+    expect(ids()).toContain("idle");
+    rerender({
+      sessions: rows.map((row) => (row.id === "idle" ? { ...row, status: "running" } : row)),
+    });
+    expect(ids()).toEqual(["lead", "question", "approval", "ordinary"]);
+    if (includeSessions) {
+      const setRoleState = (state: string) =>
+        act(() => {
+          client.setQueryData(factoryKeys.identities(projectId), {
+            data: roster.map((identity) =>
+              identity.id === "idle"
+                ? { ...identity, active_session: { ...identity.active_session!, state } }
+                : identity,
+            ),
+          });
+        });
+      setRoleState("error");
+      rerender({ sessions: rows.filter((row) => row.id !== "idle") });
+      await waitFor(() => expect(ids()).toContain("idle"));
+      expect(result.current.find((row) => row.id === "idle")?.status).toBe("failed");
+      setRoleState("running");
+      await waitFor(() => expect(ids()).not.toContain("idle"));
+      setRoleState("idle");
+    }
+    rerender({ sessions: rows });
     const mountAwaitingRow = (session: Conversation) =>
       renderHook(
         () =>
@@ -228,6 +308,85 @@ it.each([true, false])(
     unmount();
     questionRow.unmount();
     approvalRow.unmount();
+    pinControls.unmount();
     client.clear();
   },
 );
+
+describe("useFactoryRoleTabTitle", () => {
+  const projectId = "payments-project";
+  const roleSession = (identityId: string, parentSessionId: string | null = null) => ({
+    id: `${identityId}-session`,
+    parentSessionId,
+    projectId,
+    labels: { "omnigent.project_identity_id": identityId },
+  });
+  const identity = (id: string, name: string): ProjectIdentity => ({
+    id,
+    name,
+    is_lead: id === "orchestrator",
+    instructions: "",
+    session_overrides: {},
+    active_session_id: `${id}-session`,
+    created_by_session_id: null,
+    router: false,
+    retired: null,
+  });
+
+  function renderTitle(
+    session: ReturnType<typeof roleSession>,
+    cache: { roster?: boolean; summaries?: boolean; shared?: boolean },
+  ) {
+    const requests: string[] = [];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      requests.push(String(input instanceof Request ? input.url : input));
+      return Promise.resolve(Response.json({}, { status: 500 }));
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    if (cache.roster) {
+      client.setQueryData(factoryKeys.settings(projectId), { enabled: true });
+      client.setQueryData(factoryKeys.identities(projectId), {
+        data: [identity("orchestrator", "Lead"), identity("reviewer", "Reviewer")],
+        next_cursor: null,
+      });
+    }
+    if (cache.summaries)
+      client.setQueryData(["projects"], [{ id: projectId, name: "Payments migration" }]);
+    if (cache.shared)
+      client.setQueryData(projectByIdKey(projectId), { id: projectId, name: "Shared payments" });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+    const { result } = renderHook(() => useFactoryRoleTabTitle(session), { wrapper });
+    return { title: result.current, requests };
+  }
+
+  it.each([
+    ["the Lead, by its project", roleSession("orchestrator"), "Payments migration"],
+    ["another role, with its project", roleSession("reviewer"), "Reviewer · Payments migration"],
+    ["no title for a role's sub-agent", roleSession("reviewer", "reviewer-session"), null],
+  ])("names %s", (_case, session, expected) => {
+    const { title, requests } = renderTitle(session, { roster: true, summaries: true });
+    expect(title).toBe(expected);
+    expect(requests).toEqual([]);
+  });
+
+  it("names a shared project the viewer's list doesn't have", () => {
+    expect(renderTitle(roleSession("orchestrator"), { roster: true, shared: true }).title).toBe(
+      "Shared payments",
+    );
+  });
+
+  it.each([
+    ["the project", { roster: true }],
+    ["the role", { summaries: true }],
+  ])("has no title while %s is loading, and asks for nothing", (_case, cache) => {
+    const { title, requests } = renderTitle(roleSession("reviewer"), cache);
+    expect(title).toBeNull();
+    expect(requests).toEqual([]);
+  });
+});
