@@ -50,7 +50,6 @@ import {
   encodeTriggerPrompt,
   emptyTriggerFields,
   stripTriggerHeader,
-  type TriggerSource,
 } from "@/components/scheduled/triggerTemplates";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
@@ -1449,34 +1448,48 @@ it("hands the Connections menu off to Slack channel links and keeps settings fre
 });
 
 // Source-comment consent crosses saved headers, legacy prompts and the real HTTP PATCH.
-it("keeps source-comment choices and untouched defaults through edit and save", async () => {
-  const server = serve();
-  await resolveIdentity();
-  server.taskRows = [{ ...sourceAutomation(), id: "consent", name: "Source consent" }];
-  const task = (await listScheduledTasks())[0];
-  async function editAndSave({
-    headers,
-    savedHeader = headers,
-    editingTask = task,
-    factory = true,
-    next = "linear",
-    linkBack = false,
-  }: {
-    headers: boolean;
-    savedHeader?: boolean;
-    editingTask?: typeof task;
-    factory?: boolean;
-    next?: TriggerSource;
-    linkBack?: boolean;
-  }) {
-    const editor = mount(
+it.each([
+  ["opt-out", true, true, true, "linear", false],
+  ["opt-out", false, true, true, "linear", false],
+  ["opt-in", false, true, true, "google_calendar", false],
+  ["untouched default", false, true, true, "jira", true],
+  ["untouched default", false, false, false, "jira", true],
+  ["untouched default", true, true, false, "jira", true],
+] as const)(
+  "keeps source-comment choices and untouched defaults through edit and save (%s, Factory=%s, headers=%s, saved header=%s, destination=%s)",
+  async (choice, factory, headers, savedHeader, next, linkBack) => {
+    const server = serve();
+    await resolveIdentity();
+    const automation = sourceAutomation(choice === "opt-in");
+    // Older calendar tasks leave the source-comment choice at its destination's default.
+    if (choice === "untouched default") {
+      automation.prompt = encodeTriggerPrompt(
+        {
+          source: "google_calendar",
+          ...emptyTriggerFields("google_calendar"),
+          scope: "primary",
+          instructions: "Triage incoming work.",
+          worker: {
+            placement: "same_host",
+            agentId: null,
+            model: "",
+            effort: "",
+            permissionMode: "",
+          },
+        },
+        { sessionLink: "https://omni.example.test/c/example" },
+      );
+    }
+    server.taskRows = [{ ...automation, id: "consent", name: "Source consent" }];
+    const task = (await listScheduledTasks())[0];
+    mount(
       <SidebarDataProvider identityReady={false}>
         <CreateScheduledTaskDialog
           open
           onOpenChange={() => undefined}
           editingTask={{
-            ...editingTask,
-            prompt: savedHeader ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
+            ...task,
+            prompt: savedHeader ? task.prompt : stripTriggerHeader(task.prompt),
           }}
         />
       </SidebarDataProvider>,
@@ -1496,12 +1509,11 @@ it("keeps source-comment choices and untouched defaults through edit and save", 
       "aria-checked",
       String(linkBack),
     );
-    const editsBefore = server.taskEdits.length;
     const update = screen.getByTestId("create-scheduled-task-submit");
     await waitFor(() => expect(update).toBeEnabled());
     fireEvent.click(update);
-    await waitFor(() => expect(server.taskEdits).toHaveLength(editsBefore + 1));
-    const updatedPrompt = String(server.taskEdits[editsBefore].prompt);
+    await waitFor(() => expect(server.taskEdits).toHaveLength(1));
+    const updatedPrompt = String(server.taskEdits[0].prompt);
     if (headers) {
       expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe(next);
       expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(linkBack);
@@ -1511,64 +1523,8 @@ it("keeps source-comment choices and untouched defaults through edit and save", 
     }
     if (linkBack) expect(updatedPrompt).toContain("Post each pending link-back");
     else expect(updatedPrompt).not.toContain("Post each pending link-back");
-    editor.unmount();
-  }
-  await editAndSave({ headers: true });
-  await editAndSave({ headers: true, factory: false });
-  const explicitOn = {
-    ...task,
-    prompt: String(sourceAutomation(true).prompt),
-  };
-  await editAndSave({
-    headers: true,
-    editingTask: explicitOn,
-    factory: false,
-    next: "google_calendar",
-    linkBack: false,
-  });
-  // Ordinary older tasks keep destination defaults regardless of Factory availability.
-  const calendar = {
-    ...task,
-    prompt: encodeTriggerPrompt(
-      {
-        source: "google_calendar",
-        ...emptyTriggerFields("google_calendar"),
-        scope: "primary",
-        instructions: "Triage incoming work.",
-        worker: {
-          placement: "same_host",
-          agentId: null,
-          model: "",
-          effort: "",
-          permissionMode: "",
-        },
-      },
-      { sessionLink: "https://omni.example.test/c/example" },
-    ),
-  };
-  await editAndSave({
-    headers: true,
-    editingTask: calendar,
-    factory: false,
-    next: "jira",
-    linkBack: true,
-  });
-  await editAndSave({
-    headers: false,
-    editingTask: calendar,
-    factory: false,
-    next: "jira",
-    linkBack: true,
-  });
-  await editAndSave({
-    headers: true,
-    savedHeader: false,
-    editingTask: calendar,
-    factory: true,
-    next: "jira",
-    linkBack: true,
-  });
-});
+  },
+);
 
 // The real save must retain intake instructions and consent without changing ordinary trigger defaults.
 it.each([
@@ -3069,16 +3025,16 @@ it("combines a sign-off ask and pending approval into one card and submits the a
   };
   await resolveIdentity();
   mount(<TicketView />);
-  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  const card = await screen.findByRole("region", { name: "Your approval is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
-  expect(screen.getAllByRole("region", { name: /sign-off.*needed/ })).toHaveLength(1);
-  expect(within(card).getAllByText("Your sign-off is needed")).toHaveLength(1);
+  expect(screen.getAllByRole("region", { name: /approval.*needed/ })).toHaveLength(1);
+  expect(within(card).getAllByText("Your approval is needed")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   expect(within(card).queryByRole("button", { name: "Reply" })).toBeNull();
   fireEvent.click(approve);
   expect(await screen.findByRole("region", { name: "Approvals" })).toHaveTextContent("Approved");
   await waitFor(() =>
-    expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull(),
+    expect(screen.queryByRole("region", { name: "Your approval is needed" })).toBeNull(),
   );
   expect(
     server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
