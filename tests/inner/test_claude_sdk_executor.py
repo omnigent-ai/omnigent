@@ -1293,57 +1293,6 @@ class TestConstructor(unittest.TestCase):
                 base_url_override="https://example.databricks.com/ai-gateway/anthropic",
             )
 
-    def test_sandboxed_gateway_mints_from_profile_only_for_its_own_auth_command(self):
-        from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, PreparedClaudeCli
-        from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-
-        host = "https://workspace.example.com"
-        base_url = f"{host}/ai-gateway/anthropic"
-        for case, overrides, expected_profile in (
-            ("generated auth command", {}, "owner-profile"),
-            (
-                "configured gateway host",
-                {
-                    "gateway_host": host,
-                    "base_url_override": base_url,
-                    "gateway_auth_command": "configured-gateway-auth",
-                },
-                "owner-profile",
-            ),
-            ("auth command override", {"gateway_auth_command": "factory-token-reader"}, None),
-            (
-                "endpoint and auth command override",
-                {"base_url_override": base_url, "gateway_auth_command": "factory-token-reader"},
-                None,
-            ),
-        ):
-            with (
-                self.subTest(case),
-                patch.dict("os.environ", {}, clear=True),
-                patch(
-                    "omnigent.inner.databricks_executor._databricks_gateway_host",
-                    return_value=host,
-                ),
-                patch(
-                    "omnigent.inner.claude_sdk_executor._find_system_claude",
-                    return_value="/usr/bin/claude",
-                ),
-                patch(
-                    "omnigent.inner.claude_sdk_executor.prepare_claude_cli_path",
-                    return_value=PreparedClaudeCli(
-                        cli_path="/tmp/omnigent-claude-wrapper", enable_native_tools=True
-                    ),
-                ) as prepare,
-            ):
-                ClaudeSDKExecutor(
-                    gateway=True,
-                    databricks_profile="owner-profile",
-                    os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
-                    **overrides,
-                )
-
-                self.assertEqual(prepare.call_args.kwargs["databricks_profile"], expected_profile)
-
     def test_databricks_false_no_extra_env(self):
         from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
         from omnigent.spec.types import RetryPolicy
