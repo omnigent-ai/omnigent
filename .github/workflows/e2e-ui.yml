@@ -212,6 +212,9 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-playwright-
 
+      - name: Set up apt
+        uses: ./.github/actions/setup-apt
+
       - name: Install Playwright Chromium
         run: uv run playwright install --with-deps chromium
 
@@ -310,6 +313,9 @@ jobs:
           key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
       - name: Install project + test dependencies
         run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
+
+      - name: Set up apt
+        uses: ./.github/actions/setup-apt
 
       - name: Install bubblewrap, ripgrep and tmux
         # bubblewrap: the UI tests open terminals under os_env, whose

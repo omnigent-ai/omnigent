@@ -1,0 +1,22 @@
+name: "setup-apt"
+description: >-
+  Cache downloaded .deb files and time out stalled apt transfers. Run before
+  any step that installs apt packages, including playwright --with-deps.
+
+runs:
+  using: composite
+  steps:
+    - name: Set apt timeouts
+      shell: bash
+      run: |
+        printf 'Acquire::Retries "2";\nAcquire::http::Timeout "30";\nAcquire::https::Timeout "30";\n' \
+          | sudo tee /etc/apt/apt.conf.d/80-ci-timeouts
+        sudo chown "$USER" /var/cache/apt/archives
+
+    - name: Cache apt packages
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: /var/cache/apt/archives/*.deb
+        key: ${{ runner.os }}-apt-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          ${{ runner.os }}-apt-
