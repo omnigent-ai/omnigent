@@ -19,6 +19,7 @@ import {
   type Target,
 } from "./scheduler";
 import type { Namespace } from "./store";
+import { GROUP_FIELDS } from "./types";
 import {
   COLD_FILL_CAPABILITY,
   REVALIDATE_CAPABILITY,
@@ -2136,6 +2137,298 @@ describe("the user's hovers, read by the tab they happen in", () => {
 
     expect(revalidations(transport).length).toBeGreaterThanOrEqual(2);
     expect(most).toBe(1);
+  });
+
+  it("reads a new head's CI once, when the host reads it for a hover that finds the push", async () => {
+    const pushed = "b".repeat(40);
+    let ciReads = 0;
+    let hovering = false;
+    let hovered = false;
+    const { transport, scheduler, client } = await shownRow({
+      answer: (call) => {
+        const readCi = call.validators[URL]?.readCi === true;
+        if (readCi) ciReads += 1;
+        if (readCi || !hovering || hovered)
+          return revalidation(
+            call,
+            Date.now(),
+            () => ({ unchanged: true }),
+            readCi
+              ? () => ({ head_sha: hovered ? pushed : HEAD, read_at: Date.now(), state: "passing" })
+              : undefined,
+          );
+        // The hover's read finds a push: the host reads the new head's CI on its own.
+        hovered = true;
+        ciReads += 1;
+        return revalidation(
+          call,
+          Date.now(),
+          (url) => ({
+            etag: 'W/"pushed"',
+            fields: { ...pullFields(url, "Pushed"), head_sha: pushed },
+          }),
+          () => ({ head_sha: pushed, read_at: Date.now(), state: "passing" }),
+        );
+      },
+    });
+    // Confirmed at 15 minutes with CI, at 30 without; at 45, 30 minutes on, CI is due again.
+    await advance(44 * 60_000);
+    const before = ciReads;
+
+    hovering = true;
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    await advance(6 * 60_000);
+
+    expect(hovered).toBe(true);
+    expect(entryOf(client)?.data.headSha).toBe(pushed);
+    // The hover's: its read, with the host's CI, stands for the 45-minute confirmation.
+    expect(ciReads - before).toBe(1);
+    expect(revalidations(transport)).toHaveLength(3);
+  });
+
+  it("doesn't read a pushed head's pending CI again right after a hover's read found it", async () => {
+    const pushed = "b".repeat(40);
+    const start = Date.now();
+    const ciReads: number[] = [];
+    let hovering = false;
+    let hovered = false;
+    const { scheduler, client } = await shownRow({
+      answer: (call) => {
+        const readCi = call.validators[URL]?.readCi === true;
+        const minute = (Date.now() - start) / 60_000;
+        if (readCi) ciReads.push(minute);
+        if (readCi || !hovering || hovered)
+          return revalidation(
+            call,
+            Date.now(),
+            () => ({ unchanged: true }),
+            readCi
+              ? () => ({ head_sha: hovered ? pushed : HEAD, read_at: Date.now(), state: "passing" })
+              : undefined,
+          );
+        // The hover's read finds a push; the host reads its CI, still pending.
+        hovered = true;
+        ciReads.push(minute);
+        return revalidation(
+          call,
+          Date.now(),
+          (url) => ({
+            etag: 'W/"pushed"',
+            fields: { ...pullFields(url, "Pushed"), head_sha: pushed },
+          }),
+          () => ({ head_sha: pushed, read_at: Date.now(), state: "pending" }),
+        );
+      },
+    });
+    // Ten minutes after the 15-minute confirmation, which read CI.
+    await advance(25 * 60_000);
+    const before = ciReads.length;
+
+    hovering = true;
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    await advance(2 * 60_000);
+
+    expect(entryOf(client)?.data.ci?.rollup).toBe("pending");
+    // Only the hover's: pending CI is next read 3 minutes after it, not at once.
+    expect(ciReads.length - before).toBe(1);
+    await advance(2 * 60_000);
+    expect(ciReads.length - before).toBe(2);
+  });
+
+  it("reads reviews once when a hover finds the pull request updated", async () => {
+    let hovered = false;
+    const transport = new FakeTransport();
+    transport.answer = (call) => {
+      if (!call.revalidate) return transport.coldFill(call, Date.now(), { reviews: [] });
+      if (hovered) return revalidation(call, Date.now(), () => ({ unchanged: true }));
+      // The hover's read finds a review: GitHub bumped the pull request's updated_at.
+      hovered = true;
+      return revalidation(call, Date.now(), (url) => ({
+        etag: 'W/"reviewed"',
+        fields: pullFields(url, "Reviewed"),
+      }));
+    };
+    const { scheduler } = await tab({ transport });
+    scheduler.want(TARGET, {
+      fields: ["title", "state", "ci", "reviewers", "reviews"],
+      visibility: "visible",
+    });
+    await settle();
+    expect(transport.calls).toHaveLength(1);
+    await advance(2 * 60_000);
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    // Past the next confirmation: the reviews are read once, not again.
+    await advance(20 * 60_000);
+
+    const coldFills = transport.calls.slice(1).filter(({ call }) => !call.revalidate);
+    expect(hovered).toBe(true);
+    expect(coldFills).toHaveLength(1);
+    expect(coldFills[0].call.fields).toContain(PullRequestListField.REVIEWERS);
+  });
+
+  it("adds no GraphQL for a hover that finds nothing changed", async () => {
+    const { transport, scheduler, coldFills } = await shownRow();
+    // Past the first confirmation, which reads CI, and its minute's cooldown; the next
+    // confirmation doesn't fall due in the window.
+    await advance(17 * 60_000);
+    const before = transport.calls.length;
+
+    scheduler.hover([TARGET]);
+    await hoverSettles();
+    await advance(5 * 60_000);
+
+    const after = transport.calls.slice(before);
+    expect(after).toHaveLength(1);
+    // A REST read that asks no CI, answered with no CI, and no cold fill.
+    expect(after[0].call.revalidate).toBe(true);
+    expect(after[0].call.validators[URL]?.readCi).toBe(false);
+    expect(transport.calls.filter(({ call }) => !call.revalidate)).toHaveLength(coldFills);
+  });
+
+  it.each([
+    ["is answered", () => ({ unchanged: true })],
+    [
+      "fails",
+      () => {
+        throw new Error("the host went away");
+      },
+    ],
+  ])(
+    "leaves a kept row's first pending-CI read where it was when a hover before it %s",
+    async (_name, hoverAnswer) => {
+      const READER = {
+        sessionId: SESSION,
+        hostId: "host-1",
+        githubHost: GITHUB,
+        login: "active-user",
+      };
+      const start = Date.now();
+      const reads: { minute: number; readCi: boolean }[] = [];
+      const transport = new FakeTransport();
+      transport.answer = (call) => {
+        const readCi = call.validators[URL]?.readCi === true;
+        reads.push({ minute: (Date.now() - start) / 60_000, readCi });
+        if (!readCi) {
+          const answer = hoverAnswer();
+          return revalidation(call, Date.now(), () => answer);
+        }
+        return revalidation(
+          call,
+          Date.now(),
+          () => ({ unchanged: true }),
+          () => ({ read_at: Date.now(), state: "pending" }),
+        );
+      };
+      const { scheduler, client } = await tab({ transport });
+      // Kept from an earlier visit, read a minute ago with its ETag and CI pending.
+      client.recordRead(READER, URL, {
+        readAt: start - 60_000,
+        data: {
+          title: "Kept",
+          state: "OPEN",
+          isDraft: false,
+          author: "author-user",
+          requestedReviewers: [],
+          labels: [],
+          additions: 1,
+          deletions: 1,
+          changedFiles: 1,
+          updatedAt: start - 86_400_000,
+          headSha: HEAD,
+          baseRef: "main",
+          ci: { rollup: "pending", headSha: HEAD, source: "graphql" },
+        },
+        fields: [...GROUP_FIELDS.pull, "ci"],
+        validators: [{ group: "pull", etag: 'W/"kept"', readAt: start - 60_000 }],
+      });
+      scheduler.want(TARGET, VISIBLE);
+      await settle();
+      expect(transport.calls).toHaveLength(0);
+
+      // Its first pending-CI read is due 3 minutes after that kept read: 2 minutes from now.
+      await advance(2 * 60_000 - 10_000);
+      scheduler.hover([TARGET]);
+      await advance(10_000 + 2 * DUE_STEP_MS, 500);
+
+      expect(reads.map(({ readCi }) => readCi)).toEqual([false, true]);
+      expect(reads[1].minute).toBeGreaterThanOrEqual(2);
+      expect(reads[1].minute).toBeLessThan(2 + (2 * DUE_STEP_MS) / 60_000);
+    },
+  );
+
+  /**
+   * Two shown rows: the first cold-filled now, so confirmed at 15 minutes; the second at 10, so
+   * not due with it. Returns each row's release and when each revalidation of a row went.
+   */
+  async function twoRows() {
+    const start = Date.now();
+    const reads: { url: string; minute: number }[] = [];
+    const transport = new FakeTransport();
+    transport.answer = (call) => {
+      if (!call.revalidate) return transport.coldFill(call, Date.now());
+      for (const url of call.prUrls) reads.push({ url, minute: (Date.now() - start) / 60_000 });
+      return revalidation(call, Date.now(), () => ({ unchanged: true }));
+    };
+    const { scheduler } = await tab({ transport });
+    const releaseFirst = scheduler.want(TARGET, VISIBLE);
+    await settle();
+    await advance(10 * 60_000);
+    const releaseSecond = scheduler.want({ ...TARGET, url: urlOf(2) }, VISIBLE);
+    await settle();
+    return { scheduler, reads, releaseFirst, releaseSecond };
+  }
+
+  /** Hold the next reservation until the test answers it. */
+  function holdNextReservation(scheduler: PullRequestMetadataScheduler) {
+    let answer!: (allowed: boolean) => void;
+    vi.spyOn(
+      scheduler as unknown as { reserve: () => Promise<boolean> },
+      "reserve",
+    ).mockImplementationOnce(
+      () =>
+        new Promise<boolean>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    return (allowed: boolean) => answer(allowed);
+  }
+
+  it("still sends a hover that waited on the schedule's reservation when that one is refused", async () => {
+    const { scheduler, reads, releaseFirst } = await twoRows();
+    const answerReservation = holdNextReservation(scheduler);
+    // The first row's confirmation falls due; its reservation is slow.
+    await advance(5 * 60_000 + DUE_STEP_MS, 500);
+    scheduler.hover([{ ...TARGET, url: urlOf(2) }]);
+    await advance(2000, 500);
+    expect(reads).toEqual([]);
+
+    // Refused, and the first row is no longer shown: the schedule has nothing left to send.
+    answerReservation(false);
+    releaseFirst();
+    await advance(2 * DUE_STEP_MS, 500);
+
+    expect(reads.map(({ url }) => url)).toEqual([urlOf(2)]);
+  });
+
+  it("still confirms a row that fell due while a hover's reservation was out, when that one is refused", async () => {
+    const { scheduler, reads, releaseSecond } = await twoRows();
+    await advance(5 * 60_000 - 20_000);
+    const answerReservation = holdNextReservation(scheduler);
+    scheduler.hover([{ ...TARGET, url: urlOf(2) }]);
+    // The hover's reservation is slow; the first row's confirmation falls due meanwhile.
+    await advance(20_000 + DUE_STEP_MS, 500);
+    expect(reads).toEqual([]);
+
+    // Refused, and the hovered row is no longer shown: the hover has nothing left to send.
+    answerReservation(false);
+    releaseSecond();
+    await advance(2 * DUE_STEP_MS, 500);
+
+    expect(reads.map(({ url }) => url)).toEqual([URL]);
   });
 
   it("is read by the tab it happens in, never forwarded to the leader", async () => {

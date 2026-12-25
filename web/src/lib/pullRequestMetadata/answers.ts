@@ -209,16 +209,21 @@ export function recordRevalidateRow(
   refresh: boolean,
   /** When this tab sent the call, on the browser's clock. */
   sentAt?: number,
-): { outcome: RowOutcome; ciOwed: boolean } {
+): {
+  outcome: RowOutcome;
+  ciOwed: boolean;
+  /** The answer carried a CI read, done or held back: asked, or done by the host on its own. */
+  ciAnswered: boolean;
+} {
   const early = statusOutcome(row);
-  if (early) return { outcome: early, ciOwed: false };
+  if (early) return { outcome: early, ciOwed: false, ciAnswered: false };
   const reader = rowReader(row, sessionId, githubHost, stamp.hostId);
   const url = text(row.url);
-  if (!reader || !url) return { outcome: "unresolved", ciOwed: false };
+  if (!reader || !url) return { outcome: "unresolved", ciOwed: false, ciAnswered: false };
   const pull = record(row.pull);
   if (row.status === "missing") {
     client.recordMissing(reader, url, readAtOf(pull?.read_at) ?? stamp.readAt, sentAt);
-    return { outcome: "missing", ciOwed: false };
+    return { outcome: "missing", ciOwed: false, ciAnswered: false };
   }
   const pullReadAt = readAtOf(pull?.read_at);
   if (pull?.unchanged === true && sent.pull && pullReadAt !== undefined)
@@ -238,10 +243,10 @@ export function recordRevalidateRow(
   }
   const ci = record(row.ci);
   const ciReadAt = readAtOf(ci?.read_at);
-  if (!ci) return { outcome: "recorded", ciOwed: sent.readCi === true };
+  if (!ci) return { outcome: "recorded", ciOwed: sent.readCi === true, ciAnswered: false };
   if (ciReadAt === undefined || !("state" in ci) || ci.deferred === true || ci.failed === true)
-    return { outcome: "recorded", ciOwed: true };
+    return { outcome: "recorded", ciOwed: true, ciAnswered: true };
   const { data } = metadataFields({ ci: ci.state, ci_head_sha: ci.head_sha, ci_source: "graphql" });
   client.recordRead(reader, url, { data, fields: ["ci"], readAt: ciReadAt, refresh, sentAt });
-  return { outcome: "recorded", ciOwed: data.ci === undefined };
+  return { outcome: "recorded", ciOwed: data.ci === undefined, ciAnswered: true };
 }

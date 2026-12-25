@@ -1140,8 +1140,12 @@ export class PullRequestMetadataScheduler {
         );
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
-        // A hover asks no CI, so its answer leaves what the schedule owes.
-        if (outcome === "recorded" && !hover) state.ciOwed = recorded.ciOwed;
+        // A hover asks no CI; where the host read it anyway (a new head or base), that read is
+        // the schedule's confirmation, so one due next doesn't read the same CI again.
+        const ciAnswered = outcome === "recorded" && (!hover || recorded.ciAnswered);
+        if (ciAnswered) state.ciOwed = recorded.ciOwed;
+        if (hover && ciAnswered) state.ciAskedAt = this.now();
+        if (hover && ciAnswered && !recorded.ciOwed) state.askedAt = this.now();
         const after = this.client.lookup(sessionId, githubHost, state.target.url)?.data;
         if (
           after?.updatedAt !== before?.updatedAt ||
@@ -1149,7 +1153,9 @@ export class PullRequestMetadataScheduler {
         )
           state.reviewsDue = true;
         const observedCi =
-          outcome === "recorded" && sent.get(state.target.url)?.readCi === true && !recorded.ciOwed;
+          outcome === "recorded" &&
+          (sent.get(state.target.url)?.readCi === true || recorded.ciAnswered) &&
+          !recorded.ciOwed;
         state.pending = pendingAfter(state.pending, before, after, observedCi);
       }
       outcomes.push(outcome);
