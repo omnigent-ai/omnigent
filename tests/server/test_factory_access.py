@@ -873,6 +873,22 @@ async def test_factory_project_session_cleanup_and_delete(
         (split, evidence, False)
         for split in (False, True)
         for evidence in ("verified_stop", "stop_unavailable")
+    ]
+    + [
+        (False, history, False)
+        for history in (
+            "offline",
+            "unregistered",
+            "upgrade_required",
+            "timeout",
+            "teardown_in_progress",
+            "unknown",
+            "host_gone",
+            "unbound_child",
+            "unfiled_child",
+            "inheriting_child",
+            "relaunch",
+        )
     ],
 )
 async def test_project_cleanup_recovers_missing_family_history(
@@ -897,8 +913,10 @@ async def test_project_cleanup_recovers_missing_family_history(
     app, _provider = _app(db_uri, tmp_path, LiveFlags(), conversation_store=sessions)
     permissions = SqlAlchemyPermissionStore(db_uri)
     peer = None
-    retained_binding = history in {"verified_stop", "stop_unavailable"}
+    retained_binding = history not in {"representative_missing", "all_missing", "unbound_child"}
     probes = []
+    children = []
+    raced = False
     try:
         async with _client(app) as client:
             created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
@@ -927,12 +945,16 @@ async def test_project_cleanup_recovers_missing_family_history(
             if retained_binding:
                 host_id, runner_id = "a" * 32, "b" * 32
                 hosts = HostStore(db_uri)
-                hosts.upsert_on_connect(host_id, "example", ALICE)
+                if history != "unregistered":
+                    hosts.upsert_on_connect(host_id, "example", ALICE)
                 app.state.host_store = hosts
                 sessions.set_host_id(root.id, host_id, workspace="/tmp/example")
                 sessions.set_runner_id(root.id, runner_id)
                 tracking = SessionStopTracking()
-                tracking.started(root.id, runner_id)
+                if history != "unknown":
+                    tracking.started(root.id, runner_id)
+                if history == "teardown_in_progress":
+                    tracking.stopping(root.id, runner_id)
                 host_connection = app.state.host_registry.register(
                     host_id,
                     SimpleNamespace(),
@@ -940,7 +962,9 @@ async def test_project_cleanup_recovers_missing_family_history(
                         version="test",
                         frame_protocol_version=1,
                         name="example",
-                        capabilities=["session_stop_status"],
+                        capabilities=[]
+                        if history == "upgrade_required"
+                        else ["session_stop_status"],
                     ),
                     ALICE,
                 )
@@ -956,6 +980,8 @@ async def test_project_cleanup_recovers_missing_family_history(
                                 {"status": "stopped", "exit_confirmed": True}
                             )
                         elif frame["kind"] == "host.session_stop_status":
+                            if history == "timeout":
+                                continue
                             host_connection.pending_session_stop_status[
                                 frame["request_id"]
                             ].set_result(
@@ -973,7 +999,12 @@ async def test_project_cleanup_recovers_missing_family_history(
                             )
 
                 peer = asyncio.create_task(answer_host())
-                if history == "verified_stop":
+                if history in {
+                    "verified_stop",
+                    "unfiled_child",
+                    "inheriting_child",
+                    "relaunch",
+                }:
                     stopped = await client.post(
                         f"/v1/sessions/{root.id}/events",
                         headers=AS_ALICE,
@@ -983,6 +1014,32 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert tracking.status(root.id, runner_id) == "stopped"
                 retained = sessions.get_profile_host_binding(root.id)
                 assert (retained.host_id, retained.runner_id) == (host_id, runner_id)
+                if history in {"offline", "unregistered", "host_gone"}:
+                    assert app.state.host_registry.deregister(host_id)
+                    if history == "offline":
+                        hosts.set_offline(host_id)
+                    elif history == "host_gone":
+                        assert hosts.delete_host(host_id) is not None
+                        assert sessions.get_profile_host_binding(root.id).host_id is None
+
+            if history in {"unbound_child", "unfiled_child", "inheriting_child"}:
+                child = sessions.create_conversation(
+                    agent_id=AGENT_ID,
+                    parent_conversation_id=root.id,
+                    project_id=project_id,
+                    runner_id="d" * 32 if history == "unfiled_child" else None,
+                )
+                permissions.grant(ALICE, child.id, LEVEL_OWNER)
+                unfiled = await client.patch(
+                    f"/v1/sessions/{child.id}", headers=AS_ALICE, json={"project_id": ""}
+                )
+                assert unfiled.status_code == 200, unfiled.text
+                children.append(child.id)
+                if history == "unfiled_child":
+                    grandchild = sessions.create_conversation(
+                        agent_id=AGENT_ID, parent_conversation_id=child.id
+                    )
+                    children.append(grandchild.id)
 
             removed_ids = [root.id]
             if history == "all_missing":
@@ -1004,10 +1061,31 @@ async def test_project_cleanup_recovers_missing_family_history(
             )
 
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
-            with recorded_statements(
-                engines=[sessions._engine, sessions._conv_engine]
-            ) as statements:
-                response = await client.post(cleanup_url, headers=AS_ALICE)
+
+            def relaunch_before_detach(_connection, _cursor, _statement, *_args):
+                nonlocal raced
+                if (
+                    history == "relaunch"
+                    and not raced
+                    and (current_query_name() or "").endswith("move_session_family")
+                ):
+                    raced = True
+                    with sessions._engine.begin() as transaction:
+                        transaction.execute(
+                            sa.update(SqlConversationMetadata)
+                            .where(SqlConversationMetadata.id == root.id)
+                            .values(runner_id="c" * 32)
+                        )
+                    tracking.started(root.id, "c" * 32)
+
+            sa.event.listen(sessions._engine, "before_cursor_execute", relaunch_before_detach)
+            try:
+                with recorded_statements(
+                    engines=[sessions._engine, sessions._conv_engine]
+                ) as statements:
+                    response = await client.post(cleanup_url, headers=AS_ALICE)
+            finally:
+                sa.event.remove(sessions._engine, "before_cursor_execute", relaunch_before_detach)
 
             if mixed_project:
                 assert response.status_code == 409, response.text
@@ -1022,29 +1100,55 @@ async def test_project_cleanup_recovers_missing_family_history(
                 assert SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE) is not None
                 return
 
-            if history == "stop_unavailable":
+            refusals = {
+                "stop_unavailable": ("partly_completed", True),
+                "offline": ("partly_completed", True),
+                "unregistered": ("partly_completed", True),
+                "upgrade_required": ("host_upgrade_required", True),
+                "timeout": ("partly_completed", True),
+                "teardown_in_progress": ("partly_completed", True),
+                "unknown": ("missing_history_stop_unavailable", False),
+                "host_gone": ("missing_history_stop_unavailable", False),
+                "inheriting_child": ("partly_completed", True),
+                "relaunch": ("partly_completed", True),
+            }
+            if history in refusals:
                 assert response.status_code == 409, response.text
                 error = response.json()["error"]
-                assert error["cleanup_code"] == "missing_history_stop_unavailable"
-                assert error["session_id"] == root.id and error["retryable"] is False
-                assert root.id in error["message"] and "administrator" in error["message"]
-                assert not any(map(is_write_statement, statements))
+                assert (error["cleanup_code"], error["retryable"]) == refusals[history]
                 assert sessions.get_session_family_placements(anchor_id) == expected_placements
-                assert not sessions.get_conversation(sibling.id).archived
-            else:
-                assert response.status_code == 200 and response.json()["remaining"] is False, (
-                    response.text
-                )
+                if history != "relaunch":
+                    assert not any(map(is_write_statement, statements))
+                    assert not sessions.get_conversation(sibling.id).archived
+                if history in {"unknown", "host_gone"}:
+                    assert error["session_id"] == root.id and root.id in error["message"]
+                    assert "project cleanup can't proceed" in error["message"]
+                    assert "administrator" not in error["message"]
+                if history != "relaunch":
+                    return
+                assert raced and sessions.get_profile_host_binding(root.id).runner_id == "c" * 32
+                pending = await client.post(cleanup_url, headers=AS_ALICE)
+                assert pending.status_code == 409 and pending.json()["error"]["retryable"] is True
+                assert sessions.get_session_family_placements(anchor_id) == expected_placements
+                tracking.completed(root.id, "c" * 32)
+                response = await client.post(cleanup_url, headers=AS_ALICE)
+
+            assert response.status_code == 200 and response.json()["remaining"] is False, (
+                response.text
+            )
+            for child_id in children:
+                child = sessions.get_conversation(child_id)
+                assert child is not None and not child.archived and child.project_id is None
             if retained_binding:
                 status_queries = [
                     frame for frame in probes if frame["kind"] == "host.session_stop_status"
                 ]
                 assert status_queries and all(
-                    (frame["session_id"], frame["runner_id"]) == (root.id, runner_id)
+                    frame["session_id"] == root.id and frame["runner_id"] in {runner_id, "c" * 32}
                     for frame in status_queries
                 )
-                if history == "stop_unavailable":
-                    return
+                if history == "relaunch":
+                    assert status_queries[-1]["runner_id"] == "c" * 32
 
             assert sessions.get_session_family_placements(anchor_id) == {
                 root.id: None,
