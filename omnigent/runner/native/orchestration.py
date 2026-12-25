@@ -2079,7 +2079,7 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
-    clear_bridge_state(bridge_dir)
+    await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
     # opencode reads providers, MCP, plugins and permissions only from its config
@@ -2314,7 +2314,9 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
-        write_bridge_state(
+        # Joined: a cancelled launch must not publish state after its server closes.
+        await to_thread_joined(
+            write_bridge_state,
             bridge_dir,
             OpenCodeNativeBridgeState(
                 session_id=session_id,
@@ -2325,6 +2327,8 @@ async def _auto_create_opencode_terminal(
                 xdg_config_home=str(server.xdg_config_home),
                 model_override=model_override,
                 workspace=workspace,
+                server_pid=server.process.pid if server.process is not None else None,
+                server_start_id=getattr(server, "process_start_id", None),
             ),
         )
     except BaseException:
@@ -2443,13 +2447,14 @@ async def _supervise_opencode_forwarder(
     try:
         await forwarder.run()
     finally:
-        leftover = _AUTO_OPENCODE_SERVERS.pop(session_id, None)
-        if leftover is not None:
-            with contextlib.suppress(Exception):
-                await leftover.close()
-        elif server is not None:
-            with contextlib.suppress(Exception):
-                await server.close()
+        # Only retire our own launch: a relaunch may already have replaced this session's
+        # server. Keep bridge state intact so _prepare_opencode_native_fork retains the
+        # originating workspace boundary; bridge-state clients fail closed via server_pid and
+        # server_start_id once this process exits.
+        if _AUTO_OPENCODE_SERVERS.get(session_id) is server:
+            _AUTO_OPENCODE_SERVERS.pop(session_id, None)
+        with contextlib.suppress(Exception):
+            await server.close()
 
 
 # Permission decisions can park a human approval card server-side
