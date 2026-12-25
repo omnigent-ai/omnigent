@@ -29,14 +29,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import logging
 import math
 import threading
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
+from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     audit_event_logger,
@@ -48,6 +51,7 @@ from omnigent.debug_logging import (
 from omnigent.errors import ErrorImpact, ErrorPhase
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.runtime import disconnect_outcome, inflight_text, pending_elicitations
+from omnigent.server.feature_flags import resumable_session_stream_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -103,6 +107,132 @@ class _Subscriber:
 
 _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
 
+_RING_MAX_EVENTS = 2048
+_RING_MAX_RETAINED = 4096
+_RING_RETENTION_S = 600.0
+_RING_PRUNE_BUDGET = 8
+
+
+@dataclass(eq=False)
+class _Ring:
+    """Recent sequenced events of one conversation, for resuming a stream."""
+
+    generation: int
+    events: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=_RING_MAX_EVENTS))
+    last_seq: int = 0
+    idle_deadline: float | None = None
+
+    @property
+    def epoch(self) -> str:
+        """The cursor epoch clients must echo to resume from this ring."""
+        return f"{inflight_text.stream_epoch()}:{self.generation}"
+
+
+_rings: WorkspaceScopedCache[str, _Ring] = WorkspaceScopedCache()
+_idle_rings: deque[tuple[float, int, str, _Ring]] = deque()
+_ring_generations = itertools.count(1)
+_ring_count = 0
+_rings_created = False
+
+
+def _drop_rings() -> None:
+    """Forget every retained event once the feature is off."""
+    global _rings_created, _ring_count
+    with _lock:
+        _rings.clear()
+        _idle_rings.clear()
+        _ring_count = 0
+        _rings_created = False
+
+
+def _forget_ring_locked(workspace_id: int, conversation_id: str, ring: _Ring) -> bool:
+    """Drop *ring* if it is still the conversation's current ring."""
+    global _ring_count
+    with workspace_scope(workspace_id):
+        if _rings.get(conversation_id) is not ring:
+            return False
+        _rings.pop(conversation_id, None)
+    _ring_count -= 1
+    return True
+
+
+def _mark_ring_idle_locked(conversation_id: str, now: float) -> None:
+    """Start the retention window of the conversation's ring once nobody watches it."""
+    ring = _rings.get(conversation_id)
+    if ring is not None and ring.idle_deadline is None:
+        ring.idle_deadline = now + _RING_RETENTION_S
+        _idle_rings.append((ring.idle_deadline, current_workspace_id(), conversation_id, ring))
+
+
+def _prune_idle_rings_locked(now: float, evict_one: bool = False) -> bool:
+    """Drop idle rings past their deadline, examining at most a fixed budget of entries.
+
+    With *evict_one*, the oldest idle ring is dropped before its deadline; returns whether it was.
+    """
+    for _ in range(_RING_PRUNE_BUDGET):
+        if not _idle_rings:
+            return False
+        deadline, workspace_id, conversation_id, ring = _idle_rings[0]
+        if ring.idle_deadline == deadline and deadline > now and not evict_one:
+            return False
+        _idle_rings.popleft()
+        if (
+            ring.idle_deadline == deadline
+            and _forget_ring_locked(workspace_id, conversation_id, ring)
+            and evict_one
+        ):
+            return True
+    return False
+
+
+def _attach_ring_locked(
+    conversation_id: str, resume_epoch: str | None, after_seq: int | None
+) -> tuple[_Ring | None, list[dict[str, Any]] | None]:
+    """Return the conversation's ring and the events after *after_seq*, if resumable.
+
+    The ring is ``None`` when the process already retains its cap of watched rings.
+    """
+    global _rings_created, _ring_count
+    now = time.monotonic()
+    _prune_idle_rings_locked(now)
+    ring = _rings.get(conversation_id)
+    if ring is None or (ring.idle_deadline is not None and now >= ring.idle_deadline):
+        if ring is None:
+            if _ring_count >= _RING_MAX_RETAINED and not _prune_idle_rings_locked(
+                now, evict_one=True
+            ):
+                return None, None
+            _ring_count += 1
+        ring = _Ring(generation=next(_ring_generations))
+        _rings[conversation_id] = ring
+        _rings_created = True
+    ring.idle_deadline = None
+    if resume_epoch != ring.epoch or after_seq is None:
+        return ring, None
+    floor = ring.events[0]["session_seq"] if ring.events else ring.last_seq + 1
+    if not floor - 1 <= after_seq <= ring.last_seq:
+        return ring, None
+    return ring, [event for event in ring.events if event["session_seq"] > after_seq]
+
+
+def _enqueue_locked(
+    conversation_id: str,
+    subs: set[_Subscriber],
+    subscriber: _Subscriber,
+    item: dict[str, Any] | object,
+) -> bool:
+    """Enqueue under ``_lock``, dropping a slot whose loop has closed."""
+    try:
+        if subscriber.loop.is_closed():
+            raise RuntimeError("subscriber loop is closed")
+        subscriber.enqueue(item)
+    except RuntimeError:
+        subs.discard(subscriber)
+        if not subs:
+            _subscribers.pop(conversation_id, None)
+        return False
+    return True
+
 
 def _schedule_delivery(
     conversation_id: str,
@@ -116,16 +246,24 @@ def _schedule_delivery(
         subs = _subscribers.get(conversation_id)
         if subs is None or subscriber not in subs:
             return False
-        try:
-            if subscriber.loop.is_closed():
-                raise RuntimeError("subscriber loop is closed")
-            subscriber.enqueue(item)
-        except RuntimeError:
-            subs.discard(subscriber)
-            if not subs:
-                _subscribers.pop(conversation_id, None)
-            return False
-        return True
+        return _enqueue_locked(conversation_id, subs, subscriber, item)
+
+
+def _publish_sequenced(conversation_id: str, event: dict[str, Any]) -> int:
+    """Number, retain and fan out *event* in one lock hold so subscribers see seq order."""
+    with _lock:
+        _prune_idle_rings_locked(time.monotonic())
+        ring = _rings.get(conversation_id)
+        if ring is not None:
+            ring.last_seq += 1
+            event = {**event, "session_seq": ring.last_seq}
+            ring.events.append(event)
+        subs = _subscribers.get(conversation_id)
+        if not subs:
+            return 0
+        return sum(
+            _enqueue_locked(conversation_id, subs, subscriber, event) for subscriber in list(subs)
+        )
 
 
 # ── SSE-event debug logging (ZeroBus table and/or local file; see
@@ -369,10 +507,11 @@ def publish(
     """
     Broadcast an event to every active subscriber of the given
     conversation (called from sync workflow thread). The event
-    payload is delivered verbatim — no sequence number or other
-    ordering field is added on the wire. Events emitted while no
-    subscriber is connected are dropped silently; reconnecting
-    clients use the snapshot endpoint, not replay.
+    payload is delivered verbatim unless ``resumable_session_stream``
+    is on and the conversation has a ring, which adds ``session_seq``
+    and retains the event for :func:`subscribe` to replay. Otherwise
+    events emitted while no subscriber is connected are dropped
+    silently; reconnecting clients use the snapshot endpoint.
 
     No-op when ``_subscribers`` has no entry for this
     ``conversation_id`` (typical between turns when nothing is
@@ -417,6 +556,10 @@ def publish(
         return 0
     if live_event is None:
         return 0
+    if resumable_session_stream_enabled():
+        return _publish_sequenced(conversation_id, live_event)
+    if _rings_created:
+        _drop_rings()
     with _lock:
         subs = list(_subscribers.get(conversation_id, ()))
     scheduled = 0
@@ -490,6 +633,8 @@ async def subscribe(
     ready_event: dict[str, Any] | None = None,
     pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
     on_subscribed: Callable[[], Awaitable[Iterable[dict[str, Any]]]] | None = None,
+    resume_epoch: str | None = None,
+    after_seq: int | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """
     Subscribe to live events for a conversation.
@@ -554,6 +699,10 @@ async def subscribe(
         first guarantees no delta is dropped between snapshot and tail.
         Best-effort: exceptions are swallowed so a slow/failing snapshot
         never blocks live delivery. ``None`` skips the snapshot.
+    :param resume_epoch: The ``epoch`` of an earlier ``session.stream_ready``.
+    :param after_seq: The last ``session_seq`` the client received; with a matching
+        *resume_epoch* and while still retained, later events replay instead of
+        *pre_ready_snapshot*.
     :returns: An async iterator of event dicts. Each event is
         yielded verbatim as it was passed to :func:`publish`,
         plus synthetic heartbeat dicts when *heartbeat_interval_s*
@@ -562,8 +711,21 @@ async def subscribe(
         bounded event queue.
     """
     entry = _Subscriber(asyncio.get_running_loop())
+    ring: _Ring | None = None
+    replay: list[dict[str, Any]] | None = None
+    stream_ready: dict[str, Any] | None = None
+    resumable = resumable_session_stream_enabled()
     with _lock:
         _subscribers.setdefault(conversation_id, set()).add(entry)
+        if resumable:
+            ring, replay = _attach_ring_locked(conversation_id, resume_epoch, after_seq)
+            if ring is not None:
+                stream_ready = {
+                    "type": "session.stream_ready",
+                    "epoch": ring.epoch,
+                    "session_seq": ring.last_seq,
+                    "resumed": replay is not None,
+                }
     # Read the pre-ready snapshot synchronously here — after slot
     # registration, before the ``yield`` below suspends. On the Omnigent event
     # loop (where the relay calls ``publish``) nothing runs in between, so
@@ -573,7 +735,7 @@ async def subscribe(
     # into BOTH, which render twice.
     try:
         pre_ready_events: list[dict[str, Any]] = (
-            list(pre_ready_snapshot()) if pre_ready_snapshot is not None else []
+            list(pre_ready_snapshot()) if pre_ready_snapshot is not None and replay is None else []
         )
     except Exception:
         _logger.debug(
@@ -585,7 +747,9 @@ async def subscribe(
     try:
         if ready_event is not None:
             yield ready_event
-        for pre_ready_event in pre_ready_events:
+        if stream_ready is not None:
+            yield stream_ready
+        for pre_ready_event in replay or pre_ready_events:
             yield pre_ready_event
         if on_subscribed is not None:
             # Gather the snapshot AFTER the slot is registered (above) so a
@@ -617,7 +781,12 @@ async def subscribe(
                     # SSE read-timeout something to fire against if
                     # the socket has gone half-open (e.g. after a
                     # laptop sleep).
-                    yield {"type": "session.heartbeat"}
+                    heartbeat: dict[str, Any] = {"type": "session.heartbeat"}
+                    if ring is not None:
+                        with _lock:
+                            if not entry.pending and _rings.get(conversation_id) is ring:
+                                heartbeat["session_seq"] = ring.last_seq
+                    yield heartbeat
                     continue
             if item is _DONE:
                 return
@@ -635,3 +804,7 @@ async def subscribe(
                 subs.discard(entry)
                 if not subs:
                     _subscribers.pop(conversation_id, None)
+                    if _rings_created:
+                        _mark_ring_idle_locked(conversation_id, time.monotonic())
+            if _rings_created:
+                _prune_idle_rings_locked(time.monotonic())

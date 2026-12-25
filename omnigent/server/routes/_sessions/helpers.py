@@ -11800,6 +11800,8 @@ async def _stream_live_events(
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
+    resume_epoch: str | None = None,
+    after_seq: int | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -11871,6 +11873,8 @@ async def _stream_live_events(
     :param viewer_owns_session: Whether this viewer owns the session, asked at most
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
+    :param resume_epoch: Forwarded to :func:`session_stream.subscribe`.
+    :param after_seq: Forwarded to :func:`session_stream.subscribe`.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11903,6 +11907,8 @@ async def _stream_live_events(
                 # awaits and is not dedup-sensitive.
                 pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
                 on_subscribed=on_subscribed,
+                resume_epoch=resume_epoch,
+                after_seq=after_seq,
             )
         ) as live_events:
             async for event in live_events:

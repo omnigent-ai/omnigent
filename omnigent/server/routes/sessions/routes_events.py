@@ -5428,6 +5428,8 @@ def register_events_routes(
         request: Request,
         session_id: str,
         idle: bool = False,
+        epoch: str | None = None,
+        after_seq: int | None = None,
     ) -> StreamingResponse:
         """
         Subscribe to the session's live SSE event stream.
@@ -5454,6 +5456,9 @@ def register_events_routes(
             at connect time (tab backgrounded ≥ its debounce). An
             idle *flip* mid-view arrives as a reconnect carrying the
             new value — there is no separate update endpoint.
+        :param epoch: The ``epoch`` from an earlier ``session.stream_ready`` frame.
+        :param after_seq: The last ``session_seq`` received under *epoch*; the
+            missed events replay when ``resumable_session_stream`` still holds them.
         :returns: An SSE :class:`StreamingResponse`.
         :raises OmnigentError: 404 if no session exists.
         """
@@ -5586,6 +5591,8 @@ def register_events_routes(
                     auth_provider=auth_provider,
                     permission_store=permission_store,
                 ),
+                resume_epoch=epoch,
+                after_seq=after_seq,
             ),
             media_type="text/event-stream",
             headers={

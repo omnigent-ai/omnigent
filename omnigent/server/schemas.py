@@ -4762,9 +4762,12 @@ class _SSEEventBase(BaseModel):
         producer side (before serialization) and on session-scoped
         events that the runtime publishes directly without
         sequencing.
+    :param session_seq: Per-session event number from the resumable session
+        stream, e.g. ``42``; omitted when the stream does not number events.
     """
 
     sequence_number: int | None = None
+    session_seq: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
     model_config = ConfigDict(extra="ignore")
 
@@ -5766,6 +5769,22 @@ class SessionHeartbeatEvent(_SSEEventBase):
     server_time: str | None = None
 
 
+class SessionStreamReadyEvent(_SSEEventBase):
+    """
+    Resume cursor sent after the ready heartbeat on a resumable session stream.
+
+    :param type: Always ``"session.stream_ready"``.
+    :param epoch: Echo as ``epoch`` on reconnect, with the last ``session_seq``
+        the client applied as ``after_seq``; this frame's ``session_seq`` is only
+        that baseline when the stream sent a snapshot instead of resuming.
+    :param resumed: Whether the missed events are replayed after this frame.
+    """
+
+    type: Literal["session.stream_ready"]
+    epoch: str
+    resumed: bool
+
+
 class PresenceViewer(BaseModel):
     """
     One user currently viewing a session (holding its SSE stream open).
@@ -6571,6 +6590,7 @@ ServerStreamEvent = Annotated[
     | OutputFileDoneEvent
     | HeartbeatEvent
     | SessionHeartbeatEvent
+    | SessionStreamReadyEvent
     # ── Transient (SSE-only) — synchronous decision request ────
     | ElicitationRequestEvent
     | ElicitationResolvedEvent

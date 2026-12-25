@@ -128,6 +128,7 @@ class Feature(StrEnum):
     BOUNDED_STORE_READS = "bounded_store_reads"
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    RESUMABLE_SESSION_STREAM = "resumable_session_stream"
 
 
 class FeatureIntent(StrEnum):
@@ -968,6 +969,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
+    FeatureDefinition(
+        feature=Feature.RESUMABLE_SESSION_STREAM,
+        description=(
+            "Number session stream events per session and keep the last 2048 for 10 minutes "
+            "after the last viewer leaves, so a reconnecting stream replays only what it missed"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1171,6 +1183,11 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def resumable_session_stream_enabled() -> bool:
+    """Whether the session stream numbers, retains and replays events, read on each use."""
+    return _serving_feature_enabled(Feature.RESUMABLE_SESSION_STREAM)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

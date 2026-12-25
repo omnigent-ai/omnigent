@@ -1078,6 +1078,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "browser.action_request",
             "description": "Always `\"browser.action_request\"`.",
@@ -1113,6 +1126,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.cancelled",
@@ -1716,6 +1742,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "task_id": {
             "description": "Identifier of the client-side task being cancelled, e.g. `\"resp_async_abc\"`.",
             "title": "Task Id",
@@ -2080,6 +2119,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "summary": {
             "anyOf": [
               {
@@ -2220,6 +2272,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.compaction.failed",
             "description": "Always `\"response.compaction.failed\"`.",
@@ -2248,6 +2313,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "started_at": {
             "anyOf": [
@@ -2295,6 +2373,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.completed",
@@ -3207,6 +3298,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.created",
             "description": "Always `\"response.created\"`.",
@@ -3339,6 +3443,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.elicitation_request",
@@ -3512,6 +3629,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.elicitation_resolved",
@@ -3700,6 +3830,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "source": {
             "description": "Origin of the error -- `\"llm\"` for LLM-call failures, `\"execution\"` for timeouts, `\"tool\"` for tool failures, `\"harness\"` for harness process failures.",
@@ -4106,6 +4249,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "source": {
             "default": "execution",
@@ -4654,6 +4810,19 @@
             "description": "ISO 8601 UTC timestamp at emission, e.g. `\"2026-04-27T15:30:00Z\"`. `None` when the producer chose not to populate it (legacy emitters).",
             "title": "Server Time"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.heartbeat",
             "description": "Always `\"response.heartbeat\"`.",
@@ -4997,6 +5166,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.in_progress",
             "description": "Always `\"response.in_progress\"`.",
@@ -5201,6 +5383,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.incomplete",
@@ -6788,6 +6983,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.output_file.done",
             "description": "Always `\"response.output_file.done\"`.",
@@ -6823,6 +7031,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.output_item.done",
@@ -6898,6 +7119,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.output_text.delta",
@@ -7168,6 +7402,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.policy_denied",
@@ -7959,6 +8206,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.queued",
             "description": "Always `\"response.queued\"`.",
@@ -8068,6 +8328,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.reasoning.started",
             "description": "Always `\"response.reasoning.started\"`.",
@@ -8101,6 +8374,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.reasoning_summary_text.delta",
@@ -8136,6 +8422,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "response.reasoning_text.delta",
@@ -8476,6 +8775,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "source": {
             "description": "Origin of the retried failure \u2014 `\"llm\"` for LLM-call retries, `\"tool\"` for tool-call retries.",
@@ -9841,6 +10153,7 @@
             "session.resource.deleted": "#/components/schemas/SessionResourceDeletedEvent",
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
+            "session.stream_ready": "#/components/schemas/SessionStreamReadyEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
             "session.terminal_pending": "#/components/schemas/SessionTerminalPendingEvent",
@@ -9965,6 +10278,9 @@
             "$ref": "#/components/schemas/SessionHeartbeatEvent"
           },
           {
+            "$ref": "#/components/schemas/SessionStreamReadyEvent"
+          },
+          {
             "$ref": "#/components/schemas/ElicitationRequestEvent"
           },
           {
@@ -10063,6 +10379,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.agent_changed",
             "description": "Always `\"session.agent_changed\"`.",
@@ -10114,6 +10443,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.background_tasks",
             "description": "Always `\"session.background_tasks\"`.",
@@ -10159,6 +10501,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "truncated": {
             "default": false,
@@ -10209,6 +10564,19 @@
             "title": "Session Id",
             "type": "string"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.changed_files.invalidated",
             "description": "Always `\"session.changed_files.invalidated\"`.",
@@ -10255,6 +10623,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.child_session.updated",
             "description": "Always `\"session.child_session.updated\"`.",
@@ -10297,6 +10678,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.codex_approval_mode",
             "description": "Always `\"session.codex_approval_mode\"`.",
@@ -10337,6 +10731,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.collaboration_mode",
@@ -11200,6 +11607,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.created",
             "description": "Always `\"session.created\"`.",
@@ -11907,6 +12327,19 @@
             "description": "ISO 8601 UTC timestamp at emission, e.g. `\"2026-05-25T10:30:00Z\"`. `None` when the producer chose not to populate it.",
             "title": "Server Time"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.heartbeat",
             "description": "Always `\"session.heartbeat\"`.",
@@ -11939,6 +12372,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.input.consumed",
@@ -12027,6 +12473,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.interrupted",
@@ -12263,6 +12722,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.journal.appended",
@@ -13143,6 +13615,19 @@
             "title": "Servers",
             "type": "object"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.mcp_startup",
             "description": "Always `\"session.mcp_startup\"`.",
@@ -13345,6 +13830,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.model",
             "description": "Always `\"session.model\"`.",
@@ -13380,6 +13878,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.model_options",
@@ -13505,6 +14016,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.permission_mode",
             "description": "Always `\"session.permission_mode\"`.",
@@ -13540,6 +14064,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.presence",
@@ -13903,6 +14440,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.reasoning_effort",
             "description": "Always `\"session.reasoning_effort\"`.",
@@ -14087,6 +14637,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.resource.created",
             "description": "Always `\"session.resource.created\"`.",
@@ -14131,6 +14694,19 @@
             "description": "Owning session/conversation id.",
             "title": "Session Id",
             "type": "string"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "session.resource.deleted",
@@ -15348,6 +15924,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "stage": {
             "description": "The launch stage just entered, e.g. `\"provisioning\"` \u2014 see `SandboxStatus` for the full pipeline order.",
             "enum": [
@@ -15662,6 +16251,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "status": {
             "description": "New session status. `\"launching\"` (session or child task created, but no concrete harness start observed), `\"idle\"` (no loop running), `\"running\"` (loop executing), `\"waiting\"` (parent turn parked on the async-work drain, or a claude-native turn that ended with a background agent running), or `\"failed\"` (terminal failure).",
             "enum": [
@@ -15687,6 +16289,60 @@
           "status"
         ],
         "title": "SessionStatusEvent",
+        "type": "object"
+      },
+      "SessionStreamReadyEvent": {
+        "description": "Resume cursor sent after the ready heartbeat on a resumable session stream.",
+        "properties": {
+          "epoch": {
+            "description": "Echo as `epoch` on reconnect, with the last `session_seq` the client applied as `after_seq`; this frame's `session_seq` is only that baseline when the stream sent a snapshot instead of resuming.",
+            "title": "Epoch",
+            "type": "string"
+          },
+          "resumed": {
+            "description": "Whether the missed events are replayed after this frame.",
+            "title": "Resumed",
+            "type": "boolean"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
+          "type": {
+            "const": "session.stream_ready",
+            "description": "Always `\"session.stream_ready\"`.",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "epoch",
+          "resumed"
+        ],
+        "title": "SessionStreamReadyEvent",
         "type": "object"
       },
       "SessionSupersededEvent": {
@@ -15720,6 +16376,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "target_conversation_id": {
             "description": "The conversation to follow to, e.g. `\"conv_new\"`.",
@@ -15761,6 +16430,19 @@
             "description": "Owning session/conversation id.",
             "title": "Session Id",
             "type": "string"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "terminal_id": {
             "description": "Opaque terminal resource id, e.g. `\"terminal_zsh_s1\"`.",
@@ -15912,6 +16594,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "session.terminal_pending",
             "description": "Always `\"session.terminal_pending\"`.",
@@ -15947,6 +16642,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "title": {
             "description": "Title the session is now on, e.g. `\"auth-refactor\"`. Category: **transient** (SSE-only). The server also writes `title` on the conversation, so on reconnect clients restore the name from the session snapshot rather than from a replayed event.",
@@ -16038,6 +16746,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "todos": {
             "description": "Current native Plan/TODO items from a harness. Each entry is a raw dict with `content` (str), `status` (`\"pending\"` | `\"in_progress\"` | `\"completed\"`), and `activeForm` (str, display activity) keys, e.g. `[{\"content\": \"Fix the bug\", \"status\": \"in_progress\", \"activeForm\": \"Fixing the bug\"}]`. Category: **transient** (SSE-only). On reconnect, clients seed the panel from the session snapshot's `todos` field, which is restored from persisted metadata at snapshot build time.",
@@ -16228,6 +16949,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "total_cost_usd": {
             "anyOf": [
@@ -17271,6 +18005,19 @@
             "default": null,
             "title": "Sequence Number"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "response.function_call_output.delta",
             "description": "Always `\"response.function_call_output.delta\"`.",
@@ -17307,6 +18054,19 @@
             "title": "Session Id",
             "type": "string"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "turn.cancelled",
             "description": "Fixed literal `\"turn.cancelled\"`.",
@@ -17341,6 +18101,19 @@
             "description": "Session/conversation identifier, e.g. `\"conv_abc123\"`.",
             "title": "Session Id",
             "type": "string"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "turn.completed",
@@ -17383,6 +18156,19 @@
             "title": "Session Id",
             "type": "string"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "turn.failed",
             "description": "Fixed literal `\"turn.failed\"`.",
@@ -17418,6 +18204,19 @@
             "title": "Session Id",
             "type": "string"
           },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
+          },
           "type": {
             "const": "turn.started",
             "description": "Fixed literal `\"turn.started\"`.",
@@ -17451,6 +18250,19 @@
             ],
             "default": null,
             "title": "Sequence Number"
+          },
+          "session_seq": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Session Seq"
           },
           "type": {
             "const": "ui.open_file",
@@ -31786,6 +32598,40 @@
               "default": false,
               "title": "Idle",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "The `epoch` from an earlier `session.stream_ready` frame.",
+            "in": "query",
+            "name": "epoch",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Epoch"
+            }
+          },
+          {
+            "description": "The last `session_seq` received under *epoch*; the missed events replay when `resumable_session_stream` still holds them.",
+            "in": "query",
+            "name": "after_seq",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After Seq"
             }
           }
         ],
