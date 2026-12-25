@@ -64,24 +64,26 @@ _LLM_PHASES = frozenset({"PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"})
 _llm_policy_allow_until: dict[str, float] = {}
 
 
-def set_llm_policy_allow_window(conversation_id: str, seconds: object) -> None:
+def set_llm_policy_allow_window(conversation_id: str, seconds: str | None) -> None:
     """
     Record how long a session's LLM-phase checks may allow without the server.
 
+    Called when the runner receives a message, so the window counts from the
+    server's answer rather than from when a buffered message starts its turn.
+
     :param conversation_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
-    :param seconds: The turn body's ``llm_policy_allow_seconds``, e.g. ``29.5``.
-        Anything but a finite positive number clears the session's window.
+    :param seconds: The server's ``X-Omnigent-LLM-Policy-Allow-Seconds`` header,
+        e.g. ``"29.500"``. Anything but a finite positive number clears the window.
     """
-    if (
-        isinstance(seconds, bool)
-        or not isinstance(seconds, (int, float))
-        or not math.isfinite(seconds)
-        or seconds <= 0
-    ):
+    try:
+        allow_seconds = float(seconds) if seconds is not None else 0.0
+    except ValueError:
+        allow_seconds = 0.0
+    if not math.isfinite(allow_seconds) or allow_seconds <= 0:
         _llm_policy_allow_until.pop(conversation_id, None)
         return
     _llm_policy_allow_until[conversation_id] = time.monotonic() + min(
-        float(seconds), MAX_ALLOW_CACHE_SECONDS
+        allow_seconds, MAX_ALLOW_CACHE_SECONDS
     )
 
 

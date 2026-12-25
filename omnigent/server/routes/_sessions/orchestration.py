@@ -120,7 +120,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
-    LLM_POLICY_ALLOW_FIELD,
+    LLM_POLICY_ALLOW_HEADER,
     ElicitationRequest,
     EvaluationContext,
     PolicyResult,
@@ -10517,11 +10517,13 @@ async def _forward_event_to_runner(
                 runner_body["content"] = await role_backlog.content(
                     conv, runner_body["content"], waiting_inputs, context_harness
                 )
-    runner_body.pop(LLM_POLICY_ALLOW_FIELD, None)
+    forward_options: dict[str, Any] = {}
     if body.type == "message" and agent is not None:
         llm_policy_allow_seconds = await asyncio.to_thread(_llm_policy_allow_seconds, conv, agent)
         if llm_policy_allow_seconds is not None:
-            runner_body[LLM_POLICY_ALLOW_FIELD] = llm_policy_allow_seconds
+            forward_options["headers"] = {
+                LLM_POLICY_ALLOW_HEADER: f"{llm_policy_allow_seconds:.3f}"
+            }
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)
@@ -10530,6 +10532,7 @@ async def _forward_event_to_runner(
             f"/v1/sessions/{session_id}/events",
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
+            **forward_options,
         )
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
@@ -13771,6 +13774,13 @@ def _build_policy_engine_for_context(
     if not automation_kwargs and _no_policy_applies(
         spec, session_id, conv, ctx.phase, ctx.tool_name
     ):
+        fresh = conversation_store.get_conversation(session_id, label_keys=())
+        if fresh is None or (conv.agent_id is not None and fresh.agent_id != conv.agent_id):
+            raise OmnigentError(
+                f"Session {session_id!r} no longer resolves to agent {conv.agent_id!r}; "
+                f"the spec this engine would enforce is stale. Re-resolve and retry.",
+                code=ErrorCode.CONFLICT,
+            )
         return PolicyEngine(
             policies=[],
             label_defs={},

@@ -24,17 +24,22 @@ verdict (non-2xx) or an unexpected error stays an ERROR naming the mode.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
 import httpx
 import pytest
 
+from omnigent.policies.types import LLM_POLICY_ALLOW_HEADER
 from omnigent.runner import policy_proxy
 from omnigent.runner.policy_proxy import (
     _evaluate_policy_via_omnigent,
 )
 from omnigent.util import http_retry
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
+from tests.runner.conftest import _build_native_app, _runner_client
 
 _RUNNER_LOGGER = "omnigent.runner.app"
 
@@ -353,16 +358,56 @@ async def test_success_deny_verdict_passed_through() -> None:
 async def test_llm_phases_skip_the_server_only_inside_the_allow_window() -> None:
     """Inside the server-granted window only LLM phases allow without asking the server."""
     server = _StatusServerClient(200, {"result": "POLICY_ACTION_DENY", "reason": "blocked"})
-    policy_proxy.set_llm_policy_allow_window("conv_test", 30)
+    policy_proxy.set_llm_policy_allow_window("conv_test", "30")
     try:
         assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_ALLOW"
         assert (await _run(server, "PHASE_LLM_RESPONSE"))["action"] == "POLICY_ACTION_ALLOW"
         assert (await _run(server, "PHASE_TOOL_CALL"))["action"] == "POLICY_ACTION_DENY"
         policy_proxy.clear_llm_policy_allow_windows()
         assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_DENY"
-        policy_proxy.set_llm_policy_allow_window("conv_test", 30)
+        policy_proxy.set_llm_policy_allow_window("conv_test", "30")
         policy_proxy.set_llm_policy_allow_window("conv_test", None)
         assert (await _run(server, "PHASE_LLM_REQUEST"))["action"] == "POLICY_ACTION_DENY"
+    finally:
+        policy_proxy.clear_llm_policy_allow_windows()
+
+
+async def test_allow_window_opens_only_from_the_server_header_when_a_message_arrives() -> None:
+    """A forged body field opens nothing, and a buffered turn's dispatch never reopens it."""
+    gate = asyncio.Event()
+    app, _pm, harness = _build_native_app(gate)
+    session_id = "conv_allow_window"
+
+    async def post(text: str, headers: dict[str, str]) -> None:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            headers=headers,
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent",
+                "content": [{"type": "input_text", "text": text}],
+                "llm_policy_allow_seconds": 300,
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    try:
+        async with _runner_client(app) as client:
+            try:
+                await post("first", {})
+                assert session_id not in policy_proxy._llm_policy_allow_until
+                await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=budget(5))
+                await post("second", {LLM_POLICY_ALLOW_HEADER: "30"})
+                assert session_id in policy_proxy._llm_policy_allow_until
+                policy_proxy.clear_llm_policy_allow_windows()
+            finally:
+                gate.set()
+            await poll_until_async(
+                lambda: len(harness.posted_bodies) == 2 and not app.state.active_turns,
+                timeout_s=budget(5),
+            )
+        assert session_id not in policy_proxy._llm_policy_allow_until
     finally:
         policy_proxy.clear_llm_policy_allow_windows()
 

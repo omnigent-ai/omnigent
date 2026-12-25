@@ -9,7 +9,7 @@ spec's guardrails and returns the correct verdict.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +18,7 @@ import pytest
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
 from omnigent.server.routes._sessions.helpers import _llm_policy_allow_seconds
 from omnigent.server.routes._sessions.orchestration import (
@@ -50,10 +51,13 @@ class _FakeConversationStore:
     labels: dict[str, str] = field(default_factory=dict)
     appended_items: list[Any] = field(default_factory=list)
 
-    def get_conversation(self, conversation_id: str) -> Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         """Return a stub conversation.
 
         :param conversation_id: Session id, e.g. ``"sess_1"``.
+        :param label_keys: Ignored; the stub has no labels.
         :returns: Stub conversation with agent_id set.
         """
         return Conversation(
@@ -222,6 +226,31 @@ _CACHE_PATCH = "omnigent.server.routes.sessions.get_agent_cache"
 _ENGINE_PATCH = "omnigent.server.routes.sessions.build_policy_engine"
 _HOLD_GATE_PATCH = "omnigent.server.routes.sessions._hold_native_ask_gate"
 _STREAM_PATCH = "omnigent.server.routes.sessions.session_stream"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rebound", [False, True])
+async def test_no_policy_shortcut_fails_closed_when_the_session_was_rebound(
+    rebound: bool,
+) -> None:
+    """A spec resolved before the session moved to another agent is not enforced as empty."""
+    conversation_store = _FakeConversationStore()
+    conv = conversation_store.get_conversation("sess_rebound")
+    if rebound:
+        conv = replace(conv, agent_id="ag_before_rebind")
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+    with patch("omnigent.server.routes._sessions.helpers.get_policy_store", return_value=None):
+        if rebound:
+            with pytest.raises(OmnigentError) as raised:
+                await _evaluate_policy_with_fresh_engine(
+                    "sess_rebound", _make_spec_no_guardrails(), conversation_store, conv, ctx
+                )
+            assert raised.value.code == ErrorCode.CONFLICT
+        else:
+            _engine, result = await _evaluate_policy_with_fresh_engine(
+                "sess_rebound", _make_spec_no_guardrails(), conversation_store, conv, ctx
+            )
+            assert result.action == PolicyAction.ALLOW
 
 
 @pytest.mark.asyncio

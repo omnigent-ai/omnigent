@@ -874,8 +874,8 @@ async def test_the_lead_links_and_replaces_the_owners_published_space_and_the_ca
             r"FROM conversations\s+WHERE conversations\.workspace_id = \S+"
             r" AND conversations\.id = \S+"
         )
-        assert reads(row) == 4, statements
-        assert reads(r"FROM omnigent_conversation_metadata") == 4
+        assert reads(row) == 6, statements
+        assert reads(r"FROM omnigent_conversation_metadata") == 6
         assert reads(r"FROM conversation_labels") == 4
         # The gateway gate, the caller and the locked write: authorizing reads no more.
         assert reads(r"\bFROM projects\b") == 3
