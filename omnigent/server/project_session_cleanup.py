@@ -27,7 +27,6 @@ from omnigent.runner.routing import ROUTING_LABEL_KEYS
 from omnigent.server.project_cleanup_walks import (
     CLEANUP_CERTIFICATE_KEYS,
     CLEANUP_CERTIFICATE_STATEMENTS,
-    CLEANUP_WALK_PAYLOAD_BYTES,
     CleanupAncestry,
     CleanupCollectionTooLarge,
     CleanupPending,
@@ -52,7 +51,8 @@ if TYPE_CHECKING:
     from omnigent.server.host_registry import HostConnection, HostRegistry
 
 _ARCHIVE_CONCURRENCY = 32
-_CLEANUP_FINGERPRINT_SCALAR_BYTES = 2048
+# The longest declared fingerprint string column is workspace (2048 characters).
+_CLEANUP_FINGERPRINT_SCALAR_CHARS = 2048
 
 
 def project_fence_options(
@@ -87,22 +87,12 @@ def require_cleanup_family_size(count: int) -> None:
 
 
 def _require_bounded_fingerprint(bindings: Sequence[Sequence[str | int | None]]) -> None:
-    """Bound stored scalars before JSON escaping can expand them by up to six times."""
+    """Bound stored characters before JSON escaping expands them."""
     if len(bindings) > MAX_SESSION_FAMILY_MEMBERS:
         raise CleanupCollectionTooLarge
-    size = 0
     for binding in bindings:
         for value in binding:
-            if isinstance(value, str):
-                if len(value) > _CLEANUP_FINGERPRINT_SCALAR_BYTES:
-                    raise CleanupCollectionTooLarge
-                length = len(value.encode("utf-8"))
-                if length > _CLEANUP_FINGERPRINT_SCALAR_BYTES:
-                    raise CleanupCollectionTooLarge
-                size += length
-            # Allow bounded JSON delimiters, nulls, booleans and stored integers.
-            size += 32
-            if size > CLEANUP_WALK_PAYLOAD_BYTES:
+            if isinstance(value, str) and len(value) > _CLEANUP_FINGERPRINT_SCALAR_CHARS:
                 raise CleanupCollectionTooLarge
 
 

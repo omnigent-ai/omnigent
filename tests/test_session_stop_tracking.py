@@ -160,6 +160,11 @@ async def _unconfirmed_teardown() -> bool:
         pytest.param("ordinary", "late_exit", True, id="evidence-stop-after-untracked-launch"),
         pytest.param("ordinary", "cleanup_exit", True, id="evidence-stop-during-tab-cleanup"),
         pytest.param("ordinary", "replaced_exit", True, id="late-exit-after-replacement"),
+        *[
+            pytest.param(stop_kind, outcome, True, id=f"{stop_kind}-{outcome}")
+            for stop_kind in ("ordinary", "superseded")
+            for outcome in ("join_exit", "join_replaced_exit")
+        ],
     ],
 )
 async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
@@ -195,13 +200,18 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     process.poll.return_value = None
     process.terminate.side_effect = terminate
     late_exit = outcome in {"late_exit", "replaced_exit", "cleanup_exit"}
+    joined_exit = outcome in {"join_exit", "join_replaced_exit"}
     process.wait.side_effect = [
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0),
         subprocess.TimeoutExpired(cmd="runner stop", timeout=5.0)
-        if outcome == "timeout" or late_exit
+        if outcome == "timeout" or late_exit or joined_exit
         else 0,
     ]
-    launch_evidence = not late_exit and (stop_evidence or outcome == "reaped")
+    launch_evidence = (
+        not late_exit
+        and not (joined_exit and stop_kind == "superseded")
+        and (stop_evidence or outcome == "reaped")
+    )
     handle = _RunnerHandle(
         process, tmp_path / "runner.log", session_id="session", stop_evidence=launch_evidence
     )
@@ -401,6 +411,48 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             app.state.factory.close()
         return
 
+    if joined_exit:
+        process.returncode = None
+        polled = threading.Event()
+
+        def poll():
+            polled.set()
+            return process.returncode
+
+        process.poll.side_effect = poll
+        watcher = asyncio.create_task(host._watch_runner("runner"))
+        assert await asyncio.to_thread(polled.wait, 5)
+        shield = asyncio.shield
+
+        def observe_before_join(awaitable):
+            shielded = shield(awaitable)
+            if not isinstance(awaitable, asyncio.Task) or (
+                awaitable.get_coro().__qualname__ != "SessionStopTracking.finish.<locals>.complete"
+            ):
+                return shielded
+
+            async def deliver():
+                result = await shielded
+                # Teardown has returned; hold its join until the real watcher observes exit.
+                assert not handle.exit_observed_during_stop
+                process.returncode = 0
+                await asyncio.wait_for(watcher, timeout=5)
+                assert handle.stop_in_progress and handle.exit_observed_during_stop
+                assert not host._session_stops.has_confirmed_exit("session", "runner")
+                if outcome == "join_replaced_exit":
+                    host._runners["runner"] = _RunnerHandle(
+                        Mock(spec=subprocess.Popen),
+                        tmp_path / "replacement.log",
+                        session_id="replacement",
+                        stop_evidence=True,
+                    )
+                    host._session_stops.started("replacement", "runner")
+                return result
+
+            return asyncio.create_task(deliver())
+
+        monkeypatch.setattr(asyncio, "shield", observe_before_join)
+
     if outcome == "cancelled":
         from types import SimpleNamespace
 
@@ -451,6 +503,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
             )
         elif stop_kind == "superseded":
             handle.stop_requested = handle.stop_in_progress = True
+            host._session_stops.started("session", "runner")
             host._session_stops.stopping("session", "runner")
             host._spawn_superseded_stop("runner", handle, "session", stop_evidence=True)
             task = next(iter(host._runner_stop_tasks))
@@ -506,15 +559,23 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
         )
         assert expected_log in caplog.text
 
+    if outcome == "join_replaced_exit":
+        assert not handle.stop_in_progress
+        assert host._session_stops.status("session", "runner") == "unknown"
+        assert not host._session_stops.has_confirmed_exit("session", "runner")
+        assert host._session_stops.status("replacement", "runner") == "running"
+        assert not host._session_stops.has_confirmed_exit("replacement", "runner")
+        return
     assert "runner" not in host._runners
     assert not host._runner_stop_tasks
     assert not handle.stop_in_progress
     assert ("session", "runner") not in host._session_stops._active
     assert "runner" not in host._session_stops._active_sessions_by_runner
-    assert host._session_stops.runner_may_be_running("runner") is (outcome != "reaped")
+    confirmed = outcome in {"reaped", "join_exit"}
+    assert host._session_stops.runner_may_be_running("runner") is not confirmed
     assert host._session_stops.status("session", "runner") == (
-        "stopped" if outcome == "reaped" else "unknown"
+        "stopped" if confirmed else "unknown"
     )
     assert await host._session_stop_status("session", "runner") == (
-        "stopped" if outcome == "reaped" else "unknown"
+        "stopped" if confirmed else "unknown"
     )

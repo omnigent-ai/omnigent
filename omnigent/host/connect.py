@@ -3011,6 +3011,8 @@ class HostProcess:
             )
             return result
         finally:
+            if handle.exit_observed_during_stop and frame.runner_id not in self._runners:
+                self._complete_runner_stop(frame.runner_id, handle)
             handle.stop_in_progress = False
 
     async def _finish_claimed_stop(
@@ -3073,8 +3075,10 @@ class HostProcess:
 
         Untrack the handle before scheduling termination under the lifecycle lock.
         """
-        if stop_evidence and self._runners.get(runner_id) is handle:
-            self._runners.pop(runner_id)
+        if stop_evidence:
+            handle.stop_evidence = True
+            if self._runners.get(runner_id) is handle:
+                self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
             try:
@@ -3102,6 +3106,8 @@ class HostProcess:
                 )
             finally:
                 if stop_evidence:
+                    if handle.exit_observed_during_stop and runner_id not in self._runners:
+                        self._complete_runner_stop(runner_id, handle)
                     handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())

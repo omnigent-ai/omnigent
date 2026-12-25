@@ -39,7 +39,12 @@ async def test_cleanup_label_reads_remain_projected(
                 from omnigent.entities import MessageData, NewConversationItem
 
                 assert store.set_conversation_project(root, None)
-                workspace = "x" * 4096 if workspace_case == "oversized" else "界" * 1024
+                workspace_limit = SqlConversationMetadata.__table__.c.workspace.type.length
+                workspace = (
+                    "x" * (workspace_limit + 1)
+                    if workspace_case == "oversized"
+                    else "🌍" * workspace_limit
+                )
                 created = await client.post(
                     "/v1/sessions",
                     headers=AS_ALICE,
@@ -67,12 +72,26 @@ async def test_cleanup_label_reads_remain_projected(
                         .where(SqlConversationMetadata.id == root)
                         .values(workspace="/tmp/" + "directory/" * 40)
                     )
-            sibling = store.create_conversation(agent_id=AGENT_ID, project_id=project)
-            store.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
+            if workspace_case == "multibyte":
+                from omnigent.server.project_cleanup_walks import CLEANUP_WALK_MEMBER_CAP
+
+                member_ids = [root] + [
+                    store.create_conversation(
+                        agent_id=AGENT_ID,
+                        project_id=project,
+                        parent_conversation_id=root,
+                        workspace=workspace,
+                    ).id
+                    for _ in range(CLEANUP_WALK_MEMBER_CAP - 1)
+                ]
+            else:
+                sibling = store.create_conversation(agent_id=AGENT_ID, project_id=project)
+                store.add_new_sibling(root, sibling.id, user_id=ALICE, move_existing=True)
+                member_ids = [root, sibling.id]
             unrelated = {f"user.label.{n}": "value" for n in range(256)}
-            store.set_labels(root, unrelated)
-            store.set_labels(sibling.id, unrelated)
-            if workspace_case != "bounded":
+            for session_id in member_ids:
+                store.set_labels(session_id, unrelated)
+            if workspace_case == "oversized":
                 archived = await client.patch(
                     f"/v1/sessions/{root}", headers=AS_ALICE, json={"archived": True}
                 )
@@ -93,7 +112,7 @@ async def test_cleanup_label_reads_remain_projected(
                     await asyncio.gather(*list(orchestration._detached_stop_tasks))
             finally:
                 sa.event.remove(engine, "before_cursor_execute", record)
-            if workspace_case != "bounded":
+            if workspace_case == "oversized":
                 assert response.status_code == 409, response.text
                 error = response.json()["error"]
                 assert error["cleanup_code"] == "cleanup_collection_too_large"
@@ -102,41 +121,26 @@ async def test_cleanup_label_reads_remain_projected(
                 assert kept is not None and kept.archived and kept.project_id == project
                 assert kept.workspace == workspace and kept.labels.items() >= unrelated.items()
                 assert store.list_items(root).data == history
-                assert store.get_conversation(sibling.id).project_id == project
+                assert store.get_conversation(member_ids[1]).project_id == project
                 return
             assert response.status_code == 200, response.text
             assert response.json()["remaining"] is False
             assert reads
             unbounded = [sql for sql in reads if ".key in (" not in sql.replace('"', "")]
             assert not unbounded
-            for session_id in (root, sibling.id):
+            for session_id in member_ids:
                 kept = store.get_conversation(session_id)
                 assert kept is not None and kept.archived and kept.project_id is None
                 assert kept.labels.items() >= unrelated.items()
+                if workspace_case == "multibyte":
+                    assert kept.workspace == workspace
                 from omnigent.server.project_session_cleanup import _MEMBER_TEARDOWN_LABEL
 
                 assert len(kept.labels[_MEMBER_TEARDOWN_LABEL]) == 64
+            if workspace_case == "multibyte":
+                assert store.list_items(root).data == history
     finally:
         app.state.factory.close()
-
-
-def test_cleanup_certificate_caps_total_binding_bytes(db_uri: str) -> None:
-    from omnigent.errors import OmnigentError
-    from omnigent.server.project_session_cleanup import (
-        _completion_certificate_value,
-        _member_teardown_value,
-    )
-
-    store = SqlAlchemyConversationStore(db_uri)
-    members = [store.create_conversation(workspace="x" * 2000) for _ in range(9)]
-    assert all(len(_member_teardown_value(member)) == 64 for member in members)
-    with pytest.raises(OmnigentError) as refused:
-        _completion_certificate_value({member.id: member for member in members})
-    assert refused.value.fields == {
-        "cleanup_code": "cleanup_collection_too_large",
-        "retryable": False,
-    }
-    assert all(store.get_conversation(member.id) is not None for member in members)
 
 
 @pytest.mark.asyncio
