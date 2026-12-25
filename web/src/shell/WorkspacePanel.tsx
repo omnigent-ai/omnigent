@@ -100,7 +100,7 @@ import { useQuery } from "@tanstack/react-query";
 import { fetchSideChats, sideChatsQueryKey } from "@/lib/sideChatAnchors";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
 import { InlineRenameInput } from "./InlineRenameInput";
-import { WorkspaceRailEdgeHandle } from "./WorkspaceRailResizeHandle";
+import { workspaceRailHandleProps } from "./WorkspaceRailResizeHandle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "./SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
@@ -1280,7 +1280,7 @@ interface WorkspacePanelProps {
   /** Suppress motion while the resize handle is actively dragging. */
   resizing?: boolean;
   /**
-   * Props for the left-edge resize handle (onMouseDown/onKeyDown + ARIA),
+   * Props for the left-edge resize handle (pointer handlers/onKeyDown + ARIA),
    * from ``useResizableInlinePanel().handleProps``.
    */
   handleProps: React.HTMLAttributes<HTMLDivElement> & { tabIndex: number };
@@ -2733,8 +2733,6 @@ function WorkspacePanelImpl({
         )}
         style={{ width: maximized ? "100%" : width }}
       >
-        {/* Left-edge horizontal resize handle — suppressed while maximized. */}
-        {!maximized && <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />}
         {/* The default nav tab comes first; the remaining tabs keep their relative order. */}
         {/* Narrow rails use the picker for fixed panels, leaving room for open tabs. */}
         <div
@@ -3191,6 +3189,16 @@ function WorkspacePanelImpl({
   );
   return (
     <>
+      {!maximized && handleProps.hidden !== true && (
+        <div
+          {...workspaceRailHandleProps(handleProps, pending)}
+          data-workspace-panel-resize-gutter
+          className={cn(
+            "relative z-50 hidden w-1 shrink-0 cursor-col-resize transition-colors hover:bg-primary/30 active:bg-primary/50 data-dragging:bg-primary/50 md:block",
+            pending && "cursor-default hover:bg-transparent active:bg-transparent",
+          )}
+        />
+      )}
       {rail}
       {isMobile && <SpaceMobileDrawer state={spaceRail} />}
       {/* The rail is `hidden` on phones, so the drawer renders beside it. A
