@@ -13327,6 +13327,7 @@ async def _relay_runner_stream_once(
                         and evt_type == "response.output_item.done"
                         and isinstance(event.get("item"), dict)
                         and event["item"].get("type") == "function_call"
+                        and event["item"].get("status") == "completed"
                     ):
                         _turn_tool_calls += 1
 

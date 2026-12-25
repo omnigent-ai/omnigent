@@ -52,12 +52,12 @@ new session still finishes.
     harness sent another type, ``error_code`` (the turn error's code), and ``harness``
     when the server resolved the session's harness to handle an idle.
 ``session.turn_ended``
-    A turn relayed from a session's runner ended, reported once the relay has stored
-    its terminal event; ``body`` is that event. ``response_id`` (the turn's),
+    A turn relayed from a session's runner ended, reported after the relay has tried
+    to store its terminal event; ``body`` is that event. ``response_id`` (the turn's),
     ``latency_ms`` (from the turn's ``response.in_progress`` to its end),
     ``first_token_ms`` (to its first text delta, ``None`` without one) and
-    ``tool_calls`` (its function calls); all three are ``None`` when the relay saw no
-    start of the turn.
+    ``tool_calls`` (its completed function calls); all three are ``None`` when the
+    relay saw no start of the turn.
 ``comment.created``
     ``POST /v1/sessions/{id}/comments``.
 ``file.uploaded``

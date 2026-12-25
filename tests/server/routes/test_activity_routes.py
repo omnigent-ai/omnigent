@@ -976,10 +976,15 @@ def _turn_end(response_id: str) -> dict[str, Any]:
 
 
 _TEXT = {"type": "response.output_text.delta", "item_id": "msg_1", "delta": "Hi"}
-_TOOL_CALL = {
-    "type": "response.output_item.done",
-    "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ls"},
-}
+
+
+def _tool_call(status: str) -> dict[str, Any]:
+    item = {"type": "function_call", "id": f"fc_{status}", "call_id": "call_1", "name": "ls"}
+    item.update(arguments="{}", status=status)
+    return {"type": "response.output_item.done", "item": item}
+
+
+_TOOL_CALL = _tool_call("completed")
 _UNDELIVERED_FAILURE = {
     "type": "response.failed",
     "response": {"status": "failed", "error": {"message": "Not sent.", "undelivered": True}},
@@ -1010,8 +1015,24 @@ _UNDELIVERED_FAILURE = {
         ),
         # A failure saying the harness never got the message, with no turn, ends no turn.
         ([_UNDELIVERED_FAILURE], []),
+        # A call emitted in progress, or waiting on the client, and then completed counts once.
+        (
+            [_turn_start("r1"), _tool_call("in_progress"), _TOOL_CALL, _turn_end("r1")],
+            [("r1", 1, False)],
+        ),
+        (
+            [_turn_start("r1"), _tool_call("action_required"), _TOOL_CALL, _turn_end("r1")],
+            [("r1", 1, False)],
+        ),
     ],
-    ids=["turns", "no-start-seen", "restarted-after-text", "undelivered-failure"],
+    ids=[
+        "turns",
+        "no-start-seen",
+        "restarted-after-text",
+        "undelivered-failure",
+        "call-in-two-steps",
+        "client-call-in-two-steps",
+    ],
 )
 async def test_a_relayed_turn_reports_its_end(
     db_uri: str, events: list[dict[str, Any]], ended: list[tuple[str, int | None, bool]]
