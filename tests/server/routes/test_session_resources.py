@@ -240,11 +240,9 @@ class _ConversationStore:
         conversation_id: str,
         updates: dict[str, str],
         updated_at: int | None = None,
-        *,
-        require_conversation: bool = False,
     ) -> None:
         """Merge label updates into an in-memory conversation."""
-        del updated_at, require_conversation
+        del updated_at
         conv = self._conversations[conversation_id]
         conv.labels.update(updates)
 
@@ -2391,19 +2389,12 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     app: FastAPI,
 ) -> None:
     """POST terminal transfer proxies and carries the source placement."""
-    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
-
     conversation_store: _ConversationStore = app.state.test_conversation_store
     source = conversation_store.get_conversation("79b22ebd2309e48fdeb450c65611d51b")
     assert source is not None
     source.host_id = "host_arca"
     source.workspace = "/home/alice/workspace"
     source.git_branch = "feature/clear"
-    sandbox_labels = {
-        REQUESTED_HOST_ID_LABEL_KEY: source.host_id,
-        f"{MANAGED_REPO_LABEL_KEY}.0": "https://git.example.com/team/app.git#main",
-    }
-    source.labels = {**sandbox_labels, "team": "platform"}
     terminal_resource = {
         "id": "terminal_bash_s1",
         "object": "session.resource",
@@ -2446,7 +2437,6 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     assert target.host_id == "host_arca"
     assert target.workspace == "/home/alice/workspace"
     assert target.git_branch == "feature/clear"
-    assert target.labels == sandbox_labels
 
 
 @pytest.mark.asyncio
@@ -2456,9 +2446,8 @@ async def test_transfer_writes_sandbox_labels_only_while_the_target_exists(
     runner_globals_reset: None,
     deleted_mid_transfer: bool,
 ) -> None:
-    """A target deleted after its placement is written keeps no orphan sandbox labels."""
-    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
-    from omnigent.server.routes._sessions.orchestration import WAKE_LABEL_KEYS
+    """Transfer carries only sandbox labels, and none to a target deleted after placement."""
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
     from omnigent.stores.conversation_store import ConversationNotFoundError
 
     del runner_globals_reset
@@ -2467,7 +2456,11 @@ async def test_transfer_writes_sandbox_labels_only_while_the_target_exists(
     source = seed.create_conversation()
     target = seed.create_conversation()
     seed.set_host_id(source.id, host_id, "/workspace/project")
-    seed.set_labels(source.id, {REQUESTED_HOST_ID_LABEL_KEY: host_id})
+    sandbox_labels = {
+        REQUESTED_HOST_ID_LABEL_KEY: host_id,
+        f"{MANAGED_REPO_LABEL_KEY}.0": "https://git.example.com/team/app.git#main",
+    }
+    seed.set_labels(source.id, {**sandbox_labels, "team": "platform"})
 
     class _DeletesTargetAfterPlacement(SqlAlchemyConversationStore):
         def set_host_id(self, conversation_id: str, *args: Any, **kwargs: Any) -> Conversation:
@@ -2492,8 +2485,13 @@ async def test_transfer_writes_sandbox_labels_only_while_the_target_exists(
         else:
             assert (await transfer).status_code == 200
 
-    expected = {} if deleted_mid_transfer else {REQUESTED_HOST_ID_LABEL_KEY: host_id}
-    assert seed.get_labels(target.id, WAKE_LABEL_KEYS) == expected
+    placed = seed.get_conversation(target.id)
+    if deleted_mid_transfer:
+        assert placed is None
+        assert seed.get_labels(target.id, (*sandbox_labels, "team")) == {}
+    else:
+        assert placed is not None
+        assert placed.labels == sandbox_labels
 
 
 @pytest.mark.asyncio

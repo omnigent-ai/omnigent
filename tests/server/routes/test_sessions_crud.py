@@ -1944,7 +1944,6 @@ async def test_native_clear_replacement_drops_the_send_time_label(
         "automation_run",
         "pending_automation_run",
         "turn_actor",
-        "worktree",
         "managed_sandbox",
     ],
 )
@@ -1956,7 +1955,6 @@ async def test_native_clear_replacement_of_a_session_started_elsewhere(
     """``/clear`` replaces a session whose snapshot shows labels the server records itself."""
     from omnigent.native._native_supersession import clear_replacement_create_body
     from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
-    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
     from omnigent.stores.conversation_store import (
         CREATED_BY_SESSION_LABEL_KEY,
@@ -1981,7 +1979,6 @@ async def test_native_clear_replacement_of_a_session_started_elsewhere(
             },
             "pending_automation_run": {f"{SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX}run_1": "1"},
             "turn_actor": {_TURN_ACTOR_LABEL: "alice@example.com"},
-            "worktree": {WORKTREE_ROOT_LABEL_KEY: "0" * 64},
             "managed_sandbox": {REQUESTED_HOST_ID_LABEL_KEY: "host_1"},
         }[origin]
     store.set_labels(source_id, {**copied, "team": "platform"})

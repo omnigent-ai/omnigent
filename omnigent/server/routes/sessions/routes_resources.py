@@ -2802,7 +2802,7 @@ def register_resources_routes(
         if conv.host_id is not None:
             host_id = conv.host_id
             sandbox_labels = {
-                key: value for key, value in conv.labels.items() if key in WAKE_LABEL_KEYS
+                key: conv.labels[key] for key in WAKE_LABEL_KEYS if key in conv.labels
             }
 
             def _carry_placement() -> None:
