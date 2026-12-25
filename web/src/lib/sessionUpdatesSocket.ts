@@ -107,6 +107,9 @@ let factoryProjectId: string | null = null;
 // drops every socket still backs off.
 export const HEALTHY_CONNECTION_MS = 5_000;
 
+/** The socket URL parameter that stands in for `PERMISSION_LEVELS_HEADER`. */
+const PERMISSION_LEVELS_PARAM = "omnigent_permission_levels";
+
 /**
  * Build the `ws(s)://` URL for the session-updates endpoint.
  *
@@ -136,10 +139,11 @@ function buildUpdatesUrl(path = "/v1/sessions/updates", projectId = factoryProje
     const key = encodeURIComponent(projectId);
     return resolveWebSocketUrl(`/v1/projects/${key}/factory/updates?${SLICE_KEY_PARAM}=${key}`);
   }
-  if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
-  return resolveWebSocketUrl(
-    `${path}?${SLICE_KEY_PARAM}=${encodeURIComponent(updatesRoutingKey())}`,
-  );
+  // A browser WebSocket can't send PERMISSION_LEVELS_HEADER, so the comment
+  // level is advertised as a query parameter; without it commenters read as read.
+  const params = new URLSearchParams({ [PERMISSION_LEVELS_PARAM]: "comment" });
+  if (isHostRoutingEnabled()) params.set(SLICE_KEY_PARAM, updatesRoutingKey());
+  return resolveWebSocketUrl(`${path}?${params.toString()}`);
 }
 
 /**
@@ -582,9 +586,12 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 const SHARED_UPDATES_FEATURE = "shared_session_updates_socket";
 
 /**
- * The part of a socket URL that says which tabs may share it: the endpoint and
- * the routing key, which picks the replica. Anything else a host appends (a
- * CSRF token, say) differs between tabs and must not reach a lock or channel name.
+ * The part of a socket URL that says which tabs may share it: the endpoint, the
+ * routing key, which picks the replica, and the permission levels the socket
+ * asks for. A tab whose socket doesn't ask for the comment level, such as one
+ * still running an older build, reads a commenter as read, so it never shares
+ * with a tab whose socket does. Anything else a host appends (a CSRF token, say)
+ * differs between tabs and must not reach a lock or channel name.
  */
 function sharingScopeUrl(url: string): string | null {
   let parsed: URL;
@@ -593,8 +600,11 @@ function sharingScopeUrl(url: string): string | null {
   } catch {
     return null;
   }
+  const endpoint = parsed.origin + parsed.pathname;
   const routingKey = parsed.searchParams.get(SLICE_KEY_PARAM);
-  return JSON.stringify([parsed.origin + parsed.pathname, routingKey]);
+  const levels = parsed.searchParams.get(PERMISSION_LEVELS_PARAM);
+  // A socket that asks for no levels keeps the scope older builds compute.
+  return JSON.stringify(levels === null ? [endpoint, routingKey] : [endpoint, routingKey, levels]);
 }
 
 /**
