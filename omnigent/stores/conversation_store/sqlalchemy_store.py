@@ -92,6 +92,7 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
+    delete_fts_by_conversation,
     delete_fts_by_conversation_ids,
     ensure_fts_table,
     extract_search_text,
@@ -2580,6 +2581,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """Undo an unpublished conversation when metadata admission was rejected."""
 
         if copied_history:
+            # Remove search rows first so a failed search delete leaves history recoverable.
+            run_write_transaction(
+                self._conv_session_immediate,
+                "discard_unbound_conversation_search",
+                lambda session: delete_fts_by_conversation(session, conversation_id),
+            )
 
             def discard_items(session: Session) -> bool:
                 keys = session.execute(
@@ -2593,9 +2600,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ).all()
                 if not keys:
                     return False
-                delete_fts_by_conversation_ids(
-                    session, [conversation_id], item_ids=[key.id for key in keys]
-                )
                 session.execute(
                     delete(SqlConversationItem).where(
                         SqlConversationItem.workspace_id == current_workspace_id(),

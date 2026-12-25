@@ -9170,11 +9170,12 @@ def test_fork_conversation_files_into_project(
         [
             NewConversationItem(
                 type="message",
-                response_id="saved-response",
+                response_id=f"saved-response-{index}",
                 data=MessageData(
                     role="user", content=[{"type": "input_text", "text": "Saved source history"}]
                 ),
             )
+            for index in range(101)
         ],
     )
 
@@ -9194,7 +9195,10 @@ def test_fork_conversation_files_into_project(
         )
         assert unfiled.project_id is None
         rejected_id = uuid.uuid4().hex
-        with pytest.raises(OmnigentError, match="Project not found"):
+        with (
+            recorded_statements(engines=[conversation_store._conv_engine]) as statements,
+            pytest.raises(OmnigentError, match="Project not found"),
+        ):
             conversation_store.fork_conversation(
                 source.id,
                 conversation_id=rejected_id,
@@ -9203,7 +9207,7 @@ def test_fork_conversation_files_into_project(
                 fence_project=True,
             )
         assert conversation_store.get_conversation(source.id) is not None
-        assert conversation_store.list_items(source.id).data == history
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
         assert conversation_store.get_conversation(rejected_id) is None
         with conversation_store._engine.connect() as connection:
             assert (
@@ -9240,6 +9244,12 @@ def test_fork_conversation_files_into_project(
                     ),
                     {"id": source.id},
                 ) == len(history)
+                fts_deletes = [
+                    sql
+                    for sql in statements
+                    if sql.startswith("DELETE FROM conversation_items_fts ")
+                ]
+                assert len(fts_deletes) == 1
 
 
 def test_fork_copies_terminal_launch_args_by_default(

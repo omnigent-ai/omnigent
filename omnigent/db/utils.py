@@ -1713,9 +1713,7 @@ def delete_fts_by_conversation(session: Session, conversation_id: str) -> None:
         )
 
 
-def delete_fts_by_conversation_ids(
-    session: Session, conv_ids: list[str], *, item_ids: list[str] | None = None
-) -> None:
+def delete_fts_by_conversation_ids(session: Session, conv_ids: list[str]) -> None:
     """
     Remove all FTS rows for a list of conversations in a single query.
 
@@ -1723,20 +1721,14 @@ def delete_fts_by_conversation_ids(
 
     :param session: An active SQLAlchemy session.
     :param conv_ids: Conversation IDs whose FTS rows should be removed.
-    :param item_ids: Restrict deletion to this batch of copied items when supplied.
     """
-    if not conv_ids or item_ids == []:
+    if not conv_ids:
         return
     if session.bind and _supports_fts5(session.bind.dialect.name):
         placeholders = ", ".join(f":cid{i}" for i in range(len(conv_ids)))
         params = {f"cid{i}": cid for i, cid in enumerate(conv_ids)}
-        condition = f"conversation_id IN ({placeholders})"
-        if item_ids is not None:
-            item_placeholders = ", ".join(f":iid{i}" for i in range(len(item_ids)))
-            params.update({f"iid{i}": item_id for i, item_id in enumerate(item_ids)})
-            condition += f" AND item_id IN ({item_placeholders})"
         session.execute(
-            text(f"DELETE FROM {_FTS_TABLE} WHERE {condition}"),
+            text(f"DELETE FROM {_FTS_TABLE} WHERE conversation_id IN ({placeholders})"),
             params,
         )
 
