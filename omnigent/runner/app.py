@@ -3387,10 +3387,15 @@ def create_runner_app(
                         isinstance(arg, str) for arg in raw_launch_args
                     ):
                         from omnigent.harnesses.claude_native.bridge import (
-                            claude_launch_permission_mode,
+                            claude_effective_permission_mode,
                         )
 
-                        permission_mode = claude_launch_permission_mode(raw_launch_args)
+                        permission_mode = claude_effective_permission_mode(
+                            raw_launch_args,
+                            (body.get("labels") or {}).get(
+                                "omnigent.claude_native.launch_permission_mode"
+                            ),
+                        )
             except Exception:  # noqa: BLE001 — best-effort; created_at falls back to wall time
                 pass
             snapshot = _SessionSnapshot(
@@ -3647,7 +3652,7 @@ def create_runner_app(
         if envelope.session_id != session_id or envelope.agent_id != agent_id:
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
-        from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+        from omnigent.harnesses.claude_native.bridge import claude_effective_permission_mode
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -3670,7 +3675,10 @@ def create_runner_app(
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
             parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
-            permission_mode=claude_launch_permission_mode(snapshot.terminal_launch_args),
+            permission_mode=claude_effective_permission_mode(
+                snapshot.terminal_launch_args,
+                snapshot.labels.get("omnigent.claude_native.launch_permission_mode"),
+            ),
             factory_role_automation=factory_role_automation,
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
