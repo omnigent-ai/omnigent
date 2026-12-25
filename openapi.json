@@ -5249,6 +5249,12 @@
             "title": "Session Id",
             "type": "string"
           },
+          "wait_ready": {
+            "default": false,
+            "description": "When `True`, answer once the runner has connected and initialized the session, reporting it as `ready`.",
+            "title": "Wait Ready",
+            "type": "boolean"
+          },
           "workspace": {
             "description": "Absolute path on the host machine to use as the runner's working directory, e.g. `\"/Users/corey/projects/frontend\"`. When `git` is set, this is interpreted as the source repository directory and the runner starts in the created worktree instead.",
             "title": "Workspace",

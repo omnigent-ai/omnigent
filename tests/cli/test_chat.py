@@ -1549,6 +1549,12 @@ def _patch_daemon_launch(monkeypatch: pytest.MonkeyPatch, captured: dict[str, ob
         captured["launch"] = {"host_id": host_id, "session_id": session_id, "workspace": workspace}
         return "runner_daemon"
 
+    async def _fake_fresh_launch(
+        client: object, *, host_id: str, session_id: str, workspace: str
+    ) -> tuple[str, bool]:
+        captured["launch"] = {"host_id": host_id, "session_id": session_id, "workspace": workspace}
+        return "runner_daemon", captured.get("server_ready") is True
+
     async def _no_runner_wait(client: object, runner_id: str, *, timeout_s: float) -> None:
         captured["wait_runner"] = runner_id
 
@@ -1557,6 +1563,9 @@ def _patch_daemon_launch(monkeypatch: pytest.MonkeyPatch, captured: dict[str, ob
 
     monkeypatch.setattr("omnigent.host.daemon_launch.wait_for_host_online", _no_host_wait)
     monkeypatch.setattr("omnigent.host.daemon_launch.launch_or_reuse_daemon_runner", _fake_launch)
+    monkeypatch.setattr(
+        "omnigent.host.daemon_launch.launch_fresh_daemon_runner", _fake_fresh_launch
+    )
     monkeypatch.setattr("omnigent.host.daemon_launch.wait_for_runner_online", _no_runner_wait)
     monkeypatch.setattr("omnigent.native.native_terminal.bind_session_runner", _fake_bind)
 
@@ -1591,6 +1600,31 @@ def test_prepare_chat_session_via_daemon_creates_fresh_and_launches(
         "session_id": "conv_created",
         "workspace": "/tmp/proj",
     }
+
+
+def test_prepare_chat_session_via_daemon_skips_wait_and_bind_when_server_ready(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch the server reports ready needs no runner wait or bind request."""
+    captured: dict[str, object] = {"server_ready": True}
+    _patch_daemon_launch(monkeypatch, captured)
+
+    prepared = asyncio.run(
+        _prepare_chat_session_via_daemon(
+            base_url="http://127.0.0.1:6767",
+            headers={},
+            auth=None,
+            host_id="host_x",
+            bundle=b"bundle-bytes",
+            resume_conversation_id=None,
+            fork_session_id=None,
+            workspace="/tmp/proj",
+        )
+    )
+
+    assert prepared.runner_id == "runner_daemon"
+    assert "wait_runner" not in captured
+    assert "bind" not in captured
 
 
 def test_prepare_chat_session_via_daemon_resume_skips_create(

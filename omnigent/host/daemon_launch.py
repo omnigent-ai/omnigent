@@ -358,6 +358,77 @@ async def launch_or_reuse_daemon_runner(
             json={"runner_id": ""},
             headers=headers,
         )
+    runner_id, _ = await _launch_runner(
+        client,
+        host_id=host_id,
+        session_id=session_id,
+        workspace=workspace,
+        headers=headers,
+        session_env=session_env,
+    )
+    return runner_id
+
+
+async def launch_fresh_daemon_runner(
+    client: httpx.AsyncClient,
+    *,
+    host_id: str,
+    session_id: str,
+    workspace: str,
+) -> tuple[str, bool]:
+    """
+    Launch a runner for a session created in this startup and wait until it is ready.
+
+    :param client: HTTP client pointed at the Omnigent server.
+    :param host_id: This machine's host id, e.g. ``"host_abc123"``.
+    :param session_id: The just-created session, e.g. ``"conv_abc123"``.
+    :param workspace: Absolute host path for the runner cwd, e.g.
+        ``"/Users/me/proj"``.
+    :returns: The runner id and whether the server reported the runner
+        connected with the session initialized. ``False`` (including from
+        servers that predate the wait) leaves the wait and bind to the caller.
+    :raises click.ClickException: If the launch request fails.
+    :raises ServerRejectionError: If the server rate limits the launch past the
+        client's wait, or bans the caller.
+    """
+    return await _launch_runner(
+        client,
+        host_id=host_id,
+        session_id=session_id,
+        workspace=workspace,
+        headers=launch_audit_headers(host_id=host_id, fresh=True),
+        session_env=requested_session_env(),
+        wait_ready=True,
+    )
+
+
+async def _launch_runner(
+    client: httpx.AsyncClient,
+    *,
+    host_id: str,
+    session_id: str,
+    workspace: str,
+    headers: dict[str, str],
+    session_env: dict[str, str],
+    wait_ready: bool = False,
+) -> tuple[str, bool]:
+    """
+    Ask the server to launch a runner on *host_id* for *session_id*.
+
+    :param client: HTTP client pointed at the Omnigent server.
+    :param host_id: Target host, e.g. ``"host_abc123"``.
+    :param session_id: Session to bind, e.g. ``"conv_abc123"``.
+    :param workspace: Absolute host path for the runner cwd.
+    :param headers: Launch audit headers.
+    :param session_env: Environment to hand off to the runner.
+    :param wait_ready: Ask the server to answer once the runner is ready.
+    :returns: The runner id and whether the server reported it ready.
+    :raises click.ClickException: If the launch request fails.
+    :raises ServerRejectionError: If the server rate limits the launch past the
+        client's wait, or bans the caller.
+    """
+    from omnigent.session_host import set_session_host
+
     # The host tunnel can be briefly absent from the server's in-memory
     # registry while it (re)connects — e.g. just after `omnigent host`
     # restarts, after a server restart/redeploy, or under a flapping tunnel.
@@ -368,7 +439,9 @@ async def launch_or_reuse_daemon_runner(
     # genuinely-offline host still fails reasonably fast.
     _RETRY_DELAYS_S = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0, 3.0)  # ~16.5s budget
     with session_env_handoff(session_id, session_env) as handoff_id:
-        launch_body = {"session_id": session_id, "workspace": workspace}
+        launch_body: dict[str, object] = {"session_id": session_id, "workspace": workspace}
+        if wait_ready:
+            launch_body["wait_ready"] = True
         if handoff_id is not None:
             launch_body["session_env_handoff_id"] = handoff_id
         for attempt in range(len(_RETRY_DELAYS_S) + 1):
@@ -397,11 +470,12 @@ async def launch_or_reuse_daemon_runner(
                     f"Failed to launch a runner on host {host_id!r} "
                     f"({resp.status_code}): {error_text(resp)}"
                 )
-    runner_id = resp.json().get("runner_id")
+    launched = resp.json()
+    runner_id = launched.get("runner_id")
     if not isinstance(runner_id, str) or not runner_id:
         raise click.ClickException("Host launch response did not include a runner_id.")
     set_session_host(session_id, host_id)
-    return runner_id
+    return runner_id, launched.get("ready") is True
 
 
 def _raise_rejection(resp: httpx.Response) -> None:

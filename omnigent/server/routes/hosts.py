@@ -26,6 +26,7 @@ from dataclasses import replace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
+import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
@@ -87,6 +88,7 @@ from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
     HostRegistry,
+    RunnerExitReports,
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
@@ -110,6 +112,9 @@ from omnigent.stores.permission_store import PermissionStore
 _logger = logging.getLogger(__name__)
 
 _HARNESS_LOGIN_TERMINAL_GRACE_S = 5 * 60
+_LAUNCH_READY_BUDGET_S = 40.0
+_LAUNCH_READY_EXIT_CHECK_S = 0.5
+_LAUNCH_READY_INIT_TIMEOUT_S = 10.0
 
 # Managed `/hosts/{host_id}` requests are slice-keyed to the host-owning replica;
 # self-hosted servers are single-replica. The database CAS remains the fallback.
@@ -891,6 +896,8 @@ class LaunchRunnerRequest(BaseModel):
     :param session_env_handoff_id: Opaque, non-secret ID of the launching
         CLI's local forwarded-environment file, relayed to the host so only
         this launch's runner consumes it. ``None`` when nothing is forwarded.
+    :param wait_ready: When ``True``, answer once the runner has connected and
+        initialized the session, reporting it as ``ready``.
     """
 
     session_id: str
@@ -899,6 +906,7 @@ class LaunchRunnerRequest(BaseModel):
     session_env_handoff_id: str | None = Field(
         default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
     )
+    wait_ready: bool = False
 
 
 async def _resolve_agent_spec_cwd(
@@ -970,6 +978,7 @@ def create_hosts_router(
     agent_cache: AgentCache | None = None,
     feature_flags: FeatureFlags | None = None,
     harness_install: HarnessInstallGate | None = None,
+    runner_exit_reports: RunnerExitReports | None = None,
 ) -> APIRouter:
     """Build the router for host REST endpoints.
 
@@ -990,6 +999,8 @@ def create_hosts_router(
         :func:`omnigent.server.app.create_app` always supplies it.
     :param agent_cache: Agent-spec cache used to read the agent's
         ``os_env.cwd`` boundary. Paired with ``agent_store``.
+    :param runner_exit_reports: Host reports of runners that exited, so a
+        launch waiting for its runner stops once the runner has died.
     :param feature_flags: Immutable deployment release-feature snapshot.
         When omitted, resolves ``OMNIGENT_FEATURES`` at router construction.
     :param harness_install: Optional static or per-request harness-install gate.
@@ -1753,10 +1764,74 @@ def create_hosts_router(
         # path); the middleware promotes a bag session_id to the audit row's
         # session_id column. Host is an attribute.
         add_audit_attrs(session_id=body.session_id, host_id=host_id, runner_id=runner_id)
-        return {
+        launched: dict[str, Any] = {
             "runner_id": runner_id,
             "status": "launching",
         }
+        if body.wait_ready:
+            launched["ready"] = await _initialize_launched_session(
+                request,
+                body.session_id,
+                runner_id,
+                deadline=launch_sent_at + _LAUNCH_READY_BUDGET_S,
+            )
+        return launched
+
+    async def _initialize_launched_session(
+        request: Request, session_id: str, runner_id: str, *, deadline: float
+    ) -> bool:
+        """Wait for a launched runner to connect, then initialize its session.
+
+        :param request: The launch request, for the app's runner state.
+        :param session_id: Session the runner was launched for.
+        :param runner_id: The launched runner, e.g. ``"runner_token_abc"``.
+        :param deadline: Monotonic time after which the runner is no longer
+            waited for, so the launch answers well within the caller's timeout.
+        :returns: ``True`` once the runner holds the session; ``False`` when it
+            did not connect in time, exited, or was rebound, so the caller
+            falls back to its own wait and bind.
+        """
+        from omnigent.server.routes._sessions.helpers import _get_runner_client
+        from omnigent.server.runner_session_init import runner_inference_verified
+
+        tunnels = getattr(request.app.state, "tunnel_registry", None)
+        initializer = getattr(request.app.state, "runner_session_initializer", None)
+        if tunnels is None or initializer is None:
+            return False
+        while tunnels.get(runner_id) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or (
+                runner_exit_reports is not None and runner_exit_reports.get(runner_id) is not None
+            ):
+                return False
+            await tunnels.wait_for_runner(
+                runner_id, timeout_s=min(remaining, _LAUNCH_READY_EXIT_CHECK_S)
+            )
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None or conv.runner_id != runner_id or conv.agent_id is None:
+            return False
+        try:
+            runner_client = await _get_runner_client(
+                session_id, getattr(request.app.state, "runner_router", None), conversation=conv
+            )
+            if runner_client is None:
+                return False
+            response = await asyncio.wait_for(
+                asyncio.shield(
+                    initializer.initialize(
+                        conv,
+                        runner_client,
+                        timeout=_LAUNCH_READY_INIT_TIMEOUT_S,
+                        suppress_recovery_turn=True,
+                        trigger="host_launch",
+                    )
+                ),
+                _LAUNCH_READY_INIT_TIMEOUT_S,
+            )
+        except (httpx.HTTPError, ConnectionError, OmnigentError, TimeoutError, ValueError):
+            _logger.warning("Launch-time session init failed for %s", session_id, exc_info=True)
+            return False
+        return 200 <= response.status_code < 300 and runner_inference_verified(conv, response)
 
     @router.get("/hosts/{host_id}/filesystem")
     async def list_host_filesystem_root(

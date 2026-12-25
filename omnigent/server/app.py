@@ -7561,6 +7561,7 @@ def create_app(
                 agent_cache=agent_cache,
                 feature_flags=resolved_feature_flags,
                 harness_install=app.state.harness_install,
+                runner_exit_reports=runner_exit_reports,
             ),
             prefix="/v1",
             tags=["hosts"],
