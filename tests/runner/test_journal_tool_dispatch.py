@@ -1069,7 +1069,8 @@ async def test_a_save_posts_the_workflow_as_the_session_and_returns_its_id() -> 
     assert result == {"id": _WORKFLOW_ID, "name": "Triage flaky tests"}
     request = seen[0]
     assert (request.method, request.url.path) == ("POST", "/v1/workflows")
-    # The server refuses a save from a session shared with edit access, so the call names it.
+    # The server refuses a save from a session shared with edit or comment access, so the
+    # call names it.
     assert request.headers[ORCHESTRATION_SOURCE_HEADER] == SESSION
     body = json.loads(request.content)
     assert body["name"] == "Triage flaky tests"

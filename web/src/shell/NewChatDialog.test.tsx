@@ -176,7 +176,8 @@ import {
   onHostStatusChanged,
 } from "@/lib/nativeBridge";
 import { writeHideUnconfiguredHarnesses } from "@/lib/harnessVisibilityPreferences";
-import { readHarnessOptions } from "@/lib/modePreferences";
+import { writeLastHarness } from "@/lib/harnessPreferences";
+import { readHarnessOptions, writeHarnessOption } from "@/lib/modePreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import {
   getNewChatPickerCacheKey,
@@ -378,6 +379,10 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
 // The setup dialog's copyable command rows call copyText; stub it so a click
 // can be asserted without touching the real clipboard.
 const { copyTextMock } = vi.hoisted(() => ({ copyTextMock: vi.fn(() => Promise.resolve()) }));
+// Ids the server declares workspace_trust_preanswered for on /v1/harnesses.
+const workspaceTrustCapability = vi.hoisted(() => ({
+  harnesses: new Set<string>(["claude-native", "codex-native", "cursor-native", "kimi-native"]),
+}));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
 // The install flow surfaces its result via a toast; capture the text so the
 // "ready vs. one-more-step" wording can be asserted.
@@ -436,6 +441,7 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
   // Mirrors the real hook: the "auto" sentinel leads the map only when the
   // server enables routing, so the Auto-harness tests exercise the real gate.
+  useWorkspaceTrustPreAnsweredHarnesses: () => workspaceTrustCapability.harnesses,
   useBrainHarnessLabels: (smartRoutingEnabled = false) => ({
     ...(smartRoutingEnabled ? { auto: "Smart Routing" } : {}),
     "claude-sdk": "Claude SDK",
@@ -1341,7 +1347,12 @@ describe("matchSkillInvocation", () => {
 });
 
 function host(status: "online" | "offline", i = 1): Host {
-  return { host_id: `host_${i}`, name: `machine-${i}`, owner: "me", status };
+  return {
+    host_id: `host_${i}`,
+    name: `machine-${i}`,
+    owner: "me",
+    status,
+  };
 }
 
 function mockHosts(
@@ -1619,6 +1630,7 @@ function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     // Default stub: the external AI-Gateway router alone, which is the world the
@@ -6602,6 +6614,205 @@ describe("NewChatLandingScreen", () => {
     expect(row.querySelector(`img[src="${genieCodeLogo}"]`)).toBeTruthy();
   });
 
+  it("sends the Genie mode the picker shows when a Default start runs Genie", async () => {
+    mockHosts([host("online")]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("d1", "default-agent", { display_name: "Default" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "d1");
+    writeLastHarness("d1", "genie");
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Full Access",
+    );
+
+    const { body } = await submitAndReadBody();
+    expect(body.permission_mode).toBeUndefined();
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
+  it.each([
+    ["ready", "full-access", "ask-for-approval", "Full Access"],
+    // The draft restores before the agent list loads, so its harness isn't known yet.
+    ["still loading", "ask-for-approval", "full-access", "Ask for approval"],
+  ])(
+    "keeps the Genie mode a restored draft was written with over the remembered one (agents %s)",
+    async (agentsState, drafted, remembered, label) => {
+      mockHosts([host("online")]);
+      authenticatedFetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "conv_new" }),
+      } as unknown as Response);
+      const agents = [
+        ...DEFAULT_LANDING_AGENTS,
+        testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+      ];
+      mockAgents(agentsState === "ready" ? agents : undefined);
+      localStorage.setItem(LAST_AGENT_KEY, "g1");
+      writeHarnessOption("genie", { mode: remembered });
+      landingDrafts.set(null, {
+        draft: {
+          project: "",
+          message: "",
+          pickedAgentId: "g1",
+          approvalMode: drafted,
+          mcpRegistryServices: [],
+        },
+        revision: 0,
+      } as unknown as ReturnType<typeof landingDrafts.get> & object);
+      const view = renderLanding();
+      if (agentsState !== "ready") {
+        mockAgents(agents);
+        view.rerenderWith({ session_create_permission_modes: true });
+      }
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        `Permission mode: ${label}`,
+      );
+
+      const { body } = await submitAndReadBody();
+      expect(body.permission_mode).toBe(drafted === "full-access" ? undefined : drafted);
+      expect(body.terminal_launch_args).toBeUndefined();
+    },
+  );
+
+  it("seeds the remembered Genie mode when a restored Codex draft switches to Genie", () => {
+    mockHosts([host("online")]);
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "a2");
+    writeHarnessOption("genie", { mode: "approve-for-me" });
+    // Codex shares Genie's mode values, so this draft must not stand in for a Genie one.
+    landingDrafts.set(null, {
+      draft: {
+        project: "",
+        message: "",
+        pickedAgentId: "a2",
+        approvalMode: "full-access",
+        mcpRegistryServices: [],
+      },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    try {
+      renderLanding();
+      selectUnconfiguredAgent("g1");
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Approve for me",
+      );
+    } finally {
+      landingDrafts.delete(null);
+    }
+  });
+
+  it("remembers the Genie mode a start launched with, even one from a restored draft", async () => {
+    mockHosts([host("online")]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("g1", "genie", { display_name: "Genie", harness: "genie" }),
+    ]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    writeHarnessOption("genie", { mode: "full-access" });
+    landingDrafts.set(null, {
+      draft: {
+        project: "",
+        message: "",
+        pickedAgentId: "g1",
+        approvalMode: "ask-for-approval",
+        mcpRegistryServices: [],
+      },
+      revision: 0,
+    } as unknown as ReturnType<typeof landingDrafts.get> & object);
+    renderLanding({ session_create_permission_modes: true });
+
+    await submitAndReadBody();
+    expect(readHarnessOptions("genie").mode).toBe("ask-for-approval");
+  });
+
+  it.each([
+    ["Ask for approval", "ask-for-approval"],
+    ["Approve for me", "approve-for-me"],
+    ["Full Access", "full-access"],
+  ])("sends Genie %s through the typed create field", async (_label, mode) => {
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({ session_create_permission_modes: true });
+    pickPermissionOption(mode);
+    const { body } = await submitAndReadBody();
+    expect(body.permission_mode).toBe(mode === "full-access" ? undefined : mode);
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
+  it("includes the typed Genie mode in multipart initial-input metadata", async () => {
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({
+      managed_sandboxes_enabled: true,
+      durable_initial_input: true,
+      session_create_permission_modes: true,
+    });
+    pickPermissionOption("approve-for-me");
+    const file = new File(["context"], "context.txt", { type: "text/plain" });
+    fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
+      target: { files: [file] },
+    });
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "ship it" },
+    });
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(true),
+    );
+    const [, init] = authenticatedFetchMock.mock.calls.find(([url]) => url === "/v1/sessions")!;
+    const form = (init as RequestInit).body as FormData;
+    expect(form.getAll("initial_files")).toEqual([file]);
+    const metadata = JSON.parse(form.get("metadata") as string);
+    expect(metadata.permission_mode).toBe("approve-for-me");
+    expect(metadata).not.toHaveProperty("terminal_launch_args");
+  });
+
+  it("keeps a Genie asking pick when switching hosts", async () => {
+    mockHosts([host("online", 1), host("online", 2)]);
+    localStorage.setItem(
+      RECENT_KEY,
+      JSON.stringify({ host_1: ["/work/repo"], host_2: ["/work/repo"] }),
+    );
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderLanding({ session_create_permission_modes: true });
+    pickPermissionOption("ask-for-approval");
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_2"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Ask for approval",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.host_id).toBe("host_2");
+    expect(body.permission_mode).toBe("ask-for-approval");
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
   it("orders native built-ins together in the agent picker", () => {
     mockAgents([
       testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" }),
@@ -8898,14 +9109,14 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("files a pre-selected project, and invalidates project sessions", async () => {
-    // Sequence: create POST → list projects (resolve name→id) → PATCH project_id.
-    authenticatedFetchMock
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "conv_new" }) } as Response)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ object: "list", data: [{ id: "p_docs", name: "docs" }] }),
-      } as Response)
-      .mockResolvedValue({ ok: true, json: async () => ({ id: "conv_new" }) } as Response);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "p_docs", name: "docs" }],
+    });
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
     const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
     // A `?project=` landing (e.g. via the sidebar's per-project pencil) names the
     // project in the hero heading rather than a tray chip.
@@ -8918,27 +9129,13 @@ describe("NewChatLandingScreen", () => {
     });
     fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
 
-    // Create POST, then the name→id resolution, then a PATCH that files the
-    // freshly-created session via first-class project_id.
-    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(1));
     expect(authenticatedFetchMock.mock.calls[0][0]).toBe("/v1/sessions");
-    // Born filed: the create POST stamps the project's `omni_project` label so
-    // the session groups under its project from its first sidebar appearance
-    // (the sidebar dual-reads the label OR project_id), rather than flashing
-    // through the ungrouped "Sessions" section until the follow-up move's
-    // project_id write catches up in the search-indexed session list.
     const createBody = JSON.parse(
       (authenticatedFetchMock.mock.calls[0][1] as RequestInit).body as string,
-    ) as { labels?: Record<string, string> };
-    expect(createBody.labels?.omni_project).toBe("docs");
-    expect(authenticatedFetchMock.mock.calls[1][0]).toBe("/v1/projects");
-    const [patchUrl, patchInit] = authenticatedFetchMock.mock.calls[2];
-    expect(patchUrl).toBe("/v1/sessions/conv_new");
-    expect((patchInit as RequestInit).method).toBe("PATCH");
-    const patchBody = JSON.parse((patchInit as RequestInit).body as string) as {
-      project_id: string;
-    };
-    expect(patchBody.project_id).toBe("p_docs");
+    );
+    expect(createBody.project_id).toBe("p_docs");
+    expect(createBody.labels ?? {}).not.toHaveProperty("omni_project");
 
     // The target folder fetches its own paginated list (useProjectSessions),
     // so filing the new session must invalidate it — otherwise the row only
@@ -8952,13 +9149,14 @@ describe("NewChatLandingScreen", () => {
   it("names the project in the hero heading from the ?project= query param", async () => {
     // The sidebar's per-project "new session" pencil lands here with the
     // project pre-selected — the hero heading reflects it with no interaction.
-    authenticatedFetchMock
-      .mockResolvedValueOnce({ ok: true, json: async () => ({ id: "conv_new" }) } as Response)
-      .mockResolvedValueOnce({
-        ok: true,
-        json: async () => ({ object: "list", data: [{ id: "p_sprint", name: "Sprint 42" }] }),
-      } as Response)
-      .mockResolvedValue({ ok: true, json: async () => ({ id: "conv_new" }) } as Response);
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [{ id: "p_sprint", name: "Sprint 42" }],
+    });
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
     renderLanding({}, "/?project=Sprint%2042");
 
     await waitFor(() => expect(screen.getByText("Sprint 42")).toBeTruthy());
@@ -8969,13 +9167,11 @@ describe("NewChatLandingScreen", () => {
     });
     fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
 
-    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(3));
-    const [patchUrl, patchInit] = authenticatedFetchMock.mock.calls[2];
-    expect(patchUrl).toBe("/v1/sessions/conv_new");
-    const patchBody = JSON.parse((patchInit as RequestInit).body as string) as {
-      project_id: string;
-    };
-    expect(patchBody.project_id).toBe("p_sprint");
+    await waitFor(() => expect(authenticatedFetchMock).toHaveBeenCalledTimes(1));
+    const createBody = JSON.parse(
+      (authenticatedFetchMock.mock.calls[0][1] as RequestInit).body as string,
+    );
+    expect(createBody.project_id).toBe("p_sprint");
   });
 
   it("clamps a long project name in the hero heading so it can't overflow the row", async () => {
@@ -9161,6 +9357,13 @@ describe("NewChatLandingScreen", () => {
   });
 
   it("clears drafted sandbox repositories when remounting under another project", async () => {
+    useProjectsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      data: [
+        { id: "proj_alpha", name: "Alpha" },
+        { id: "proj_beta", name: "Beta" },
+      ],
+    });
     authenticatedFetchMock.mockResolvedValue({
       ok: true,
       json: async () => ({ id: "conv_new" }),
@@ -11694,6 +11897,55 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     await waitFor(() => expect(screen.queryByTestId("create-agent-dialog")).toBeNull());
   }
 
+  it("blocks a pending custom Genie agent's asking mode until Full Access is selected", async () => {
+    const agentLabels = await import("@/lib/agentLabels");
+    const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
+      ...agentLabels.BRAIN_HARNESS_LABELS,
+      genie: "Genie",
+    });
+    onTestFinished(() => catalog.mockRestore());
+    const agentBundle = await import("@/lib/agentBundle");
+    const build = vi
+      .spyOn(agentBundle, "buildAgentBundle")
+      .mockResolvedValue(new File(["x"], "bundle.tar.gz"));
+    onTestFinished(() => build.mockRestore());
+    mockHosts([host("online")]);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new", agent_id: "ag_new" }),
+    } as Response);
+    renderLanding({ managed_sandboxes_enabled: true, session_create_permission_modes: true });
+    await createAndSelectPendingAgentOnHost("Genie");
+    pickPermissionOption("ask-for-approval");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "review the release notes" },
+    });
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.pointerLeave(screen.getByTestId("new-chat-landing-permission-chip"), {
+      pointerType: "mouse",
+    });
+    fireEvent.pointerMove(submit.parentElement!, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getByRole("tooltip")).toHaveTextContent(
+        "Save this agent or choose Full Access to start.",
+      ),
+    );
+    fireEvent.submit(screen.getByTestId("new-chat-landing-composer"));
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+    pickPermissionOption("full-access");
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(authenticatedFetchMock.mock.calls.some(([url]) => url === "/v1/sessions")).toBe(true),
+    );
+    const [, init] = authenticatedFetchMock.mock.calls.find(([url]) => url === "/v1/sessions")!;
+    const form = (init as RequestInit).body as FormData;
+    const metadata = JSON.parse(form.get("metadata") as string);
+    expect(metadata).not.toHaveProperty("terminal_launch_args");
+    expect(metadata).not.toHaveProperty("permission_mode");
+  });
+
   it("disables Plan for pending custom Codex agents and drops them on a sandbox switch", async () => {
     const agentLabels = await import("@/lib/agentLabels");
     const catalog = vi.spyOn(agentLabels, "useBrainHarnessLabels").mockReturnValue({
@@ -11725,6 +11977,171 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     );
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.queryByTestId("new-chat-landing-agent-pending")).toBeNull();
+  });
+
+  it("gates an Agent SDK override and submit on the profile's declared harnesses", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native", "claude-sdk"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a3", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    // Choose the Pi override on the host, then move to a sandbox whose profile ships the agent's
+    // own claude-sdk harness but not Pi, so only the override can block it.
+    selectAgent("a3");
+    openAgentConfig("a3");
+    pickSelectOption("new-chat-landing-config-harness", "Pi");
+    saveConfig();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    openAgentConfig("a3");
+    const pi = screen.getByTestId("new-chat-landing-harness-pi");
+    expect(pi).toHaveAttribute("data-disabled");
+    expect(pi).toHaveTextContent("Not installed");
+    expect(pi).toHaveAttribute(
+      "title",
+      "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+    );
+    closeMenu();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks submit for an authored agent whose harness the profile doesn't ship", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    // openai-agents has no Agent SDK menu label, so the check can't rely on that catalog.
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: "openai-agents",
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Researcher isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
+
+  // Agents whose bundle names its harness only through executor.type report that spelling.
+  it.each([
+    ["claude_sdk", "claude-sdk"],
+    ["agents_sdk", "openai-agents"],
+  ])("lets an agent reporting %s through on a profile that ships %s", async (reported, shipped) => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: [shipped],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: reported,
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    expect(screen.queryByText(/isn't installed on the Build image sandbox profile/)).toBeNull();
   });
 });
 
@@ -12451,6 +12868,128 @@ describe("NewChatLandingScreen smart routing", () => {
     expect(body.cost_control_mode_override).toBe("on");
     expect(body.model_override).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
+  });
+});
+
+describe("NewChatLandingScreen workspace-trust notice", () => {
+  beforeEach(() => {
+    setupLandingMocks();
+    workspaceTrustCapability.harnesses = new Set([
+      "claude-native",
+      "codex-native",
+      "cursor-native",
+      "kimi-native",
+    ]);
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  it("keeps the full disclosure collapsed behind the workspace selector's info icon", () => {
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust")).toBeNull();
+    const trigger = screen.getByTestId("new-chat-landing-workspace-trust-trigger");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(trigger).toHaveAccessibleName(/Claude Code trusts this folder automatically/);
+    // Muted informational styling, not a warning.
+    expect(trigger).toHaveClass("text-muted-foreground");
+    expect(trigger.querySelector("svg")).toHaveClass("lucide-info");
+  });
+
+  it("discloses that the launch pre-answers the selected harness's folder trust", async () => {
+    const user = userEvent.setup();
+    renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    const notice = await screen.findByTestId("new-chat-landing-workspace-trust");
+    expect(notice).toHaveTextContent(
+      "Omnigent automatically trusts this folder for Claude Code and skips its trust prompt",
+    );
+    expect(notice).toHaveTextContent(
+      "the repository's Claude Code config and hooks (including future changes to them) run without asking you first",
+    );
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust")).toBeNull();
+  });
+
+  it("follows the selected harness", async () => {
+    const user = userEvent.setup();
+    renderLanding();
+    selectAgent("a2");
+
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Codex trusts this folder automatically/,
+    );
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+
+    const notice = await screen.findByTestId("new-chat-landing-workspace-trust");
+    expect(notice).toHaveTextContent("trusts this folder for Codex");
+    expect(notice).toHaveTextContent("the repository's Codex config and hooks");
+  });
+
+  it("discloses the pre-answered trust for Kimi", () => {
+    mockAgents([
+      testAgent("k1", "kimi-native-ui", { display_name: "Kimi", harness: "kimi-native" }),
+    ]);
+    renderLanding();
+
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Kimi trusts this folder automatically/,
+    );
+  });
+
+  it.each([
+    ["pi-native-ui", "Pi", "pi-native"],
+    ["goose-native-ui", "Goose", "goose-native"],
+    ["opencode-native-ui", "OpenCode", "opencode-native"],
+  ])("shows no notice for %s, which asks its own trust", (name, displayName, harness) => {
+    mockAgents([testAgent("x1", name, { display_name: displayName, harness })]);
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+  });
+
+  it("hides the notice for the folder after dismissal and keeps it hidden on remount", async () => {
+    const user = userEvent.setup();
+    const first = renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-dismiss"));
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+    expect(
+      localStorage.getItem("omnigent:workspace-trust:dismissed:host:host_1|/Users/corey/repo"),
+    ).toBe("true");
+
+    first.unmount();
+    renderLanding();
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
+  });
+
+  it("still shows the notice for a different folder", async () => {
+    const user = userEvent.setup();
+    const first = renderLanding();
+
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-trigger"));
+    await user.click(screen.getByTestId("new-chat-landing-workspace-trust-dismiss"));
+    first.unmount();
+
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/Users/other/repo"] }));
+    // Drop the parked draft so the remount seeds the other folder from recents.
+    resetLandingDraft();
+    clearSessionDrafts();
+    renderLanding();
+    expect(screen.getByTestId("new-chat-landing-workspace-trust-trigger")).toHaveAccessibleName(
+      /Claude Code trusts this folder automatically/,
+    );
+  });
+  it("shows no notice when the server does not declare the capability", () => {
+    workspaceTrustCapability.harnesses = new Set();
+    renderLanding();
+
+    expect(screen.queryByTestId("new-chat-landing-workspace-trust-trigger")).toBeNull();
   });
 });
 
@@ -13991,6 +14530,43 @@ describe("managed sandbox inference models", () => {
     );
   });
 
+  it("keeps Genie's permission picker and pick on a provider-catalog sandbox", async () => {
+    preview();
+    mockHosts([host("online", 1)]);
+    localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: ["/work/repo"] }));
+    mockAgents([...DEFAULT_LANDING_AGENTS, testAgent("g1", "genie", { harness: "genie" })]);
+    localStorage.setItem(LAST_AGENT_KEY, "g1");
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as Response);
+    renderConfiguredSandbox({
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      session_create_permission_modes: true,
+    });
+    const hostChip = () => screen.getByTestId("new-chat-landing-host-chip");
+    fireEvent.pointerDown(hostChip(), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-host-host_1"));
+    await waitFor(() => expect(hostChip().getAttribute("aria-label")).not.toContain("Sandbox"));
+    pickPermissionOption("ask-for-approval");
+    // The sandbox's provider owns its model rows; the Genie pick stays visible and editable.
+    fireEvent.pointerDown(hostChip(), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+    await waitFor(() => expect(hostChip().getAttribute("aria-label")).toContain("Sandbox"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Ask for approval",
+    );
+    pickPermissionOption("approve-for-me");
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Approve for me",
+    );
+    const { body } = await submitAndReadBody();
+    expect(body.host_type).toBe("managed");
+    expect(body.permission_mode).toBe("approve-for-me");
+    expect(body.terminal_launch_args).toBeUndefined();
+  });
+
   it("supports an ACP agent without native model-picker capabilities", async () => {
     preview();
     mockAgents([
@@ -15194,7 +15770,10 @@ describe("New Chat composer engine", () => {
 
 describe("starter card project mode", () => {
   const CARD = /^Codebase migration/;
+  const CUSTOM = /^Custom/;
   const NEW_FOLDER = "~/omnigent-projects/codebase-migration";
+  // The host expands `~`, so a created folder comes back as an absolute path.
+  const hostPath = (path: string) => path.replace(/^~/, "/home/user");
   const CREATED: Project = { id: "proj_1", name: "Codebase migration" };
   const createDirectory = vi.fn();
 
@@ -15207,7 +15786,9 @@ describe("starter card project mode", () => {
     factoryProject.create.mockReset();
     factoryProject.enableFactory.mockReset();
     factoryProject.queueSetup.mockReset();
-    createDirectory.mockReset().mockImplementation(async ({ path }: { path: string }) => path);
+    createDirectory
+      .mockReset()
+      .mockImplementation(async ({ path }: { path: string }) => hostPath(path));
     vi.mocked(useCreateHostDirectory).mockReturnValue({
       mutateAsync: createDirectory,
       isPending: false,
@@ -15306,8 +15887,13 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
   });
 
-  async function chooseCardOverBypass(): Promise<void> {
-    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+  const MODES_INFO: Partial<ServerInfo> = {
+    ...FACTORY_IDEAS_INFO,
+    factory_project_permission_modes: true,
+  };
+
+  async function chooseCardOverBypass() {
+    const rendered = renderLanding(MODES_INFO);
     pickPermissionOption("bypassPermissions");
     fireEvent.click(await screen.findByRole("button", { name: CARD }));
     await waitFor(() =>
@@ -15315,6 +15901,7 @@ describe("starter card project mode", () => {
         "Permission mode: Auto",
       ),
     );
+    return rendered;
   }
 
   it("keeps the saved mode for ordinary sessions while it uses Auto", async () => {
@@ -15331,6 +15918,23 @@ describe("starter card project mode", () => {
       "Permission mode: Bypass permissions",
     );
   });
+
+  it.each(["factory", "factory_home_ideas"])(
+    "puts the replaced mode back when %s turns off, and swaps it again once it's on",
+    async (flag) => {
+      const { rerenderWith } = await chooseCardOverBypass();
+      rerenderWith({ ...MODES_INFO, features: { ...MODES_INFO.features, [flag]: false } });
+      await waitFor(() => expect(screen.queryByTestId("home-project-name")).toBeNull());
+      const chip = screen.getByTestId("new-chat-landing-permission-chip");
+      expect(chip).toHaveAccessibleName("Permission mode: Bypass permissions");
+
+      rerenderWith(MODES_INFO);
+      await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Auto"));
+      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+        "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
+      );
+    },
+  );
 
   it("creates the project with the composer's settings, then briefs and opens its Lead", async () => {
     let finish: (created: unknown) => void = () => {};
@@ -15356,7 +15960,7 @@ describe("starter card project mode", () => {
     expect(factoryProject.create).toHaveBeenCalledWith(
       {
         name: "Codebase migration",
-        config: { host_id: "host_1", workspace: NEW_FOLDER },
+        config: { host_id: "host_1", workspace: hostPath(NEW_FOLDER) },
         launch: expect.objectContaining({
           agentId: "a1",
           harness: "claude-native",
@@ -15452,7 +16056,7 @@ describe("starter card project mode", () => {
     createDirectory.mockImplementation(
       ({ path }: { path: string }) =>
         new Promise((resolve) => {
-          finishFolder = () => resolve(path);
+          finishFolder = () => resolve(hostPath(path));
         }),
     );
     await chooseCard();
@@ -15485,6 +16089,46 @@ describe("starter card project mode", () => {
     expect(factoryProject.create).not.toHaveBeenCalled();
     expect(createDirectory).not.toHaveBeenCalled();
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
+  });
+
+  it("waits for the server's role modes, then starts a Lead on a harness it declares one for", async () => {
+    mockAgents([testAgent("a_pi", "pi-native-ui", { display_name: "Pi", harness: "pi-native" })]);
+    let answerCatalog: () => void = () => {};
+    authenticatedFetchMock.mockImplementation(((input: RequestInfo | URL) => {
+      if (String(input) !== "/v1/harnesses") return undefined;
+      return new Promise((resolve) => {
+        answerCatalog = () =>
+          resolve(
+            new Response(
+              JSON.stringify({
+                object: "list",
+                data: [],
+                factory_role_modes: { "pi-native": "ask" },
+              }),
+            ),
+          );
+      });
+    }) as unknown as typeof authenticatedFetch);
+    factoryProject.create.mockResolvedValue(null);
+    await chooseCard();
+    // No refusal while the catalog loads, and Create waits for it.
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    expect(submit).toBeDisabled();
+    fireEvent.pointerDown(submit.parentElement!, { pointerType: "mouse", button: 0 });
+    expect(await screen.findByTestId("new-chat-landing-submit-error-tooltip")).toHaveTextContent(
+      "Loading session configuration…",
+    );
+
+    await act(async () => answerCatalog());
+    await waitFor(() => expect(submit).toBeEnabled());
+    expect(screen.queryByTestId("home-project-lead-issue")).toBeNull();
+    fireEvent.click(submit);
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
+      agentId: "a_pi",
+      harness: "pi-native",
+    });
   });
 
   it("updates the Lead's reason as the agent and mode change", async () => {
@@ -15524,15 +16168,24 @@ describe("starter card project mode", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
 
     const error = await screen.findByTestId("home-project-error");
-    expect(error).toHaveTextContent(
-      "The project couldn’t be created. Try again. Your prompt is kept.",
-    );
+    // The link is the only "Try again".
+    expect(error.textContent).toBe("The project couldn’t be created.Try again");
     expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(prompt);
     fireEvent.click(screen.getByTestId("home-project-retry"));
     await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
     expect(factoryProject.create).toHaveBeenCalledTimes(2);
     // The retry reuses the folder the first attempt made.
     expect(createDirectory).toHaveBeenCalledTimes(1);
+  });
+
+  it("points a folder it can't make to the folder menu", async () => {
+    createDirectory.mockRejectedValueOnce(new Error("parent is a file"));
+    await chooseCard();
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+    const error = await screen.findByTestId("home-project-error");
+    expect(error.textContent).toBe("That folder can’t be created. Choose another folder.Try again");
+    expect(factoryProject.create).not.toHaveBeenCalled();
   });
 
   it("keeps a saved project's card and ✕ until its setup is retried", async () => {
@@ -15549,6 +16202,7 @@ describe("starter card project mode", () => {
 
     await screen.findByTestId("home-project-retry");
     expect(screen.getByRole("button", { name: CARD })).toBeDisabled();
+    expect(screen.getByRole("button", { name: CUSTOM })).toBeDisabled();
     expect(screen.getByTestId("home-project-close")).toBeDisabled();
     // The retry uses the settings the project was saved with, so they can't change.
     expect(screen.getByTestId("new-chat-landing-permission-chip")).toBeDisabled();
@@ -15596,9 +16250,9 @@ describe("starter card project mode", () => {
     });
     expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Creating project…");
     await act(async () => finish({ project: CREATED, factory: false }));
-    expect(screen.getByTestId("home-project-error")).toHaveTextContent(
-      "The project was created, but Factory is off, so no Lead was started. Your prompt is kept.",
-    );
+    const factoryOff =
+      "The project was created, but Factory was off so no lead session was started.";
+    expect(screen.getByTestId("home-project-error").textContent).toBe(factoryOff);
     // No Factory work while it's off: no retry, and the saved settings stay locked.
     expect(screen.queryByTestId("home-project-retry")).toBeNull();
     expect(screen.getByTestId("home-project-close")).toBeDisabled();
@@ -15614,7 +16268,9 @@ describe("starter card project mode", () => {
 
     // Back on, Try again only sets up Factory for the saved project, then briefs its Lead.
     rerenderWith(FACTORY_IDEAS_INFO);
-    fireEvent.click(await screen.findByTestId("home-project-retry"));
+    const retry = await screen.findByTestId("home-project-retry");
+    expect(screen.getByTestId("home-project-error")).toHaveTextContent(factoryOff);
+    fireEvent.click(retry);
     await waitFor(() =>
       expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
         leadSessionId: "lead_1",
@@ -15624,6 +16280,81 @@ describe("starter card project mode", () => {
     expect(factoryProject.enableFactory).toHaveBeenCalledWith(CREATED, expect.anything());
     expect(factoryProject.create).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.getByTestId("landing-location")).toHaveTextContent(leadPath));
+  });
+
+  describe("Custom", () => {
+    const input = () => screen.getByTestId("new-chat-landing-input");
+
+    it("names the project My project and clears a card's prompt", async () => {
+      await chooseCard();
+      fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
+      expect(input()).toHaveValue("");
+      expect(input()).toHaveAttribute("placeholder", "Describe what your factory should do…");
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+        "my-project (new folder)",
+      );
+      expect(screen.getByTestId("new-chat-landing-submit")).toHaveAccessibleName("Create project");
+      expect(screen.getByRole("button", { name: CUSTOM })).toHaveTextContent("In the composer");
+      expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
+    });
+
+    it("keeps text the person wrote, an edited card prompt included", async () => {
+      const prompt = await chooseCard();
+      fireEvent.change(input(), { target: { value: `${prompt} Start with the billing service.` } });
+      fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
+      expect(input()).toHaveValue(`${prompt} Start with the billing service.`);
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+    });
+
+    it("skips a name a saved project has", async () => {
+      useProjectsMock.mockReturnValue({
+        ...SUCCESS_QUERY_STATE,
+        data: [
+          { id: "proj_a", name: "My project" },
+          { id: "proj_b", name: "My project 2" },
+        ],
+      });
+      renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project 3");
+    });
+
+    it("creates the project and briefs its Lead with the typed description", async () => {
+      factoryProject.create.mockResolvedValue({
+        project: { id: "proj_1", name: "My project" },
+        factory: true,
+        leadSessionId: "lead_1",
+      });
+      renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled();
+      const description = "Build a factory that triages our support inbox every morning.";
+      fireEvent.change(input(), { target: { value: description } });
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+
+      await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+      expect(createDirectory).toHaveBeenCalledWith({
+        hostId: "host_1",
+        path: "~/omnigent-projects/my-project",
+      });
+      expect(factoryProject.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: "My project",
+          config: { host_id: "host_1", workspace: "/home/user/omnigent-projects/my-project" },
+        }),
+        expect.anything(),
+      );
+      expect(factoryProject.queueSetup).toHaveBeenCalledWith("proj_1", {
+        leadSessionId: "lead_1",
+        brief: description,
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("landing-location")).toHaveTextContent(
+          projectLeadHomePath("My project", "proj_1"),
+        ),
+      );
+    });
   });
 
   describe("in a sandbox", () => {
@@ -15667,12 +16398,11 @@ describe("starter card project mode", () => {
       await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
 
-      // The project's sandboxes use the default, which the picker shows and can't change.
-      const picker = await screen.findByRole("button", { name: "Sandbox profile: Standard" });
-      expect(picker).toBeDisabled();
-      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      // The project's sandboxes use the default, which the user can't change, so no picker shows.
+      expect(await screen.findByTestId("home-project-note")).toHaveTextContent(
         "Projects use the sandbox provider’s default profile.",
       );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
       expect(factoryProject.create).toHaveBeenCalledWith(
@@ -15683,12 +16413,38 @@ describe("starter card project mode", () => {
       );
     });
 
-    it("refuses a provider without a default profile before creating anything", async () => {
+    it("brings back the composer's profile pick after ✕", async () => {
       vi.mocked(fetchSandboxProfiles).mockResolvedValue({
         profiles: [STANDARD, LARGE],
         managed_providers: ["agent_sandbox"],
+        default_profile_ids: { agent_sandbox: "standard" },
         next_cursor: null,
       });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(screen.getByText("Large workspace"));
+      await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+      await screen.findByTestId("home-project-note");
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+
+      fireEvent.click(screen.getByTestId("home-project-close"));
+      expect(
+        await screen.findByRole("button", { name: "Sandbox profile: Large workspace" }),
+      ).toBeEnabled();
+    });
+
+    // A default the provider no longer lists, which its by-id lookup doesn't find, counts as none.
+    it.each([
+      ["without a default profile", undefined],
+      ["whose default profile it no longer lists", "retired"],
+    ])("refuses a provider %s before creating anything", async (_case, defaultId) => {
+      vi.mocked(fetchSandboxProfiles).mockImplementation(async (_provider, options) => ({
+        profiles: options?.profileId ? [] : [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        ...(defaultId ? { default_profile_ids: { agent_sandbox: defaultId } } : {}),
+        next_cursor: null,
+      }));
       chooseSandbox();
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
       const prompt = (screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement).value;
@@ -15696,6 +16452,7 @@ describe("starter card project mode", () => {
       expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
         "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
       );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       expect(screen.queryByTestId("home-project-note")).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await act(async () => {});

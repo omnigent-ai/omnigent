@@ -43,6 +43,7 @@ from omnigent.memory_availability import (
     MEMORY_SEARCH_HEADER,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
     AGENT_DOWNLOAD_TOOL_HEADER,
@@ -51,7 +52,9 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.policies.builder import pi_ask_path_required_policies
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -76,6 +79,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.mcp_validation import validate_tool_call
 from omnigent.server.permissions import (
     check_session_access,
     session_memory_owner_id,
@@ -792,46 +796,15 @@ def register_agent_routes(
     # ``runner_router`` is injected; returns 503 otherwise so test
     # setups that don't wire a runner skip the endpoint cleanly.
 
-    @router.post(
-        "/sessions/{session_id}/mcp",
-        # Internal MCP proxy — hidden from the public API reference.
-        include_in_schema=False,
-        response_model=None,  # Returns a raw Response with application/json
-        # CSRF hardening: the MCP Streamable HTTP contract already mandates
-        # an application/json request body; enforce it so a cross-site
-        # text/plain request can't drive JSON-RPC against this proxy.
-        dependencies=[Depends(require_json_content_type)],
-    )
-    async def mcp_proxy(
-        session_id: str,
-        request: Request,
-    ) -> Response:
+    async def _proxy_mcp(session_id: str, request: Request, *, pi_ask: bool) -> Response:
         """
-        MCP Streamable HTTP proxy endpoint.
+        Answer one MCP JSON-RPC request for *session_id*, as :func:`mcp_proxy` documents.
 
-        Implements the MCP JSON-RPC 2.0 protocol over HTTP.  The AP
-        server owns policy enforcement (TOOL_CALL / TOOL_RESULT); the
-        runner owns execution via ``POST /v1/sessions/{id}/mcp/execute``
-        (reached through the WS tunnel the runner opened at startup).
-        This split ensures:
-
-        - Policy runs on the Omnigent server where the ConversationStore and
-          label state live.
-        - Stdio MCP subprocesses spawn on the runner's machine with the
-          correct ``cwd``, environment, and installed tooling.
-
-        Supported methods:
-
-        - ``initialize`` — capability negotiation.
-        - ``tools/list`` — list all tools; delegated to runner execute.
-        - ``tools/call`` — policy eval on AP, execution on runner.
-
-        :param session_id: Session whose agent's MCP servers to proxy,
-            e.g. ``"conv_abc123"``.
-        :param request: The incoming FastAPI request. Body must be a
-            JSON-RPC 2.0 object.
+        :param session_id: Session whose agent's MCP servers to proxy, e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request.
+        :param pi_ask: Whether this is Pi's ask-only path, which runs only
+            :data:`PI_NATIVE_ASK_ONLY_PATH_TOOLS`, and only once the engine holds their guards.
         :returns: A ``application/json`` JSON-RPC 2.0 response.
-        :raises HTTPException: 503 when no ``runner_router`` is configured.
         """
         if runner_router is None:
             raise HTTPException(
@@ -863,6 +836,16 @@ def register_agent_routes(
         rpc_id: int | str | None = body.get("id")
         method: str = body.get("method") or ""
         params: dict[str, Any] = body.get("params") or {}
+        if pi_ask:
+            if method != "tools/call":
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
+            if not isinstance(params, dict):
+                return _mcp_error_response(rpc_id, -32602, "Expected object params")
+            invalid = validate_tool_call(params, rpc_id)
+            if invalid is not None:
+                return invalid
+            if params["name"] not in PI_NATIVE_ASK_ONLY_PATH_TOOLS:
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
 
         _logger.debug(
             "MCP proxy: session=%r method=%r rpc_id=%r",
@@ -951,6 +934,67 @@ def register_agent_routes(
                 request=request,
                 ancestry=ancestry,
                 authorized_caller=user_id,
+                required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")
+
+    @router.post(
+        "/sessions/{session_id}/mcp",
+        # Internal MCP proxy — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,  # Returns a raw Response with application/json
+        # CSRF hardening: the MCP Streamable HTTP contract already mandates
+        # an application/json request body; enforce it so a cross-site
+        # text/plain request can't drive JSON-RPC against this proxy.
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mcp_proxy(
+        session_id: str,
+        request: Request,
+    ) -> Response:
+        """
+        MCP Streamable HTTP proxy endpoint.
+
+        Implements the MCP JSON-RPC 2.0 protocol over HTTP.  The AP
+        server owns policy enforcement (TOOL_CALL / TOOL_RESULT); the
+        runner owns execution via ``POST /v1/sessions/{id}/mcp/execute``
+        (reached through the WS tunnel the runner opened at startup).
+        This split ensures:
+
+        - Policy runs on the Omnigent server where the ConversationStore and
+          label state live.
+        - Stdio MCP subprocesses spawn on the runner's machine with the
+          correct ``cwd``, environment, and installed tooling.
+
+        Supported methods:
+
+        - ``initialize`` — capability negotiation.
+        - ``tools/list`` — list all tools; delegated to runner execute.
+        - ``tools/call`` — policy eval on AP, execution on runner.
+
+        :param session_id: Session whose agent's MCP servers to proxy,
+            e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request. Body must be a
+            JSON-RPC 2.0 object.
+        :returns: A ``application/json`` JSON-RPC 2.0 response.
+        :raises HTTPException: 503 when no ``runner_router`` is configured.
+        """
+        return await _proxy_mcp(session_id, request, pi_ask=False)
+
+    # Pi's ask mode calls the bridged tools it asks before here; an older server 404s.
+    @router.post(
+        f"/sessions/{{session_id}}/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mcp_pi_ask_proxy(session_id: str, request: Request) -> Response:
+        """
+        Run a Pi ``ask`` session's bridged tool, refusing it unless the guard was checked.
+
+        :param session_id: The Pi session, e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request, a JSON-RPC ``tools/call``.
+        :returns: A ``application/json`` JSON-RPC 2.0 response.
+        """
+        return await _proxy_mcp(session_id, request, pi_ask=True)

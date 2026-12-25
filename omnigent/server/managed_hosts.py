@@ -525,6 +525,14 @@ def _with_host_slice_key(
     return merged
 
 
+#: The repository labels a bounded label read loads: the legacy key and the first 10
+#: indexed ones, so session health checks at most a session's first 10 repositories.
+MANAGED_REPO_LABEL_KEYS = (
+    MANAGED_REPO_LABEL_KEY,
+    *(f"{MANAGED_REPO_LABEL_KEY}.{index}" for index in range(10)),
+)
+
+
 def managed_repo_labels(workspaces: Sequence[str]) -> dict[str, str]:
     """
     Build the per-repo relaunch labels for a managed session's workspaces.
@@ -2238,6 +2246,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                     "bootstrap_command",
                     "proxy_bearer",
                     "workspace_host",
+                    "image_uri",
                 },
                 "sandbox.databricks",
             )
@@ -2265,6 +2274,7 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             bootstrap_command=_parse_provider_string(raw, "databricks", "bootstrap_command"),
             proxy_bearer=bool(_parse_provider_bool(raw, "databricks", "proxy_bearer")),
             workspace_host=workspace_host,
+            image_uri=_parse_provider_string(raw, "databricks", "image_uri"),
         )
         # Sandboxes stop on idle and resume under the same id; the token must
         # outlive an idle weekend. A wake re-arms a fresh token anyway.
@@ -3124,6 +3134,7 @@ def _databricks_launcher_factory(
     bootstrap_command: str | None,
     proxy_bearer: bool = False,
     workspace_host: str | None = None,
+    image_uri: str | None = None,
 ) -> Callable[[], SandboxHostLauncher]:
     """Build the launcher factory for the YAML ``provider: databricks`` path."""
 
@@ -3136,6 +3147,7 @@ def _databricks_launcher_factory(
             bootstrap_command=bootstrap_command,
             proxy_bearer=proxy_bearer,
             workspace_host=workspace_host,
+            image_uri=image_uri,
         )
 
     return _build

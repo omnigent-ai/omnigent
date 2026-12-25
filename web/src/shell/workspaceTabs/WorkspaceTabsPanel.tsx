@@ -8,7 +8,6 @@ import { isPinnedTab } from "./pinnedTabs";
 import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
-import { publishRailControlsWidth } from "./railControlsWidth";
 import { useWorkspaceSpaceTabs } from "./useWorkspaceSpaceTabs";
 import { SpaceFullScreenSlot } from "@/spaces/ui/SpaceRailTabs";
 import { SpaceOpenSessionButton } from "@/spaces/ui/SpaceOpenSessionButton";
@@ -39,8 +38,6 @@ import {
   ListChecksIcon,
   type LucideIcon,
   MaximizeIcon,
-  XIcon,
-  PanelRightCloseIcon,
   PanelsTopLeftIcon,
   MessageSquareIcon,
   MinimizeIcon,
@@ -78,9 +75,9 @@ import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useT
 import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
-import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { canCommentLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { getPullRequestStatus } from "@/lib/pullRequestStatus";
-import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentSessionIdFromTab, subagentTabId } from "@/lib/subagentTabs";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
@@ -169,7 +166,7 @@ import {
 } from "@/lib/terminalGroups";
 import { useWideTabsSidebar } from "../useTabsSidebar";
 import { WorkspaceRailEdgeHandle } from "../WorkspaceRailResizeHandle";
-import { WorkspaceTabTooltip } from "../WorkspacePanel";
+import { WorkspacePanelCloseButton, WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 import type { NewTabSpace } from "./newTabEntries";
 import { useMountedShellKeys } from "./shellTabBudget";
@@ -181,6 +178,7 @@ import {
 } from "./recentPullRequestRow";
 import { useRecentPullRequestFacts } from "./useRecentPullRequestFacts";
 import { shellLabelList } from "./useTabsShellClose";
+import { commentSelectionLines } from "@/shell/commentSelectionHandoff";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
@@ -407,12 +405,6 @@ function WorkspaceTabsPanelImpl({
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
-  // The header keeps its toggle while this sidebar is too narrow to show its own Collapse.
-  const reportControlsWidth = useCallback(
-    (controlsWidth: number) => publishRailControlsWidth(conversationId, controlsWidth),
-    [conversationId],
-  );
-  useEffect(() => () => publishRailControlsWidth(conversationId, null), [conversationId]);
   const { store } = session;
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
@@ -804,24 +796,17 @@ function WorkspaceTabsPanelImpl({
     };
   };
 
-  /** A recent place as the new-tab page lists it: the open tab's own title, or the place's. */
+  /** A recent (closed) place as the new-tab page lists it, titled from the place. */
   const recentOf = (recent: RecentPlace): NewTabRecent => {
-    const openTab = recent.openTabId === undefined ? undefined : store.findTab(recent.openTabId);
-    const title = openTab
-      ? titleOf(openTab)
-      : (() => {
-          const placed = placeTitle(recent.place, {
-            otherFilePaths: filePaths,
-            agentName:
-              recent.place.kind === "agent"
-                ? agentLabels[subagentTabId(recent.place.id)]
-                : undefined,
-            chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
-            spaceName: spaceTabs.nameOf(recent.place),
-            connecting: false,
-          });
-          return { ...placed, icon: PLACE_ICONS[placed.icon] };
-        })();
+    const placed = placeTitle(recent.place, {
+      otherFilePaths: filePaths,
+      agentName:
+        recent.place.kind === "agent" ? agentLabels[subagentTabId(recent.place.id)] : undefined,
+      chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
+      spaceName: spaceTabs.nameOf(recent.place),
+      connecting: false,
+    });
+    const title = { ...placed, icon: PLACE_ICONS[placed.icon] };
     const path =
       recent.place.kind === "files" && recent.place.path !== undefined
         ? recent.place.path
@@ -1072,6 +1057,8 @@ function WorkspaceTabsPanelImpl({
         : [],
     ),
   );
+  // The Workspace settings' pinned pages and first page, as far as this session can show them.
+  const tabSettings = useWorkspaceTabSettings();
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
@@ -1118,6 +1105,7 @@ function WorkspaceTabsPanelImpl({
     pinning: {
       refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
     },
+    settingsPins: { pinned: tabSettings.pinned },
     // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
     ownsDesktopClose: (event) =>
       event.browserViewId !== null
@@ -1147,8 +1135,6 @@ function WorkspaceTabsPanelImpl({
       tab,
       label: tab === "changes" ? LOCAL_CHANGES_LABEL : WORKSPACE_PANEL_TABS[tab].label,
     }));
-  // The Workspace settings' pinned pages and first page, as far as this session can show them.
-  const tabSettings = useWorkspaceTabSettings();
   const openablePages = openablePanels.map((panel) => panel.tab).join(",");
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
   const tabCount = tabs.length;
@@ -1560,6 +1546,19 @@ function WorkspaceTabsPanelImpl({
                 void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
                 onReveal?.();
               }}
+              onCommentOnFile={
+                canCommentLevel(permissionLevel)
+                  ? (request) => {
+                      void openWorkspaceLink(
+                        conversationId,
+                        { place: { kind: "files", path: request.path } },
+                        { opener: "user" },
+                        { commentSelection: request, position: commentSelectionLines(request) },
+                      ).then(reportRefusal);
+                      onReveal?.();
+                    }
+                  : undefined
+              }
               files={{
                 sort: filesPanelSort,
                 onSortChange,
@@ -1568,6 +1567,7 @@ function WorkspaceTabsPanelImpl({
                 permissionLevel,
               }}
               position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
               landing={store.landing(tab.id)}
               registerLeaveGuard={leaveGuardRegistrar(tab.id)}
             />
@@ -1769,7 +1769,6 @@ function WorkspaceTabsPanelImpl({
         <WorkspaceSidebarFrame
           stripWidth={stripWidth}
           tabListRef={tabListRef}
-          onControlsWidth={reportControlsWidth}
           leading={
             // A full screen space fills the bar with its own controls.
             spaceTabs.fullScreen ? null : (
@@ -1958,31 +1957,8 @@ function WorkspaceTabsPanelImpl({
                 </WorkspaceTabTooltip>
               )}
               {onHide && !spaceTabs.fullScreen && (
-                <WorkspaceTabTooltip
-                  label="Collapse right panel"
-                  shortcut={shortcutKeys("sidebar.right")}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label="Collapse right panel"
-                    aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
-                    onClick={onHide}
-                    size="icon-xs"
-                    // A narrow strip leaves room to "+" while the header's toggle beside it also closes
-                    // the sidebar. A wide window hides that toggle, so this one stays.
-                    className={cn(
-                      "flex size-6 text-muted-foreground hover:text-foreground",
-                      !wideStrip && "@max-[240px]/rail:hidden",
-                    )}
-                  >
-                    {wideStrip ? (
-                      <PanelRightCloseIcon className="size-4" />
-                    ) : (
-                      <XIcon className="size-4" />
-                    )}
-                  </Button>
-                </WorkspaceTabTooltip>
+                // A narrow strip leaves its room to "+"; the header's toggle still closes the panel.
+                <WorkspacePanelCloseButton onClose={onHide} className="@max-[240px]/rail:hidden" />
               )}
             </>
           }

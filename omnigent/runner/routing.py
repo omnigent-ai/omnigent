@@ -10,8 +10,9 @@ tunnel.
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -25,7 +26,7 @@ from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Agent, Conversation
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.host_registry import HostRegistry
@@ -104,8 +105,12 @@ def _read_conversation(
     conversation_store: ConversationStore,
     conversation_id: str,
     label_keys: tuple[str, ...] | None,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Read a conversation, passing a label projection only when one is requested."""
+    if ancestry is not None and conversation_id in ancestry:
+        return ancestry[conversation_id]
     if label_keys is None:
         return conversation_store.get_conversation(conversation_id)
     return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
@@ -117,11 +122,13 @@ def routing_host_session(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
     """Return the session owning the routing host and its workspace together.
 
     :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
         Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    :param ancestry: Already loaded rows with at least :data:`ROUTING_LABEL_KEYS`.
     """
     if conv.host_id is not None:
         return conv
@@ -151,7 +158,9 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
+        ancestor = _read_conversation(
+            conversation_store, ancestor_id, label_keys, ancestry=ancestry
+        )
         if ancestor is None:
             break
         if (
@@ -168,7 +177,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys)
+        root = _read_conversation(conversation_store, root_id, label_keys, ancestry=ancestry)
         if root is not None:
             return root if root.host_id is not None else None
     return None
@@ -250,6 +259,7 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None = None,
+        agents_by_id: Mapping[str, Agent] | None = None,
     ) -> RoutedRunner:
         """
         Return a runner client for session resource access.
@@ -268,7 +278,18 @@ class RunnerRouter:
             pinned runner is offline, or no online runner is available.
         """
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=True
+            conversation_id,
+            conversation=conversation,
+            purpose="resources",
+            agents_by_id=agents_by_id,
+        )
+
+    def client_for_session_snapshot(
+        self, conversation_id: str, *, conversation: Conversation
+    ) -> RoutedRunner:
+        """Probe the local runner without looking up a retry address on a miss."""
+        return self._client_for_session(
+            conversation_id, conversation=conversation, purpose="snapshot"
         )
 
     def client_for_session_control(
@@ -277,10 +298,15 @@ class RunnerRouter:
         *,
         conversation: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> RoutedRunner:
         """Route control and observation without admitting execution."""
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=False, label_keys=label_keys
+            conversation_id,
+            conversation=conversation,
+            purpose="control",
+            label_keys=label_keys,
+            ancestry=ancestry,
         )
 
     def _client_for_session(
@@ -288,8 +314,10 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None,
-        check_runtime: bool,
+        purpose: Literal["resources", "snapshot", "control"],
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
+        agents_by_id: Mapping[str, Agent] | None = None,
     ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
@@ -303,14 +331,22 @@ class RunnerRouter:
         if conv.runner_id:
             session = self._registry.get(conv.runner_id)
             if session is None:
+                if purpose == "snapshot":
+                    # Either miss uses the persisted snapshot. Resolving a retry
+                    # address can read the entire parent chain and the host.
+                    raise LookupError("no local runner for snapshot")
                 raise self._runner_absent_error(
                     conv,
                     conv.runner_id,
                     f"runner {conv.runner_id!r} is offline for conversation {conversation_id!r}",
                     label_keys=label_keys,
+                    ancestry=ancestry,
                 )
-            if check_runtime:
-                self.require_runtime_support(conv)
+            if purpose != "control":
+                if agents_by_id is None:
+                    self.require_runtime_support(conv)
+                else:
+                    self.require_runtime_support(conv, agents_by_id=agents_by_id)
             return RoutedRunner(
                 runner_id=conv.runner_id,
                 client=self._client_for_runner(conv.runner_id),
@@ -382,7 +418,9 @@ class RunnerRouter:
         connection = self._registry.get(runner_id)
         return connection is not None and capability in connection.hello.capabilities
 
-    def require_runtime_support(self, conversation: Conversation) -> None:
+    def require_runtime_support(
+        self, conversation: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+    ) -> None:
         """Validate the connected runner before sending it a restricted agent."""
         connection = self._registry.get(conversation.runner_id) if conversation.runner_id else None
         if connection is None or self._agent_store is None or self._agent_cache is None:
@@ -395,6 +433,7 @@ class RunnerRouter:
             component="runner",
             agent_store=self._agent_store,
             agent_cache=self._agent_cache,
+            agents_by_id=agents_by_id,
         )
 
     async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> bool:
@@ -471,6 +510,7 @@ class RunnerRouter:
         offline_message: str,
         *,
         label_keys: tuple[str, ...] | None = None,
+        ancestry: dict[str, Conversation | None] | None = None,
     ) -> OmnigentError:
         """
         Return the error for a bound runner whose tunnel is not on this replica.
@@ -482,7 +522,10 @@ class RunnerRouter:
         :returns: A :class:`WrongReplicaError` naming the routing host, or a
             ``RUNNER_UNAVAILABLE`` error with *offline_message*.
         """
-        host_id = routing_host_id(conv, self._conversation_store, label_keys=label_keys)
+        owner = routing_host_session(
+            conv, self._conversation_store, label_keys=label_keys, ancestry=ancestry
+        )
+        host_id = owner.host_id if owner is not None else None
         code = self._runner_absent_code(host_id)
         if host_id and code == ErrorCode.WRONG_REPLICA:
             return WrongReplicaError(
