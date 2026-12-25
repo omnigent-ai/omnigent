@@ -12497,6 +12497,7 @@ async def _apply_runner_status_snapshot(
             background_agents=_parse_background_tasks(event.get("background_agents")),
             status_intake=status_intake,
             status_at_intake=status_at_intake,
+            failure_origin="runner_status_snapshot",
         )
     listed = event.get("pending_elicitation_ids")
     relayed = _runner_relayed_elicitation_ids.get(session_id)

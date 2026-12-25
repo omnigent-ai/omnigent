@@ -5027,13 +5027,13 @@ def create_runner_app(
                 if isinstance(prompt.get("elicitation_id"), str)
             ],
         }
+        known = session_id in _session_start_cache or (
+            process_manager is not None and process_manager.has_session(session_id)
+        )
+        if not known or _is_native_harness(session_id):
+            return event
         status = _native_pane_status.get(session_id)
         if status not in ("running", "waiting", "idle", "failed"):
-            known = session_id in _session_start_cache or (
-                process_manager is not None and process_manager.has_session(session_id)
-            )
-            if not known:
-                return event
             status = _runner_session_status(session_id)
         event["status"] = status
         dialog = _native_dialog_waits.get(session_id)
