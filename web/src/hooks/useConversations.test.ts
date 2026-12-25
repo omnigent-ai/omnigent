@@ -1626,7 +1626,7 @@ describe("recently-created keep-alive (project folders)", () => {
     expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_old"]);
   });
 
-  it("drops the keep-alive (no duplicate) once the folder fetch returns the member", async () => {
+  it("doesn't duplicate a member the folder fetch already returns", async () => {
     markRecentlyCreated(created());
     fetchMock.mockResolvedValueOnce(listResponse(["conv_new", "conv_old"]));
 
@@ -1713,6 +1713,54 @@ describe("recently-created keep-alive (project folders)", () => {
       await act(() => result.current.mutateAsync({ ids: ["conv_a"], archived: false }));
 
       expect(recentlyCreatedSessions.has("conv_a")).toBe(true);
+      queryClient.clear();
+    });
+
+    type Wrapper = ReturnType<typeof wrapperFor>;
+    it.each([
+      [
+        "an archive",
+        (wrapper: Wrapper) => {
+          const { result } = renderHook(() => useArchiveConversation(), { wrapper });
+          return () => result.current.mutateAsync({ id: "conv_a", archived: true });
+        },
+      ],
+      [
+        "a bulk archive",
+        (wrapper: Wrapper) => {
+          const { result } = renderHook(() => useBulkArchiveConversations(), { wrapper });
+          return () => result.current.mutateAsync({ ids: ["conv_a"], archived: true });
+        },
+      ],
+    ])("but not the one an Undo re-armed before %s's response landed", async (_case, mount) => {
+      const row = created({ id: "conv_a" });
+      markRecentlyCreated(row);
+      let releaseArchive: (() => void) | undefined;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+        const response = updated(String(input).split("/").at(-1)!, archived);
+        if (!archived) return Promise.resolve(response);
+        return new Promise<Response>((resolve) => {
+          releaseArchive = () => resolve(response);
+        });
+      });
+      const queryClient = clientWithProjects();
+      const archive = mount(wrapperFor(queryClient));
+
+      let archiving: Promise<unknown> | undefined;
+      act(() => {
+        archiving = archive();
+      });
+      await waitFor(() => expect(releaseArchive).toBeDefined());
+      await act(() => undoArchiveConversations(queryClient, [row]));
+      releaseArchive!();
+      await act(async () => {
+        await archiving;
+      });
+
+      // The restored session survives a folder fetch that still lags the Undo.
+      expect(await folderIds("Sprint 42", queryClient)).toEqual(["conv_a"]);
       queryClient.clear();
     });
 

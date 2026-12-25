@@ -252,12 +252,9 @@ function applyItemsToCache(
     } = mergeItemsIntoPages(data, itemsById, filters);
     for (const id of found) foundAnywhere.add(id);
     noteChanges(listChanges);
-    // Place a session newly filed under this folder (a create into it, a fork
-    // that inherits its source's project, or a move from another client) now,
-    // instead of waiting for the folder's next refetch. Only this folder's
-    // members are inserted, and the archived slice takes none. The keep-alive
-    // then holds each one in the folder's own fetch, which can lag the write
-    // where listings are served from a search index.
+    // Insert sessions newly filed under this folder (a create, a fork, a remote
+    // move) now instead of on its next refetch; the archived slice takes none.
+    // The keep-alive holds each one while the folder's fetch lags the write.
     const folderName = parseProjectSessionsQueryKey(key).project;
     const folder = {
       id: projects?.find((p) => p.name === folderName)?.id ?? null,

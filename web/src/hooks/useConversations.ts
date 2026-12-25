@@ -519,6 +519,15 @@ function expireSessionsArchiving(
   }
 }
 
+/**
+ * Whether the archive that marked `id` still owns it: no Undo or newer archive
+ * since. An unarchive marks nothing, so it owns nothing.
+ */
+function ownsArchive(marked: Map<string, ArchiveTombstone> | undefined, id: string): boolean {
+  const entry = marked?.get(id);
+  return entry !== undefined && archivingSessions.get(id) === entry;
+}
+
 export function isSessionArchiving(id: string): boolean {
   return archivingSessions.has(id);
 }
@@ -1515,9 +1524,9 @@ export function useArchiveConversation() {
         expireSessionsArchiving(context.marked, [updated.id]);
       }
       // An archived session is no longer a pending create, so drop its
-      // keep-alive entry instead of leaving it to the timer. Only on archive:
-      // unarchive returns the session to the list.
-      if (archived) unmarkRecentlyCreated(updated.id);
+      // keep-alive entry instead of leaving it to the timer, unless an Undo has
+      // since taken the session back and re-armed it.
+      if (ownsArchive(context?.marked, updated.id)) unmarkRecentlyCreated(updated.id);
       if (context?.snapshot.family) invalidateFamilyLists(queryClient);
       // Archiving/unarchiving the last (or first) non-archived member of a
       // project removes/restores it from the server's project list, and adds
@@ -1894,8 +1903,8 @@ export function useBulkArchiveConversations() {
       // A row an Undo superseded is the Undo's to settle; settling it here would undo the Undo.
       const done = new Set(data.map((row) => row.id));
       // Archived sessions are no longer pending creates, so drop their keep-alive
-      // entries. Only on archive: unarchive returns them to the list.
-      if (archived) for (const id of ids) if (done.has(id)) unmarkRecentlyCreated(id);
+      // entries, except one an Undo has since taken back and re-armed.
+      for (const id of ids) if (ownsArchive(context?.marked, id)) unmarkRecentlyCreated(id);
       for (const id of ids) if (done.has(id)) settleOpenSessionRow(queryClient, id, { archived });
     },
     onSettled: (_data, _error, _variables, context) => {
