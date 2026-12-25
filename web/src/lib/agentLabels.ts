@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { authenticatedFetch } from "@/lib/identity";
 
 /**
@@ -50,6 +51,7 @@ interface HarnessCatalogRow {
     effort?: string | null;
     workspace_file_mentions?: boolean | null;
     workspace_trust_preanswered?: boolean | null;
+    parent_answerable_questions?: boolean | null;
   } | null;
 }
 
@@ -279,4 +281,24 @@ export function useHarnessEffortFamilies(enabled = true): Record<string, string>
 export function capitalizeAgentName(name: string): string {
   if (name.length === 0) return name;
   return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** A harness or wrapper's product name without a catalog request. */
+export function harnessDisplayName(
+  harness: string | null | undefined,
+  agentName?: string | null,
+): string | null {
+  const native = nativeCodingAgentForAvailableAgent({
+    name: agentName ?? harness ?? "",
+    harness: harness ?? null,
+  });
+  if (native) return native.displayName;
+  const value = harness?.trim() || agentName?.trim();
+  if (!value) return null;
+  if (isAutoHarness(value)) return SMART_ROUTING_LABEL;
+  if (Object.hasOwn(BRAIN_HARNESS_LABELS, value)) return BRAIN_HARNESS_LABELS[value];
+  if (!harness?.trim() && !/[-_:]/.test(value)) return capitalizeAgentName(value);
+  if (value === "openai-agents") return "OpenAI Agents";
+  const slug = value.startsWith("acp:") ? value.slice(4) : value;
+  return slug.replace(/[-_:]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }

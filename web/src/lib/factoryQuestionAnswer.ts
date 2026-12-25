@@ -1,5 +1,5 @@
 // Answering the Lead's open question (`openFactoryQuestion`) from a Lead chat's composer: it
-// pre-fills the suggested answer, and offers its send to the question's card for "Use this".
+// pre-fills the suggested answer, and offers its send for the question tray's "Use this".
 import { createContext, useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import type { AnyBlock } from "@/lib/blocks";
@@ -17,7 +17,7 @@ export interface OpenFactoryQuestion {
   repeated: boolean;
 }
 
-/** What a composer offers its chat's open question card. */
+/** What a composer offers its chat's open question; its card is a stub while it's offered. */
 export interface FactoryQuestionAnswer extends OpenFactoryQuestion {
   /** Sends *answer* as the owner's message; `false` when the composer can't send it now. */
   send: (answer: string) => boolean;
@@ -70,7 +70,7 @@ interface Prefill {
 
 /**
  * Pre-fills an empty composer with the open question's suggested answer, and offers *send*
- * to the question's card. Returns whether the composer still shows that pre-fill unedited.
+ * to the question's tray. Returns whether the composer still shows that pre-fill unedited.
  * *fill* must put text in the composer without saving it as a draft.
  */
 export function useFactoryQuestionComposer({

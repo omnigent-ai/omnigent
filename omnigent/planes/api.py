@@ -319,6 +319,7 @@ class TicketUpdateRequest(TicketWriteRequest):
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None
     comment: str | None = None
+    ask_options: list[str] | None = None
     audience: str | None = None
     final: bool = False
     outputs: list[dict[str, JsonValue]] = Field(default_factory=list)
