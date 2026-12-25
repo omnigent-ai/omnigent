@@ -2,7 +2,7 @@
 import { useMemo } from "react";
 
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
-import { SpaceFrame } from "@/spaces/host/SpaceFrame";
+import { LazySpaceFrame } from "@/spaces/host/CachedSpaceFrame";
 import type { PreviewRecords } from "@/spaces/host/previewRpc";
 
 /** The stand-in space a preview runs as: its data is readable and writable, nothing else. */
@@ -33,7 +33,7 @@ export function SpaceTemplatePreview({
   const app = useMemo(() => previewSpace(name), [name]);
   return (
     <div className="flex min-h-0" style={{ height }}>
-      <SpaceFrame
+      <LazySpaceFrame
         app={app}
         content={content}
         onRevisionChanged={() => undefined}

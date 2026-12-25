@@ -21,6 +21,16 @@ import {
 
 const SpaceFrame = lazy(() => import("./SpaceFrame").then((m) => ({ default: m.SpaceFrame })));
 
+export function LazySpaceFrame(props: SpaceFrameProps) {
+  return (
+    <RenderErrorBoundary name="this space">
+      <Suspense fallback={null}>
+        <SpaceFrame {...props} />
+      </Suspense>
+    </RenderErrorBoundary>
+  );
+}
+
 type CachedSpaceFrameProps = Omit<SpaceFrameProps, "parked" | "onStopped" | "onStarted"> & {
   /** What the frame runs: a place asking with the same key gets the same running frame. */
   cacheKey: string;
@@ -73,11 +83,7 @@ function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProp
   });
   return (
     <div ref={slotRef} data-space-frame-slot="" className="flex min-h-0 flex-1 flex-col">
-      {own && (
-        <Suspense fallback={null}>
-          <SpaceFrame {...props} />
-        </Suspense>
-      )}
+      {own && <LazySpaceFrame {...props} />}
     </div>
   );
 }
@@ -88,12 +94,7 @@ function SpaceFrameSlot({ cacheKey, onRestored, ...props }: CachedSpaceFrameProp
  * browser that would reload a moved frame.
  */
 export function CachedSpaceFrame({ cacheKey, onRestored, ...props }: CachedSpaceFrameProps) {
-  if (props.preview || !canMoveSpaceFrames())
-    return (
-      <Suspense fallback={null}>
-        <SpaceFrame key={cacheKey} {...props} />
-      </Suspense>
-    );
+  if (props.preview || !canMoveSpaceFrames()) return <LazySpaceFrame key={cacheKey} {...props} />;
   return <SpaceFrameSlot key={cacheKey} cacheKey={cacheKey} onRestored={onRestored} {...props} />;
 }
 

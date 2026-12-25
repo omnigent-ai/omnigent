@@ -54,24 +54,25 @@ function loadMathStreamdownPlugins(): Promise<StreamdownPlugins> {
 }
 
 export function useStreamdownPlugins(source: unknown): StreamdownPlugins {
-  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const [attempt, rerender] = useReducer((count: number) => count + 1, 0);
   const needsMath =
     mathStreamdownPlugins === null && typeof source === "string" && source.includes("$$");
   useEffect(() => {
     if (!needsMath) return;
     let active = true;
-    void (async () => {
-      try {
-        await loadMathStreamdownPlugins();
-      } catch {
-        return;
-      }
-      if (active) rerender();
-    })();
+    void loadMathStreamdownPlugins().then(
+      () => {
+        if (active) rerender();
+      },
+      () => {
+        if (active) window.addEventListener("online", rerender, { once: true });
+      },
+    );
     return () => {
       active = false;
+      window.removeEventListener("online", rerender);
     };
-  }, [needsMath]);
+  }, [needsMath, attempt]);
   return mathStreamdownPlugins ?? BASE_STREAMDOWN_PLUGINS;
 }
 export const SECURE_STREAMDOWN_REHYPE_PLUGINS = createStreamdownRehypePlugins(false);

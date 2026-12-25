@@ -48,8 +48,12 @@ import "./index.css";
 // and a trace begins in the browser. No-op unless a collector endpoint is
 // configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
 if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
-  const { initBrowserTelemetry } = await import("./lib/telemetry");
-  initBrowserTelemetry();
+  try {
+    const { initBrowserTelemetry } = await import("./lib/telemetry");
+    initBrowserTelemetry();
+  } catch (error) {
+    console.warn("Browser telemetry failed to load", error);
+  }
 }
 
 // Single client at module scope — shared across the whole app.
