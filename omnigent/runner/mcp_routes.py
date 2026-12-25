@@ -113,6 +113,11 @@ def register_mcp_routes(
     The keyword arguments are the runner app's shared session state and helpers.
     """
 
+    def _forwarded_caller_user_id(body: _JsonObject) -> str | None:
+        # The server forwards the call's policy actor; deferred work names it in its wakes.
+        caller = body.get("caller_user_id")
+        return caller if isinstance(caller, str) and caller else None
+
     @app.post("/v1/sessions/{session_id}/mcp/execute")
     async def mcp_execute(session_id: str, request: Request) -> JSONResponse:
         try:
@@ -234,6 +239,12 @@ def register_mcp_routes(
             input_responses = cast(_JsonObject | None, params.get("inputResponses"))
             request_state = cast(str | None, params.get("requestState"))
             watch_approval_checked = params.get("watchApprovalChecked") is True
+            guarded_change = (
+                tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_create")
+                and "guardedTaskChange" in params
+            )
+            if guarded_change:
+                arguments = cast(_JsonObject, params["guardedTaskChange"])
             if not tool_name:
                 return JSONResponse(
                     status_code=200,
@@ -399,7 +410,9 @@ def register_mcp_routes(
                         wake_on_async_result=wake_on_async_result,
                         request_compaction=request_origin_compaction,
                         watch_approval_checked=watch_approval_checked,
+                        guarded_task_change=guarded_change,
                         session_workspace=await _session_explicit_workspace(session_id),
+                        caller_user_id=_forwarded_caller_user_id(body),
                     )
                 except Exception as exc:
                     _logger.exception(

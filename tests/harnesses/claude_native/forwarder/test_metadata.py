@@ -617,7 +617,7 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
     mirrored. The launch mode is posted as well: a manual-mode session has no
     mode label and no launch flag, so skipping it would leave the web picker
     with nothing to render. An unchanged footer stays quiet, and a footerless
-    (``None``) read must not post a reversal.
+    (``None``) read reports unknown after three consecutive polls.
     """
     dedupe = forwarder._ForwardDedupeState()
     posts: list[dict[str, Any]] = []
@@ -658,10 +658,14 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
         await _relay("auto")
         assert len(posts) == 2
 
-        # A footerless pane reads as unknown and must not post a reversal.
+        # A footerless pane reports unknown rather than keeping a stale mode;
+        # the first two unreadable polls post nothing (the debounce).
+        await _relay(None)
         await _relay(None)
         assert len(posts) == 2
-        assert dedupe.posted_permission_mode == "auto"
+        await _relay(None)
+        assert posts[-1]["data"] == {"permission_mode": "unknown", "initial_observation": True}
+        assert dedupe.posted_permission_mode == "unknown"
 
 
 @pytest.mark.asyncio

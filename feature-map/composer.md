@@ -115,7 +115,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `project-session-defaults`: Project settings store a default agent and, for
   Claude Code, Codex, and Pi, a default model and reasoning effort; the
   new-session composer opened in that project (`/?project=<name>`) starts with
-  them. A project created with a repository seeds its sandbox provider and
+  them. Picking an agent with another harness clears the saved model, effort and
+  default permission mode; another agent on the same harness keeps them. A
+  project created with a repository seeds its sandbox provider and
   repository into a sandbox pick, and a managed create without those fields takes
   them from the project. A malformed saved repository (for example a legacy bare
   string) is ignored. The Fork dialog and CLI, API, and scheduled creates don't apply model
@@ -130,7 +132,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
 - `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels · Beta** only to the project owner when Factory and beta storage
+  **Slack channels** only to the project owner when Factory and beta storage
   are available. The owner can page through linked channels and link or unlink
   one immediately. Conflicts and other failures retain the
   current list and form draft; unavailable or older servers make no Slack-link
@@ -159,6 +161,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   rather than whatever the CLI's own settings default to. The pick is
   remembered under `smart-routing`; servers without the choice show the locked
   Default row and receive no field.
+  For Genie, New Chat offers Genie's own rows: Ask for approval, Approve for me,
+  and Full Access (the default, matching a session that names no mode), on hosts
+  and sandboxes alike. An unsaved custom agent starts only in Full Access. A
+  running Genie session keeps its mode and shows no chip.
 - `permissions-command`: in Codex native sessions, `/permissions` opens the
   composer's approval-mode menu instead of Codex's own popup. Other sessions,
   including Claude Code (whose `/permissions` edits tool rules) and Devin, don't
@@ -527,6 +533,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `agent-pending-draft`: while a session's agent binding is still resolving
   ("Waiting for agents…"), the message box and its reply-quote text stay
   editable and selectable; only sending waits for the agent.
+- `access-lock`: a collaborator without edit access can't message the agent.
+  The message box is disabled and reads "You have read-only access to this
+  session" for a Viewer, or "You have comment-only access to this session" for a
+  Commenter, who can still comment on the session's files. Send and Interrupt
+  are unavailable, and Escape doesn't stop a running turn. A structural
+  read-only reason, such as a mirrored transcript, replaces either placeholder.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -756,7 +768,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   tools**; on a React page, **Parent component** in Annotate steps the pick out
   to the component around the element. Where they're unavailable (older shells),
   enable Design mode instead, click an element, type an instruction in the
-  floating popup, and use Send or Enter.
+  floating popup, and use Send or Enter. In a read-only sub-agent session (a
+  Claude Code sub-agent, or a closed sub-agent other than a Codex side chat) the
+  send is refused with "This session is read-only."
 - With the `chrome_browser` feature on, the session's **Chrome browser** tab has
   the same Draw (no Annotate) over a still of its page, sent through the same
   outbox; see `chrome-browser-draw` in [the Chrome browser map](chrome-browser.md).
@@ -784,16 +798,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   reason. A selected one is swapped, in this composer only, for the harness's
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
-  start (Pi, or Cursor without Ask, Plan or Auto-review) gets a note and a
-  disabled Create. In a sandbox, the profile picker shows and keeps the
-  provider's default profile, which the project's sandboxes use; a provider
-  without a default is refused the same way. File tags work only when the
-  project uses the current folder. Create makes the folder and project, then
+  start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker is hidden,
+  because the project's sandboxes use the provider's default profile; ✕ brings
+  it back with the composer's pick. A provider without a default, or whose
+  default it no longer lists, is refused the same way. File tags
+  work only when the project uses the current folder. Create makes the folder
+  and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and
   offers **Try again**; once the project is saved, its settings, card and ✕ stay
   locked until the retry. If Factory turns off for you mid-create, the saved
   project's notice and locks stay, and Try again returns once Factory is back
-  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode
+  on. ✕ leaves project mode, keeps the prompt and restores the replaced mode,
+  as does Factory or `factory_home_ideas` turning off before Create
   (`starter card project mode` in `web/src/shell/NewChatDialog.test.tsx`).
 - **Add nested agent** opens this composer scoped to the source session, with
   that session's sandbox preselected. See [sibling entry points](sessions.md#how-to-get-to-it-user-pov).
@@ -948,7 +965,10 @@ side-chat message loads it into that side chat's composer, not the main one.
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
 one-row composer shares its session's draft with the full-screen composer, sends
 its tags and review comments as the full-screen composer does, and shows the
-review comments as chips. Sending while the session works queues the message on
+review comments as chips. When a Lead's newest reply ends on a question, the cell
+shows the question tray with the suggested answer and **Use this**, which sends it,
+while the reply's card is a stub. The cell isn't pre-filled with it, since its draft
+is the session's (`web/src/components/chat/SideChatPane.test.tsx`). Sending while the session works queues the message on
 that session, as the full-screen composer does: it waits in the cell's queue strip
 (edit, steer, remove) and sends when the turn ends. With Always steer on it steers
 into the running turn instead, and Mod+Enter queues it; with it off, Mod+Enter
@@ -1236,7 +1256,7 @@ composer with its prompt`).
 - **`new-command`:**
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_opens_landing_in_current_project`
   covers Enter, Tab then Enter, and clicking the command, with first-class,
-  legacy-label, off-sidebar, partial-sidebar, and no-project sessions.
+  off-sidebar, partial-sidebar, and no-project sessions.
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_respects_unfiled_sidebar_row`
   covers explicit removal from a project;
   `tests/browser_ui/chat/test_slash_menu.py::test_new_command_project_lookup_error_is_visible_and_retryable`
