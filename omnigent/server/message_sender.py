@@ -27,6 +27,16 @@ def _is_harness_command(content: list[dict[str, Any]], harness: str | None) -> b
     """
     if not all(block.get("type") in {"input_text", "text"} for block in content):
         return False
+    if harness == "codex-native":
+        from omnigent.harnesses.codex_native.shell_input import shell_command_from_content
+        from omnigent.harnesses.codex_native.side_chat import side_chat_question_from_content
+        from omnigent.inner.codex_goal_command import goal_objective_from_content
+
+        return (
+            side_chat_question_from_content(content) is not None
+            or shell_command_from_content(content) is not None
+            or goal_objective_from_content(content) is not None
+        )
     text = "\n".join(str(block.get("text", "")) for block in content).strip()
     if harness == "claude-sdk":
         return text == "/compact"

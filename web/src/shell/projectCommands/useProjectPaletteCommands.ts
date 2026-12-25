@@ -16,7 +16,6 @@ import { useSidebarViewerId } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useSearchParams } from "@/lib/routing";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import type { PaletteCommand } from "@/store/paletteCommands";
 
 import { type CommandView, useCommandContext } from "../commandContext";
@@ -42,7 +41,6 @@ export function newSessionInProjectPath(projectName: string): string {
 export function projectInView({
   view,
   session,
-  ownSession,
   newSessionProject,
   projects,
 }: {
@@ -61,8 +59,7 @@ export function projectInView({
   if (session.project_id != null) {
     return projects.find((project) => project.id === session.project_id) ?? null;
   }
-  const label = ownSession ? session.labels?.[PROJECT_LABEL_KEY] : undefined;
-  return label ? (projects.find((project) => project.name === label) ?? null) : null;
+  return null;
 }
 
 const COMMANDS: readonly {

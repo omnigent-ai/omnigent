@@ -110,6 +110,37 @@ def test_workspace_file_mentions_cover_native_agents_and_claude_sdk() -> None:
     assert declared == {agent.harness for agent in native_agents()} | {"claude-sdk"}
 
 
+def test_workspace_trust_preanswered_is_declared_by_the_four_native_harnesses() -> None:
+    # Only harnesses whose runner answers the workspace trust prompt at launch
+    # (or in the pane) may claim it; the web folder-trust notice keys off this.
+    declared = {
+        harness
+        for harness, capability in harness_capabilities().items()
+        if capability.workspace_trust_preanswered
+    }
+    assert declared == {"claude-native", "codex-native", "cursor-native", "kimi-native"}
+    caps = harness_capabilities()
+    for harness in ("pi-native", "antigravity-native", "devin-native"):
+        assert caps[harness].workspace_trust_preanswered is None, harness
+
+
+def test_workspace_trust_preanswered_is_emitted_only_when_true() -> None:
+    caps = harness_capabilities()
+    assert caps["claude-native"].as_dict()["workspace_trust_preanswered"] is True
+    assert "workspace_trust_preanswered" not in caps["pi-native"].as_dict()
+    assert "workspace_trust_preanswered" not in caps["devin-native"].as_dict()
+
+
+def test_factory_role_modes_match_role_launch_defaults() -> None:
+    # The web offers a role's modes from these, and role launch applies the defaults,
+    # so the two can't disagree. claude-sdk runs roles without a launch mode.
+    from omnigent.factory.role_launch import _DEFAULT_MODES
+
+    assert hp.factory_role_modes() == _DEFAULT_MODES
+    assert harness_capabilities()["claude-sdk"].factory_role_mode is None
+    assert harness_capabilities()["pi-native"].elicitation is Elicitation.HOOK
+
+
 def test_p0_bench_harnesses_declare_interrupt_and_streaming() -> None:
     # The harness bench live-probes these four and declares them SUPPORTED for
     # interrupt + streaming; the capability declaration must match so the bench
@@ -173,6 +204,7 @@ def test_optional_bench_capabilities_default_to_unknown() -> None:
         "shell_tool_prompt": None,
         "instruction_delivery": "unknown",
         "workspace_file_mentions": None,
+        "factory_role_mode": None,
     }
 
 

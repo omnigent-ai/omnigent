@@ -1321,6 +1321,7 @@ describe("WorkflowDetailPage", () => {
     renderPage();
 
     expect(screen.getByTestId("workflow-detail-title")).toHaveTextContent("Triage flaky tests");
+    expect(document.title).toBe("Triage flaky tests · Workflows");
     expect(screen.getByTestId("workflow-detail-description").textContent).toBe(
       WORKFLOW.description,
     );
