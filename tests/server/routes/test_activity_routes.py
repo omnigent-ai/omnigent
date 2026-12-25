@@ -980,6 +980,10 @@ _TOOL_CALL = {
     "type": "response.output_item.done",
     "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "ls"},
 }
+_UNDELIVERED_FAILURE = {
+    "type": "response.failed",
+    "response": {"status": "failed", "error": {"message": "Not sent.", "undelivered": True}},
+}
 
 
 @pytest.mark.parametrize(
@@ -1004,8 +1008,10 @@ _TOOL_CALL = {
             [_turn_start("r1"), _TEXT, _TOOL_CALL, _turn_start("r1"), _turn_end("r1")],
             [("r1", 0, False)],
         ),
+        # A failure saying the harness never got the message, with no turn, ends no turn.
+        ([_UNDELIVERED_FAILURE], []),
     ],
-    ids=["turns", "no-start-seen", "restarted-after-text"],
+    ids=["turns", "no-start-seen", "restarted-after-text", "undelivered-failure"],
 )
 async def test_a_relayed_turn_reports_its_end(
     db_uri: str, events: list[dict[str, Any]], ended: list[tuple[str, int | None, bool]]

@@ -101,15 +101,18 @@ class ActivityReport:
 
     :param name: The operation, e.g. ``"session.created"``; see the module docstring.
     :param session_id: The session it concerns. A create's is ``None`` until its
-        session is stored, and again once a failure undoes it.
+        session is stored, and again once a failure undoes it. The undo is best effort:
+        a step of it that fails is logged, and this is ``None`` even when that step was
+        the delete, which leaves the session stored.
     :param http_status: The status the server answers with, or the one the error
         carries when the operation failed; ``None`` when there is none, as for an
         operation with no response of its own.
     :param request: The request, or the context the server submitted an event with.
     :param body: The request's body, the submitted event, or the event that ended a
         relayed turn.
-    :param result: What the operation returns. A failed create's session that stands
-        is kept here too. ``session.input``, ``session.status``, ``session.turn_ended``,
+    :param result: What the operation returns. When a create fails after storing its
+        session and the server doesn't try to undo it, that session is kept here too.
+        ``session.input``, ``session.status``, ``session.turn_ended``,
         ``session.permission_changed`` and a role restart's ``session.continued`` leave
         it ``None``.
     :param conversation: The stored session the operation worked on.
