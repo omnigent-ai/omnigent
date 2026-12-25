@@ -118,6 +118,7 @@ class Feature(StrEnum):
     HOST_SAVED_INPUT_SCAN = "host_saved_input_scan"
     SERVING_CAPACITY = "serving_capacity"
     SAVED_MESSAGE_DELIVERY = "saved_message_delivery"
+    PULL_REQUESTS_PAGE = "pull_requests_page"
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
@@ -895,6 +896,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PULL_REQUESTS_PAGE,
+        description="The Pull requests page: the PRs linked to the viewer's sessions",
+        owner="server",
+        review_by_release="0.33.0",
     ),
     FeatureDefinition(
         feature=Feature.INBOX_SUBAGENT_READ_ONLY,

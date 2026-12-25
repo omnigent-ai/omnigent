@@ -269,6 +269,26 @@ async def test_listed_sessions_refresh_at_most_once_per_window() -> None:
     assert started == [SESSION]
 
 
+async def test_a_request_says_whether_it_started_a_refresh() -> None:
+    release = asyncio.Event()
+
+    async def refresh(session_id: str) -> None:
+        await release.wait()
+
+    refresher = server_prs.PullRequestRefresher()
+    refresher.bind(refresh)
+    assert refresher.request(SESSION) is True
+    assert refresher.refreshing(SESSION) is True
+    # Already running, then inside the window: neither starts one.
+    assert refresher.request(SESSION) is False
+    release.set()
+    while refresher._running:
+        await asyncio.gather(*refresher._running.values())
+    assert refresher.refreshing(SESSION) is False
+    assert refresher.request(SESSION) is False
+    await refresher.aclose()
+
+
 async def test_a_full_fresh_refresh_window_is_not_copied(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
