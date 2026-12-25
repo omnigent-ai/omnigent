@@ -893,22 +893,31 @@ def test_held_enter_finds_the_prompt_of_a_draft_taller_than_the_pane_in_scrollba
     assert tmux.submitted
 
 
-@pytest.mark.parametrize("control", ["\x1b[31m", "\x07", "\x00"])
+@pytest.mark.parametrize(
+    ("control", "shown"),
+    [
+        ("\x1b[31m", "build log: [31mfailed[31m at step 3"),
+        ("\x07", "build log: failed at step 3"),
+        ("\x00", "build log: failed at step 3"),
+        ("\x7f", "build log: failed at step 3"),
+        ("\x9b", "build log: failed at step 3"),
+    ],
+)
 def test_message_with_control_characters_gets_its_enter(
-    fake, tmp_path: Path, control: str
+    fake, tmp_path: Path, control: str, shown: str
 ) -> None:
-    # The paste drops control characters, so the screen shows the message without them.
+    # tmux renders no control characters, so the paste drops them and the screen shows the rest.
     content = f"build log: {control}failed{control} at step 3"
-    tmux = fake([_INPUT], after=[_typed(bridge._typed_text(content))])
+    tmux = fake([_INPUT], after=[_typed(shown)])
     _inject(tmp_path, content=content, prompt_timeout_s=0.5)
     assert tmux.submitted
-    assert not any(byte < 0x20 for byte in tmux.payloads[0])
+    assert tmux.payloads[0].decode("utf-8") == shown
 
 
 def test_typed_text_is_the_pasted_text() -> None:
-    content = "a\r\nb\x1b[0m\tc\x07"
-    assert bridge._typed_text(content) == "a\nb[0m\tc"
-    assert bridge._paste_payload_bytes(content) == b"a\rb[0m\tc"
+    content = "a\r\nb\x1b[0m\tc\x07\x7fd\x85"
+    assert bridge._typed_text(content) == "a\nb[0m\tcd"
+    assert bridge._paste_payload_bytes(content) == b"a\rb[0m\tcd"
 
 
 def test_message_of_only_control_characters_is_not_typed(fake, tmp_path: Path) -> None:

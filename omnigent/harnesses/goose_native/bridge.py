@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import NamedTuple
 
@@ -969,7 +970,7 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str:
 def _typed_text(text: str) -> str:
     """*text* as its paste types it: line breaks as LF, tabs kept, other controls dropped."""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    return "".join(ch for ch in normalized if ch in "\n\t" or ord(ch) >= 0x20)
+    return "".join(ch for ch in normalized if ch in "\n\t" or unicodedata.category(ch) != "Cc")
 
 
 def _paste_payload_bytes(text: str) -> bytes:
