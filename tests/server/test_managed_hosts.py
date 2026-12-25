@@ -78,7 +78,7 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.host_store import Host, HostStore
+from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -4883,6 +4883,130 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
         "62d4405ba38711fe34bebfeb5a7adaf2", fake.host_starts[0].token
     )
     assert resolved is not None and resolved.host_id == "62d4405ba38711fe34bebfeb5a7adaf2"
+
+
+class _StatusIsloFake(_IsloFakeLauncher):
+    """Islo fake whose provider status is scripted, and whose resume can be held open."""
+
+    def __init__(self, *, running: bool | Exception | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.running = running
+        self.resume_entered = threading.Event()
+        self.resume_gate: threading.Event | None = None
+
+    def is_running(self, sandbox_id: str) -> bool | None:
+        del sandbox_id
+        if isinstance(self.running, Exception):
+            raise self.running
+        return self.running
+
+    def resume(self, sandbox_id: str) -> None:
+        self.resume_entered.set()
+        if self.resume_gate is not None:
+            assert self.resume_gate.wait(10)
+        super().resume(sandbox_id)
+
+
+def _register_sleeping_host(host_store: HostStore, host_id: str) -> Host:
+    """A managed Islo host whose row reads offline, as after an idle stop."""
+    host_store.register_managed_host(
+        host_id=host_id,
+        name="managed-resume-" + host_id[:6],
+        user_id=_OWNER,
+        token="tok-" + host_id[:6],
+        provider="islo",
+        sandbox_id="sb-" + host_id[:6],
+        token_expires_at=now_epoch() + 3600,
+    )
+    host = host_store.get_host(host_id)
+    assert host is not None and host_store.is_online(host_id) is False
+    return host
+
+
+def _connect_on_start(host_store: HostStore) -> Callable[[HostStartInvocation], None]:
+    """Simulate a started host reconnecting over the tunnel with its new token."""
+
+    def _register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id,
+            name=invocation.host_name,
+            user_id=_OWNER,
+            managed_token=invocation.token,
+        )
+
+    return _register
+
+
+@pytest.mark.parametrize(
+    "running",
+    [True, None, click.ClickException("status lookup failed")],
+    ids=["running", "unknown", "lookup-error"],
+)
+async def test_requestless_resume_needs_the_provider_to_report_the_sandbox_stopped(
+    db_uri: str, running: bool | Exception | None
+) -> None:
+    """A wake no request started leaves a host alone unless its provider says it stopped."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c")
+    fake = _StatusIsloFake(
+        running=running, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+
+    await resume_managed_host(
+        host.host_id, host_store, _injected_config(fake), force=True, require_stopped=True
+    )
+
+    assert fake.resumed == []
+    assert fake.host_starts == []
+    # The wake finished its lease, so the next wake can claim it.
+    assert host_store.claim_managed_recovery(host, "next", lease=MANAGED_RESUME_LEASE) is True
+
+
+async def test_concurrent_requestless_resumes_on_two_replicas_resume_once(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two replicas waking one host share its resume lease: the second leaves it to the first."""
+    import omnigent.server.managed_hosts as managed
+
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "3e5f7a9b1c2d4e6f8a0b2c4d6e8f0a1b")
+    fake = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    )
+    fake.resume_gate = threading.Event()
+    config = _injected_config(fake)
+
+    first = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, config, force=True, require_stopped=True)
+    )
+    assert await asyncio.to_thread(fake.resume_entered.wait, 10)
+    # The other replica has its own process-local resume lock.
+    monkeypatch.setattr(managed, "_resume_locks", {})
+    await resume_managed_host(host.host_id, second_store, config, force=True, require_stopped=True)
+    assert fake.resumed == []
+    fake.resume_gate.set()
+    await first
+
+    assert fake.resumed == [host.sandbox_id]
+    assert len(fake.host_starts) == 1
+    assert first_store.is_online(host.host_id) is True
+
+
+async def test_resume_that_loses_the_claim_does_not_resume(db_uri: str) -> None:
+    """A wake from a request also leaves a host another replica is resuming to that replica."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "9c8b7a6f5e4d4c3b2a1f0e9d8c7b6a5f")
+    other_replica = HostStore(db_uri)
+    assert other_replica.claim_managed_recovery(host, "held", lease=MANAGED_RESUME_LEASE) is True
+    fake = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert fake.resumed == []
+    assert fake.host_starts == []
 
 
 async def test_resume_managed_host_noops_for_non_resumable_provider(db_uri: str) -> None:

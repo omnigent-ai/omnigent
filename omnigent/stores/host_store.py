@@ -63,6 +63,9 @@ HOST_LIVENESS_TTL_S = 90
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+# Lifecycle lease kinds, keyed by host: a sandbox relaunch, or an in-place resume.
+MANAGED_RECOVERY_LEASE = "recovery"
+MANAGED_RESUME_LEASE = "resume"
 
 _SELECT_HOST_DISCONNECT_ROW = (
     select(SqlHost)
@@ -279,7 +282,13 @@ def _delete_host_row(session: Session, row: SqlHost) -> None:
         sql_delete(SqlPreference).where(
             SqlPreference.workspace_id == current_workspace_id(),
             SqlPreference.user_id == "__host_lifecycle__",
-            SqlPreference.key.in_(["recovery:" + row.host_id, "retained_sandbox:" + row.host_id]),
+            SqlPreference.key.in_(
+                [
+                    f"{MANAGED_RECOVERY_LEASE}:{row.host_id}",
+                    f"{MANAGED_RESUME_LEASE}:{row.host_id}",
+                    "retained_sandbox:" + row.host_id,
+                ]
+            ),
         )
     )
 
@@ -1314,8 +1323,13 @@ class HostStore:
 
         return run_write_transaction(self._session_immediate, "register_managed_host", write)
 
-    def claim_managed_recovery(self, host: Host, token: str) -> bool:
-        """Lease recovery by host identity, so siblings and replicas share one launch."""
+    def claim_managed_recovery(
+        self, host: Host, token: str, *, lease: str = MANAGED_RECOVERY_LEASE
+    ) -> bool:
+        """Lease recovery by host identity, so siblings and replicas share one launch.
+
+        *lease* names the kind of recovery, so a resume and a relaunch hold separate leases.
+        """
 
         def write(session: Session) -> bool:
             row = session.get(
@@ -1323,9 +1337,9 @@ class HostStore:
             )
             if row is None or row.deleted_at is not None:
                 raise ValueError(f"managed host {host.host_id!r} no longer exists")
-            key = (current_workspace_id(), "__host_lifecycle__", "recovery:" + host.host_id)
-            lease = session.get(SqlPreference, key)
-            value = json.loads(lease.value) if lease is not None else {}
+            key = (current_workspace_id(), "__host_lifecycle__", f"{lease}:{host.host_id}")
+            row_lease = session.get(SqlPreference, key)
+            value = json.loads(row_lease.value) if row_lease is not None else {}
             if value.get("expires", 0) > now_epoch():
                 return False
             if row.sandbox_id != host.sandbox_id:
@@ -1335,12 +1349,12 @@ class HostStore:
             value = json.dumps(
                 {"token": token, "expires": now_epoch() + _MANAGED_RECOVERY_LEASE_S}
             )
-            if lease is None:
+            if row_lease is None:
                 session.add(
                     SqlPreference(workspace_id=key[0], user_id=key[1], key=key[2], value=value)
                 )
             else:
-                lease.value = value
+                row_lease.value = value
             return True
 
         return run_write_transaction(self._lifecycle_session, "claim_managed_recovery", write)
@@ -1353,18 +1367,19 @@ class HostStore:
         finished: bool = False,
         workspace: str | None = None,
         sandbox_id: str | None = None,
+        lease: str = MANAGED_RECOVERY_LEASE,
     ) -> bool:
         """Renew or finish only this lease, retaining the result for waiting siblings."""
 
         def write(session: Session) -> bool:
             host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
-            lease = session.get(
+            row = session.get(
                 SqlPreference,
-                (current_workspace_id(), "__host_lifecycle__", "recovery:" + host_id),
+                (current_workspace_id(), "__host_lifecycle__", f"{lease}:{host_id}"),
             )
-            if host is None or host.deleted_at is not None or lease is None:
+            if host is None or host.deleted_at is not None or row is None:
                 return False
-            value = json.loads(lease.value)
+            value = json.loads(row.value)
             # A canceled heartbeat's database write can finish after completion.
             if value.get("token") != token or value.get("expires", 0) == 0:
                 return False
@@ -1372,7 +1387,7 @@ class HostStore:
                 value.update(expires=0, workspace=workspace, sandbox_id=sandbox_id)
             else:
                 value["expires"] = now_epoch() + _MANAGED_RECOVERY_LEASE_S
-            lease.value = json.dumps(value)
+            row.value = json.dumps(value)
             return True
 
         return run_write_transaction(self._lifecycle_session, "update_managed_recovery", write)
