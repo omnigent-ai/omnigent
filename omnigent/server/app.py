@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import gzip
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
 from starlette._utils import get_route_path
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -980,6 +982,68 @@ class _RejectInternalPathsMiddleware:
                 await send({"type": "websocket.close", "code": 1008})
                 return
         await self.app(scope, receive, send)
+
+
+class _WebUIAssetsMiddleware:
+    """Serve hashed web UI assets before routing and API middleware, gzipping each once."""
+
+    def __init__(self, app: ASGIApp, assets_app: ASGIApp, assets_dir: Path) -> None:
+        self.app = app
+        self.assets_app = assets_app
+        self.assets_dir = assets_dir
+        self._gzipped: dict[str, tuple[bytes, str, str]] = {}
+
+    def _compress(self, name: str) -> tuple[bytes, str, str] | None:
+        path = self.assets_dir / name
+        if not path.is_file():
+            return None
+        body = path.read_bytes()
+        if len(body) < _WEB_UI_GZIP_MINIMUM_SIZE:
+            return None
+        media_type = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        etag = f'"{hashlib.sha256(body).hexdigest()}-gzip"'
+        return gzip.compress(body, compresslevel=9, mtime=0), media_type, etag
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not get_route_path(scope).startswith("/assets/"):
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        name = get_route_path(scope)[len("/assets/") :]
+        if (
+            scope["method"] not in ("GET", "HEAD")
+            or "range" in headers
+            or "gzip" not in headers.get("accept-encoding", "")
+            or not name
+            or "/" in name
+            or name.startswith(".")
+        ):
+            await self.assets_app(scope, receive, send)
+            return
+        cached = self._gzipped.get(name)
+        if cached is None:
+            cached = await asyncio.to_thread(self._compress, name)
+            if cached is None:
+                await self.assets_app(scope, receive, send)
+                return
+            self._gzipped[name] = cached
+        body, media_type, etag = cached
+        response_headers = {
+            "cache-control": _WEB_UI_ASSET_CACHE_CONTROL,
+            "content-encoding": "gzip",
+            "etag": etag,
+            "vary": "Accept-Encoding",
+        }
+        if headers.get("if-none-match") == etag:
+            response = Response(status_code=304, headers=response_headers)
+        else:
+            response = Response(
+                b"" if scope["method"] == "HEAD" else body,
+                media_type=media_type,
+                headers=response_headers,
+            )
+            response.headers["content-length"] = str(len(body))
+        await response(scope, receive, send)
 
 
 class BasePathMiddleware:
@@ -7862,15 +7926,13 @@ def create_app(
 
     web_ui_dist = _WEB_UI_DIST
     web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
+    web_ui_app: ASGIApp | None = None
     if web_ui_present:
-        app.mount(
-            "/",
-            _RangeAwareGZipMiddleware(
-                _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
-                minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
-            ),
-            name="web-ui",
+        web_ui_app = _RangeAwareGZipMiddleware(
+            _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
+            minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
         )
+        app.mount("/", web_ui_app, name="web-ui")
     else:
         # No SPA bundle (API-only build, or an install that skipped the web
         # UI). The "/" route isn't used for anything else, so just always serve
@@ -7887,6 +7949,10 @@ def create_app(
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
+    if web_ui_app is not None:
+        app.add_middleware(
+            _WebUIAssetsMiddleware, assets_app=web_ui_app, assets_dir=web_ui_dist / "assets"
+        )
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
