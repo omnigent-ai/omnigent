@@ -1,4 +1,4 @@
-"""Ticket deliveries preserve responder routing, author authority and durable outbox state."""
+"""Ticket deliveries preserve routing, author authority and bounded outbox retries."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -2913,12 +2913,12 @@ async def test_accepted_mention_keeps_new_head_pending_for_reviewer(
     assert len(board.worker._relays[(0, project.id, ticket)]) == 2
 
 
-@pytest.mark.parametrize("scenario", ["refused", "replaced", "disabled", "plain"])
+@pytest.mark.parametrize(
+    "scenario", ["refused", "replacement-refused", "replaced", "disabled", "plain"]
+)
 @pytest.mark.asyncio
-async def test_reserved_review_refusal_is_final_per_session(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, scenario: str
-) -> None:
-    """A refused Reviewer cannot cause a delivery and route write on every outbox pass."""
+async def test_reserved_review_refusal_is_final_per_session(board: _Board, scenario: str) -> None:
+    """Only a new Reviewer session can retry a refused ask after a specialist accepts."""
     project = board.project()
     author = board.session(project)
     reviewer = board.role(project, "Reviewer")
@@ -2951,39 +2951,75 @@ async def test_reserved_review_refusal_is_final_per_session(
         agent_role_mentions_enabled=lambda: enabled,
     )
     store = board.factory.tickets
-    reserve = Mock(wraps=store.reserve_notification_route)
-    record = Mock(wraps=store.record_notification_route_outcomes)
-    monkeypatch.setattr(store, "reserve_notification_route", reserve)
-    monkeypatch.setattr(store, "record_notification_route_outcomes", record)
+
+    async def route_updates(*, held: bool = False) -> int:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker.run_pass()
+        queries = [sql.lstrip().upper() for sql in statements]
+        updates = [
+            sql for sql in queries if sql.startswith("UPDATE") and "PROJECT_TICKET_EVENTS" in sql
+        ]
+        if held:
+            selects = [sql for sql in queries if sql.startswith("SELECT")]
+            locks = [sql for sql in selects if "FOR UPDATE" in sql]
+            assert not updates
+            assert len(locks) <= 1
+            assert all("PROJECT_TICKET_EVENTS" in sql for sql in locks)
+            # Main's SQLite pass uses 23 reads. Allow one extra reservation lookup.
+            if board.db_uri.startswith("sqlite"):
+                assert len(selects) <= 24
+        return sum("PAYLOAD" in sql for sql in updates)
+
     text = "Pushed 4f9c2ab." if scenario == "plain" else "@QA pushed 4f9c2ab."
     board.comment(project, ticket, text, by=author)
-    await worker.run_pass()
+    assert await route_updates() == 2
     [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
     route = event.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
     assert route["done"][first] is (scenario == "plain")
     if scenario == "plain":
-        assert "reviewer" not in route["current"]
-        expected, accepted, writes = [first], [first], 1
-    elif scenario == "replaced":
-        assert route["done"] == {first: False, qa: False}
-        assert event.notification_state == NOTIFICATION_PENDING
-        replacement = board.session(project, reviewer)
-        expected, accepted, writes = [first, qa, replacement], [replacement], 2
+        ticket_row = store.get_ticket(project.id, ticket)
+        assert ticket_row
+        turn = relay_turn(ticket_row, author, text, author="worker", ask="review")
+        assert event.notification_state == NOTIFICATION_QUEUED
+        assert route == {
+            "current": {
+                "automatic": None,
+                "deliveries": [{"session": first, "text": turn, "worker": True}],
+                "hold": False,
+                "relay": True,
+            },
+            "done": {first: True},
+        }
+        expected, accepted = [first], [first]
     elif scenario == "disabled":
         assert event.notification_state == NOTIFICATION_PENDING
         assert route["current"]["reviewer"] == first
         enabled = False
         board.sent.deferred.clear()
-        expected, accepted, writes = [first, qa, qa], [qa], 2
+        assert await route_updates() == 1
+        expected, accepted = [first, qa, qa], [qa]
     else:
-        assert event.notification_state == NOTIFICATION_QUEUED
-        expected, accepted, writes = [first, qa], [qa], 1
+        assert route["done"] == {first: False, qa: scenario != "replaced"}
+        assert event.notification_state == NOTIFICATION_PENDING
+        for _ in range(5):
+            assert await route_updates(held=True) == 0
+            assert attempts == [first, qa]
+            assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+        replacement = board.session(project, reviewer)
+        if scenario == "replacement-refused":
+            board.sent.refused.add(replacement)
+        assert await route_updates() == 2
+        expected = [first, qa, replacement]
+        accepted = [] if scenario == "replaced" else [qa]
+        if scenario != "replacement-refused":
+            accepted.append(replacement)
+    state = NOTIFICATION_PENDING if scenario == "replacement-refused" else NOTIFICATION_QUEUED
+    assert board.states(project, ticket) == [state]
     for _ in range(5):
-        await worker.run_pass()
-    assert attempts == expected
+        assert await route_updates(held=state == NOTIFICATION_PENDING) == 0
+        assert attempts == expected
+        assert board.states(project, ticket) == [state]
     assert board.sent.to() == accepted
-    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
-    assert reserve.call_count == record.call_count == writes
 
 
 @pytest.mark.usefixtures("enable_agent_mentions")
@@ -3030,8 +3066,12 @@ def test_agent_mentions_disabled_read_only_existing_roles(board: _Board, in_revi
     [change] = _written(
         lambda: board.comment(project, ticket, "@Tester check the logs.", by=author)
     )
-    with recorded_statements(engines=[sa.Engine]) as statements:
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
         assert board.worker._plan(project, change.events[0]) == NOTIFICATION_SKIPPED
+    # Main reads the ticket and roles, plus the Reviewer's session, metadata and labels in review.
+    queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+    assert len(queries) == (5 if in_review else 2)
+    assert all(sql.lstrip().upper().startswith("SELECT") for sql in queries)
     assert sum("FROM project_identities" in sql for sql in statements) == 1
     assert sum("FROM conversations" in sql for sql in statements) == int(in_review)
     assert sum("FROM conversation_labels" in sql for sql in statements) == int(in_review)

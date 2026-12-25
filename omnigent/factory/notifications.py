@@ -1976,7 +1976,7 @@ class FactoryNotifications:
                 if (
                     accepted_elsewhere
                     and not (current or proposed)["hold"]
-                    and (not reviewer or reviewer in known)
+                    and (not reviewer or known.get(reviewer) is True)
                 ):
                     handoff = event.payload.get(HANDOFF_PAYLOAD_KEY, {})
                     workers = {*handoff.get("pending", []), *handoff.get("answered", [])}
@@ -2127,14 +2127,15 @@ class FactoryNotifications:
                         event,
                         current,
                         outcomes,
+                        reviewer_session_id=reviewer,
                     )
                     if recorded is None:
                         return None
                     event = recorded
                 route = event.payload[BATCH_PAYLOAD_KEY]["immediate_route"]
                 done = route.get("done", {})
-                # A durable refusal resolves this session's ask without charging a turn.
-                reviewer_pending = reviewer and reviewer not in done
+                # A refusal rules out this session but leaves the ask for its replacement.
+                reviewer_pending = reviewer and done.get(reviewer) is not True
                 taken = {
                     item["session"]
                     for item in current["deliveries"]
@@ -2148,12 +2149,14 @@ class FactoryNotifications:
                     )
                     for item in current["deliveries"]
                 )
+            if reviewer_pending:
+                return None
             # A full window leaves no budget to retry the remaining peers of this fan-out.
             if taken and relay_exhausted(current):
                 return event, NOTIFICATION_QUEUED
             # Another replica may own a preferred responder or a mentioned role.
             # Keep the event pending; stable delivery IDs deduplicate the accepted turns.
-            if pending or current["hold"] or reviewer_pending:
+            if pending or current["hold"]:
                 return None
             if taken:
                 person = event.kind == "comment" and event.actor.session_id is None
@@ -2166,6 +2169,8 @@ class FactoryNotifications:
             if await asyncio.to_thread(self._batch_writes_enabled)
             else {}
         )
+        if plan.reviewer_session_id and done.get(plan.reviewer_session_id) is not True:
+            return None
         if any(done.values()) and not plan.hold:
             return event, NOTIFICATION_QUEUED
         if plan.skip_on_refusal:
@@ -2986,11 +2991,19 @@ class FactoryNotifications:
                 event, mentions_enabled=mentions_enabled
             ):
                 return fallback
+            done = (
+                event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {}).get("done", {})
+                if targets and self._batch_writes_enabled()
+                else {}
+            )
             tier = []
             if not informational and reviewer is not None:
                 turn = relay_turn(ticket, author, text, author=kind, ask=ask)
                 tier.append(_Delivery(reviewer, turn))
             for target in targets:
+                # Waiting for a replacement Reviewer must not re-read settled specialists.
+                if roles[target].active_session_id in done:
+                    continue
                 if target in reviewer_ids:
                     session = also_reviewing.get(roles[target].active_session_id or "")
                 else:
@@ -3010,10 +3023,8 @@ class FactoryNotifications:
             reviewer_session_id = None
             if needs_reviewer and reviewer and targets:
                 # A specialist who already accepted stays in the tier even after going offline.
-                route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
                 if len(tier) > 1 or any(
-                    saved and session_id != reviewer.id
-                    for session_id, saved in route.get("done", {}).items()
+                    saved and session_id != reviewer.id for session_id, saved in done.items()
                 ):
                     reviewer_session_id = reviewer.id
             return _Plan(

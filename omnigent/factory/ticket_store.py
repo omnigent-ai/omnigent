@@ -2520,7 +2520,7 @@ class SqlAlchemyProjectTicketStore:
             # A specialist who already accepted may be offline when the Reviewer starts.
             if (
                 not candidate["hold"]
-                and (not reviewer or reviewer in route.get("done", {}))
+                and (not reviewer or route.get("done", {}).get(reviewer) is True)
                 and any(
                     saved and session_id not in recipients
                     for session_id, saved in route.get("done", {}).items()
@@ -2707,6 +2707,8 @@ class SqlAlchemyProjectTicketStore:
         event: TicketEvent,
         current: dict[str, Any],
         outcomes: Mapping[str, bool],
+        *,
+        reviewer_session_id: str | None = None,
     ) -> TicketEvent | None:
         """Remember definitive outcomes so refused ids are never attempted again."""
         # Tier completion follows durable results, including other owners' acknowledgements.
@@ -2725,7 +2727,12 @@ class SqlAlchemyProjectTicketStore:
             done = dict(route.get("done", {}))
             for session_id, outcome in outcomes.items():
                 done[session_id] = done.get(session_id) is True or outcome
-            accepted = any(done.get(item["session"]) is True for item in current["deliveries"])
+            # Release a refused review tier so the next pass can find a replacement.
+            accepted = (
+                done.get(reviewer_session_id) is True
+                if reviewer_session_id
+                else any(done.get(item["session"]) is True for item in current["deliveries"])
+            )
             unresolved = any(item["session"] not in done for item in current["deliveries"])
             updated = {
                 **route,
