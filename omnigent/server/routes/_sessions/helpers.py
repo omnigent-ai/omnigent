@@ -12642,8 +12642,9 @@ def _reject_server_reserved_label_seed(
 
     :param labels: The client-supplied label mapping, or ``None``.
     :param at_creation: Whether a session is being created, when a continuation
-        may carry its predecessor's browser-tool label and copied startup, loop and
-        lifecycle attribution labels are discarded.
+        may carry its predecessor's browser-tool label and copied labels the server
+        records itself (startup, loop, lifecycle, origin, turn actor, worktree and
+        sandbox labels) are discarded.
     :raises OmnigentError: 400 when any reserved key is present.
     """
     if not labels:
@@ -12759,10 +12760,13 @@ def _reject_server_reserved_label_seed(
                 )
             # Native /clear may copy loop labels exposed by an older server.
             del labels[key]
-    if any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in labels):
-        raise OmnigentError(
-            "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
-        )
+    for key in list(labels):
+        if key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX):
+            if not at_creation:
+                raise OmnigentError(
+                    "Scheduled run labels are server-internal", code=ErrorCode.INVALID_INPUT
+                )
+            del labels[key]
     for key in (
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -12776,12 +12780,17 @@ def _reject_server_reserved_label_seed(
         # Clearing it would stop runs from removing policies the automation dropped.
         SCHEDULED_TASK_POLICIES_LABEL_KEY,
         CREATED_BY_SESSION_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        _TURN_ACTOR_LABEL,
     ):
         if key in labels:
-            raise OmnigentError(
-                f"label {key!r} is server-internal and cannot be set by clients",
-                code=ErrorCode.INVALID_INPUT,
-            )
+            if not at_creation:
+                raise OmnigentError(
+                    f"label {key!r} is server-internal and cannot be set by clients",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # Native /clear copies these from its predecessor's snapshot.
+            del labels[key]
 
     if SIDE_CHAT_SOURCE_LABEL_KEY in labels:
         raise OmnigentError(
@@ -12797,24 +12806,13 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
-    if WORKTREE_ROOT_LABEL_KEY in labels:
-        raise OmnigentError(
-            f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    from omnigent.session_level_cap import reject_level_cap_labels
-
-    if _TURN_ACTOR_LABEL in labels:
-        raise OmnigentError(
-            f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
-            code=ErrorCode.INVALID_INPUT,
-        )
     # Permission state is server-owned: a copied value on create grants nothing,
     # and a client may not set it on an existing session.
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
     )
+    from omnigent.session_level_cap import reject_level_cap_labels
 
     server_permission_keys = (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
@@ -12881,16 +12879,15 @@ def _reject_server_reserved_label_seed(
     # re-clones). A client seed here would forge that reconstruction state, so
     # reserve the whole namespace — every current and future key under it —
     # rather than enumerating one key at a time.
-    sandbox_key = next(
-        (k for k in labels if k.startswith(MANAGED_SANDBOX_LABEL_NAMESPACE)),
-        None,
-    )
-    if sandbox_key is not None:
+    sandbox_keys = [k for k in labels if k.startswith(MANAGED_SANDBOX_LABEL_NAMESPACE)]
+    if sandbox_keys and not at_creation:
         raise OmnigentError(
-            f"label {sandbox_key!r} is in the server-internal "
+            f"label {sandbox_keys[0]!r} is in the server-internal "
             f"{MANAGED_SANDBOX_LABEL_NAMESPACE}* namespace and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    for key in sandbox_keys:
+        del labels[key]
     # The codex side-chat child's thread id is what the follow-up path drives
     # ``turn/start`` on (via the parent's bridge). It is written by the server at
     # sub-agent registration; a client seed would let a caller repoint a child at

@@ -2389,12 +2389,19 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     app: FastAPI,
 ) -> None:
     """POST terminal transfer proxies and carries the source placement."""
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
+
     conversation_store: _ConversationStore = app.state.test_conversation_store
     source = conversation_store.get_conversation("79b22ebd2309e48fdeb450c65611d51b")
     assert source is not None
     source.host_id = "host_arca"
     source.workspace = "/home/alice/workspace"
     source.git_branch = "feature/clear"
+    sandbox_labels = {
+        REQUESTED_HOST_ID_LABEL_KEY: "host_arca",
+        f"{MANAGED_REPO_LABEL_KEY}.0": "https://git.example.com/team/app.git#main",
+    }
+    source.labels = {**sandbox_labels, "team": "platform"}
     terminal_resource = {
         "id": "terminal_bash_s1",
         "object": "session.resource",
@@ -2437,6 +2444,7 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     assert target.host_id == "host_arca"
     assert target.workspace == "/home/alice/workspace"
     assert target.git_branch == "feature/clear"
+    assert target.labels == sandbox_labels
 
 
 @pytest.mark.asyncio
