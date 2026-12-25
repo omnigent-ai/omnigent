@@ -19,9 +19,10 @@ new session still finishes.
 ``session.created``
     A ``POST /v1/sessions`` create, or the server's own start of a project role's
     session, which has no request and an ``http_status`` of ``None``. A JSON create is
-    logged from the point it starts to store its session, so a request refused before
-    that isn't logged; a multipart create that uploads its agent logs every failure
-    once its form is read. ``bundled``: ``True`` for that multipart create.
+    logged once the route's own checks pass, such as those of its body, access, parent
+    and first input. A request they refuse isn't logged; a later refusal, such as of a
+    host that doesn't exist, is. A multipart create that uploads its agent logs every
+    failure once its form is read. ``bundled``: ``True`` for that multipart create.
     ``joined``: ``True`` when the create lost a race to start a project identity's
     session to one that became ready; it then returns that session or raises an error.
     A role's start never sets it: it logs the session it stores, even when
