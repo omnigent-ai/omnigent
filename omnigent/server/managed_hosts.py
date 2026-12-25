@@ -4537,7 +4537,7 @@ async def launch_managed_host(
 
 
 def _lifecycle_lease_live(lease: str) -> bool:
-    """Whether a lease of kind *lease* may still be claimed or renewed, right now.
+    """Whether a held lease of kind *lease* may still be renewed, right now.
 
     A resume lease follows ``managed_resume_single_flight`` live; a relaunch lease always may.
     """
@@ -5184,8 +5184,12 @@ async def _register_and_start_host(
 
 
 async def _wait_for_host_online(
-    host_store: HostStore, host_id: str, *, observed_after: int | None = None
-) -> None:
+    host_store: HostStore,
+    host_id: str,
+    *,
+    observed_after: int | None = None,
+    still_wanted: Callable[[], bool] | None = None,
+) -> bool:
     """
     Wait for registration, backing off database checks for hosts on other replicas.
 
@@ -5193,6 +5197,10 @@ async def _wait_for_host_online(
     :param host_id: The launched host's identifier.
     :param observed_after: Require a newer heartbeat when resuming a host whose
         online status may predate suspension.
+    :param still_wanted: Checked before each host read; once it returns ``False``, the
+        wait ends without reading again.
+    :returns: ``True`` once the host is online, or ``False`` when *still_wanted* ended
+        the wait.
     :raises HTTPException: 502 when the host does not come online
         within :data:`MANAGED_HOST_ONLINE_TIMEOUT_S`.
     """
@@ -5202,6 +5210,8 @@ async def _wait_for_host_online(
     deadline = time.monotonic() + MANAGED_HOST_ONLINE_TIMEOUT_S
     poll_interval_s = _ONLINE_POLL_INTERVAL_S
     while time.monotonic() < deadline:
+        if still_wanted is not None and not still_wanted():
+            return False
         # A tunnel landing on this replica wakes the wait at once; the DB poll
         # still covers tunnels that land on another replica.
         with (
@@ -5209,11 +5219,11 @@ async def _wait_for_host_online(
         ) as registered:
             if observed_after is None:
                 if await asyncio.to_thread(host_store.is_online, host_id):
-                    return
+                    return True
             else:
                 host = await asyncio.to_thread(host_store.get_host, host_id)
                 if host is not None and host_is_live(host) and host.updated_at > observed_after:
-                    return
+                    return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -5377,8 +5387,9 @@ async def resume_managed_host(
     registration wait, so a wake can outlast the deadline: for example, 120 s of
     losing waits, a 30 s resume and a 120 s registration wait take about 270 s. A
     cancelled winner keeps its lease until its resume, host start and
-    registration wait finish. Turning the flag off stops the lease's renewals and
-    any further claims: a losing caller then resumes as a flag-off wake does, and
+    registration wait finish. Turning the flag off stops the lease's renewals, any
+    further claims and a losing caller's wait, before its next host read: that caller
+    then resumes as a flag-off wake does, even once out of claims or time, and
     provider work already started drains before the lease is finished.
 
     Unlike a launch, a failed wake does NOT tear the sandbox down — the volume
@@ -5417,7 +5428,7 @@ async def resume_managed_host(
         longer exists, allowing the caller to create a fresh one.
     :raises HTTPException: 502 when the resume or host restart otherwise fails, or
         when a caller that lost the claim runs out of claims or time before the host
-        heartbeats.
+        heartbeats while the flag is on.
     """
     if config is None:
         return
@@ -5454,7 +5465,28 @@ async def resume_managed_host(
         # host to heartbeat after the wake began, and claims again if it doesn't.
         deadline = time.monotonic() + MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
         observed_after: int | None = None
-        for _attempt in range(_RESUME_CLAIM_ATTEMPTS):
+
+        async def resume_unleased() -> None:
+            # Turned off while this wake waited: it resumes from here as an off wake does,
+            # unless the host heartbeated after the wake began.
+            target = await _resumable_host(host_store, host_id, config)
+            if target is None:
+                return
+            fresh_host, fresh_launcher, fresh_sandbox_id = target
+            if (
+                observed_after is not None
+                and host_is_live(fresh_host)
+                and fresh_host.updated_at > observed_after
+            ):
+                return
+            if not force and await asyncio.to_thread(host_store.is_online, host_id):
+                return
+            await wake(fresh_launcher, fresh_host, sandbox_id=fresh_sandbox_id)
+
+        for attempt in range(_RESUME_CLAIM_ATTEMPTS):
+            if attempt and not managed_resume_single_flight_enabled():
+                await resume_unleased()
+                return
             target = await _resumable_host(host_store, host_id, config)
             if target is None:
                 return
@@ -5463,12 +5495,6 @@ async def resume_managed_host(
                 observed_after = host.updated_at
             elif host_is_live(host) and host.updated_at > observed_after:
                 # The winner's host registered just after this wake's online wait gave up.
-                return
-            elif not _lifecycle_lease_live(MANAGED_RESUME_LEASE):
-                # Turned off while this wake waited: it resumes from here as an off wake does.
-                if not force and await asyncio.to_thread(host_store.is_online, host_id):
-                    return
-                await wake(launcher, host, sandbox_id=sandbox_id)
                 return
             lease_token = secrets.token_urlsafe(32)
             try:
@@ -5491,24 +5517,37 @@ async def resume_managed_host(
             try:
                 async with asyncio.timeout(deadline - time.monotonic()):
                     # A row read before the claim may predate the wake, so only a newer
-                    # heartbeat shows the winner woke the host.
-                    await _wait_for_host_online(host_store, host_id, observed_after=observed_after)
+                    # heartbeat shows the winner woke the host. Turned off, the wait
+                    # stops before its next read.
+                    online = await _wait_for_host_online(
+                        host_store,
+                        host_id,
+                        observed_after=observed_after,
+                        still_wanted=managed_resume_single_flight_enabled,
+                    )
             except TimeoutError:
-                # The host never heartbeated after the wake began: fail rather than let the
-                # caller settle on a row that may predate the wake.
-                raise HTTPException(
-                    status_code=502,
-                    detail=(
-                        "managed host did not come online within "
-                        f"{MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S}s of another server's resume — "
-                        f"check {_HOST_LOG_PATH} inside the sandbox"
-                    ),
-                ) from None
+                if managed_resume_single_flight_enabled():
+                    # The host never heartbeated after the wake began: fail rather than let
+                    # the caller settle on a row that may predate the wake.
+                    raise HTTPException(
+                        status_code=502,
+                        detail=(
+                            "managed host did not come online within "
+                            f"{MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S}s of another server's "
+                            f"resume — check {_HOST_LOG_PATH} inside the sandbox"
+                        ),
+                    ) from None
+                online = False
             except HTTPException:
                 # The host didn't register, so that resume may have failed: claim again.
                 continue
+            if not online:
+                await resume_unleased()
             return
         else:
+            if not managed_resume_single_flight_enabled():
+                await resume_unleased()
+                return
             raise HTTPException(
                 status_code=502,
                 detail=(

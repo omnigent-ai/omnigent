@@ -5177,30 +5177,53 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert first_store.is_online(host.host_id) is True
 
 
+@pytest.mark.parametrize(
+    ("poll_interval_s", "rendezvous_s"),
+    [
+        # The waiting wake's next poll comes after the flip: its wait ends there.
+        (0.5, None),
+        # The shared deadline passes before that poll.
+        (30.0, 1.0),
+    ],
+    ids=["off-during-wait", "off-at-deadline"],
+)
 async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_claims(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, resume_single_flight: set[Feature]
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_single_flight: set[Feature],
+    poll_interval_s: float,
+    rendezvous_s: float | None,
 ) -> None:
-    """Off mid-resume, the winner stops renewing but drains; a waiting wake resumes unleased."""
+    """Off mid-resume, the winner stops renewing but drains; a waiting wake resumes unleased.
+
+    The waiting wake stops polling at its next poll, or at the shared deadline if that comes first.
+    """
     import omnigent.server.managed_hosts as managed
 
-    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.3)
-    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.05)
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", poll_interval_s)
+    if rendezvous_s is not None:
+        monkeypatch.setattr(managed, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", rendezvous_s)
     monkeypatch.setattr(managed, "_MANAGED_RECOVERY_HEARTBEAT_S", 0.05)
     first_store = HostStore(db_uri)
     second_store = HostStore(db_uri)
     host = _register_sleeping_host(first_store, "7c9e1a3b5d2f4c6e8a0b2d4f6a8c0e1b")
+    host_reads = _record_host_reads(monkeypatch, second_store)
     contender_waiting = threading.Event()
     # Whether single-flight was on at each of the winner's lease renewals.
     renewals: list[bool] = []
+    # How many host reads the waiting wake had made when single-flight turned off.
+    reads_at_flip: list[int] = []
     original_update = first_store.update_managed_recovery
 
     def _update(host_id: str, token: str, **kwargs: Any) -> bool:
         updated = original_update(host_id, token, **kwargs)
         if not kwargs.get("finished"):
             renewals.append(Feature.MANAGED_RESUME_SINGLE_FLIGHT in resume_single_flight)
-            if contender_waiting.is_set():
+            if contender_waiting.is_set() and not reads_at_flip:
                 # Turn it off between two renewals, while the other replica waits.
                 resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+                reads_at_flip.append(len(host_reads))
         return updated
 
     monkeypatch.setattr(first_store, "update_managed_recovery", _update)
@@ -5216,18 +5239,18 @@ async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_c
     )
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     monkeypatch.setattr(managed, "_resume_locks", {})
-    host_reads = _record_host_reads(monkeypatch, second_store)
     second = asyncio.create_task(
         resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
     )
+    # Its claim's host read, then its wait's first poll.
     await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
     contender_waiting.set()
-    await poll_until_async(
-        lambda: Feature.MANAGED_RESUME_SINGLE_FLIGHT not in resume_single_flight, timeout_s=5
-    )
+    await poll_until_async(lambda: bool(reads_at_flip), timeout_s=5)
 
-    # The waiting wake resumes without the lease once its wait gives up; its host registers.
+    # The waiting wake polls no more and resumes without the lease, rather than failing at
+    # the deadline: it reads the host once to resume it and once to see it registered.
     await asyncio.wait_for(second, 10)
+    assert len(host_reads) - reads_at_flip[0] == 2
     (started,) = loser.host_starts
     assert loser.resumed == [host.sandbox_id]
     assert first_store.resolve_launch_token(host.host_id, started.token) is not None
