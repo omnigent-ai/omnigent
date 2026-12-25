@@ -2095,30 +2095,6 @@ def _lifecycle_leases(db_uri: str, host_id: str) -> set[str]:
         }
 
 
-def test_finished_resume_lease_leaves_no_row(host_store: HostStore, db_uri: str) -> None:
-    """Nothing reads a resume's result, so finishing it deletes the lease; it stays claimable."""
-    host = host_store.register_managed_host(
-        host_id=uuid.uuid4().hex,
-        name="managed-resume-finish",
-        user_id="alice@example.com",
-        token="resume-finish-token",
-        provider="modal",
-        sandbox_id="resume-finish-sandbox",
-        token_expires_at=now_epoch() + 3600,
-    )
-    assert host_store.claim_managed_recovery(host, "first", lease=MANAGED_RESUME_LEASE)
-    assert host_store.update_managed_recovery(
-        host.host_id, "first", finished=True, lease=MANAGED_RESUME_LEASE
-    )
-
-    assert _lifecycle_leases(db_uri, host.host_id) == set()
-    # A late renewal from the finished resume can't bring its lease back.
-    assert not host_store.update_managed_recovery(
-        host.host_id, "first", lease=MANAGED_RESUME_LEASE
-    )
-    assert host_store.claim_managed_recovery(host, "second", lease=MANAGED_RESUME_LEASE)
-
-
 @pytest.mark.parametrize("single_flight", [False, True], ids=["off-keeps", "on-removes"])
 def test_host_removal_takes_a_dead_replicas_resume_lease_only_with_single_flight(
     host_store: HostStore, db_uri: str, single_flight: bool
@@ -2744,7 +2720,7 @@ def test_replace_managed_host_sandbox_refuses_cross_owner(db_uri: str) -> None:
 
 
 def test_recovery_fences_expired_attempts_and_connected_hosts(
-    host_store: HostStore, monkeypatch
+    host_store: HostStore, db_uri: str, monkeypatch
 ) -> None:
     started_at = now_epoch()
     monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: started_at)
@@ -2759,7 +2735,21 @@ def test_recovery_fences_expired_attempts_and_connected_hosts(
     )
     with pytest.raises(ValueError, match="no longer available"):
         host_store.managed_recovery_result(host.host_id)
+    # A resume and a relaunch lease are separate rows: holding one doesn't block the other.
+    assert host_store.claim_managed_recovery(host, "resume", lease=MANAGED_RESUME_LEASE)
     assert host_store.claim_managed_recovery(host, "first")
+    assert not host_store.claim_managed_recovery(host, "second")
+    assert not host_store.claim_managed_recovery(host, "resume-2", lease=MANAGED_RESUME_LEASE)
+    assert _lifecycle_leases(db_uri, host.host_id) == {"recovery", MANAGED_RESUME_LEASE}
+    # Nothing reads a resume's result, so finishing it deletes its row, and a late renewal
+    # can't bring it back; the relaunch lease is still held.
+    assert host_store.update_managed_recovery(
+        host.host_id, "resume", finished=True, lease=MANAGED_RESUME_LEASE
+    )
+    assert not host_store.update_managed_recovery(
+        host.host_id, "resume", lease=MANAGED_RESUME_LEASE
+    )
+    assert _lifecycle_leases(db_uri, host.host_id) == {"recovery"}
     assert not host_store.claim_managed_recovery(host, "second")
     monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: started_at + 30)
     assert host_store.update_managed_recovery(host.host_id, "first")

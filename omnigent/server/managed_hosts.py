@@ -5360,8 +5360,11 @@ async def resume_managed_host(
     waits for the host to heartbeat after the wake began and returns once it
     does, even a forced wake. If the host still hasn't heartbeated when that wait
     times out, the caller claims again, so a failed winner doesn't leave the host
-    asleep. Every wait shares one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`
-    deadline, and there are at most :data:`_RESUME_CLAIM_ATTEMPTS` claims. A
+    asleep. The losing waits share one :data:`MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S`
+    deadline and at most :data:`_RESUME_CLAIM_ATTEMPTS` claims, and a caller that
+    runs out of either fails. A later winning claim then gets its own resume and
+    registration wait, so a wake can outlast the deadline: for example, 120 s of
+    losing waits, a 30 s resume and a 120 s registration wait take about 270 s. A
     cancelled winner keeps its lease until its resume, host start and
     registration wait finish.
 

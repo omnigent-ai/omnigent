@@ -5310,44 +5310,37 @@ async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_
     assert (reads, fake.resumed) == (2, [])
 
 
-async def test_resume_with_single_flight_off_reads_no_status_and_takes_no_lease(
-    db_uri: str,
-) -> None:
-    """Off, a request-less wake forces the resume as before, with no status call or lease."""
-    host_store = HostStore(db_uri)
-    host = _register_sleeping_host(host_store, "6e8a0c2e4a6c4e8a0c2e4a6c8e0a2c4e", online=True)
-    fake = _StatusIsloFake(
-        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
-    )
-
-    with serving_features(set()), recorded_statements(db_uri) as statements:
-        await resume_managed_host(
-            host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
-        )
-
-    assert fake.resumed == [host.sandbox_id]
-    assert fake.status_calls == 0
-    assert [sql for sql in statements if "preferences" in sql] == []
-
-
-async def test_single_flight_is_read_at_each_resume(
+async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
     db_uri: str, resume_single_flight: set[Feature]
 ) -> None:
-    """Turning ``managed_resume_single_flight`` off between two wakes changes the second."""
+    """On, a request-less wake leaves a running sandbox whose host is live alone. Turned off
+    before the next wake, that wake forces the resume as before, with no status call or lease."""
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(host_store, "8a0c2e4a6c8e4a0c2e4a6c8e0a2c4e6a", online=True)
     fake = _StatusIsloFake(
         running=True, on_host_start=_connect_on_start(host_store), can_resume=True
     )
     config = _injected_config(fake)
+    original = "tok-" + host.host_id[:6]
 
-    # On, a running sandbox whose host is live elsewhere is left alone.
     await resume_managed_host(host.host_id, host_store, config, force=True, skip_if_running=True)
-    assert (fake.status_calls, fake.resumed) == (1, [])
+    # Left alone: the sleeping host's token still works.
+    assert host_store.resolve_launch_token(host.host_id, original) is not None
+    assert fake.status_calls == 1
 
     resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
-    await resume_managed_host(host.host_id, host_store, config, force=True, skip_if_running=True)
-    assert (fake.status_calls, fake.resumed) == (1, [host.sandbox_id])
+    with recorded_statements(db_uri) as statements:
+        await resume_managed_host(
+            host.host_id, host_store, config, force=True, skip_if_running=True
+        )
+
+    # Resumed: the row now accepts only the restarted host's token, and that host registered.
+    (started,) = fake.host_starts
+    assert host_store.resolve_launch_token(host.host_id, original) is None
+    assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+    assert host_store.is_online(host.host_id) is True
+    assert fake.status_calls == 1
+    assert [sql for sql in statements if "preferences" in sql] == []
 
 
 async def test_resume_managed_host_noops_for_non_resumable_provider(db_uri: str) -> None:
