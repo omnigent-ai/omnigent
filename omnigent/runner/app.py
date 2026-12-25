@@ -21,6 +21,7 @@ import os
 import re
 import time
 import uuid
+import weakref
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Mapping
 from pathlib import Path
@@ -2393,6 +2394,17 @@ def create_runner_app(
     # Input-only reports per session not yet handed to the stream of a server that
     # accepts them. They hold the idle watchdog, as their messages did.
     _undelivered_input_reports: dict[str, list[_JsonObject]] = {}
+    _stream_positions: weakref.WeakKeyDictionary[
+        asyncio.Queue[_JsonObject | None], tuple[str, int]
+    ] = weakref.WeakKeyDictionary()
+
+    def _sequenced_frame(queue: asyncio.Queue[_JsonObject | None], event: _JsonObject) -> bytes:
+        """Encode a streamed event with its queue's epoch and its position in that queue."""
+        epoch, sequence = _stream_positions.get(queue, (uuid.uuid4().hex, 0))
+        sequence += 1
+        _stream_positions[queue] = (epoch, sequence)
+        body = {**event, "stream_epoch": epoch, "stream_seq": sequence}
+        return ("data: " + json.dumps(body) + "\n\n").encode("utf-8")
 
     def _wake_input_report_delivery() -> None:
         """Make each open session stream deliver its held input-only reports."""
@@ -5032,7 +5044,7 @@ def create_runner_app(
             # The server may have restarted while a harness still awaits an answer.
             # Replaying only live prompts restores its index without replaying turns.
             for pending in pending_elicitations.snapshot_for(session_id):
-                yield _encode_sse_event(pending)
+                yield _sequenced_frame(queue, pending)
             while True:
                 # Held input-only reports go only to a server that accepts them; one
                 # that does not leaves them held (and the watchdog with them).
@@ -5041,7 +5053,7 @@ def create_runner_app(
                 ):
                     report = reports[0]
                     try:
-                        yield ("data: " + json.dumps(report) + "\n\n").encode("utf-8")
+                        yield _sequenced_frame(queue, report)
                     except (GeneratorExit, asyncio.CancelledError):
                         return
                     if reports and reports[0] is report:
@@ -5062,9 +5074,8 @@ def create_runner_app(
                 # Drop inferred edges queued before a reconnect until the new server accepts them.
                 if event.get("inferred") is True and not _server_accepts_inferred_status:
                     continue
-                frame = "data: " + json.dumps(event) + "\n\n"
                 try:
-                    yield frame.encode("utf-8")
+                    yield _sequenced_frame(queue, event)
                 except (GeneratorExit, asyncio.CancelledError):
                     bounded_put(
                         queue,

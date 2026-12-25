@@ -4725,9 +4725,15 @@ class _SSEEventBase(BaseModel):
         producer side (before serialization) and on session-scoped
         events that the runtime publishes directly without
         sequencing.
+    :param stream_epoch: The streaming runner process, e.g. ``"9f1c..."``; a new
+        value means a new count. ``None`` on events the server originates.
+    :param stream_seq: The event's position in that runner's stream for this
+        session, from 1, e.g. ``17``. ``None`` with ``stream_epoch``.
     """
 
     sequence_number: int | None = None
+    stream_epoch: str | None = None
+    stream_seq: int | None = None
 
     model_config = ConfigDict(extra="ignore")
 

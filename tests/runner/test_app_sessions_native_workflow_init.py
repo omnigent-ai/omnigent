@@ -2941,6 +2941,9 @@ async def test_session_stream_receives_events() -> None:
     assert len(harness_events) >= 2, (
         f"Expected at least 2 harness events, got {len(harness_events)}: {harness_events}"
     )
+    numbered = [e for e in collected if e.get("type") != "session.heartbeat"]
+    assert [e["stream_seq"] for e in numbered] == list(range(1, len(numbered) + 1))
+    assert len({e["stream_epoch"] for e in numbered}) == 1
 
 
 @pytest.mark.asyncio

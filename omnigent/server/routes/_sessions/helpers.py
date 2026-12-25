@@ -2199,7 +2199,9 @@ def _targeted_elicitation_event(
     :returns: A shallow event copy with a copied ``params`` dict
         carrying ``target_session_id``.
     """
-    mirrored = dict(event)
+    mirrored = {
+        key: value for key, value in event.items() if key not in ("stream_epoch", "stream_seq")
+    }
     params = event.get("params")
     if isinstance(params, dict):
         mirrored["params"] = {**params, "target_session_id": target_session_id}
@@ -6030,6 +6032,8 @@ def _publish_status(
     reports_turn_end: bool = False,
     status_intake: int | None = None,
     status_at_intake: str | None = None,
+    stream_epoch: str | None = None,
+    stream_seq: int | None = None,
 ) -> None:
     """
     Publish a typed :class:`SessionStatusEvent` to the live stream and
@@ -6084,6 +6088,8 @@ def _publish_status(
         a turn finished, which session triggers report as ``turn.completed``. Idle
         also marks transcript lulls, PTY quiet, stops and undelivered input, so
         only a caller holding a terminal signal sets it.
+    :param stream_epoch: The relayed runner edge's stream epoch, if it had one.
+    :param stream_seq: The relayed runner edge's position in that stream.
     """
     if status_intake is None:
         status_intake = _next_status_intake()
@@ -6332,10 +6338,16 @@ def _publish_status(
         background_tasks=background_tasks,
         background_agents=background_agents or None,
         blocked_on=blocked_on,
+        stream_epoch=stream_epoch,
+        stream_seq=stream_seq,
     )
     payload = event.model_dump()
     if response_id is None:
         payload.pop("response_id", None)
+    if stream_epoch is None:
+        payload.pop("stream_epoch", None)
+    if stream_seq is None:
+        payload.pop("stream_seq", None)
     if background_task_count is None:
         payload.pop("background_task_count", None)
     # Only put detail on the wire when there's something to show — an absent or

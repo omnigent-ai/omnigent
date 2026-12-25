@@ -2152,6 +2152,63 @@ async def test_relay_forwards_the_background_agents_a_waiting_edge_names(
 
 
 @pytest.mark.asyncio
+async def test_relay_keeps_the_runner_stream_position_on_status_edges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Relayed status edges keep the runner's stream epoch and sequence."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.orchestration.RUNNER_DISCONNECT_GRACE_S",
+        0.0,
+    )
+    sessions_module._runner_relay_tasks.clear()
+    gate = asyncio.Event()
+    edges = [
+        {"type": "session.status", "status": "running", "stream_epoch": "e1", "stream_seq": 1},
+        {"type": "session.status", "status": "idle", "stream_epoch": "e1", "stream_seq": 2},
+    ]
+    fake_runner = _ScriptedThenDropRunnerClient(
+        [f"data: {json.dumps(edge)}\n\n" for edge in edges], gate
+    )
+    store = _RecordingLabelStore(live_status="idle")
+    session_id = "b7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d3"
+    sessions_module._session_status_cache[session_id] = "idle"
+    collector = None
+    try:
+        handle = await sessions_module._ensure_runner_relay_ready(
+            session_id,
+            "runner_stream_position",
+            fake_runner,  # type: ignore[arg-type]
+            conversation_store=store,  # type: ignore[arg-type]
+        )
+        assert handle is not None
+        collector = await start_session_stream_collector(session_id)
+        gate.set()
+
+        running = await collector.next_event()
+        idle = await collector.next_event()
+        assert [(e["status"], e["stream_epoch"], e["stream_seq"]) for e in (running, idle)] == [
+            ("running", "e1", 1),
+            ("idle", "e1", 2),
+        ]
+        await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+    finally:
+        gate.set()
+        if collector is not None:
+            await collector.stop()
+        handle = sessions_module._runner_relay_tasks.get(session_id)
+        if handle is not None and not handle.task.done():
+            handle.task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
+        sessions_module._runner_relay_tasks.clear()
+        sessions_module._session_status_cache.pop(session_id, None)
+        session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("server_status", ["idle", "failed", "running"])
 @pytest.mark.parametrize("blocked_on", ["terminal prompt", None], ids=["raise", "clear"])
 async def test_relay_applies_an_inferred_reason_only_to_a_running_turn(

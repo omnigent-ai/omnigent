@@ -293,6 +293,8 @@ def test_session_model_options_event_round_trips_through_union() -> None:
         "type": "session.model_options",
         "conversation_id": "conv_abc",
         "sequence_number": None,
+        "stream_epoch": None,
+        "stream_seq": None,
     }
     parsed = _ADAPTER.validate_python(dumped)
     # Discriminator must route to the model-options nudge, otherwise

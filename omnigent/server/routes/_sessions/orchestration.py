@@ -12625,6 +12625,8 @@ async def _relay_runner_stream_once(
                                 session_id,
                                 "running",
                                 status_intake=status_intake,
+                                stream_epoch=event.get("stream_epoch"),
+                                stream_seq=event.get("stream_seq"),
                                 blocked_on=(
                                     inferred_blocked_on
                                     if isinstance(inferred_blocked_on, str) and inferred_blocked_on
@@ -12814,6 +12816,8 @@ async def _relay_runner_stream_once(
                                 status_at_intake=status_at_intake,
                                 turn_completed=event.get("turn_completed") is True,
                                 failure_origin="relayed_runner_status",
+                                stream_epoch=event.get("stream_epoch"),
+                                stream_seq=event.get("stream_seq"),
                                 failure_intake=(
                                     failed_status_intake_attributes(
                                         event,
