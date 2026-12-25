@@ -18,11 +18,20 @@ import { createProjectFolder } from "@/lib/projectFolder";
 import type { Project } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import { queueProjectSetup } from "@/projectHome/FactorySetupProject";
-import { friendlyDirectoryError, friendlyProjectError } from "@/shell/NewProjectButton";
+import { friendlyDirectoryError, friendlyProjectError } from "@/shell/projectCreationErrors";
+
+/** A homepage option a project starts from. */
+export interface HomeProjectIdea {
+  title: string;
+  /** Custom's name for the project, which leaves the prompt to the person; a card uses its title. */
+  defaultName?: string;
+}
 
 export interface HomeProjectDraft {
   /** The starter card's title, which marks the chosen card. */
   ideaTitle: string;
+  /** Custom: the person writes the prompt. */
+  custom: boolean;
   name: string;
   /** A new folder under the projects folder, or the composer's current folder. */
   folder: "new" | "current";
@@ -50,6 +59,16 @@ export interface HomeProjectRequest {
 // New project's wording for a taken name, which trying again can't fix.
 function duplicateProjectMessage(): string {
   return friendlyProjectError(new Error("already exists"));
+}
+
+/** `base`, or `base 2`, `base 3`… when a saved project already has that name. */
+function untakenName(base: string, projects: readonly { id: string | null; name: string }[]) {
+  const taken = (name: string) =>
+    projects.some((project) => project.id !== null && project.name === name);
+  if (!taken(base)) return base;
+  for (let suffix = 2; ; suffix++) {
+    if (!taken(`${base} ${suffix}`)) return `${base} ${suffix}`;
+  }
 }
 
 const FACTORY_OFF_MESSAGE =
@@ -104,13 +123,16 @@ export function useHomeProject({
     setSavedProject(null);
   };
 
-  const enter = (idea: { title: string }) => {
+  const enter = (idea: HomeProjectIdea) => {
     if (phase !== null) return;
     // Another card keeps the composer's mode, so a mode it replaced stays explained.
     const keptModeReset = draft !== null ? modeReset : null;
     reset();
     setModeReset(keptModeReset);
-    setDraft({ ideaTitle: idea.title, name: idea.title, folder: "new" });
+    const { defaultName } = idea;
+    // A default name skips one a saved project has, so Send doesn't open on the taken-name error.
+    const name = defaultName === undefined ? idea.title : untakenName(defaultName, projects);
+    setDraft({ ideaTitle: idea.title, custom: defaultName !== undefined, name, folder: "new" });
   };
 
   const leave = () => {

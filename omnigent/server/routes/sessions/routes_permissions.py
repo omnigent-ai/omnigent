@@ -30,6 +30,7 @@ from omnigent.server._elicitation_registry import (
     _PreResolvedHarnessElicitation,
 )
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
@@ -65,6 +66,7 @@ from omnigent.server.schemas import (
     mcp_server_summary,
 )
 from omnigent.server.session_sharing import (
+    require_comment_sharing_allows_grant,
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
 )
@@ -147,6 +149,7 @@ def register_permissions_routes(
             level=body.level,
             load_workspace=lambda: _session_workspace(conversation_store, session_id),
         )
+        require_comment_sharing_allows_grant(request.app.state, level=body.level)
         if permission_store is None:
             raise OmnigentError(
                 "Permissions not enabled",

@@ -13,7 +13,7 @@ import time
 import weakref
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, Literal, Never, cast
+from typing import Any, Literal, Never, cast, get_args
 
 import httpx
 from fastapi import (
@@ -119,6 +119,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
+    level_satisfies,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -211,7 +212,9 @@ from omnigent.server.routes._sessions.common import (
     _STOP_SESSION_TYPE,
     _SUBAGENT_STATUS_TYPE,
     _intentional_stop_sessions,
+    _interrupt_fence_runners,
     _interrupt_fenced_sessions,
+    _lift_interrupt_fence,
     _logger,
     _next_status_intake,
     _pushed_model_options_cache,
@@ -348,12 +351,14 @@ from omnigent.server.schemas import (
     ErrorDetail,
     McpServerStartup,
     SessionEventInput,
+    SupersessionReason,
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
+    settle_pending_count_writes,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
@@ -1194,6 +1199,14 @@ _TURN_STARTING_EVENT_TYPES = frozenset({"message", "session_message", _SLASH_COM
 _IN_FLIGHT_EVENT_TYPES = _TURN_STARTING_EVENT_TYPES | {_COMPACT_TYPE}
 
 
+def _has_attachment_block(content: object) -> bool:
+    """Return whether message *content* carries an image or file block."""
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and block.get("type") in ("input_image", "input_file")
+        for block in content
+    )
+
+
 def _legacy_side_chat_attachment(
     content: object,
     session_id: str,
@@ -1823,6 +1836,7 @@ def register_events_routes(
         acting_user_id: str | None = None,
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
+        before_stop: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1955,6 +1969,10 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         # Read once per request, off the loop, and shared by the checks below.
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
@@ -2188,7 +2206,7 @@ def register_events_routes(
                 if (
                     owner_checked
                     and conv.root_conversation_id == conv.id
-                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                    and level_satisfies(author_access.user_grant_level, LEVEL_OWNER)
                 ):
                     # The grant read was on the root itself.
                     author_foreign = False
@@ -2297,6 +2315,16 @@ def register_events_routes(
                 resolve_harness=lambda: _resolve_harness(
                     conv, agent_store=agent_store, agent_cache=agent_cache
                 ),
+            )
+        if (
+            body.type == "message"
+            and _has_attachment_block(body.data.get("content"))
+            and _codex_side_chat_thread_id(conv) is not None
+        ):
+            # Refuse before persisting, resuming or forwarding: Codex side chats send text only.
+            raise OmnigentError(
+                "Codex side chats take text only. Remove the attachment and try again.",
+                code=ErrorCode.INVALID_INPUT,
             )
         # For item types, validate the data payload shape against
         # the item-type's discriminator class. The control types
@@ -2747,6 +2775,11 @@ def register_events_routes(
             # ``function_call`` as an unknown inbound event type).
             return {"verdict": "allow"}
 
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
+
         async def _wake_bound_runner_for_control(
             wake_conv: Any,
         ) -> tuple[Any, httpx.AsyncClient | None]:
@@ -2873,6 +2906,13 @@ def register_events_routes(
             await _require_access(
                 user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
             )
+            if before_stop is not None:
+                await before_stop()
+            if require_confirmed_stop:
+                # Refuse a misrouted role Stop before cancelling inputs, even with no runner bound.
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
         codex_child = conv.kind == "sub_agent" and _is_codex_native_subagent(conv)
         runner_client = None
         resolved_early = False
@@ -2962,6 +3002,7 @@ def register_events_routes(
                 )
             else:
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
+                _interrupt_fence_runners.pop(session_id, None)
                 _interrupt_fenced_sessions.add(session_id)
                 # Read before the forward so a message sent after Stop stays live;
                 # marked only if the interrupt lands, else the turn may still run them.
@@ -3013,7 +3054,7 @@ def register_events_routes(
                     and current_turn_id != stopped_turn_id
                 )
                 if not forward_completed and not codex_child and not superseded:
-                    _interrupt_fenced_sessions.discard(session_id)
+                    _lift_interrupt_fence(session_id)
             if not interrupt_delivered:
                 if codex_child:
                     raise OmnigentError(
@@ -3025,7 +3066,7 @@ def register_events_routes(
                 # superseded stop's fence was already lifted by the newer turn's
                 # running edge, so anything set now belongs to a later Stop.
                 if not superseded:
-                    _interrupt_fenced_sessions.discard(session_id)
+                    _lift_interrupt_fence(session_id)
                 if interrupt_refused or require_confirmed_stop:
                     # Refused delivery, or a caller requiring confirmation, must
                     # report failure instead of publishing an "Interrupted".
@@ -3054,6 +3095,16 @@ def register_events_routes(
             control_runner = await _get_runner_client(
                 session_id, runner_router, conversation=conv, for_control=True
             )
+            if require_confirmed_stop and control_runner is None:
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is not None and (current.host_id, current.runner_id) != (
+                    conv.host_id,
+                    conv.runner_id,
+                ):
+                    raise OmnigentError(
+                        "The session's runner changed while stopping; no replacement was created.",
+                        code=ErrorCode.CONFLICT,
+                    )
             # Shared-session control follows the runner's tunnel. Its host can
             # reconnect elsewhere; only the owner needs host-directed termination.
             if control_runner is None or await _owns_host_runner(conv, conversation_store):
@@ -3061,6 +3112,10 @@ def register_events_routes(
                     conv, request.app.state, conversation_store
                 )
             # Fence the cancelled turn, same as interrupt.
+            if require_confirmed_stop and conv.runner_id:
+                _interrupt_fence_runners[session_id] = conv.runner_id
+            else:
+                _interrupt_fence_runners.pop(session_id, None)
             _interrupt_fenced_sessions.add(session_id)
             # Harness-agnostic forward: the runner kills the external
             # process for harnesses that have one (claude-native
@@ -3071,15 +3126,20 @@ def register_events_routes(
             # it, letting the web UI show the stop didn't land instead
             # of closing the dialog as if it succeeded.
             try:
-                stop_delivered = await _stop_session_via_runner(session_id, runner_router)
+                if require_confirmed_stop:
+                    stop_delivered = await _stop_session_via_runner(
+                        session_id, runner_router, conversation=conv
+                    )
+                else:
+                    stop_delivered = await _stop_session_via_runner(session_id, runner_router)
             except Exception:
                 # Stop didn't land: the turn keeps running, so lift the
                 # fence or its remaining output is dropped forever.
-                _interrupt_fenced_sessions.discard(session_id)
+                _lift_interrupt_fence(session_id)
                 raise
             if not stop_delivered:
                 # No runner resolved: nothing else lifts the fence (same as interrupt).
-                _interrupt_fenced_sessions.discard(session_id)
+                _lift_interrupt_fence(session_id)
             stop_confirmed = stop_delivered
             stop_conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if (
@@ -3087,6 +3147,8 @@ def register_events_routes(
                 and stop_conv is not None
                 and stop_conv.runner_id not in (None, conv.runner_id)
             ):
+                # The replacement runner's turn isn't the one stopped: lift the fence for it.
+                _lift_interrupt_fence(session_id)
                 raise OmnigentError(
                     "The session's runner changed while stopping; no replacement was created.",
                     code=ErrorCode.CONFLICT,
@@ -3265,6 +3327,7 @@ def register_events_routes(
                 conversation_store,
                 resolved_by=created_by,
             )
+            await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(
@@ -3594,9 +3657,20 @@ def register_events_routes(
                     "data.target_conversation_id",
                     code=ErrorCode.INVALID_INPUT,
                 )
+            reason = body.data.get("reason", "clear")
+            if reason not in get_args(SupersessionReason):
+                raise OmnigentError(
+                    "external_session_superseded data.reason must be one of "
+                    f"{', '.join(get_args(SupersessionReason))}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
-            _publish_session_superseded(session_id, target_conversation_id.strip())
+            target = target_conversation_id.strip()
+            if reason == "clear":
+                _publish_session_superseded(session_id, target)
+            else:
+                _publish_session_superseded(session_id, target, reason=reason)
             return {"queued": False}
         if body.type == _EXTERNAL_BTW_SIDECHAT_TYPE:
             question = body.data.get("question")
@@ -5073,6 +5147,8 @@ def register_events_routes(
         # asyncio.to_thread wrapper covers the rare cold-cache path
         # where the bundle is extracted from disk for the first time.
         _has_mcp_servers = False
+        # Whether the spec selects Genie, so an unflagged session's turn names Full Access.
+        _runs_genie = False
         _legacy_skill_names: dict[str, str] = {}
         if _agent is not None and agent_cache is not None and _agent.bundle_location:
             try:
@@ -5093,6 +5169,9 @@ def register_events_routes(
                     _skill_spec = (
                         _find_spec_by_name(_skill_spec, conv.sub_agent_name) or _skill_spec
                     )
+                from omnigent.server.launch_resolver import _spec_harness
+
+                _runs_genie = _spec_harness(_skill_spec) == "genie"
                 _legacy_skill_names = {
                     skill.name: skill.display_name
                     for skill in _skill_spec.skills
@@ -5157,6 +5236,7 @@ def register_events_routes(
                 runner_client,
                 agent=_agent,
                 has_mcp_servers=_has_mcp_servers,
+                runs_genie=_runs_genie,
                 created_by=created_by,
                 legacy_skill_names=_legacy_skill_names,
                 startup_input=request if isinstance(request, StartupInputContext) else None,
@@ -5195,6 +5275,10 @@ def register_events_routes(
             else None
         )
         factory_live = None if runner_created_by else factory_project is not None
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5205,6 +5289,7 @@ def register_events_routes(
             file_store=file_store,
             artifact_store=artifact_store,
             has_mcp_servers=_has_mcp_servers,
+            runs_genie=_runs_genie,
             created_by=created_by,
             native_shell_authorized=native_shell_authorized,
             user_authored=user_authored,
@@ -5294,13 +5379,20 @@ def register_events_routes(
 
     if register_role_session_stop is not None:
 
-        async def stop_role_session(request: Request, session_id: str, user_id: str) -> None:
+        async def stop_role_session(
+            request: Request,
+            session_id: str,
+            user_id: str,
+            *,
+            before_stop: Callable[[], Awaitable[None]] | None = None,
+        ) -> None:
             await _post_event_impl(
                 request,
                 session_id,
                 SessionEventInput(type=_STOP_SESSION_TYPE, data={}),
                 acting_user_id=user_id,
                 require_confirmed_stop=True,
+                before_stop=before_stop,
             )
 
         register_role_session_stop(stop_role_session)
@@ -5564,7 +5656,7 @@ def register_events_routes(
             is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
             if not effective_admin(is_admin):
                 grant = await asyncio.to_thread(permission_store.get, user_id, session_id)
-                if grant is None or grant.level < LEVEL_OWNER:
+                if grant is None or grant.level != LEVEL_OWNER:
                     if grant is not None:
                         raise OmnigentError(
                             "Only the session owner can delete this session",
@@ -5651,7 +5743,7 @@ def register_events_routes(
             await _delete_session_tree_files(
                 conversation_store, file_store, artifact_store, session_id
             )
-        _interrupt_fenced_sessions.discard(session_id)
+        _lift_interrupt_fence(session_id)
         _intentional_stop_sessions.pop(session_id, None)
         deleted = await conversation_store.delete_conversation(session_id)
         if not deleted:
