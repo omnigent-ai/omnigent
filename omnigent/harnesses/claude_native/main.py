@@ -7810,7 +7810,7 @@ def _wrapped_launch_env(
     :returns: *base_env* with the wrapper's changes, or *base_env* when there is no wrapper.
     """
     wrapper = env_wrapper_environment(command, list(args), base_env)
-    env = dict(base_env) if wrapper is None or wrapper.inherit else {}
+    env: dict[str, str] = dict(base_env) if wrapper is None or wrapper.inherit else {}
     if wrapper is not None:
         for key in wrapper.unset:
             env.pop(key, None)
