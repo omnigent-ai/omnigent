@@ -672,6 +672,15 @@ def create_projects_router(
                 if require_session_cleanup:
                     if project is None:
                         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    if (
+                        factory is not None
+                        and factory_data_available
+                        and not factory_enabled(project.config)
+                    ):
+                        # Ticket cleanup disables the project setting, not the owner's gate.
+                        live_cleanup = factory.may_be_enabled() and factory.enabled_for(
+                            project.user_id
+                        )
                     if not live_cleanup:
                         raise OmnigentError(
                             "Session cleanup is unavailable because Factory is off; archive "

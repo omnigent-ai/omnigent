@@ -617,6 +617,9 @@ async def test_ticketed_project_delete_leaves_sessions_untouched(
         "split-family",
         "mid-batch-off",
         "moved-family",
+        "tickets",
+        "tickets-only",
+        "tickets-owner-off",
     ],
 )
 async def test_factory_project_session_cleanup_and_delete(
@@ -642,6 +645,71 @@ async def test_factory_project_session_cleanup_and_delete(
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
             delete_url = f"/v1/projects/{project_id}"
+            if cleanup_case in {"tickets", "tickets-only", "tickets-owner-off"}:
+                from omnigent.entities import MessageData, NewConversationItem
+                from omnigent.factory.ticket_store import EventActor
+
+                history = sessions.append(
+                    session_id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="saved-response",
+                            data=MessageData(
+                                role="user",
+                                content=[{"type": "input_text", "text": "Keep this history"}],
+                            ),
+                        )
+                    ],
+                )
+                if cleanup_case == "tickets-only":
+                    assert sessions.set_conversation_project(session_id, None)
+                app.state.factory.tickets.create_ticket(
+                    project_id, title="Ticket", description="", stage_id="open", actor=EventActor()
+                )
+                strict = {"require_session_cleanup": "true"}
+                probe = await client.delete(delete_url, headers=AS_ALICE, params=strict)
+                assert probe.status_code == 409, probe.text
+                assert probe.json()["error"]["cleanup_code"] == "tickets_remaining"
+                cleaned = await client.post(cleanup_url, headers=AS_ALICE)
+                assert cleaned.status_code == 200 and not cleaned.json()["remaining"], cleaned.text
+                cleared = await client.post(
+                    f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE
+                )
+                assert cleared.status_code == 200 and cleared.json()["remaining"] == 0, (
+                    cleared.text
+                )
+                disabled = projects.get(project_id, user_id=ALICE)
+                assert disabled is not None and disabled.config["factory"]["enabled"] is False
+                if cleanup_case == "tickets":
+                    await _file(client, session_id, project_id)
+                    refused = await client.delete(delete_url, headers=AS_ALICE, params=strict)
+                    assert refused.status_code == 409, refused.text
+                    assert refused.json()["error"]["cleanup_code"] == "members_remaining"
+                    assert refused.json()["error"]["remaining_members"] == 1
+                    unfiled = await client.patch(
+                        f"/v1/sessions/{session_id}", headers=AS_ALICE, json={"project_id": ""}
+                    )
+                    assert unfiled.status_code == 200, unfiled.text
+                if cleanup_case == "tickets-owner-off":
+                    enabled_users.remove(ALICE)
+                    with recorded_statements(db_uri, own_work_only=True) as statements:
+                        refused = await client.delete(delete_url, headers=AS_ALICE, params=strict)
+                    assert refused.status_code == 409, refused.text
+                    assert refused.json()["error"]["cleanup_code"] == "factory_off"
+                    assert not any(map(is_write_statement, statements))
+                    enabled_users.add(ALICE)
+                assert (
+                    await client.delete(delete_url, headers=AS_BOB, params=strict)
+                ).status_code == 404
+                deleted = await client.delete(delete_url, headers=AS_ALICE, params=strict)
+                assert deleted.status_code == 200, deleted.text
+                assert projects.get(project_id, user_id=ALICE) is None
+                kept = sessions.get_conversation(session_id)
+                assert kept is not None and kept.project_id is None
+                assert kept.archived is (cleanup_case != "tickets-only")
+                assert sessions.list_items(session_id).data == history
+                return
             if cleanup_case == "agent-scope":
                 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
                 from tests.server.integration.test_sessions_attribution import _bind_runner
