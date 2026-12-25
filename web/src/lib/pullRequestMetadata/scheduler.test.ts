@@ -1788,6 +1788,8 @@ describe("the user's hovers, read by the tab they happen in", () => {
       pacers?: ReturnType<typeof testPacers>;
       answer?: FakeTransport["answer"];
       urls?: string[];
+      /** A leading tab, whose reader's minute is kept in IndexedDB. */
+      leader?: boolean;
     } = {},
   ) {
     const pacers = options.pacers ?? testPacers();
@@ -1797,7 +1799,11 @@ describe("the user's hovers, read by the tab they happen in", () => {
       ((call: ListStatsCall) => revalidation(call, Date.now(), () => ({ unchanged: true })));
     transport.answer = (call, index) =>
       call.revalidate ? later(call, index) : transport.coldFill(call, Date.now());
-    const shown = await tab({ transport, pacers: pacers.pacers });
+    const shown = await tab({
+      transport,
+      pacers: pacers.pacers,
+      ...(options.leader ? { locks: fakeLocks(), channel: fakeChannels() } : {}),
+    });
     for (const url of options.urls ?? [URL]) shown.scheduler.want({ ...TARGET, url }, VISIBLE);
     await settle();
     expect(transport.calls.every(({ call }) => !call.revalidate)).toBe(true);
@@ -2482,6 +2488,31 @@ describe("the user's hovers, read by the tab they happen in", () => {
     activity.set({ visible: true });
     await advance(30_000);
     expect(revalidations(transport)).toHaveLength(0);
+  });
+
+  it("sends no hover whose reservation comes back after the tab hid, before it heard so, and gives the slot back", async () => {
+    const urls = Array.from({ length: 7 }, (_, index) => urlOf(index + 1));
+    const { transport, scheduler, activity } = await shownRow({ urls, leader: true });
+    await advance(2 * 60_000);
+
+    scheduler.hover([{ ...TARGET, url: urls[0] }]);
+    // The second is up and the slot is being reserved in IndexedDB; then the document hides,
+    // and the reservation's answer runs before the tab's visibility listener does.
+    await vi.advanceTimersByTimeAsync(1000);
+    activity.state = { ...activity.state, visible: false };
+    await flush();
+    expect(revalidations(transport)).toHaveLength(0);
+    activity.set({ visible: false });
+    activity.set({ visible: true });
+    await hoverSettles();
+    expect(revalidations(transport)).toHaveLength(0);
+
+    // The slot came back: six more rows still go within the same minute.
+    await repeat(6, async (index) => {
+      scheduler.hover([{ ...TARGET, url: urls[index + 1] }]);
+      await hoverSettles();
+    });
+    expect(revalidations(transport)).toHaveLength(CALLS_PER_READER_PER_MINUTE);
   });
 
   it("is read by the tab it happens in, never forwarded to the leader", async () => {

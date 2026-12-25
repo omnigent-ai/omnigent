@@ -1,6 +1,6 @@
 // A rest on a list row tells the pull request metadata catalog the user is looking at it, so it
 // confirms that row now instead of on its slow schedule. Where the catalog doesn't serve the
-// list, or the list isn't active, nothing tracks rests and no handler is attached.
+// list, or the list isn't active, nothing tracks rests: a list notes only the pointer's row.
 
 import { useEffect, useMemo, useRef } from "react";
 
@@ -35,18 +35,29 @@ export function useRowHoverCue(hoverRow: ((url: string) => void) | null): RowRea
         : null,
     [enabled],
   );
-  useEffect(() => () => rests?.endAll(), [rests]);
+  useEffect(() => {
+    if (!rests) return undefined;
+    // Hiding the tab ends a rest still under its delay; shown again, the row needs a new one.
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") rests.endAll();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      rests.endAll();
+    };
+  }, [rests]);
   return rests;
 }
 
-/** What a list spreads on the element holding its rows: rest handlers, or none while off. */
+/** What a list spreads on the element holding its rows: the pointer's, and focus while on. */
 export interface RowHoverHandlers {
   onPointerOver: (event: { pointerType: string; target: EventTarget }) => void;
   onPointerLeave: () => void;
   /** Delegated focus: focus inside a row rests the keyboard there. */
-  onFocus: (event: { target: EventTarget }) => void;
+  onFocus?: (event: { target: EventTarget }) => void;
   /** Focus leaving the list ends the keyboard's rest. */
-  onBlur: (event: { currentTarget: EventTarget; relatedTarget: EventTarget | null }) => void;
+  onBlur?: (event: { currentTarget: EventTarget; relatedTarget: EventTarget | null }) => void;
 }
 
 /** The row, carrying `data-pull-request-row`, that holds `target`; null outside a row. */
@@ -56,31 +67,39 @@ function rowUrlOf(target: EventTarget): string | null {
 }
 
 /**
- * Pointer and focus handlers that hover the rows of a list; undefined where `hoverRow` is
- * null, so a list with the catalog off attaches nothing.
+ * Pointer and focus handlers that hover the rows of a list. Where `hoverRow` is null they only
+ * note the row under the pointer, so a rest starts there once it isn't; no focus handler and no
+ * timer.
  */
-export function useRowHoverHandlers(
-  hoverRow: ((url: string) => void) | null,
-): RowHoverHandlers | undefined {
+export function useRowHoverHandlers(hoverRow: ((url: string) => void) | null): RowHoverHandlers {
   const rests = useRowHoverCue(hoverRow);
+  const pointerRow = useRef<string | null>(null);
+  // Turning on, as the host's capabilities arrive, picks up a pointer already on a row.
+  useEffect(() => {
+    if (rests && pointerRow.current) rests.pointerEnter(pointerRow.current);
+  }, [rests]);
   return useMemo(() => {
-    if (!rests) return undefined;
-    let resting: string | null = null;
-    return {
-      onPointerOver: (event) => {
+    const pointer = {
+      onPointerOver: (event: { pointerType: string; target: EventTarget }) => {
         if (event.pointerType === "touch") return;
         const url = rowUrlOf(event.target);
-        if (url === resting) return;
-        if (resting) rests.pointerLeave(resting);
-        resting = url;
-        if (url) rests.pointerEnter(url);
+        const before = pointerRow.current;
+        if (url === before) return;
+        pointerRow.current = url;
+        if (before) rests?.pointerLeave(before);
+        if (url) rests?.pointerEnter(url);
       },
       onPointerLeave: () => {
-        if (resting) rests.pointerLeave(resting);
-        resting = null;
+        const before = pointerRow.current;
+        pointerRow.current = null;
+        if (before) rests?.pointerLeave(before);
       },
-      onFocus: (event) => rests.focus(rowUrlOf(event.target)),
-      onBlur: (event) => {
+    };
+    if (!rests) return pointer;
+    return {
+      ...pointer,
+      onFocus: (event: { target: EventTarget }) => rests.focus(rowUrlOf(event.target)),
+      onBlur: (event: { currentTarget: EventTarget; relatedTarget: EventTarget | null }) => {
         const list = event.currentTarget as Node;
         if (!list.contains(event.relatedTarget as Node | null)) rests.focus(null);
       },

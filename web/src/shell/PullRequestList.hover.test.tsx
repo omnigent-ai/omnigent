@@ -1,5 +1,5 @@
 // The sidebar's pull request list asks the catalog to read a row the pointer rests on, and with
-// the catalog off tracks no rest at all.
+// the catalog off tracks no rest at all; one already under the pointer starts when it turns on.
 
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -83,21 +83,23 @@ vi.mock("./usePullRequestListEntries", () => ({
 
 const { PullRequestList } = await import("./PullRequestList");
 
+const list = () => (
+  <PullRequestList
+    conversationId="s1"
+    active
+    associations={[]}
+    hostOffline={false}
+    sandboxAsleep={false}
+    onSelect={() => {}}
+    unlinkPending={false}
+  />
+);
+
 function renderList() {
-  render(
-    <PullRequestList
-      conversationId="s1"
-      active
-      associations={[]}
-      hostOffline={false}
-      sandboxAsleep={false}
-      onSelect={() => {}}
-      unlinkPending={false}
-    />,
-  );
+  const { rerender } = render(list());
   const rowElement = document.querySelector<HTMLElement>(`[data-pull-request-row="${URL}"]`)!;
   expect(rowElement).not.toBeNull();
-  return rowElement;
+  return Object.assign(rowElement, { rerenderList: () => rerender(list()) });
 }
 
 afterEach(() => {
@@ -143,6 +145,21 @@ describe("the sidebar's pull request list", () => {
     act(() => vi.advanceTimersByTime(1));
     expect(hoverRow).toHaveBeenCalledWith(URL);
     outside.remove();
+  });
+
+  it("asks for the row the pointer already rests on once the catalog starts serving the list", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const rowElement = renderList();
+    fireEvent.pointerOver(rowElement, { pointerType: "mouse" });
+
+    const hoverRow = vi.fn();
+    fixture.hoverRow = hoverRow;
+    rowElement.rerenderList();
+    act(() => vi.advanceTimersByTime(299));
+    expect(hoverRow).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+
+    expect(hoverRow).toHaveBeenCalledWith(URL);
   });
 
   it("starts no rest where the catalog doesn't serve the list", () => {

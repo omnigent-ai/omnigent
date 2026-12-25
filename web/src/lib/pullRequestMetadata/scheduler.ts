@@ -386,24 +386,31 @@ export class PullRequestMetadataScheduler {
    * share, read from the client's store as it is now. A tab on its own, a memory-only catalog,
    * a store another tab closed, or a reservation that throws counts in this tab's window.
    */
-  private async reserve(key: string): Promise<boolean> {
+  private async reserve(key: string, at = this.now()): Promise<boolean> {
     const store = this.client.persistentStore;
     if (this.role !== "solo" && store && !store.isClosed) {
       try {
         const allowed = await store.reserveCall(
           key,
-          this.now(),
+          at,
           CALLS_PER_READER_PER_MINUTE,
           RATE_WINDOW_MS,
         );
         // Counted here too, so falling back to this tab's window keeps the minute's count.
-        if (allowed) await this.memoryWindow.reserve(key, this.now());
+        if (allowed) await this.memoryWindow.reserve(key, at);
         return allowed;
       } catch {
         // Fall through: the call still counts, here.
       }
     }
-    return this.memoryWindow.reserve(key, this.now());
+    return this.memoryWindow.reserve(key, at);
+  }
+
+  /** Give back a slot reserved at `at` for a call that won't go, wherever it was counted. */
+  private async releaseSlot(key: string, at: number): Promise<void> {
+    this.memoryWindow.release(key, at);
+    const store = this.client.persistentStore;
+    if (store && !store.isClosed) await store.releaseCall(key, at).catch(() => {});
   }
 
   private get namespace(): string {
@@ -593,10 +600,13 @@ export class PullRequestMetadataScheduler {
     // The reader's call out, or being reserved, may finish without asking for hovers again.
     if (this.inFlight.has(key)) return roundDue(this.now() + DUE_STEP_MS);
     this.inFlight.add(key);
-    if (!(await this.reserve(key))) {
+    const reservedAt = this.now();
+    if (!(await this.reserve(key, reservedAt))) {
       this.unclaim(key);
       return roundDue(this.now() + DUE_STEP_MS);
     }
+    // The tab may have hidden while the slot was reserved, before its listener ran.
+    if (!this.activity.current().visible) for (const state of states) state.hovered = false;
     const now = this.now();
     const batch = states
       .filter(
@@ -605,6 +615,7 @@ export class PullRequestMetadataScheduler {
       .slice(0, MAX_PULL_REQUESTS_PER_CALL);
     if (this.closed || !this.options.enabled() || batch.length === 0) {
       this.unclaim(key);
+      void this.releaseSlot(key, reservedAt);
       return null;
     }
     void this.send(key, "revalidate", batch, { hover: true });
