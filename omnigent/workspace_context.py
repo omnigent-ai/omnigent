@@ -6,10 +6,8 @@ import contextlib
 from collections.abc import Iterator
 from contextvars import ContextVar
 
-# 0 is the single-workspace / unassigned sentinel; leading member of every primary key.
 DEFAULT_WORKSPACE_ID = 0
 
-# Per-request workspace id; multi-tenant middleware binds it with ``workspace_scope``.
 _current_workspace_id: ContextVar[int] = ContextVar(
     "omnigent_workspace_id", default=DEFAULT_WORKSPACE_ID
 )
