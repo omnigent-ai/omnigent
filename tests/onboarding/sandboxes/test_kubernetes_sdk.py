@@ -113,6 +113,7 @@ def test_deletion_wait_caps_retry_after_to_the_remaining_budget(
     state.retry_after = "60"
     monkeypatch.setattr(k8s, "_RESUME_DELETE_TIMEOUT_S", 0.2)
     monkeypatch.setattr(k8s, "_RESUME_DELETE_POLL_S", 0.01)
+    launcher._load_clients()
 
     with pytest.raises(click.ClickException, match="last check failed"):
         launcher._wait_for_job_deleted("resume-job")
