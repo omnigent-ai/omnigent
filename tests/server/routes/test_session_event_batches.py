@@ -558,6 +558,25 @@ def test_invalid_source_id_after_valid_items_partial_apply() -> None:
     assert sum(len(c) for c in store.append_calls) == 2
 
 
+def test_a_run_that_fails_reports_none_of_its_items() -> None:
+    """An earlier run that stores reports its items. A later run that fails reports none,
+    not even the item stored before its invalid one."""
+    batch = [
+        _assistant_event(source_id="run_1"),
+        _user_event("hello"),  # splits the runs
+        _assistant_event(source_id="run_2_stored"),
+        _assistant_event(source_id=""),  # invalid
+    ]
+    observer = observe_activity()
+    resp, store = _post(batch)
+
+    assert resp.status_code in (400, 422), resp.text
+    # The first run, the user message, and the second run's valid first item are stored.
+    assert [len(c) for c in store.append_calls] == [1, 1, 1]
+    reported = [r.body.data.get("source_id") for r in observer.named("session.input")]
+    assert [source_id for source_id in reported if source_id is not None] == ["run_1"]
+
+
 # ── tests: non-OmnigentError mid-batch ───────────────────────────────────────
 
 
