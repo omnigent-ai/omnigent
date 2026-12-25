@@ -10,6 +10,7 @@ from typing import Any
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODES,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     AUTOMATIC_REVIEW_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
@@ -41,6 +42,14 @@ _DEFAULT_MODES = {
     "codex-native": "approve-for-me",
     "pi-native": "ask",
 }
+# An ACP role carries its mode in the session's ACP label; with none chosen it asks.
+ACP_ROLE_DEFAULT_MODES = dict.fromkeys(ACP_PERMISSION_MODES, "default")
+
+
+def role_acp_permission_modes(harness: str | None) -> list[str]:
+    """The ACP modes a role on *harness* may run in: those that keep approval."""
+    modes = ACP_PERMISSION_MODES.get(harness or "", ())
+    return [mode for mode in modes if mode not in APPROVAL_SKIPPING_PERMISSION_MODES]
 
 
 class MissingRolePermissionDefault(OmnigentError):

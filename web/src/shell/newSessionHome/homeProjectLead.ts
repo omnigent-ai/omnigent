@@ -1,6 +1,11 @@
 // Whether a project created from the home composer can start its Lead on the chosen agent.
 
-import { canonicalNativeHarness, nativeDefaultPermissionMode } from "@/lib/nativeHarnessModes";
+import {
+  ACP_DEFAULT_PERMISSION_MODE,
+  acpPermissionOptions,
+  canonicalNativeHarness,
+  nativeDefaultPermissionMode,
+} from "@/lib/nativeHarnessModes";
 import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
 
 // Harnesses whose Factory roles start in an approval-asking mode when none is saved,
@@ -19,7 +24,7 @@ export function homeProjectLeadIssue({
   modesSaved,
   roleModes,
 }: {
-  /** The agent's native harness, or `null` for any other agent. */
+  /** The agent's native or ACP-mode harness, or `null` for any other agent. */
   harness: string | null;
   agentName: string;
   /** The mode the project saves for its roles, if any. */
@@ -59,5 +64,7 @@ export function homeProjectFallbackMode(
 ): string | null {
   // Factory offers modes from most to least careful, so the last is the automatic reviewer.
   const offered = modesSaved ? identityPermissionModes(harness) : [];
-  return offered[offered.length - 1]?.value ?? nativeDefaultPermissionMode(harness);
+  // An ACP harness has no reviewer, so it falls back to its default, which asks.
+  const acpDefault = acpPermissionOptions(harness).length > 0 ? ACP_DEFAULT_PERMISSION_MODE : null;
+  return offered[offered.length - 1]?.value ?? nativeDefaultPermissionMode(harness) ?? acpDefault;
 }

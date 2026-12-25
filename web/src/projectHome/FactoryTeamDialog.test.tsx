@@ -628,6 +628,15 @@ describe("a role's session settings", () => {
     ]);
   });
 
+  it("offers an ACP harness's asking modes only once the server declares them", () => {
+    expect(identityPermissionModes("antigravity-acp")).toEqual([]);
+    expect(
+      identityPermissionModes("antigravity-acp", { "antigravity-acp": "default" }).map(
+        (mode) => mode.value,
+      ),
+    ).toEqual(["default", "plan", "acceptEdits"]);
+  });
+
   it("waits for the server's role modes before it refuses a Pi role or offers it a mode", async () => {
     let answerCatalog: () => void = () => {};
     const catalog = new Promise<Reply>((resolve) => {
