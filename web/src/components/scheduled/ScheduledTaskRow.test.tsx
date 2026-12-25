@@ -490,7 +490,7 @@ describe("Factory watcher restrictions", () => {
       expect(
         await screen.findByRole("dialog", { name: "Automation connection" }, { timeout: 2000 }),
       ).toHaveTextContent(
-        "This automation is managed by the project's Slack connection in Factory Connections. Go there to pause, resume, repair or disconnect it. Disconnecting unlinks the channel and removes the watcher.",
+        "This automation is run by the project's Slack link. Use Connections to pause, resume, repair or unlink it.",
       );
       expect(item).toHaveAttribute("aria-disabled", "true");
       fireEvent.click(item);

@@ -1,3 +1,4 @@
+import { triggerServiceName } from "@/components/scheduled/triggerTemplates";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { showActionFailed } from "@/lib/actionFailedToast";
@@ -15,9 +16,6 @@ import {
   scheduledTaskRunsKey,
 } from "@/hooks/useScheduledTasks";
 
-export const FACTORY_WATCHER_SETTINGS_MESSAGE =
-  "This automation is managed by the project's Slack link. Go to the project's Connections → Manage channel links to Pause, Resume, Repair or Unlink it. Unlink removes the watcher.";
-
 export const FACTORY_WATCHER_UNVERIFIED_MESSAGE =
   "Factory can't confirm which connection manages this automation, so it can't be changed here. The project owner can check the project's Factory Connections.";
 
@@ -25,22 +23,13 @@ export function factoryWatcherMessage(
   provider: VerifiedScheduledTaskManagedBy["provider"],
   readOnly = false,
 ): string {
-  const names = {
-    slack: "Slack",
-    jira: "Jira",
-    linear: "Linear",
-    github: "GitHub",
-    pagerduty: "PagerDuty",
-  };
-  if (readOnly)
-    return (
-      `This automation is managed by the project's ${names[provider]} connection ` +
-      "in Factory Connections. Ask the project owner to manage it."
-    );
+  const subject =
+    provider === "slack" ? "Slack link" : `${triggerServiceName(provider)} connection`;
   return (
-    `This automation is managed by the project's ${names[provider]} connection ` +
-    "in Factory Connections. Go there to pause, resume, repair or disconnect it." +
-    (provider === "slack" ? " Disconnecting unlinks the channel and removes the watcher." : "")
+    `This automation is run by the project's ${subject}. ` +
+    (readOnly
+      ? "Ask the project owner to manage it."
+      : `Use Connections to pause, resume, repair or ${provider === "slack" ? "unlink" : "disconnect"} it.`)
   );
 }
 
@@ -57,7 +46,7 @@ export function canRunManagedFactoryWatcher(task: ScheduledTask): boolean {
 const ordinary = {
   restricted: false,
   canRun: true,
-  message: FACTORY_WATCHER_SETTINGS_MESSAGE,
+  message: "",
   runBlockedReason: undefined as string | undefined,
   managedBy: null as ScheduledTaskManagedBy | null,
 };

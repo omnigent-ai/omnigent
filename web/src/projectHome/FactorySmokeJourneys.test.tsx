@@ -4159,7 +4159,7 @@ it.each(
     };
     expect(
       within(menu).getByText(
-        new RegExp(`project's ${names[provider]} connection in Factory Connections`),
+        `This automation is run by the project's ${names[provider]} ${provider === "slack" ? "link" : "connection"}. ${mode === "viewer" ? "Ask the project owner to manage it." : `Use Connections to pause, resume, repair or ${provider === "slack" ? "unlink" : "disconnect"} it.`}`,
       ),
     ).toBeVisible();
     expect(within(menu).getByRole("link", { name: "Manage in Connections" })).toHaveAttribute(
@@ -4168,7 +4168,7 @@ it.each(
     );
     if (mode === "viewer") {
       expect(within(menu).getByText(/Ask the project owner to manage it/)).toBeVisible();
-      expect(within(menu).queryByText(/Go there to pause/)).toBeNull();
+      expect(within(menu).queryByText(/Use Connections to pause/)).toBeNull();
     }
     if (mode === "current") {
       screen.getByTestId("task-edit").focus();
@@ -4239,7 +4239,7 @@ it.each(
     if (canRun) expect(screen.getByTestId("task-detail-run-now")).toBeEnabled();
     else expect(screen.getByTestId("task-detail-run-now")).toBeDisabled();
     const guidance = within(screen.getByTestId("task-detail-page"))
-      .getByText(/managed by the project's/)
+      .getByText(/run by the project's/)
       .closest("p")!;
     expect(guidance).not.toHaveAttribute("role", "status");
     expect(within(guidance).getByRole("link", { name: "Manage in Connections" })).toBeVisible();
