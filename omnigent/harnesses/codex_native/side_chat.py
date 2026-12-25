@@ -132,7 +132,9 @@ async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -
     :param parent_session_id: Parent Omnigent session id, e.g. ``"conv_parent"``.
     :param thread_id: Codex thread that made a tool call, e.g. ``"thread_side"``.
     :returns: The side chat's session id, or ``None`` for the parent's own
-        thread, a spawned sub-agent, or a thread no parent forwarder maps.
+        thread, a spawned sub-agent, a thread no parent forwarder maps, or
+        when the metadata read fails — the caller then keeps the parent's
+        identity instead of failing the tool call.
     """
     from omnigent.harnesses.claude_native.bridge import url_component
     from omnigent.runner.native import _SESSION_METADATA_PARAMS
@@ -146,11 +148,23 @@ async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -
     else:
         return None
     child_path = f"/v1/sessions/{url_component(child_session_id)}"
-    response = await wait_out_rate_limits(
-        lambda: active.ap_client.get(child_path, params=_SESSION_METADATA_PARAMS)
-    )
-    response.raise_for_status()
-    if _side_chat_thread_id(response.json(), parent_session_id) != thread_id:
+    try:
+        response = await wait_out_rate_limits(
+            lambda: active.ap_client.get(child_path, params=_SESSION_METADATA_PARAMS)
+        )
+        response.raise_for_status()
+        child = response.json()
+    except Exception:
+        # An inconclusive read must not fail the message; without verified
+        # side-chat labels the caller keeps the parent's identity, and the
+        # server still refuses a genuine self-send.
+        _logger.warning(
+            "Could not read side-chat metadata for session %s; sending as the parent",
+            child_session_id,
+            exc_info=True,
+        )
+        return None
+    if _side_chat_thread_id(child, parent_session_id) != thread_id:
         return None
     return child_session_id
 

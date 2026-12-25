@@ -1351,6 +1351,28 @@ async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
 
 
 @pytest.mark.asyncio
+async def test_side_chat_session_for_thread_returns_none_when_metadata_read_fails(
+    tmp_path: Path,
+) -> None:
+    """A failed metadata read must not fail the message; the caller keeps the parent."""
+    state = fwd._CodexForwarderState(parent_session_id="conv_parent")
+    state.note_child_thread("thread_side", "conv_side")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
+        base_url="http://test",
+    ) as ap_client:
+        codex_client = _FakeCodexClient({})
+        side_chat.register_side_chat_forwarder(
+            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+        )
+        try:
+            resolved = await side_chat.side_chat_session_for_thread("conv_parent", "thread_side")
+        finally:
+            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
+    assert resolved is None
+
+
+@pytest.mark.asyncio
 async def test_resume_side_chat_cannot_recover_without_new_provider(tmp_path: Path) -> None:
     effective_provider = "old_provider"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
