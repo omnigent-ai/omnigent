@@ -417,8 +417,7 @@ def test_harness_users_see_the_refusal_not_the_generic_preparation_message() -> 
         with harness_sandbox_preparation():
             raise WorkspaceLinkRefused(
                 "os_env workspace path crosses /data/work under the write grant /data: the "
-                "link's target leaves the write grant (/home/u/.ssh). Refusing to launch "
-                "."
+                "link's target leaves the write grant (/home/u/.ssh). Refusing to launch."
             )
     assert "crosses /data/work" in excinfo.value.client_message
     assert "could not be prepared" not in excinfo.value.client_message

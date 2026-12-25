@@ -1588,8 +1588,8 @@ def create_os_environment(
 
     raw_spec_cwd = Path(spec.cwd or os.getcwd())
     launch_policy = sandbox_policy or resolve_sandbox(spec, raw_spec_cwd.resolve(strict=False))
-    # The first sandboxed launch pins the workspace; every later launch re-verifies the pin
-    # . Inactive sandboxes resolve the path as they always have.
+    # The first sandboxed launch pins the workspace; every later launch re-verifies the pin.
+    # Inactive sandboxes resolve the path as they always have.
     cwd = pin_session_workspace(spec, raw_spec_cwd, policy=launch_policy)
     launch_policy = with_registered_workspace_pin(launch_policy, cwd)
     fork_dir: Path | None = None

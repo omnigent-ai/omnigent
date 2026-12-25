@@ -3919,8 +3919,8 @@ def _pre_session_link_message(workspace: Path, link: RefusedWorkspaceLink) -> st
     grant = f" under the write grant {link.grant}" if link.grant is not None else ""
     return (
         f"os_env workspace path crosses {link.link}{grant}: the link {link.reason} "
-        f"({link.target}). Refusing to launch because the sandbox could have re-pointed it "
-        f". Fix: move the link so it stays inside its grant, or point the workspace "
+        f"({link.target}). Refusing to launch because the sandbox could have re-pointed it. "
+        f"Fix: move the link so it stays inside its grant, or point the workspace "
         f"at its real directory. To launch anyway, set {WORKSPACE_LINK_OPT_OUT_ENV}=1 "
         "in the runner's environment (operator opt-out; the guard is on by default). "
         f"Workspace: {workspace}."
