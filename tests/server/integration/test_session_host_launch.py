@@ -61,7 +61,6 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import InputReceived
 from omnigent.server.app import create_app
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes._host_launch import (
@@ -95,14 +94,13 @@ _RUNNER_NOT_AVAILABLE = (
 
 def _assert_persisted_as_failure(observer: RecordingObserver, session_id: str) -> None:
     """Check the send's one report is its input, consumed as a failed turn."""
-    (reported,) = observer.activities
-    assert isinstance(reported, InputReceived)
-    assert (reported.session_id, reported.http_status, reported.outcome) == (
+    (reported,) = observer.reports
+    assert (reported.name, reported.session_id, reported.http_status) == (
+        "session.input",
         session_id,
         202,
-        "persisted_as_failure",
     )
-    assert reported.policy_verdict == "allow"
+    assert reported.attributes == {"outcome": "persisted_as_failure", "policy_verdict": "allow"}
     assert reported.body.type == "message"
 
 

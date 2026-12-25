@@ -29,7 +29,6 @@ from fastapi import FastAPI
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import activity_reporting, sharing_settings
-from omnigent.server.activity_reporting import BundledSessionCreated, SessionCreated
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
     LEVEL_READ,
@@ -472,9 +471,10 @@ async def test_a_failed_public_grant_keeps_and_reports_the_owners_session(
         resp = await alice.post("/v1/sessions", json={"agent_id": agent["id"]})
 
     assert resp.status_code == 500, resp.text
-    (created,) = observer.activities
-    assert type(created) is (BundledSessionCreated if bundled else SessionCreated)
-    assert (created.http_status, created.error) == (None, fault)
+    (created,) = observer.reports
+    assert created.name == "session.created"
+    assert created.attributes.get("bundled", False) is bundled
+    assert (created.http_status, created.error) == (500, fault)
     session_id = created.session_id
     assert session_id is not None
     assert perms.get(_USER, session_id) is not None

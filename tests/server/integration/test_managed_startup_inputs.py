@@ -33,12 +33,6 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import (
-    BundledSessionCreated,
-    FileUploaded,
-    InputReceived,
-    SessionCreated,
-)
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
@@ -892,12 +886,9 @@ async def test_a_delivered_saved_input_reports_no_http_status(
         await env.app.state.startup_inputs._deliver(env.app, session_id, entry)
 
         assert len([event for event in forwarded if event.get("type") == "message"]) == 1
-        (delivered,) = observer.of(InputReceived)
-        assert (delivered.session_id, delivered.http_status, delivered.outcome) == (
-            session_id,
-            None,
-            "accepted",
-        )
+        (delivered,) = observer.named("session.input")
+        assert (delivered.session_id, delivered.http_status) == (session_id, None)
+        assert delivered.attributes["outcome"] == "accepted"
         assert delivered.body.type == "message"
     finally:
         await runner.aclose()
@@ -1339,18 +1330,17 @@ async def test_multipart_input_keeps_attachment_in_session_namespace(
     assert blocks[0]["type"] == "input_file" and blocks[0]["filename"] == "context.txt"
     stored = SqlAlchemyFileStore(db_uri).get(blocks[0]["file_id"], session_id=session_id)
     assert stored is not None and stored.session_id == session_id
-    # The create reports itself, even once its client gave up, and its initial file
-    # reports no status of its own.
-    [created] = observer.of(BundledSessionCreated if bundled else SessionCreated)
-    assert (created.session_id, created.http_status) == (session_id, 201)
-    [uploaded] = observer.of(FileUploaded)
-    assert (uploaded.session_id, uploaded.http_status, uploaded.initial_input) == (
-        session_id,
-        None,
-        True,
-    )
-    assert uploaded.resource["id"] == stored.id
-    assert (uploaded.size, uploaded.content_type) == (29, "text/plain")
+    # A JSON create reports itself even once its client gave up, as it finishes
+    # unattended; a multipart create with an agent upload reports nothing then. The
+    # initial file isn't an upload of its own.
+    created = observer.named("session.created")
+    if cancelled and bundled:
+        assert created == []
+    else:
+        [report] = created
+        assert (report.session_id, report.http_status, report.error) == (session_id, 201, None)
+        assert report.attributes.get("bundled", False) is bundled
+    assert observer.named("file.uploaded") == []
     downloaded = await env.client.get(
         f"/v1/sessions/{session_id}/resources/files/{stored.id}/content"
     )

@@ -40,7 +40,6 @@ from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import session_stream
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import ModelChanged
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -2403,8 +2402,8 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     assert response.status_code == 200, response.text
     assert response.json()["model_override"] == "gpt-6-sol"
     # A side thread's settings are saved for its next turn, and reported as such.
-    (changed,) = observer.of(ModelChanged)
-    assert (changed.session_id, changed.deferred) == (child_id, True)
+    (changed,) = observer.named("session.updated")
+    assert (changed.session_id, changed.attributes["deferred"]) == (child_id, True)
     assert response.json()["reasoning_effort"] == saved_effort
     assert response.json()["side_chat_settings_supported"] is True
     refused_reset = await client.patch(

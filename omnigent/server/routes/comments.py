@@ -268,12 +268,15 @@ def create_comments_router(
             created_by=attribution_user(user_id),
         )
         session_triggers.notify("comment.created", session_id, occurrence=comment.id)
-        if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
-                activity_reporting.CommentCreated(
-                    session_id=session_id, http_status=None, actor_id=user_id, comment=comment
-                )
-            )
+        activity_reporting.report_activity(
+            "comment.created",
+            session_id=session_id,
+            actor_id=user_id,
+            http_status=200,
+            request=request,
+            body=body,
+            result=comment,
+        )
         return asdict(comment)
 
     @router.get("/sessions/{session_id}/comments")

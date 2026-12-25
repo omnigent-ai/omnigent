@@ -24,7 +24,6 @@ from omnigent.onboarding.sandboxes.profiles import (
     SandboxProfileContext,
 )
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import BundledSessionCreated, SessionCreated
 from omnigent.server.managed_hosts import ManagedLaunch, is_move_claim
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.server.routes._sessions.orchestration import _run_managed_launch
@@ -1707,13 +1706,12 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     assert visible.status_code == 200, visible.text
     assert env.recording.allocations == []
     # The request failed, but the create stands, so it's reported with its session.
-    (created,) = observer.activities
-    assert type(created) is (SessionCreated if transport == "json" else BundledSessionCreated)
+    (created,) = observer.reports
+    assert created.name == "session.created"
+    assert created.attributes.get("bundled", False) is (transport != "json")
     assert (created.session_id, created.http_status, created.error) == (session_id, None, fault)
-    if isinstance(created, SessionCreated):
-        assert created.response is not None and created.response.id == session_id
-    else:
-        assert created.result is not None and created.result.session_id == session_id
+    assert created.result is not None
+    assert (created.result.id if transport == "json" else created.result.session_id) == session_id
 
 
 async def test_saved_profile_database_failure_settles_initial_launch(

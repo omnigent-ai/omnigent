@@ -1,25 +1,57 @@
 """Report what the server did to an observer the embedding application passes in.
 
 An application that embeds the server can pass an observer to
-:func:`omnigent.server.app.create_app` (``activity_observer=``) to learn about
-these operations: a session created, forked or continued, an event posted to a
-session, a session status, a comment, an upload, a shell command, a permission
-or a model change, and the events the runner relay streams. No other operation is
-reported. Of the events posted to a session, ``compact``, ``compaction``,
-``clear``, ``mcp_elicitation``, ``run_in_background``, ``retry_session``,
-``function_call_output``, a ``function_call`` that asks for a policy verdict
-(``evaluate_policy``), ``subagent.status`` and the ``external_*`` events report
-nothing, except ``external_session_status``, which is reported as a session
-status, and a ``clear`` that moves the session into a new one, which is reported
-as that new session. An event the server refuses with an error reports nothing
-either, and neither does a runner's deferred wake that isn't run because the
-actor it names can't edit the session. Each report is a frozen
-:class:`ServerActivity` that holds the objects the server already had in hand at
-that point, such as the request, its body and the stored session, so a report can
-carry message content.
+:func:`omnigent.server.app.create_app` (``activity_observer=``). The server hands it one
+:class:`ActivityReport` for each operation below as the operation ends, and shows it the
+events the runner relay streams. No other operation is reported. A report holds the
+objects the server already had in hand, such as the request, its body and the stored
+session, so it can carry message content. Its ``attributes`` hold decisions the server
+made along the way, under the names listed with each operation; one the operation
+didn't reach is absent.
 
-With no observer passed, the server installs a do-nothing observer, and no report
-is built and no store read is made.
+``session.created``
+    A ``POST /v1/sessions`` create, or the server's own start of a project role's
+    session, which has no request and an ``http_status`` of ``None``. A JSON create is
+    reported from the point it starts to store its session, so a request refused before
+    that isn't reported; a multipart create that uploads its agent reports every failure
+    of its request. ``bundled``: ``True`` for that multipart create. ``joined``: ``True``
+    when the create lost a race to start a project identity's session and returns the
+    session that won.
+``session.forked``
+    ``POST /v1/sessions/{id}/fork``.
+``session.continued``
+    A rewind or a role restart moved a session into a new one, made by a fork that isn't
+    reported on its own; ``conversation`` is the session it moved from. ``reason``:
+    ``"rewind"`` or ``"role_restart"``.
+``session.input``
+    An event the server handled for a session: posted to the events route (``202``),
+    sent by its runner, or submitted by the server itself, such as a create's first
+    message, a role restart's stop or a tool's interrupt. ``outcome``: ``"accepted"``,
+    ``"denied"`` (an input policy denied it), ``"rejected"`` (the dispatcher refused it)
+    or ``"persisted_as_failure"`` (stored as a failed turn), for an event that starts,
+    steers or stops a turn. ``policy_verdict``: ``"allow"`` when an input policy ran and
+    passed, its verdict when it denied the event.
+``session.status``
+    A harness's status for a session was published, reported at once rather than with
+    the ``session.input`` that carried it. ``status``, ``response_id``,
+    ``turn_outcome``, ``turn_completed``, ``error_code`` (the turn error's code), and
+    ``harness`` when the server resolved the session's harness to handle the status.
+``comment.created``
+    ``POST /v1/sessions/{id}/comments`` stored a comment. A refused one isn't reported.
+``file.uploaded``
+    ``POST /v1/sessions/{id}/resources/files``. ``size`` (bytes) and ``content_type``.
+``shell.run``
+    A shell command request against a session's environment. ``environment_id``.
+``session.permission_changed``
+    A session permission was granted or revoked; a refused change isn't reported.
+    ``grantee``, and ``level``: the granted level, ``None`` on a revoke.
+``session.updated``
+    ``PATCH /v1/sessions/{id}``. When it set or cleared the model, once that change
+    stands (a live one once the terminal applied it): ``model`` (the new model, ``None``
+    when cleared), ``clear_model`` and ``deferred`` (it takes effect at the next turn),
+    with ``conversation`` the session as it was before.
+
+With no observer passed, the server installs a do-nothing observer.
 
 The observer is process-wide, because the runner relay has no request or app in
 hand. The most recent ``create_app`` call installs it.
@@ -27,273 +59,59 @@ hand. The most recent ``create_app`` call installs it.
 
 from __future__ import annotations
 
+import contextlib
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
-    from fastapi import Request
-
-    from omnigent.entities import Comment, Conversation
-    from omnigent.runtime.agent_cache import AgentCache
-    from omnigent.server.schemas import (
-        CreatedSessionResponse,
-        ErrorDetail,
-        SessionCreateInput,
-        SessionEventInput,
-        SessionForkRequest,
-        SessionResponse,
-        UpdateSessionRequest,
-    )
-    from omnigent.stores import AgentStore, ConversationStore
+    from omnigent.entities import Conversation
+    from omnigent.stores import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True, kw_only=True)
-class ServerActivity:
-    """One reported operation.
-
-    :param session_id: The session it concerns; ``None`` for a failed create that left
-        no session.
-    :param http_status: The status the server answers with, or ``None`` when the
-        operation failed or the report has no response of its own.
-    """
-
-    session_id: str | None
-    http_status: int | None
+Attribute = str | int | float | bool | None
 
 
-@dataclass(frozen=True, kw_only=True)
-class SessionCreated(ServerActivity):
-    """A JSON ``POST /v1/sessions`` create stands, or it raised *error*.
+@dataclass(kw_only=True, eq=False)
+class ActivityReport:
+    """One reported operation, filled in as the operation runs.
 
-    A create that fails before its session stands is reported once what it stored is
-    undone. One that fails after its session stands, such as while launching it, is
-    reported with that session. A create that returns an existing session it lost a
-    race to isn't reported, and neither is one undone by a later step of its request.
-    The server's own start of a project role's session runs this create with no HTTP
-    request or response, so it has no *request* and an ``http_status`` of ``None``.
-
+    :param name: The operation, e.g. ``"session.created"``; see the module docstring.
+    :param session_id: The session it concerns. A create's is ``None`` until its
+        session is stored, and again once a failure undoes it.
     :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param request: The create request; ``None`` for a role session's start.
-    :param body: The create request's body.
-    :param response: The new session, when the create stands.
-    :param conversation: The new session's stored row, when the create stands.
-    :param error: The exception the create raised, when it failed.
+    :param http_status: The status the server answers with, or the one the error
+        carries when the operation failed; ``None`` when there is none, as for an
+        operation with no response of its own.
+    :param request: The request, or the context the server submitted an event with.
+    :param body: The request's body, or the submitted event.
+    :param result: What the operation returns. A failed create's session that stands
+        is kept here too.
+    :param conversation: The stored session the operation worked on.
+    :param error: The exception the operation raised, when it failed.
+    :param attributes: The decisions it made, by name.
     """
 
-    actor_id: str | None
-    request: Request | None
-    body: SessionCreateInput
-    response: SessionResponse | None = None
+    name: str
+    session_id: str | None = None
+    actor_id: str | None = None
+    http_status: int | None = None
+    request: Any = None
+    body: Any = None
+    result: Any = None
     conversation: Conversation | None = None
     error: Exception | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class BundledSessionCreated(ServerActivity):
-    """A multipart create that uploads its agent finished, or raised *error*.
-
-    Unlike a JSON create, a bundled create reports every failure of its request, with
-    no session when its undo removed it. One that fails once its session stands, such
-    as while launching it, is reported with that session.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param request: The create request.
-    :param result: The create's response, once its session stands.
-    :param error: The exception the create raised, when it failed.
-    """
-
-    actor_id: str | None
-    request: Request
-    result: CreatedSessionResponse | None = None
-    error: Exception | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class SessionForked(ServerActivity):
-    """``POST /v1/sessions/{id}/fork`` created a new session.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param request: The fork request.
-    :param body: The fork request's body.
-    :param response: The new session.
-    """
-
-    actor_id: str | None
-    request: Request
-    body: SessionForkRequest
-    response: SessionResponse
-
-
-@dataclass(frozen=True, kw_only=True)
-class SessionContinued(ServerActivity):
-    """A rewind, a clear or a role restart the server runs moved a session into a new one.
-
-    The new session is made by a fork, which isn't reported on its own. A native
-    terminal's own ``/clear`` or ``/rewind`` goes through the create or fork route
-    instead, and is reported as that. ``http_status`` is 200 for a rewind and 202 for
-    a clear. It's ``None`` for a role restart, which has no response of its own.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param request: The request that asked for it.
-    :param reason: ``"rewind"``, ``"clear"`` or ``"role_restart"``.
-    :param response: The new session.
-    """
-
-    actor_id: str | None
-    request: Request
-    reason: str
-    response: SessionResponse
-
-
-@dataclass(frozen=True, kw_only=True)
-class InputReceived(ServerActivity):
-    """An event posted to a session, such as a message or an interrupt, had its outcome.
-
-    ``http_status`` is 202 for an event posted to the events route. It's ``None`` for
-    one the server submits itself, such as a create's first message once its sandbox
-    is up, a role restart's stop or a tool's interrupt. An event posted while its
-    session starts is saved and answered 202, then reported with ``None`` when it's
-    delivered.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param body: The posted event.
-    :param conversation: The session it was posted to.
-    :param outcome: ``"accepted"``, ``"denied"`` (the input policy denied it),
-        ``"rejected"`` (the dispatcher refused it) or ``"persisted_as_failure"``
-        (stored as a failed turn).
-    :param policy_verdict: ``"allow"`` when an input policy ran and passed, the
-        policy's verdict when it denied the event, else ``None``.
-    """
-
-    actor_id: str | None
-    body: SessionEventInput
-    conversation: Conversation
-    outcome: str
-    policy_verdict: str | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class SessionStatusReported(ServerActivity):
-    """A harness's status report for a session was published.
-
-    :param conversation: The session.
-    :param status: The reported status, e.g. ``"idle"``.
-    :param data: The report's data, as published.
-    :param response_id: The turn the report names, or ``None``.
-    :param error: The turn error the report carried, or ``None``.
-    :param agent_store: The server's agent store.
-    :param agent_cache: The server's agent cache.
-    :param harness: The session's harness, when the server resolved it.
-    :param harness_resolved: Whether the server resolved *harness*.
-    """
-
-    conversation: Conversation
-    status: str
-    data: Mapping[str, Any]
-    response_id: str | None
-    error: ErrorDetail | None
-    agent_store: AgentStore
-    agent_cache: AgentCache | None
-    harness: str | None
-    harness_resolved: bool
-
-
-@dataclass(frozen=True, kw_only=True)
-class CommentCreated(ServerActivity):
-    """A comment was stored. ``http_status`` is ``None``; the response status follows.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param comment: The stored comment.
-    """
-
-    actor_id: str | None
-    comment: Comment
-
-
-@dataclass(frozen=True, kw_only=True)
-class FileUploaded(ServerActivity):
-    """A file was stored in a session.
-
-    ``http_status`` is ``None`` for a file that rides a session create. Such a file
-    is reported once it's stored, so an observer can see one for a create that a
-    later step of its request then undoes.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param resource: The stored file's resource.
-    :param size: Its size in bytes.
-    :param content_type: Its content type.
-    :param initial_input: Whether it rides a session create.
-    """
-
-    actor_id: str | None
-    resource: Mapping[str, Any]
-    size: int
-    content_type: str
-    initial_input: bool
-
-
-@dataclass(frozen=True, kw_only=True)
-class ShellCommandRun(ServerActivity):
-    """A shell command request against a session's environment finished, or raised *error*.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param environment_id: The environment it ran in.
-    :param body: The request's body.
-    :param error: The exception the request raised, when it failed.
-    """
-
-    actor_id: str | None
-    environment_id: str
-    body: Any
-    error: Exception | None = None
-
-
-@dataclass(frozen=True, kw_only=True)
-class PermissionChanged(ServerActivity):
-    """A session permission was granted or revoked.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param grantee: The user whose permission changed.
-    :param level: The granted level, or ``None`` on a revoke.
-    """
-
-    actor_id: str | None
-    grantee: str
-    level: int | None
-
-
-@dataclass(frozen=True, kw_only=True)
-class ModelChanged(ServerActivity):
-    """A ``PATCH`` that set or cleared a session's model succeeded.
-
-    :param actor_id: The authenticated user, or ``None`` with auth off.
-    :param previous: The session as it was before the change.
-    :param updated: The session after the change.
-    :param body: The request's body.
-    :param clear_model: Whether the model was cleared.
-    :param deferred: Whether the change takes effect at the next turn.
-    """
-
-    actor_id: str | None
-    previous: Conversation
-    updated: Conversation
-    body: UpdateSessionRequest
-    clear_model: bool
-    deferred: bool
+    attributes: dict[str, Attribute] = field(default_factory=dict)
 
 
 class RelayStreamObserver(Protocol):
     """Watches the events of one runner relay stream for one session.
 
-    The relay calls ``saw`` and ``delivered`` synchronously and awaits ``turn_ended``
-    inline, on the server's event loop, so none may block; the event is the relay's
-    live mapping, so treat it as read-only. An ``Exception`` any method raises is
-    logged and never reaches the relay; a ``BaseException`` such as
-    :class:`asyncio.CancelledError` propagates.
+    The relay calls each method synchronously on the server's event loop, so none may
+    block or wait; the event is the relay's live mapping, so treat it as read-only. An
+    ``Exception`` any method raises is logged and never reaches the relay.
     """
 
     def saw(self, evt_type: str, event: Mapping[str, Any]) -> None:
@@ -314,7 +132,7 @@ class RelayStreamObserver(Protocol):
         """
         ...
 
-    async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
+    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
         """A terminal event the relay delivered, after the turn's state was reset.
 
         :param response_id: The turn's response id as the relay read it from the
@@ -326,15 +144,14 @@ class RelayStreamObserver(Protocol):
 class ServerActivityObserver(Protocol):
     """Receives server activity reports.
 
-    ``handle`` is awaited inline on the server's event loop, on the path that did the
-    work, so it must not block. An ``Exception`` it raises is logged and never fails
-    the request; a ``BaseException`` such as :class:`asyncio.CancelledError`
-    propagates. A report's fields are live server objects, so treat them as
-    read-only.
+    ``handle`` is called synchronously on the server's event loop, on the path that did
+    the work, so it must not block or wait; an observer queues its own I/O. An
+    ``Exception`` it raises is logged and never fails the operation. A report's fields
+    are live server objects, so treat them as read-only.
     """
 
-    async def handle(self, activity: ServerActivity) -> None:
-        """Receive one activity."""
+    def handle(self, report: ActivityReport) -> None:
+        """Receive one report."""
         ...
 
     def relay_stream(
@@ -347,8 +164,8 @@ class ServerActivityObserver(Protocol):
 class _NoObserver:
     """The installed observer when none was passed: it does nothing."""
 
-    async def handle(self, activity: ServerActivity) -> None:
-        del activity
+    def handle(self, report: ActivityReport) -> None:
+        del report
 
     def relay_stream(
         self, session_id: str, conversation_store: ConversationStore
@@ -367,22 +184,71 @@ def install_server_activity_observer(observer: ServerActivityObserver | None) ->
     _observer = observer if observer is not None else _NO_OBSERVER
 
 
-def server_activity_observed() -> bool:
-    """Whether an observer other than the do-nothing one is installed."""
-    return _observer is not _NO_OBSERVER
+@contextlib.contextmanager
+def activity_report(
+    name: str,
+    *,
+    session_id: str | None = None,
+    actor_id: str | None = None,
+    http_status: int | None = None,
+    request: Any = None,
+    body: Any = None,
+    result: Any = None,
+    conversation: Conversation | None = None,
+    **attributes: Attribute,
+) -> Iterator[ActivityReport]:
+    """Report the operation the ``with`` block runs, once, as the block ends.
+
+    The block fills in the report as it learns things. A block that ends normally is
+    reported as it stands; one that raises an ``Exception`` is reported with it as
+    ``error`` and with the HTTP status it carries, then the exception propagates. A
+    cancellation isn't reported.
+    """
+    report = ActivityReport(
+        name=name,
+        session_id=session_id,
+        actor_id=actor_id,
+        http_status=http_status,
+        request=request,
+        body=body,
+        result=result,
+        conversation=conversation,
+        attributes=dict(attributes),
+    )
+    try:
+        yield report
+    except Exception as exc:
+        report.error = exc
+        report.http_status = _http_status(exc)
+        _hand(report)
+        raise
+    _hand(report)
 
 
-async def report_server_activity(activity: ServerActivity) -> None:
-    """Hand *activity* to the installed observer; an observer's ``Exception`` is logged."""
+def report_activity(name: str, **fields: Any) -> None:
+    """Report an operation that has nothing left to run, as :func:`activity_report` does."""
+    with activity_report(name, **fields):
+        pass
+
+
+def _http_status(exc: Exception) -> int | None:
+    """The HTTP status *exc* carries, as an ``OmnigentError`` or ``HTTPException`` does."""
+    for attr in ("http_status", "status_code"):
+        status = getattr(exc, attr, None)
+        if isinstance(status, int):
+            return status
+    return None
+
+
+def _hand(report: ActivityReport) -> None:
+    """Hand *report* to the installed observer; an observer's ``Exception`` is logged."""
     observer = _observer
     if observer is _NO_OBSERVER:
         return
     try:
-        await observer.handle(activity)
+        observer.handle(report)
     except Exception:
-        _logger.warning(
-            "server activity observer failed on %s", type(activity).__name__, exc_info=True
-        )
+        _logger.warning("server activity observer failed on %s", report.name, exc_info=True)
 
 
 class _GuardedRelayStream:
@@ -403,9 +269,9 @@ class _GuardedRelayStream:
         except Exception:
             _logger.warning("server activity relay observer failed on %s", evt_type, exc_info=True)
 
-    async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
+    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
         try:
-            await self._stream.turn_ended(event, response_id=response_id)
+            self._stream.turn_ended(event, response_id=response_id)
         except Exception:
             _logger.warning("server activity relay observer failed on a turn end", exc_info=True)
 

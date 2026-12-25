@@ -190,16 +190,16 @@ def register_permissions_routes(
         # appears in their sidebar without a list poll.
         _announce_session_added(grantee, session_id)
         add_audit_attrs(target_user_id=grantee, level=perm.level)
-        if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
-                activity_reporting.PermissionChanged(
-                    session_id=session_id,
-                    http_status=200,
-                    actor_id=user_id,
-                    grantee=grantee,
-                    level=perm.level,
-                )
-            )
+        activity_reporting.report_activity(
+            "session.permission_changed",
+            session_id=session_id,
+            actor_id=user_id,
+            http_status=200,
+            request=request,
+            body=body,
+            grantee=grantee,
+            level=perm.level,
+        )
         return PermissionObject(
             user_id=perm.user_id,
             conversation_id=perm.conversation_id,
@@ -292,16 +292,15 @@ def register_permissions_routes(
         # handler; their other tabs converge on the next watch-set diff, which
         # reports the now-inaccessible id as removed. No extra push needed.
         add_audit_attrs(target_user_id=target_user_id, left_self=leaving_self)
-        if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
-                activity_reporting.PermissionChanged(
-                    session_id=session_id,
-                    http_status=204,
-                    actor_id=user_id,
-                    grantee=target_user_id,
-                    level=None,
-                )
-            )
+        activity_reporting.report_activity(
+            "session.permission_changed",
+            session_id=session_id,
+            actor_id=user_id,
+            http_status=204,
+            request=request,
+            grantee=target_user_id,
+            level=None,
+        )
         return Response(status_code=204)
 
     @router.get(

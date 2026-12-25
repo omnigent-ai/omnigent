@@ -47,7 +47,6 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.runner.routing import ROUTING_LABEL_KEYS
-from omnigent.server import activity_reporting
 from omnigent.server.mcp_identity import session_turn_user
 from omnigent.server.routes._sessions.common import _INTERRUPT_LABEL_KEYS, _TURN_ACTOR_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
@@ -966,7 +965,6 @@ class InProcessRoleSessions:
 
             context.state.bind_role_session = bind
 
-        reports: list[activity_reporting.ServerActivity] = []
         try:
             session = await self._app.state.session_create(
                 context,
@@ -974,7 +972,6 @@ class InProcessRoleSessions:
                 body,
                 identity_source=request.identity_source,
                 role_session=request,
-                deferred_reports=reports,
             )
         except (Exception, asyncio.CancelledError):
             # Internal create rollback deletes the session without running delete hooks.
@@ -984,17 +981,6 @@ class InProcessRoleSessions:
                     request.project_id,
                     request.identity_id,
                     outcome.session_id,
-                )
-            raise
-        # Reported once a failure can no longer release the role's binding.
-        try:
-            for report in reports:
-                await activity_reporting.report_server_activity(report)
-        except asyncio.CancelledError:
-            if outcome is None or not outcome.bound:
-                # No one adopts a candidate whose start was cancelled, so it's archived.
-                await self._app.state.session_archive(
-                    self._request([]), request.user_id, session.id
                 )
             raise
         return outcome or RoleSessionReply(session_id=session.id, joined=False)

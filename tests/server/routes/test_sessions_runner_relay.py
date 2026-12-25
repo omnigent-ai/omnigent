@@ -5369,8 +5369,8 @@ class _RaisingStream(RecordingRelayStream):
         super().delivered(evt_type, event)
         raise RuntimeError("stream observer down")
 
-    async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
-        await super().turn_ended(event, response_id=response_id)
+    def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
+        super().turn_ended(event, response_id=response_id)
         raise RuntimeError("stream observer down")
 
 
@@ -5404,7 +5404,7 @@ async def test_relay_opens_one_stream_per_relay_for_its_session(db_uri: str) -> 
     await _relay_steps(store, session_id, _TURN_STEPS)
 
     assert [stream.session_id for stream in observer.relay_streams] == [session_id]
-    assert observer.activities == []
+    assert observer.reports == []
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled", "incomplete"])
@@ -5500,7 +5500,7 @@ async def test_relay_turn_end_comes_after_the_turn_state_is_reset(db_uri: str) -
         def delivered(self, evt_type: str, event: Mapping[str, Any]) -> None:
             order.append(f"delivered {evt_type}")
 
-        async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
+        def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
             order.append("turn_ended")
             openers.append(common._session_response_opener_cache.get(session_id))
 
@@ -5589,37 +5589,6 @@ async def test_relay_stream_that_fails_to_open_leaves_the_relay_as_it_was(
     assert [r.getMessage() for r in caplog.records if r.name == activity_reporting.__name__] == [
         "server activity relay observer failed to open"
     ]
-
-
-@pytest.mark.asyncio
-async def test_relay_turn_end_lets_a_cancelled_observer_propagate(db_uri: str) -> None:
-    from omnigent.server.routes._sessions.common import _session_active_response_cache
-
-    store = SqlAlchemyConversationStore(db_uri)
-    session_id = store.create_conversation().id
-    observer = RecordingObserver(watch_relay=True)
-
-    class _CancelledAtTurnEnd(RecordingRelayStream):
-        async def turn_ended(self, event: Mapping[str, Any], *, response_id: object) -> None:
-            await super().turn_ended(event, response_id=response_id)
-            raise asyncio.CancelledError
-
-    def relay_stream(session_id: str, conversation_store: object) -> _CancelledAtTurnEnd:
-        stream = _CancelledAtTurnEnd(session_id)
-        observer.relay_streams.append(stream)
-        return stream
-
-    observer.relay_stream = relay_stream  # type: ignore[method-assign]
-    activity_reporting.install_server_activity_observer(observer)
-
-    with pytest.raises(asyncio.CancelledError):
-        await _relay_steps(store, session_id, [_in_progress(), _terminal(), _in_progress("next")])
-
-    (stream,) = observer.relay_streams
-    assert [response_id for _event, response_id in stream.turn_ends] == ["resp_turn"]
-    # Nothing after the cancelled turn end was relayed.
-    assert _types(stream.saw_events) == ["response.in_progress", "response.completed"]
-    assert _session_active_response_cache.get(session_id) != "next"
 
 
 @pytest.mark.asyncio

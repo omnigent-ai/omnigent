@@ -3,16 +3,14 @@
 Each route reports once its outcome is known, to the observer an embedding
 application installs, with what the route has in hand: the stored comment, the
 stored file's resource, the shell request's body, the permission granted or
-revoked. A failed shell command reports the error it raised. A report is built
-only when an observer is installed, and an observer adds no statement, so the
-routes run the statements they always ran.
+revoked. A failed upload or shell command reports the error it raised; a refused
+comment or permission change isn't reported.
 """
 
 from __future__ import annotations
 
 import shutil
-from collections import Counter
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
@@ -23,19 +21,12 @@ from fastapi.testclient import TestClient
 from omnigent.errors import OmnigentError
 from omnigent.runtime import set_runner_router
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import (
-    CommentCreated,
-    FileUploaded,
-    PermissionChanged,
-    ServerActivity,
-    ShellCommandRun,
-)
+from omnigent.server.activity_reporting import ActivityReport
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests._helpers.statements import recorded_statements
-from tests.server._activity_capture import RecordingObserver, no_report_built
+from tests.server._activity_capture import RecordingObserver
 from tests.server.routes.test_session_resources import (  # noqa: F401 — runner_globals_reset is a fixture
     _FakeRunnerClient,
     _FakeRunnerRouter,
@@ -62,9 +53,9 @@ _SHELL_RESULT = {
 class _FailingObserver(RecordingObserver):
     """An observer that records each report it's handed, then raises."""
 
-    async def handle(self, activity: ServerActivity) -> None:
-        await super().handle(activity)
-        raise RuntimeError(f"observer down on {type(activity).__name__}")
+    def handle(self, report: ActivityReport) -> None:
+        super().handle(report)
+        raise RuntimeError(f"observer down on {report.name}")
 
 
 def _observe(observer: RecordingObserver) -> None:
@@ -118,12 +109,6 @@ def _upload(client: TestClient, session_id: str) -> httpx.Response:
     )
 
 
-def _added(statements: Sequence[str], baseline: Sequence[str]) -> Counter[str]:
-    """The statements *statements* ran beyond *baseline*, which it must include."""
-    assert not Counter(baseline) - Counter(statements), "a statement went missing"
-    return Counter(statements) - Counter(baseline)
-
-
 @pytest.fixture
 async def shell_client(
     runner_globals_reset: None,  # noqa: F811 — the imported fixture
@@ -166,15 +151,16 @@ async def test_a_comment_reports_the_comment_it_stored(
     response = await _comment(auth_client, session_id)
 
     assert response.status_code == 200
-    (created,) = observer.activities
-    assert isinstance(created, CommentCreated)
-    assert (created.session_id, created.http_status, created.actor_id) == (
+    (created,) = observer.reports
+    assert (created.name, created.session_id, created.http_status, created.actor_id) == (
+        "comment.created",
         session_id,
-        None,
+        200,
         _ALICE,
     )
-    assert created.comment.id == response.json()["id"]
-    assert created.comment.body == "Looks good"
+    assert created.result.id == response.json()["id"]
+    assert created.result.body == "Looks good"
+    assert created.body.body == "Looks good"
 
 
 # -- permissions ----------------------------------------------------------------------
@@ -184,39 +170,42 @@ async def test_a_comment_reports_the_comment_it_stored(
     ("change", "status", "level"),
     [("grant", 200, LEVEL_READ), ("revoke", 204, None)],
 )
-async def test_a_permission_change_reports_and_adds_no_statement(
+async def test_a_permission_change_reports_the_grantee_and_level(
     auth_client: httpx.AsyncClient, db_uri: str, change: str, status: int, level: int | None
 ) -> None:
-    grantee = _BOB if change == "revoke" else None
-    # The first request warms per-process caches, so the two measured ones match.
-    assert (
-        await _change_permission(auth_client, _owned_session(db_uri, grantee=grantee), change)
-    ).status_code == status
-    default_session = _owned_session(db_uri, grantee=grantee)
-    observed_session = _owned_session(db_uri, grantee=grantee)
-
-    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
-        assert (
-            await _change_permission(auth_client, default_session, change)
-        ).status_code == status
+    session_id = _owned_session(db_uri, grantee=_BOB if change == "revoke" else None)
     observer = RecordingObserver()
     _observe(observer)
-    with recorded_statements(db_uri, own_work_only=True) as observed:
-        assert (
-            await _change_permission(auth_client, observed_session, change)
-        ).status_code == status
 
-    assert default
-    assert _added(observed, default) == Counter()
-    assert observer.activities == [
-        PermissionChanged(
-            session_id=observed_session,
-            http_status=status,
-            actor_id=_ALICE,
-            grantee=_BOB,
-            level=level,
-        )
-    ]
+    assert (await _change_permission(auth_client, session_id, change)).status_code == status
+
+    (changed,) = observer.reports
+    assert (changed.name, changed.session_id, changed.http_status, changed.actor_id) == (
+        "session.permission_changed",
+        session_id,
+        status,
+        _ALICE,
+    )
+    assert changed.attributes == {"grantee": _BOB, "level": level}
+    assert changed.error is None
+
+
+@pytest.mark.parametrize("change", ["comment", "grant", "revoke"])
+async def test_a_refused_comment_or_permission_change_reports_nothing(
+    auth_client: httpx.AsyncClient, db_uri: str, change: str
+) -> None:
+    # Alice holds no grant on this session.
+    session_id = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    observer = RecordingObserver()
+    _observe(observer)
+
+    if change == "comment":
+        response = await _comment(auth_client, session_id)
+    else:
+        response = await _change_permission(auth_client, session_id, change)
+
+    assert response.status_code == 404
+    assert observer.reports == []
 
 
 # -- file uploads ---------------------------------------------------------------------
@@ -231,20 +220,18 @@ def test_an_upload_reports_the_stored_file(
     response = _upload(client, session_id)
 
     assert response.status_code == 201
-    assert activity_reports.activities == [
-        FileUploaded(
-            session_id=session_id,
-            http_status=201,
-            actor_id=None,
-            resource=response.json(),
-            size=4,
-            content_type="text/plain",
-            initial_input=False,
-        )
-    ]
+    (uploaded,) = activity_reports.reports
+    assert (uploaded.name, uploaded.session_id, uploaded.http_status, uploaded.actor_id) == (
+        "file.uploaded",
+        session_id,
+        201,
+        None,
+    )
+    assert uploaded.result == response.json()
+    assert uploaded.attributes == {"size": 4, "content_type": "text/plain"}
 
 
-def test_an_upload_the_store_refuses_reports_nothing(
+def test_an_upload_the_store_refuses_reports_its_error(
     upload_client: tuple[TestClient, str],  # noqa: F811 — the imported fixture
     activity_reports: RecordingObserver,
     tmp_path: Path,
@@ -257,7 +244,11 @@ def test_an_upload_the_store_refuses_reports_nothing(
     response = _upload(client, session_id)
 
     assert response.status_code == 500
-    assert activity_reports.activities == []
+    (failed,) = activity_reports.reports
+    assert (failed.name, failed.session_id, failed.result) == ("file.uploaded", session_id, None)
+    assert failed.error is not None
+    # The file it was storing.
+    assert failed.attributes == {"size": 4, "content_type": "text/plain"}
 
 
 # -- the environment shell ------------------------------------------------------------
@@ -271,15 +262,16 @@ async def test_a_shell_command_reports_its_request(
     response = await _shell(client, session_id)
 
     assert response.status_code == 200
-    assert activity_reports.activities == [
-        ShellCommandRun(
-            session_id=session_id,
-            http_status=200,
-            actor_id=None,
-            environment_id="default",
-            body={"command": "echo hello"},
-        )
-    ]
+    (ran,) = activity_reports.reports
+    assert (ran.name, ran.session_id, ran.http_status, ran.actor_id, ran.error) == (
+        "shell.run",
+        session_id,
+        200,
+        None,
+        None,
+    )
+    assert ran.body == {"command": "echo hello"}
+    assert ran.attributes == {"environment_id": "default"}
 
 
 @pytest.mark.parametrize(
@@ -298,11 +290,14 @@ async def test_a_failed_shell_command_reports_the_error_it_raised(
     response = await _shell(client, session_id, runner_status=runner_status)
 
     assert response.status_code == runner_status
-    (failed,) = activity_reports.activities
-    assert isinstance(failed, ShellCommandRun)
-    assert (failed.session_id, failed.http_status, failed.actor_id) == (session_id, None, None)
-    assert failed.environment_id == "default"
+    (failed,) = activity_reports.reports
+    assert (failed.name, failed.session_id, failed.http_status) == (
+        "shell.run",
+        session_id,
+        runner_status,
+    )
     assert failed.body == {"command": "echo hello"}
+    assert failed.attributes == {"environment_id": "default"}
     assert type(failed.error) is error_type
 
 
@@ -321,70 +316,6 @@ async def test_an_observer_that_raises_never_fails_a_shell_command(
     assert refused.status_code == 409
     assert refused.json() == {"detail": "refused"}
     # The observer was handed both, so its exceptions were what the route survived.
-    ran, refusal = observer.activities
-    assert isinstance(ran, ShellCommandRun) and ran.error is None
-    assert isinstance(refusal, ShellCommandRun) and refusal.error is not None
-
-
-# -- the default ----------------------------------------------------------------------
-
-
-async def test_with_the_default_a_comment_runs_the_statements_it_runs_observed(
-    auth_client: httpx.AsyncClient, db_uri: str
-) -> None:
-    # Warm per-process caches first, so the two measured comments match.
-    assert (await _comment(auth_client, _owned_session(db_uri))).status_code == 200
-    default_session, observed_session = _owned_session(db_uri), _owned_session(db_uri)
-
-    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
-        assert (await _comment(auth_client, default_session)).status_code == 200
-    _observe(RecordingObserver())
-    with recorded_statements(db_uri, own_work_only=True) as observed:
-        assert (await _comment(auth_client, observed_session)).status_code == 200
-
-    assert default
-    assert _added(observed, default) == Counter()
-
-
-def test_with_the_default_an_upload_runs_the_statements_it_runs_observed(
-    upload_client: tuple[TestClient, str],  # noqa: F811 — the imported fixture
-    db_uri: str,
-) -> None:
-    client, session_id = upload_client
-    assert _upload(client, session_id).status_code == 201
-
-    with recorded_statements(db_uri) as default, no_report_built():
-        assert _upload(client, session_id).status_code == 201
-    _observe(RecordingObserver())
-    with recorded_statements(db_uri) as observed:
-        assert _upload(client, session_id).status_code == 201
-
-    assert default
-    assert _added(observed, default) == Counter()
-
-
-async def test_with_the_default_a_shell_command_runs_the_statements_it_runs_observed(
-    shell_client: tuple[httpx.AsyncClient, str], db_uri: str
-) -> None:
-    client, session_id = shell_client
-    assert (await _shell(client, session_id)).status_code == 200
-
-    with recorded_statements(db_uri, own_work_only=True) as default, no_report_built():
-        assert (await _shell(client, session_id)).status_code == 200
-    _observe(RecordingObserver())
-    with recorded_statements(db_uri, own_work_only=True) as observed:
-        assert (await _shell(client, session_id)).status_code == 200
-
-    assert default
-    assert _added(observed, default) == Counter()
-
-
-async def test_with_the_default_a_refused_shell_command_builds_no_report(
-    shell_client: tuple[httpx.AsyncClient, str],
-) -> None:
-    client, session_id = shell_client
-
-    with no_report_built():
-        refused = await _shell(client, session_id, runner_status=409)
-
-    assert refused.status_code == 409
+    ran, refusal = observer.reports
+    assert ran.error is None
+    assert refusal.error is not None

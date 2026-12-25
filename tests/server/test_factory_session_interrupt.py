@@ -30,7 +30,6 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime import pending_elicitations, pending_inputs, session_stream
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from omnigent.server import activity_reporting
-from omnigent.server.activity_reporting import InputReceived
 from omnigent.server.auth import LEVEL_READ, SharingMode
 from omnigent.server.routes._sessions.common import _interrupt_fenced_sessions
 from omnigent.server.schemas import SessionEventInput
@@ -648,8 +647,13 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     if state in ("lead", "remote"):
                         # The route answers a person's stop with 202. The server submits
                         # the tool's stop itself, on the target's server when that is
-                        # another one, so that stop has no response of its own.
-                        (stop,) = [r for r in observer.of(InputReceived) if r.session_id == target]
+                        # another one, so that stop has no response of its own. A
+                        # replica that refused the stop reported its error.
+                        (stop,) = [
+                            r
+                            for r in observer.named("session.input")
+                            if r.session_id == target and r.error is None
+                        ]
                         assert (stop.body.type, stop.http_status) == (
                             "interrupt",
                             None if as_tool else 202,

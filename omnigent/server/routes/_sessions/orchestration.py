@@ -13299,7 +13299,7 @@ async def _relay_runner_stream_once(
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
                         if relay_observer is not None:
-                            await relay_observer.turn_ended(event, response_id=turn_response_id)
+                            relay_observer.turn_ended(event, response_id=turn_response_id)
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps

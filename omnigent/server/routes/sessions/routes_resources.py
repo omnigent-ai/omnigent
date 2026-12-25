@@ -2952,10 +2952,20 @@ def register_resources_routes(
         :param file: The uploaded file (multipart form data).
         :returns: The session file resource object.
         """
-        return await _store_session_file(request, session_id, file)
+        with activity_reporting.activity_report(
+            "file.uploaded", session_id=session_id, http_status=201, request=request
+        ) as report:
+            report.actor_id = _get_user_id(request, auth_provider)
+            report.result = await _store_session_file(request, session_id, file, report=report)
+        return report.result
 
     async def _store_session_file(
-        request: Request, session_id: str, file: UploadFile, *, initial_input: bool = False
+        request: Request,
+        session_id: str,
+        file: UploadFile,
+        *,
+        initial_input: bool = False,
+        report: activity_reporting.ActivityReport | None = None,
     ) -> dict[str, Any]:
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         if file_store is None or artifact_store is None:
@@ -3138,22 +3148,11 @@ def register_resources_routes(
                 )
                 return resource
 
+            if report is not None:
+                report.attributes.update(size=len(content), content_type=content_type)
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
-            resource = await await_joined(_store_and_announce(file_store, artifact_store))
-        if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
-                activity_reporting.FileUploaded(
-                    session_id=session_id,
-                    http_status=None if initial_input else 201,
-                    actor_id=_get_user_id(request, auth_provider),
-                    resource=resource,
-                    size=len(content),
-                    content_type=content_type,
-                    initial_input=initial_input,
-                )
-            )
-        return resource
+            return await await_joined(_store_and_announce(file_store, artifact_store))
 
     async def _upload_initial_file(
         request: Request, session_id: str, file: UploadFile
@@ -4591,8 +4590,16 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        try:
-            result = await _proxy_fs_response(
+        with activity_reporting.activity_report(
+            "shell.run",
+            session_id=session_id,
+            actor_id=_get_user_id(request, auth_provider),
+            http_status=200,
+            request=request,
+            body=body,
+            environment_id=environment_id,
+        ) as report:
+            report.result = await _proxy_fs_response(
                 session_id,
                 "POST",
                 path,
@@ -4602,30 +4609,7 @@ def register_resources_routes(
                 environment_id=environment_id,
                 publish_invalidation=False,
             )
-        except Exception as exc:
-            if activity_reporting.server_activity_observed():
-                await activity_reporting.report_server_activity(
-                    activity_reporting.ShellCommandRun(
-                        session_id=session_id,
-                        http_status=None,
-                        actor_id=_get_user_id(request, auth_provider),
-                        environment_id=environment_id,
-                        body=body,
-                        error=exc,
-                    )
-                )
-            raise
-        if activity_reporting.server_activity_observed():
-            await activity_reporting.report_server_activity(
-                activity_reporting.ShellCommandRun(
-                    session_id=session_id,
-                    http_status=200,
-                    actor_id=_get_user_id(request, auth_provider),
-                    environment_id=environment_id,
-                    body=body,
-                )
-            )
-        return result
+        return report.result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches
