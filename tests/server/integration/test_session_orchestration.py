@@ -2433,6 +2433,69 @@ async def test_a_launch_the_automation_shares_with_no_one_stays_private(
     )
 
 
+@pytest.mark.parametrize("launched_by", ["agent", "user"])
+async def test_only_an_agent_launched_sandbox_fails_when_its_provider_stalls(
+    auth_client, peers, monkeypatch, launched_by
+):
+    """An agent cannot see or cancel a launch whose provider never returns, so that launch
+    fails at the registration timeout; a user's own launch keeps waiting for the provider."""
+    import asyncio
+    import threading
+
+    from omnigent.server import managed_hosts
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import FakeSandboxLauncher, install_fake_modal_launcher
+
+    source, _target, _captured = peers
+    gate = threading.Event()
+    fake = FakeSandboxLauncher(provision_gate=gate)
+    install_fake_modal_launcher(monkeypatch, fake)
+    monkeypatch.setattr(routes_core, "SANDBOX_REGISTRATION_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(managed_hosts, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(managed_hosts, "_ONLINE_POLL_INTERVAL_S", 0.01)
+
+    async def failed_launch(timeout_s=10.0, *, with_failed_input=False):
+        async with asyncio.timeout(timeout_s):
+            while True:
+                snapshot = (await auth_client.get(f"/v1/sessions/{worker_id}")).json()
+                status = snapshot["sandbox_status"]
+                if status is not None and status["stage"] == "failed":
+                    # The first message is marked undelivered after the failure is published.
+                    if snapshot["failed_inputs"] or not with_failed_input:
+                        return snapshot
+                await asyncio.sleep(0.05)
+
+    try:
+        if launched_by == "agent":
+            result = await _launch_worker(
+                auth_client, source["agent_id"], source["id"], message="Start"
+            )
+            worker_id = result.get("conversation_id")
+            assert worker_id, result
+            snapshot = await failed_launch(with_failed_input=True)
+            assert fake.provisioned_names == []
+            assert snapshot["sandbox_status"]["error"].endswith(
+                "managed sandbox did not register within 0.2 seconds"
+            )
+            [failed] = snapshot["failed_inputs"]
+            assert failed["content"][0]["text"].endswith("\nStart")
+        else:
+            created = await auth_client.post(
+                "/v1/sessions", json={"agent_id": source["agent_id"], "host_type": "managed"}
+            )
+            assert created.status_code == 201, created.text
+            worker_id = created.json()["id"]
+            with pytest.raises(TimeoutError):
+                await failed_launch(timeout_s=1.0)
+            gate.set()
+            snapshot = await failed_launch()
+            assert "did not come online" in snapshot["sandbox_status"]["error"]
+    finally:
+        gate.set()
+    await poll_until_async(lambda: fake.terminated == ["sb-fake-1"], timeout_s=5)
+
+
 @pytest.mark.parametrize("placement", ["same_host", "managed"])
 @pytest.mark.parametrize("siblings_enabled", [False, True])
 @pytest.mark.parametrize(

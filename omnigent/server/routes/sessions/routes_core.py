@@ -141,6 +141,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.managed_hosts import SANDBOX_REGISTRATION_TIMEOUT_S
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
@@ -1421,6 +1422,7 @@ def register_core_routes(
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
+        registration_timeout_s: float | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1467,6 +1469,8 @@ def register_core_routes(
             handling (startup label and tracker entry) and before it starts,
             e.g. a move detaching the old host. A role that lost its bind
             returns False to withdraw the launch.
+        :param registration_timeout_s: How long the launch's provider calls may
+            take before it fails, or ``None`` to wait for them.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1610,6 +1614,7 @@ def register_core_routes(
             role_session_ids=getattr(request.app.state, "factory_session_ids", None)
             if stopped_session_id
             else None,
+            registration_timeout_s=registration_timeout_s,
         )
         _start_managed_launch_task(
             session_id,
@@ -2798,6 +2803,10 @@ def register_core_routes(
                         before_start=functools.partial(bind_role, resp.id) if bind_role else None,
                         stopped_session_id=role_session.stopped_session_id
                         if role_session
+                        else None,
+                        # An agent cannot see or cancel a stuck launch, so its launch times out.
+                        registration_timeout_s=SANDBOX_REGISTRATION_TIMEOUT_S
+                        if orchestration_source is not None
                         else None,
                     )
             except (Exception, asyncio.CancelledError):

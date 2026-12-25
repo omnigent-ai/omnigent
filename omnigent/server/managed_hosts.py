@@ -210,10 +210,19 @@ import os
 import posixpath
 import re
 import secrets
+import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -226,6 +235,8 @@ from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner.async_utils import track_background_task
 from omnigent.onboarding.sandboxes.base import (
     OwnerCredentialMissingError,
     SandboxCapabilityError,
@@ -400,6 +411,10 @@ SANDBOX_LOG_CAPTURE_TIMEOUT_S = 15.0
 # resolves as soon as the launch settles, so this bound only bites a
 # genuinely slow launch.
 MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S = MANAGED_HOST_ONLINE_TIMEOUT_S + 120
+
+# How long an unattended managed launch (a scheduled fire, or a session an agent
+# starts) waits for its sandbox to register before failing.
+SANDBOX_REGISTRATION_TIMEOUT_S = 12 * 60
 
 # Server-internal sandbox lifecycle labels — currently the repository a relaunch
 # re-clones. A client seed would forge that reconstruction, so session
@@ -4427,6 +4442,120 @@ def _provider_recovery_hint(
             launch_state.host_online_failure_hint = None
 
 
+@dataclass(frozen=True)
+class _RegistrationDeadline:
+    """When an unattended launch's provider calls must finish, on the event-loop clock."""
+
+    timeout_s: float
+    at: float
+
+    def passed(self) -> bool:
+        """Whether the deadline has passed."""
+        return asyncio.get_running_loop().time() >= self.at
+
+
+@asynccontextmanager
+async def _within_registration_deadline(
+    deadline: _RegistrationDeadline | None,
+) -> AsyncIterator[None]:
+    """Fail the enclosed launch steps with a 502 once *deadline* passes."""
+    budget = asyncio.timeout_at(None if deadline is None else deadline.at)
+    try:
+        async with budget:
+            yield
+    except TimeoutError as exc:
+        if deadline is None or not budget.expired():
+            raise
+        raise HTTPException(
+            status_code=502,
+            detail=f"managed sandbox did not register within {deadline.timeout_s:g} seconds",
+        ) from exc
+
+
+def _release_in_background(release: Coroutine[object, object, object]) -> None:
+    """Run *release* without holding up the failed launch that started it."""
+    track_background_task(
+        asyncio.create_task(release),
+        logger=_logger,
+        failure_message="Background sandbox release failed",
+    )
+
+
+async def _await_launch_step[T](
+    step: Awaitable[T],
+    deadline: _RegistrationDeadline | None,
+    release_late: Callable[[asyncio.Future[T]], Coroutine[object, object, None]],
+) -> T:
+    """Await a provider call, handing it to *release_late* if it finishes after *deadline*."""
+    if deadline is None:
+        return await step
+    pending = asyncio.ensure_future(step)
+    try:
+        async with _within_registration_deadline(deadline):
+            return await asyncio.shield(pending)
+    except HTTPException:
+        pending.add_done_callback(partial(_release_late_result, release_late))
+        raise
+    except BaseException:
+        # Any other exit abandons the call's result, as an unshielded await would.
+        pending.cancel()
+        raise
+
+
+def _release_late_result[T](
+    release_late: Callable[[asyncio.Future[T]], Coroutine[object, object, None]],
+    step: asyncio.Future[T],
+) -> None:
+    """Hand a late provider call to *release_late* in the background."""
+    if not step.cancelled():
+        _release_in_background(release_late(step))
+
+
+async def _release_unregistered_sandbox(
+    launcher: SandboxHostLauncher, host_store: HostStore, host_id: str, sandbox_id: str
+) -> None:
+    """Terminate a sandbox no host registration owns, unless the host row retains its id."""
+    current = None
+    try:
+        current = await asyncio.to_thread(host_store.get_host, host_id)
+    except Exception:
+        _logger.exception("Could not inspect failed host registration")
+    # A provider can reuse an ID already retained for active work or cleanup.
+    if (
+        current is None
+        or current.sandbox_provider != launcher.provider
+        or sandbox_id not in (current.sandbox_id, current.terminating_sandbox_id)
+    ):
+        await _terminate_sandbox_best_effort(
+            launcher, sandbox_id, host_id=host_id, provider=launcher.provider
+        )
+
+
+async def _release_late_provisioned_sandbox(
+    launcher: SandboxHostLauncher,
+    host_store: HostStore,
+    host_id: str,
+    provisioned: asyncio.Future[str],
+) -> None:
+    """Release the sandbox of a provision that returned after its launch failed."""
+    if provisioned.exception() is None:
+        await _release_unregistered_sandbox(launcher, host_store, host_id, provisioned.result())
+
+
+async def _release_late_started_sandbox(
+    launcher: SandboxHostLauncher,
+    host_store: HostStore,
+    host_id: str,
+    sandbox_id: str,
+    _started: asyncio.Future[str],
+) -> None:
+    """Release a sandbox whose start returned after teardown, which can precede its resources."""
+    started_id = getattr(launcher, "started_sandbox_id", None)
+    for late_id in dict.fromkeys((sandbox_id, started_id)):
+        if late_id is not None:
+            await _release_unregistered_sandbox(launcher, host_store, host_id, late_id)
+
+
 async def launch_managed_host(
     *,
     config: ManagedSandboxDeployment,
@@ -4438,6 +4567,7 @@ async def launch_managed_host(
     on_stage: SandboxStageObserver | None = None,
     host_id: str | None = None,
     launch_state: ManagedLaunch | None = None,
+    registration_timeout_s: float | None = None,
 ) -> ManagedHostLaunch:
     """
     Provision a sandbox, start a host in it, and wait until it registers.
@@ -4485,23 +4615,37 @@ async def launch_managed_host(
         host route by it (see :func:`host_slice_key_enabled`).
     :param launch_state: In-flight state for callers with an independent
         registration deadline. Retains provider recovery guidance while launching.
+    :param registration_timeout_s: Seconds the provider calls, up to the host
+        start, may take before the launch fails and releases its sandbox, e.g.
+        :data:`SANDBOX_REGISTRATION_TIMEOUT_S`. ``None`` waits for the provider.
     :returns: The registered host id + in-sandbox workspace path
         (the cloned repository directory when *repo* is set).
     :raises HTTPException: 400 when *provider* is not configured or the
         selected provider lacks managed-launch support; 502 when
-        provisioning, cloning, host startup, or registration fails.
+        provisioning, cloning, host startup, or registration fails, or
+        *registration_timeout_s* passes.
     """
+    deadline = None
+    if registration_timeout_s is not None:
+        loop_now = asyncio.get_running_loop().time()
+        deadline = _RegistrationDeadline(registration_timeout_s, loop_now + registration_timeout_s)
     entry = _select_provider_config(config, provider)
     launcher = build_owner_launcher(entry, config, owner)
-    await _select_launch_profile(launcher, entry, owner)
+    async with _within_registration_deadline(deadline):
+        await _select_launch_profile(launcher, entry, owner)
     repos = _apply_git_clone_options(launcher, repos, entry.git_clone)
     slice_key_enabled = host_id is not None
     host_id = host_id or uuid.uuid4().hex
     host_name = managed_host_name(host_id)
     try:
-        await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
-        await run_launcher_call(launcher.prepare)
-        sandbox_id = await run_launcher_call(launcher.provision, host_name)
+        async with _within_registration_deadline(deadline):
+            await run_launcher_call(launcher.prepare_for_launch, agent_name=agent_name)
+            await run_launcher_call(launcher.prepare)
+        sandbox_id = await _await_launch_step(
+            run_launcher_call(launcher.provision, host_name),
+            deadline,
+            partial(_release_late_provisioned_sandbox, launcher, host_store, host_id),
+        )
     except OwnerCredentialMissingError as exc:
         # The user must act (connect the provider); not a backend failure.
         raise HTTPException(status_code=409, detail=exc.message) from exc
@@ -4525,6 +4669,7 @@ async def launch_managed_host(
             slice_key_enabled=slice_key_enabled,
             owner_credentials=config.owner_credentials,
             launch_state=launch_state,
+            deadline=deadline,
         )
 
 
@@ -4765,15 +4910,26 @@ class _HostStartupTimer:
         # Wall clock, comparable with ``HostConnection.connected_at``.
         self._started_at = time.time()
         self._command_returned_at = self._started_at
+        # Held while forwarding, so no stage is reported once abandon() returns.
+        self._reporting = threading.Lock()
+        self._abandoned = False
         # Stays None when the caller has none, so legacy launchers still receive none.
         self.on_stage: SandboxStageObserver | None = None if on_stage is None else self._observe
 
     def _observe(self, stage: str, *args: Any, **kwargs: Any) -> None:
-        if stage == "starting":
-            self._started_at = time.time()
-        if self._on_stage is not None:
-            # Forwarded exactly as the launcher called it; its errors propagate.
-            self._on_stage(stage, *args, **kwargs)
+        with self._reporting:
+            if self._abandoned:
+                return
+            if stage == "starting":
+                self._started_at = time.time()
+            if self._on_stage is not None:
+                # Forwarded exactly as the launcher called it; its errors propagate.
+                self._on_stage(stage, *args, **kwargs)
+
+    def abandon(self) -> None:
+        """Stop forwarding stages, waiting for one in flight; call it off the event loop."""
+        with self._reporting:
+            self._abandoned = True
 
     def command_returned(self) -> None:
         """Mark the launcher's start commands as issued and returned."""
@@ -4920,6 +5076,7 @@ async def _register_and_start_host(
     slice_key_enabled: bool = False,
     owner_credentials: Mapping[str, Callable[[str], Mapping[str, object] | None]] | None = None,
     launch_state: ManagedLaunch | None = None,
+    deadline: _RegistrationDeadline | None = None,
 ) -> ManagedHostLaunch:
     """
     Arm the credential, start the in-sandbox host, and await its
@@ -4964,9 +5121,10 @@ async def _register_and_start_host(
     :param launch_state: The session's tracked launch, which records the host
         once it has started (see :attr:`ManagedLaunch.handoff_host`). ``None``
         records nothing.
+    :param deadline: When the host start must return, or ``None`` to wait for it.
     :returns: The registered host, workspace, and canonical sandbox identity.
     :raises HTTPException: 502 when cloning, host startup, or
-        registration fails.
+        registration fails, or *deadline* passes.
     """
     token = secrets.token_urlsafe(32)
     record = None
@@ -4975,6 +5133,7 @@ async def _register_and_start_host(
     # persisted, so a failed write still terminates the real sandbox rather than
     # the reserved id the provider never heard of.
     cleanup_sandbox_id = sandbox_id
+    startup_timer = None
     if launch_state is not None:
         launch_state.started_sandbox_id = sandbox_id
     try:
@@ -5006,19 +5165,23 @@ async def _register_and_start_host(
         # Arm the token before the host starts so its first dial-back authenticates.
         # Providers may replace the reserved sandbox ID during startup.
         startup_timer = _HostStartupTimer(on_stage)
-        workspace = await _start_sandbox_host(
-            launcher,
-            sandbox_id,
-            token=token,
-            host_id=host_id,
-            host_name=host_name,
-            server_url=config.server_url,
-            repos=repos,
-            host_config=_with_host_slice_key(
-                config.host_config, slice_key_enabled, config.server_url
+        workspace = await _await_launch_step(
+            _start_sandbox_host(
+                launcher,
+                sandbox_id,
+                token=token,
+                host_id=host_id,
+                host_name=host_name,
+                server_url=config.server_url,
+                repos=repos,
+                host_config=_with_host_slice_key(
+                    config.host_config, slice_key_enabled, config.server_url
+                ),
+                agent_name=agent_name,
+                on_stage=startup_timer.on_stage,
             ),
-            agent_name=agent_name,
-            on_stage=startup_timer.on_stage,
+            deadline,
+            partial(_release_late_started_sandbox, launcher, host_store, host_id, sandbox_id),
         )
         startup_timer.command_returned()
         # Some providers assign the real sandbox id only at start (Lambda
@@ -5058,27 +5221,12 @@ async def _register_and_start_host(
         # The teardown below can be cancelled midway; the host must not be handed off.
         if launch_state is not None:
             launch_state.handoff_host = None
+        if startup_timer is not None:
+            await to_thread_joined(startup_timer.abandon)
         # The provider allocated the sandbox before registration or startup
         # could fail, so both failures must attempt cleanup.
         if record is None:
-            current = None
-            try:
-                current = await asyncio.to_thread(host_store.get_host, host_id)
-            except Exception:
-                _logger.exception("Could not inspect failed host registration")
-            # A provider can reuse an ID already retained for active work or cleanup.
-            if (
-                current is None
-                or current.sandbox_provider != launcher.provider
-                or cleanup_sandbox_id
-                not in (
-                    current.sandbox_id,
-                    current.terminating_sandbox_id,
-                )
-            ):
-                await _terminate_sandbox_best_effort(
-                    launcher, cleanup_sandbox_id, host_id=host_id, provider=launcher.provider
-                )
+            await _release_unregistered_sandbox(launcher, host_store, host_id, cleanup_sandbox_id)
             if isinstance(exc, ValueError):
                 raise
         elif keep_host_on_failure:
@@ -5116,6 +5264,9 @@ async def _register_and_start_host(
             except Exception:
                 _logger.exception("Could not clean up failed host relaunch")
         else:
+            # A provider stalled past the deadline may stall its cleanup too, so
+            # the failure is reported once the host row is deleted.
+            release_in_background = deadline is not None and deadline.passed()
             # The row was just armed with THIS single-provider config, so a
             # one-provider deployment tears it back down as the same owner.
             await terminate_managed_host(
@@ -5125,17 +5276,22 @@ async def _register_and_start_host(
                     configs=(config,), owner_credentials=owner_credentials or {}
                 ),
                 keep_if_bound=True,
+                release_in_background=release_in_background,
             )
             # terminate_managed_host releases the ids the row recorded. A
             # provider-assigned id whose write failed is on no row, so release
             # it here.
             if cleanup_sandbox_id not in (record.sandbox_id, record.terminating_sandbox_id):
-                await _terminate_sandbox_best_effort(
+                release = _terminate_sandbox_best_effort(
                     launcher,
                     cleanup_sandbox_id,
                     host_id=host_id,
                     provider=launcher.provider,
                 )
+                if release_in_background:
+                    _release_in_background(release)
+                else:
+                    await release
         if isinstance(exc, HTTPException):
             raise
         message = exc.message if isinstance(exc, click.ClickException) else str(exc)
@@ -5546,6 +5702,7 @@ async def terminate_managed_host(
     *,
     keep_if_bound: bool = False,
     capture_logs: bool = False,
+    release_in_background: bool = False,
 ) -> None:
     """
     Terminate a managed host's sandbox and delete its host row.
@@ -5566,6 +5723,8 @@ async def terminate_managed_host(
         Explicit host teardown keeps the unconditional default.
     :param capture_logs: Log the in-sandbox host and runner log tails before
         terminating, e.g. after a client saw the session's turn fail.
+    :param release_in_background: Return once the row is deleted, terminating its
+        sandboxes in the background.
     """
     tombstone = await asyncio.to_thread(
         host_store.delete_host,
@@ -5575,6 +5734,23 @@ async def terminate_managed_host(
     )
     if tombstone is None:
         return
+    release = _terminate_deleted_host_sandboxes(
+        tombstone, host_store, config, capture_logs=capture_logs
+    )
+    if release_in_background:
+        _release_in_background(release)
+    else:
+        await release
+
+
+async def _terminate_deleted_host_sandboxes(
+    tombstone: Host,
+    host_store: HostStore,
+    config: ManagedSandboxDeployment | None,
+    *,
+    capture_logs: bool,
+) -> None:
+    """Terminate the sandboxes a deleted host row records, clearing each one that ends."""
     launcher = _launcher_for_teardown(tombstone, config)
     sandbox_ids = dict.fromkeys((tombstone.sandbox_id, tombstone.terminating_sandbox_id))
     for sandbox_id in sandbox_ids:

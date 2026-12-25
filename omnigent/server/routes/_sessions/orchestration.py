@@ -6446,6 +6446,7 @@ async def _run_managed_launch(
     keyed_wake: bool | None = None,
     stopped_session_id: str | None = None,
     role_session_ids: SessionIdCodec | None = None,
+    registration_timeout_s: float | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -6521,6 +6522,8 @@ async def _run_managed_launch(
     :param role_session_ids: Deployment codec for the role's session ids.
     :param keyed_wake: On a relaunch, whether the host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param registration_timeout_s: How long a first launch's provider calls may
+        take before it fails, or ``None`` to wait for them.
     """
     from omnigent.server.managed_hosts import (
         deployment_with_inference_snapshot,
@@ -6747,6 +6750,7 @@ async def _run_managed_launch(
             provider=provider,
             agent_name=agent_name,
             host_id=host_id,
+            registration_timeout_s=registration_timeout_s,
             relaunch_slice_key_enabled=(
                 relaunch_host is not None
                 and (

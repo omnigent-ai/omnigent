@@ -79,6 +79,7 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import Host, HostStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -3678,6 +3679,167 @@ async def test_launch_online_timeout_terminates_and_deletes_host(
         host_store.resolve_launch_token(fake.host_starts[0].host_id, fake.host_starts[0].token)
         is None
     )
+
+
+async def _wait_for_terminations(fake: FakeSandboxLauncher, expected: list[str]) -> None:
+    async with asyncio.timeout(5):
+        while sorted(fake.terminated) != sorted(expected):
+            await asyncio.sleep(0.01)
+
+
+async def test_launch_registration_deadline_fails_a_stalled_provision(db_uri: str) -> None:
+    """A provision outlasting the registration deadline fails the launch and
+    releases the sandbox the provider returns later."""
+    gate = threading.Event()
+    fake = FakeSandboxLauncher(provision_gate=gate)
+    host_store = HostStore(db_uri)
+
+    try:
+        with pytest.raises(HTTPException) as exc:
+            await launch_managed_host(
+                config=_injected_config(fake),
+                owner=_OWNER,
+                host_store=host_store,
+                registration_timeout_s=0.05,
+            )
+        assert exc.value.status_code == 502
+        assert exc.value.detail == "managed sandbox did not register within 0.05 seconds"
+        assert host_store.list_hosts(_OWNER) == []
+        assert fake.terminated == []
+    finally:
+        gate.set()
+    await _wait_for_terminations(fake, ["sb-fake-1"])
+
+
+async def test_launch_registration_deadline_fails_a_stalled_host_start(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host start outlasting the registration deadline fails the launch without
+    waiting for a stalled teardown and reports none of the start's late stages.
+    Once the start returns, after teardown has finished, its sandbox is released again."""
+    start_gate, terminate_gate = threading.Event(), threading.Event()
+    fake = FakeSandboxLauncher(started_sandbox_id="microvm-late-1")
+    for name, gate in (("prepare_workspace", start_gate), ("terminate", terminate_gate)):
+        original = getattr(fake, name)
+
+        def stalled(
+            *args: Any,
+            _original: Callable[..., Any] = original,
+            _gate: threading.Event = gate,
+            **kwargs: Any,
+        ) -> Any:
+            assert _gate.wait(timeout=30)
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(fake, name, stalled)
+    host_store = HostStore(db_uri)
+    stages: list[str] = []
+
+    try:
+        async with asyncio.timeout(5):
+            with pytest.raises(HTTPException) as exc:
+                await launch_managed_host(
+                    config=_injected_config(fake),
+                    owner=_OWNER,
+                    host_store=host_store,
+                    on_stage=stages.append,
+                    registration_timeout_s=0.2,
+                )
+        assert exc.value.status_code == 502
+        assert exc.value.detail == "managed sandbox did not register within 0.2 seconds"
+        assert host_store.list_hosts(_OWNER) == []
+        [(_, tombstone)] = host_store.list_current_managed_sandbox_hosts_page(after=None, limit=10)
+        assert tombstone.sandbox_id == "sb-fake-1"
+        stages_at_failure = list(stages)
+        terminate_gate.set()
+        await _wait_for_terminations(fake, ["sb-fake-1"])
+        await poll_until_async(
+            lambda: not host_store.list_current_managed_sandbox_hosts_page(after=None, limit=10)
+        )
+    finally:
+        start_gate.set()
+        terminate_gate.set()
+    await _wait_for_terminations(fake, ["sb-fake-1", "sb-fake-1", "microvm-late-1"])
+    started = fake.host_starts[0]
+    assert host_store.resolve_launch_token(started.host_id, started.token) is None
+    assert "starting" not in stages
+    assert stages == stages_at_failure
+
+
+async def test_launch_registration_deadline_logs_a_failed_background_release(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A teardown released in the background after the deadline logs its failure."""
+    gate = threading.Event()
+    fake = FakeSandboxLauncher()
+    original_prepare = fake.prepare_workspace
+
+    def stalled_prepare(*args: Any, **kwargs: Any) -> Any:
+        assert gate.wait(timeout=30)
+        return original_prepare(*args, **kwargs)
+
+    def fail_mark(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("store unavailable")
+
+    monkeypatch.setattr(fake, "prepare_workspace", stalled_prepare)
+    host_store = HostStore(db_uri)
+    monkeypatch.setattr(host_store, "mark_sandbox_terminated", fail_mark)
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="omnigent.server.managed_hosts"):
+            with pytest.raises(HTTPException):
+                await launch_managed_host(
+                    config=_injected_config(fake),
+                    owner=_OWNER,
+                    host_store=host_store,
+                    registration_timeout_s=0.2,
+                )
+            async with asyncio.timeout(5):
+                while "Background sandbox release failed" not in caplog.text:
+                    await asyncio.sleep(0.01)
+    finally:
+        gate.set()
+    assert "store unavailable" in caplog.text
+    assert "sb-fake-1" in fake.terminated
+
+
+async def test_launch_registration_deadline_waits_for_a_late_stage_off_the_event_loop(
+    db_uri: str,
+) -> None:
+    """A launch failing while its start reports a stage waits for that report
+    without blocking the event loop."""
+    gate = threading.Event()
+    released_by: list[str] = []
+
+    def release(releaser: str) -> None:
+        if not gate.is_set():
+            released_by.append(releaser)
+            gate.set()
+
+    def report(stage: str, *_args: Any, **_kwargs: Any) -> None:
+        if stage == "starting":
+            assert gate.wait(timeout=30)
+
+    fallback = threading.Timer(5, release, args=("timer",))
+    fallback.start()
+    try:
+        launch = asyncio.ensure_future(
+            launch_managed_host(
+                config=_injected_config(FakeSandboxLauncher()),
+                owner=_OWNER,
+                host_store=HostStore(db_uri),
+                on_stage=report,
+                registration_timeout_s=0.2,
+            )
+        )
+        await asyncio.sleep(0.5)
+        release("event loop")
+        with pytest.raises(HTTPException):
+            await launch
+    finally:
+        fallback.cancel()
+        gate.set()
+    assert released_by == ["event loop"]
 
 
 async def test_launch_with_repo_clones_into_workspace(db_uri: str) -> None:
