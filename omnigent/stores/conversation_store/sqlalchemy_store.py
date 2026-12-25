@@ -4832,6 +4832,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             # ix_conversation_items_response_id ends in id, not position; append caps the
             # queue at MAX_PENDING_INPUTS, so one index-ordered read avoids a filesort.
             with self._conv_session("list_pending_inputs") as session:
+                query = query.with_hint(
+                    SqlConversationItem,
+                    "FORCE INDEX (ix_conversation_items_response_id)",
+                    dialect_name="mysql",
+                )
                 rows = list(
                     session.scalars(
                         query.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS + 1)
