@@ -31,31 +31,56 @@ async def validate_create_harness_readiness(
     conversation_store: ConversationStore,
     host_store: HostStore | None,
     parent: Conversation | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+    known_hosts: dict[str, Any] | None = None,
 ) -> None:
     """Check resolved placement after parent authorization and before persistence.
 
     Children on an existing runner use their ancestor's host. Legacy hosts
     without readiness reports remain unknown; host launch checks still apply.
+
+    :param ancestry: The request's routing reads, reused for the ancestor walk.
+    :param known_hosts: The request's host rows, reused for the inherited host read.
     """
     from omnigent.server.routes._host_launch import resolve_host_owner
 
     if host_store is None or not harness or harness == "auto":
         return
     if inherited_runner_id is not None:
-        from omnigent.runner.routing import routing_host_id
+        from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_id
 
         if parent is None and parent_session_id:
             parent = await asyncio.to_thread(
                 conversation_store.get_conversation, parent_session_id
             )
-        host_id = (
-            await asyncio.to_thread(
-                routing_host_id, parent, conversation_store, max_ancestor_reads=16
+        from omnigent.server.bundles import read_host_once
+
+        if ancestry is None:
+            host_id = (
+                await asyncio.to_thread(
+                    routing_host_id, parent, conversation_store, max_ancestor_reads=16
+                )
+                if parent is not None
+                else None
             )
-            if parent is not None
+        else:
+            host_id = (
+                await asyncio.to_thread(
+                    routing_host_id,
+                    parent,
+                    conversation_store,
+                    max_ancestor_reads=16,
+                    label_keys=ROUTING_LABEL_KEYS,
+                    ancestry=ancestry,
+                )
+                if parent is not None
+                else None
+            )
+        host = (
+            await asyncio.to_thread(read_host_once, host_store, host_id, known_hosts)
+            if host_id
             else None
         )
-        host = await asyncio.to_thread(host_store.get_host, host_id) if host_id else None
     elif host_id:
         host = await asyncio.to_thread(
             resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store

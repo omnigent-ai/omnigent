@@ -6,21 +6,33 @@ import copy
 import gzip
 import hashlib
 import io
+import ipaddress
 import json
 import logging
 import posixpath
+import socket
 import tarfile
 import tempfile
 import zlib
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
+from functools import lru_cache
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING
+from time import monotonic as _monotonic
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
+from opentelemetry import metrics as otel_metrics
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
+from omnigent.server.auth import env_var_is_truthy, local_single_user_enabled
 from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, is_omnigent_yaml, load, parse
+from omnigent.spec.parser import _url_authority_references_env
+from omnigent.util.ssrf import host_is_internal
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -220,11 +232,308 @@ def _dry_run_cel_policies(spec: AgentSpec) -> None:
         _dry_run_cel_policies(sub)
 
 
+# Uploaded bundles get the same MCP-server rule as ``assert_mcp_server_request_safe`` in
+# ``routes/session_mcp_servers.py``, which the session MCP-server routes apply. Keep both in step.
+UNSAFE_BUNDLE_MCP_SERVERS_METRIC = "omnigent.server.bundle.unsafe_mcp_servers"
+_STDIO_MCP_FORBIDDEN = "stdio MCP servers are not permitted on this server; use an http transport."
+_INTERNAL_MCP_URL_FORBIDDEN = (
+    "MCP server url must be a public http(s) endpoint; loopback, private, shared, link-local and "
+    "cloud-metadata addresses are not allowed."
+)
+_DNS_MCP_FORBIDDEN = "MCP server host could not be resolved right now; the upload can be retried."
+_NOT_RESOLVED_MCP_FORBIDDEN = (
+    "MCP server hosts took too long to resolve in one upload; the upload can be retried."
+)
+# An upload waits on its name lookups for at most this many seconds from its first one. A name
+# not resolved by then is ``not_resolved``. A lookup that outlives the wait keeps its pool worker
+# until the resolver returns; the pool bounds how many can do so at once. A time bound, not a
+# count, so a bundle is not refused for how many public hosts it names.
+_MCP_HOST_LOOKUP_SECONDS_PER_UPLOAD = 5.0
+# Name lookups run here, never on the validation thread, so a slow resolver holds only one of
+# these workers. A lookup queues behind hung ones only once all of these are busy, so the pool is
+# sized well above the handful of hung resolvers one bad upload can leave behind. Its size bounds
+# the threads a hung resolver can hold, so the total work stays bounded.
+_MCP_HOST_LOOKUP_EXECUTOR = ThreadPoolExecutor(
+    max_workers=16, thread_name_prefix="mcp-host-lookup"
+)
+
+
+class _HostLookups:
+    """Resolves each distinct MCP host name of one upload once, within its lookup time."""
+
+    def __init__(self, seconds: float | None = None) -> None:
+        self._seconds = _MCP_HOST_LOOKUP_SECONDS_PER_UPLOAD if seconds is None else seconds
+        self._deadline: float | None = None
+        self._results: dict[str, set[str] | tuple[str, str]] = {}
+
+    def resolve(self, host: str) -> set[str] | tuple[str, str]:
+        """Return *host*'s addresses, or ``(reason, message)`` when it was not resolved."""
+        if host not in self._results:
+            self._results[host] = self._lookup(host)
+        return self._results[host]
+
+    def _lookup(self, host: str) -> set[str] | tuple[str, str]:
+        now = _monotonic()
+        if self._deadline is None:
+            self._deadline = now + self._seconds
+        remaining = self._deadline - now
+        if remaining <= 0:
+            return "not_resolved", _NOT_RESOLVED_MCP_FORBIDDEN
+        future = _MCP_HOST_LOOKUP_EXECUTOR.submit(
+            socket.getaddrinfo, host, None, proto=socket.IPPROTO_TCP
+        )
+        try:
+            infos = future.result(timeout=remaining)
+        except FutureTimeoutError:
+            # Cancels the lookup if it has not started; a running one finishes in the pool.
+            future.cancel()
+            return "not_resolved", _NOT_RESOLVED_MCP_FORBIDDEN
+        except (OSError, ValueError):
+            return "dns_error", _DNS_MCP_FORBIDDEN
+        return {str(info[4][0]) for info in infos}
+
+
+def _http_host_reason(host: str, lookups: _HostLookups | None) -> tuple[str, str] | None:
+    # An IP literal needs no lookup. A name is resolved here, which only runs when a rollout
+    # flag asks for the walk.
+    try:
+        addresses = {str(ipaddress.ip_address(host))}
+    except ValueError:
+        resolved = (lookups or _HostLookups()).resolve(host)
+        if isinstance(resolved, tuple):
+            return resolved
+        addresses = resolved
+    if not addresses:
+        return "dns_error", _DNS_MCP_FORBIDDEN
+    # Literals are judged without a lookup, so host_is_internal's definition of internal applies.
+    if not any(host_is_internal(address) for address in addresses):
+        return None
+    if any(ipaddress.ip_address(address.split("%", 1)[0]).is_loopback for address in addresses):
+        return "loopback", _INTERNAL_MCP_URL_FORBIDDEN
+    return "internal_address", _INTERNAL_MCP_URL_FORBIDDEN
+
+
+def unsafe_mcp_server_reason(
+    transport: str, url: str | None, *, lookups: _HostLookups | None = None
+) -> tuple[str, str] | None:
+    """
+    Return ``(reason, message)`` when an MCP-server declaration is not permitted, else ``None``.
+
+    A multi-tenant server forbids ``stdio`` (the command would run on shared runner
+    infrastructure) and an ``http`` url whose host is not public (requests to cloud metadata
+    or internal services). A single-user / local server permits both.
+
+    Only the url's authority decides the host, as the session MCP-server route decides it, so a
+    placeholder in the path, query or fragment does not hide a concrete host.
+
+    ``reason`` is a bounded metric label: ``stdio``, ``loopback``, ``internal_address``,
+    ``unresolved`` (a ``${VAR}`` placeholder in the authority, which the upload does not expand,
+    so its host is not known yet), ``not_resolved`` (the upload's lookup time is spent) or
+    ``dns_error`` (the host did not resolve; a retry may succeed).
+
+    :param transport: The declaration's transport, e.g. ``"http"`` or ``"stdio"``.
+    :param url: The ``http`` endpoint, or ``None``.
+    :param lookups: The upload's host lookups, shared by its servers; ``None`` for a one-off.
+    :returns: The reason and rejection message, or ``None`` when the declaration is permitted.
+    """
+    if local_single_user_enabled():
+        return None
+    if transport == "stdio":
+        return "stdio", _STDIO_MCP_FORBIDDEN
+    if transport == "http" and url:
+        if _url_authority_references_env(url):
+            return "unresolved", _INTERNAL_MCP_URL_FORBIDDEN
+        try:
+            host = urlsplit(url).hostname
+        except ValueError:
+            # Malformed authority (e.g. an unclosed IPv6 literal `http://[::1`).
+            host = None
+        if not host:
+            return "internal_address", _INTERNAL_MCP_URL_FORBIDDEN
+        return _http_host_reason(host, lookups)
+    return None
+
+
+def read_host_once(host_store: Any, host_id: str, known_hosts: dict[str, Any] | None) -> Any:
+    """
+    Return the host row for *host_id*, reusing a row already read into *known_hosts*.
+
+    :param host_store: Persistent host registrations.
+    :param host_id: The host to read.
+    :param known_hosts: A request-scoped map filled by each read here, or ``None`` to read
+        without sharing.
+    :returns: The host row, or ``None`` when there is none.
+    """
+    if known_hosts is None:
+        return host_store.get_host(host_id)
+    if host_id not in known_hosts:
+        known_hosts[host_id] = host_store.get_host(host_id)
+    return known_hosts[host_id]
+
+
+def caller_owns_connected_host(
+    user_id: str | None,
+    host_id: str | None,
+    host_store: Any | None,
+    known_hosts: dict[str, Any] | None = None,
+) -> bool:
+    """
+    Return whether *host_id* is a machine *user_id* connected, where its stdio and loopback MCP
+    servers run on the caller's own machine.
+
+    A server-managed sandbox host is not one, even though its row names the caller, and neither
+    is a host whose row can't be read (no host store, or no such host).
+
+    :param user_id: Authenticated caller, or ``None`` when auth is off. ``None`` owns a host
+        only on a single-user local server, where there is one user.
+    :param host_id: The session's host, or ``None`` when it has none.
+    :param host_store: Persistent host registrations, or ``None``.
+    :param known_hosts: Request-scoped host rows already read, shared with later checks.
+    :returns: ``True`` only for a known, caller-owned, non-sandbox host.
+    """
+    if host_id is None or host_store is None:
+        return False
+    host = read_host_once(host_store, host_id, known_hosts)
+    if host is None or host.sandbox_provider is not None:
+        return False
+    if user_id is None:
+        return local_single_user_enabled()
+    return host.user_id == user_id
+
+
+# The error names at most this many refused servers, each shortened to this many characters,
+# so its size does not grow with the bundle.
+_MAX_REFUSED_SERVERS_NAMED = 10
+_MAX_SERVER_NAME_CHARS = 64
+
+
+def _bounded_server_name(name: str) -> str:
+    """Return *name*, shortened to ``_MAX_SERVER_NAME_CHARS`` with ``...`` when longer."""
+    if len(name) <= _MAX_SERVER_NAME_CHARS:
+        return name
+    return name[:_MAX_SERVER_NAME_CHARS] + "..."
+
+
+@lru_cache(maxsize=1)
+def _unsafe_bundle_mcp_servers_counter():
+    return otel_metrics.get_meter("omnigent.server.bundles").create_counter(
+        UNSAFE_BUNDLE_MCP_SERVERS_METRIC,
+        unit="{server}",
+        description="Uploaded-bundle MCP servers the session MCP-server rule does not permit.",
+    )
+
+
+REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV = "OMNIGENT_REJECT_UNSAFE_BUNDLE_MCP_SERVERS"
+COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV = "OMNIGENT_COUNT_UNSAFE_BUNDLE_MCP_SERVERS"
+
+
+def _reject_gate_from_env() -> bool:
+    return env_var_is_truthy(REJECT_UNSAFE_BUNDLE_MCP_SERVERS_ENV)
+
+
+def _count_gate_from_env() -> bool:
+    return env_var_is_truthy(COUNT_UNSAFE_BUNDLE_MCP_SERVERS_ENV)
+
+
+# ``reject`` refuses an unsafe declaration and ``count`` only counts it. Both read their env
+# switch on each upload and default off; a host may install its own gates instead.
+_bundle_mcp_server_gates: tuple[Callable[[], bool], Callable[[], bool]] = (
+    _reject_gate_from_env,
+    _count_gate_from_env,
+)
+
+
+def set_bundle_mcp_server_guard_gate(
+    reject: Callable[[], bool], count: Callable[[], bool]
+) -> None:
+    """Install the deployment's reject and count gates, read by each upload."""
+    global _bundle_mcp_server_gates
+    _bundle_mcp_server_gates = (reject, count)
+
+
+def bundle_mcp_server_guard_flags() -> tuple[bool, bool]:
+    """
+    Return ``(reject, count)`` for the upload being handled.
+
+    Synchronous: an installed gate may read a rollout flag that falls back to a blocking call, so
+    route handlers run it off the event loop.
+    """
+    reject, count = _bundle_mcp_server_gates
+    return reject(), count()
+
+
+def _check_uploaded_unsafe_mcp_servers(
+    spec: AgentSpec, *, refuse: bool, caller_owns_host: bool | Callable[[], bool]
+) -> None:
+    """
+    Count uploaded MCP servers the session routes would refuse, and when *refuse* reject them.
+
+    Walks the agent and every sub-agent, resolving each distinct host name once. Each offending
+    server is counted by transport, reason and whether it was refused. When *refuse*, every
+    offending server is refused except an ``unresolved`` one: a ``${VAR}`` authority is counted
+    only, since the upload cannot expand it and is never resolved. A host not shown to be public
+    (``dns_error``, or ``not_resolved`` past the lookup time) is refused. When *refuse* is off,
+    the walk only counts. The error names up to ``_MAX_REFUSED_SERVERS_NAMED`` refused servers,
+    each name shortened to ``_MAX_SERVER_NAME_CHARS``, and says how many more were refused.
+
+    *caller_owns_host* is evaluated at most once, and only when a server would be refused, so the
+    caller's placement check runs only for an upload that needs it.
+
+    :param spec: The parsed uploaded spec.
+    :param refuse: Reject the bundle (the ``reject`` gate).
+    :param caller_owns_host: Whether the upload's machine is one the caller connected, or a
+        callable that decides it; such a host is counted but not refused.
+    :raises OmnigentError: ``FORBIDDEN`` naming each refused server, when *refuse*.
+    """
+    stack, seen = [spec], set()
+    refused: list[str] = []
+    lookups = _HostLookups()
+    exempt: bool | None = None
+    while stack:
+        agent = stack.pop()
+        if id(agent) in seen:
+            continue
+        seen.add(id(agent))
+        for server in agent.mcp_servers:
+            found = unsafe_mcp_server_reason(server.transport, server.url, lookups=lookups)
+            if found is None:
+                continue
+            reason, message = found
+            if refuse and reason != "unresolved" and exempt is None:
+                exempt = caller_owns_host() if callable(caller_owns_host) else caller_owns_host
+            rejected = refuse and reason != "unresolved" and not exempt
+            _unsafe_bundle_mcp_servers_counter().add(
+                1,
+                attributes={
+                    "transport": server.transport,
+                    "reason": reason,
+                    "action": "rejected" if rejected else "allowed",
+                },
+            )
+            if rejected:
+                refused.append(f"MCP server {_bounded_server_name(server.name)!r}: {message}")
+            else:
+                _logger.warning(
+                    "Uploaded bundle declares an MCP server this server does not permit (%s); "
+                    "allowed: the rule is not enforced here, or the host is not known yet",
+                    reason,
+                )
+        stack.extend(agent.sub_agents)
+    if refused:
+        shown = refused[:_MAX_REFUSED_SERVERS_NAMED]
+        if len(refused) > len(shown):
+            shown.append(f"and {len(refused) - len(shown)} more MCP servers")
+        raise OmnigentError("; ".join(shown), code=ErrorCode.FORBIDDEN)
+
+
 def validate_agent_bundle(
     bundle_bytes: bytes,
     *,
     enforce_handler_allowlist: bool = True,
     validate_policy_params: bool = False,
+    reject_unsafe_mcp_servers: bool = False,
+    count_unsafe_mcp_servers: bool = False,
+    caller_owns_host: bool | Callable[[], bool] = False,
 ) -> AgentSpec:
     """
     Validate an agent bundle and return the parsed spec.
@@ -250,6 +559,16 @@ def validate_agent_bundle(
         *enforce_handler_allowlist*), also dry-run ``cel_policy`` expressions,
         rejecting one that raises on some event type. Set by the upload / create /
         install entry points. Stored-bundle rereads skip the dry run.
+        These entry points also count MCP servers the session MCP-server routes
+        would refuse (a stdio server, or an http server whose host is not public,
+        on a multi-tenant server).
+    :param reject_unsafe_mcp_servers: With *validate_policy_params*, reject such a
+        bundle instead of only counting it.
+    :param count_unsafe_mcp_servers: With *validate_policy_params*, count such servers
+        without rejecting anything. With both flags off, no MCP server is inspected or resolved.
+    :param caller_owns_host: The upload targets a host the caller owns, so the server is
+        counted but never refused there (stdio and loopback servers run on the caller's machine).
+        A callable is called only when a server would be refused.
     :returns: The validated :class:`AgentSpec`.
     :raises OmnigentError: If the bundle is invalid, the spec is
         missing a name, or (when *enforce_handler_allowlist*) a policy
@@ -293,6 +612,15 @@ def validate_agent_bundle(
         if validate_policy_params:
             # Policies that cannot evaluate on every event type would silently abstain.
             _reject_uploaded_invalid_policy_params(spec)
+
+            # Upload / create / install entry points apply the session MCP-server rule;
+            # stored-bundle rereads keep loading.
+            if reject_unsafe_mcp_servers or count_unsafe_mcp_servers:
+                _check_uploaded_unsafe_mcp_servers(
+                    spec,
+                    refuse=reject_unsafe_mcp_servers,
+                    caller_owns_host=caller_owns_host,
+                )
 
         # Terminals and nested agents can override the session working directory.
         _reject_uploaded_escaping_cwd(spec)

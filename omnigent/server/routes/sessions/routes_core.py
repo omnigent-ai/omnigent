@@ -96,7 +96,13 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+    runner_host_id,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -133,6 +139,8 @@ from omnigent.server.background_session_titles import (
 )
 from omnigent.server.bundles import (
     agent_needs_own_copy,
+    bundle_mcp_server_guard_flags,
+    caller_owns_connected_host,
     copy_agent_bundle,
     validate_agent_bundle,
     validate_cross_user_agent,
@@ -445,6 +453,41 @@ _MAX_LABEL_KEYS = 16
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _bundled_create_runs_on_callers_machine(
+    user_id: str | None,
+    host_id: str | None,
+    parent_conv: Conversation | None,
+    inherits_runner: bool,
+    conversation_store: ConversationStore,
+    host_store: Any | None,
+    *,
+    ancestry: dict[str, Conversation | None],
+    known_hosts: dict[str, Any],
+) -> bool:
+    """
+    Whether a bundled create's MCP servers run on a machine the caller connected.
+
+    A child that inherits its parent's runner runs where that runner runs, whatever *host_id*
+    the request names; any other create runs on *host_id*.
+
+    :param host_id: The host the request names, or ``None``.
+    :param parent_conv: The authorized parent, or ``None`` for a top-level create.
+    :param inherits_runner: The child shares its parent's runner.
+    :param ancestry: The request's routing reads, shared with the later runtime check.
+    :param known_hosts: The request's host rows, shared with the later workspace check.
+    :returns: ``True`` only for a known, caller-owned, non-sandbox host.
+    """
+    if inherits_runner:
+        host_id = (
+            runner_host_id(
+                parent_conv, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+            )
+            if parent_conv is not None
+            else None
+        )
+    return caller_owns_connected_host(user_id, host_id, host_store, known_hosts)
 
 
 def _project_levels(
@@ -3069,6 +3112,13 @@ def register_core_routes(
         inherited_runner_id: str | None = None
         parent_conv = None
         factory = getattr(request.app.state, "factory", None)
+        # Gates may read a rollout flag that blocks, so they run off the event loop.
+        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
+            bundle_mcp_server_guard_flags
+        )
+        # Routing reads and host rows are shared across authorization and the checks below.
+        routing_ancestry: dict[str, Conversation | None] = {}
+        known_hosts: dict[str, Any] = {}
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
 
@@ -3083,6 +3133,8 @@ def register_core_routes(
                     conversation_store=conversation_store,
                     runner_router=runner_router,
                     reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                    # Only the reject path rereads these rows, so only it shares them.
+                    ancestry=routing_ancestry if reject_unsafe_mcp_servers else None,
                 )
 
         sandbox_profile = await prepare_profile(
@@ -3111,6 +3163,20 @@ def register_core_routes(
                 }
             }
         )
+        # A machine the caller connected runs its stdio and loopback servers, so they are counted
+        # only. A server-managed sandbox is not such a machine. A child that inherits its parent's
+        # runner is judged by the parent's routed host, not the request's host_id.
+        caller_owns_host = reject_unsafe_mcp_servers and await asyncio.to_thread(
+            _bundled_create_runs_on_callers_machine,
+            user_id,
+            parsed_metadata.host_id,
+            parent_conv,
+            inherited_runner_id is not None,
+            conversation_store,
+            getattr(request.app.state, "host_store", None),
+            ancestry=routing_ancestry,
+            known_hosts=known_hosts,
+        )
         # Validate the bundle BEFORE any row exists: the external-host
         # branch below needs the spec's os_env.cwd for workspace
         # validation, and _create_session_from_bundle reuses the parsed
@@ -3120,6 +3186,9 @@ def register_core_routes(
             bundle_bytes,
             enforce_handler_allowlist=True,
             validate_policy_params=True,
+            reject_unsafe_mcp_servers=reject_unsafe_mcp_servers,
+            count_unsafe_mcp_servers=count_unsafe_mcp_servers,
+            caller_owns_host=caller_owns_host,
         )
 
         if parsed_metadata.mcp_registry_services:
@@ -3164,6 +3233,7 @@ def register_core_routes(
                 spec_cwd=getattr(os_env, "cwd", None) if os_env is not None else None,
                 host_store=getattr(request.app.state, "host_store", None),
                 host_registry=getattr(request.app.state, "host_registry", None),
+                known_hosts=known_hosts,
             )
             parsed_metadata = parsed_metadata.model_copy(update={"workspace": canonical_workspace})
 
@@ -3185,7 +3255,11 @@ def register_core_routes(
             from omnigent.runner.routing import routing_host_id
 
             runtime_host_id = await asyncio.to_thread(
-                routing_host_id, parent_conv, conversation_store
+                routing_host_id,
+                parent_conv,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS if reject_unsafe_mcp_servers else None,
+                ancestry=routing_ancestry,
             )
         await asyncio.to_thread(
             require_runtime_support,
@@ -3243,6 +3317,9 @@ def register_core_routes(
             conversation_store=conversation_store,
             host_store=getattr(request.app.state, "host_store", None),
             parent=parent_conv,
+            # The reject path has read these rows already, so it shares them.
+            ancestry=routing_ancestry if reject_unsafe_mcp_servers else None,
+            known_hosts=known_hosts if reject_unsafe_mcp_servers else None,
         )
         require_codex_plan_launch_support(
             harness=spec_harness(spec),

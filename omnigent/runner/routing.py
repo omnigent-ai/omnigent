@@ -80,6 +80,7 @@ def routing_host_id(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """
     Return the host whose replica serves *conv*'s runner tunnel.
@@ -92,28 +93,96 @@ def routing_host_id(
     :param conv: Conversation whose runner is being routed.
     :param conversation_store: Store used to read the ancestor rows.
     :param max_ancestor_reads: Read budget, including the root fallback.
+    :param ancestry: Request-scoped rows already read, filled by each read here, so
+        several routings in one request share their ancestor reads.
     :returns: The routing host id, or ``None`` when no host is bound anywhere
         in the chain or the read budget is exhausted.
     """
     owner = routing_host_session(
-        conv, conversation_store, max_ancestor_reads=max_ancestor_reads, label_keys=label_keys
+        conv,
+        conversation_store,
+        max_ancestor_reads=max_ancestor_reads,
+        label_keys=label_keys,
+        ancestry=ancestry,
     )
     return owner.host_id if owner is not None else None
 
 
-def _read_conversation(
+def runner_host_id(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> str | None:
+    """
+    Return the host *conv* runs on, or ``None`` when that can't be established.
+
+    A sub-agent or side chat that shares an ancestor's runner runs where the first session on
+    that runner runs, whatever ``host_id`` its own row names. A session with no runner yet is
+    placed as :func:`routing_host_id` routes it.
+
+    :param max_ancestor_reads: Read budget; a longer chain returns ``None``.
+    :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
+    :param ancestry: Request-scoped rows already read, filled by each read here.
+    :returns: The host of the session that holds *conv*'s runner, or ``None`` when that
+        session has no host, an ancestor is missing, or the chain is cyclic or too long.
+    """
+    if conv.runner_id is None:
+        return routing_host_id(
+            conv,
+            conversation_store,
+            max_ancestor_reads=max_ancestor_reads,
+            label_keys=label_keys,
+            ancestry=ancestry,
+        )
+    holder = conv
+    visited = {conv.id}
+    for _ in range(max_ancestor_reads):
+        if holder.kind == "sub_agent":
+            ancestor_id = holder.parent_conversation_id
+        elif holder.kind == "default" and holder.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
+            ancestor_id = holder.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        else:
+            return holder.host_id
+        if ancestor_id is None:
+            return holder.host_id
+        if ancestor_id in visited:
+            return None
+        visited.add(ancestor_id)
+        ancestor = read_conversation_once(
+            conversation_store, ancestor_id, label_keys, ancestry=ancestry
+        )
+        if ancestor is None:
+            return None
+        if ancestor.runner_id != conv.runner_id:
+            return holder.host_id
+        holder = ancestor
+    return None
+
+
+def read_conversation_once(
     conversation_store: ConversationStore,
     conversation_id: str,
     label_keys: tuple[str, ...] | None,
     *,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> Conversation | None:
-    """Read a conversation, passing a label projection only when one is requested."""
+    """Read a conversation, reusing *ancestry* when it already holds the row.
+
+    :param label_keys: Labels to load; ``None`` loads all.
+    :param ancestry: Request-scoped rows; a read is recorded here when given.
+    """
     if ancestry is not None and conversation_id in ancestry:
         return ancestry[conversation_id]
     if label_keys is None:
-        return conversation_store.get_conversation(conversation_id)
-    return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+        conversation = conversation_store.get_conversation(conversation_id)
+    else:
+        conversation = conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+    if ancestry is not None:
+        ancestry[conversation_id] = conversation
+    return conversation
 
 
 def routing_host_session(
@@ -158,7 +227,7 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = _read_conversation(
+        ancestor = read_conversation_once(
             conversation_store, ancestor_id, label_keys, ancestry=ancestry
         )
         if ancestor is None:
@@ -177,7 +246,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = _read_conversation(conversation_store, root_id, label_keys, ancestry=ancestry)
+        root = read_conversation_once(conversation_store, root_id, label_keys, ancestry=ancestry)
         if root is not None:
             return root if root.host_id is not None else None
     return None
@@ -325,7 +394,7 @@ class RunnerRouter:
                 f"conversation id mismatch: expected {conversation_id!r}, got {conv.id!r}"
             )
         if conv is None:
-            conv = _read_conversation(self._conversation_store, conversation_id, label_keys)
+            conv = read_conversation_once(self._conversation_store, conversation_id, label_keys)
         if conv is None:
             raise OmnigentError("conversation not found", code=ErrorCode.NOT_FOUND)
         if conv.runner_id:

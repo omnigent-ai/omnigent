@@ -6516,6 +6516,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        label_keys: tuple[str, ...] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -6527,6 +6528,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param before: Cursor conversation ID; return
             conversations appearing before this one in sort
             order.
+        :param label_keys: Exact label keys to load for each returned row;
+            ``None`` loads every label. An empty tuple loads none.
         :param kind: Filter to conversations of this kind.
         :param parent_conversation_id: Phase 4 — when set, only
             return conversations whose parent matches. ``None``
@@ -6943,7 +6946,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Fetch labels for all returned conversations in a single IN-clause
             # query so the list-path is O(1) queries regardless of page size.
             # The agent binding + overrides ride on each conversation row.
-            labels_by_conv = _fetch_labels_bulk(session, row_ids)
+            labels_by_conv = _fetch_labels_bulk(session, row_ids, keys=label_keys)
             # On a content search, fetch a preview excerpt of the matching
             # chat text so the UI can show *where* each session matched (the
             # match is often invisible in the title). Title-only matches keep

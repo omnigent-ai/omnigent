@@ -32,6 +32,7 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.bundles import read_host_once
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.stores import ConversationStore
@@ -127,6 +128,7 @@ def resolve_host_owner(
     user_id: str | None,
     host_id: str,
     host_store: HostStore,
+    known_hosts: dict[str, Host | None] | None = None,
 ) -> Host:
     """
     Authorize that the caller owns a known host.
@@ -143,11 +145,12 @@ def resolve_host_owner(
         or ``None`` when auth is disabled.
     :param host_id: Target host id, e.g. ``"host_a1b2c3d4..."``.
     :param host_store: Persistent host registrations.
+    :param known_hosts: Request-scoped host rows already read, reused instead of a second read.
     :returns: The host record owned by the caller.
     :raises HTTPException: 404 if the host is unknown; 403 if it is
         owned by a different user.
     """
-    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+    return require_host_owner(read_host_once(host_store, host_id, known_hosts), user_id=user_id)
 
 
 def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:

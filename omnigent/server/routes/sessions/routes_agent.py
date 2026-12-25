@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
@@ -50,7 +51,12 @@ from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    runner_host_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
@@ -73,7 +79,9 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import (
     bundle_location,
+    bundle_mcp_server_guard_flags,
     bundle_without_tool_groups,
+    caller_owns_connected_host,
     redacted_agent_bundle,
     validate_agent_bundle,
 )
@@ -219,6 +227,69 @@ async def _factory_tools_on(
     except Exception:
         _logger.warning("Factory gate check failed for session %s", conv.id, exc_info=True)
         return False
+
+
+# Sessions read per page while walking an agent row, and the most sessions one walk examines.
+# A walk that reaches the budget with sessions left declines the exemption.
+_AGENT_SESSION_PAGE_SIZE = 100
+_AGENT_EXEMPTION_SESSION_BUDGET = 200
+
+
+def _own_host_exempts_agent_update(
+    user_id: str | None,
+    conv: Conversation,
+    agent: Agent,
+    conversation_store: ConversationStore,
+    host_store: Any | None,
+    ancestry: dict[str, Conversation | None],
+) -> bool:
+    """
+    Whether the bundle's own-machine MCP servers are counted, not refused, on this replacement.
+
+    True only when the replacing session and every session that uses *agent*, archived ones
+    included, run on a machine the caller connected, so the new bundle runs on no other host. A
+    session on a runner it shares is placed where that runner runs, not by its own ``host_id``. Stops at the first session
+    elsewhere. Pages the row in ``id`` order, which its index serves, and examines at most
+    ``_AGENT_EXEMPTION_SESSION_BUDGET`` sessions; a row with more declines the exemption.
+    Called only when an unsafe declaration would be refused.
+
+    :param conv: The replacing session.
+    :param ancestry: The request's routing reads, shared so each ancestor is read once.
+    """
+    host_id = runner_host_id(
+        conv, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+    )
+    if not caller_owns_connected_host(user_id, host_id, host_store):
+        return False
+    owned: dict[str | None, bool] = {host_id: True}
+    examined = 0
+    after: str | None = None
+    while True:
+        page = conversation_store.list_conversations(
+            limit=_AGENT_SESSION_PAGE_SIZE,
+            after=after,
+            kind=None,
+            agent_id=agent.id,
+            include_archived=True,
+            order="asc",
+            sort_by="id",
+            label_keys=ROUTING_LABEL_KEYS,
+        )
+        examined += len(page.data)
+        for session in page.data:
+            # A sub-agent that shares its parent's runner is judged by where that runner runs.
+            session_host = runner_host_id(
+                session, conversation_store, label_keys=ROUTING_LABEL_KEYS, ancestry=ancestry
+            )
+            if session_host not in owned:
+                owned[session_host] = caller_owns_connected_host(user_id, session_host, host_store)
+            if not owned[session_host]:
+                return False
+        if not page.has_more or page.last_id is None:
+            return True
+        if examined >= _AGENT_EXEMPTION_SESSION_BUDGET:
+            return False
+        after = page.last_id
 
 
 def register_agent_routes(
@@ -684,6 +755,26 @@ def register_agent_routes(
             )
 
         bundle_bytes = await bundle.read()
+        # Gates may read a rollout flag that blocks, so they run off the event loop.
+        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
+            bundle_mcp_server_guard_flags
+        )
+        # The reject path shares its routing reads between the placement walk and the routing
+        # check below.
+        routing_ancestry: dict[str, Conversation | None] = {}
+        caller_owns_host: Callable[[], bool] | bool = False
+        if reject_unsafe_mcp_servers:
+            # A session on a machine the caller connected runs its stdio and loopback servers
+            # there, so they are counted only. The placement walk runs only if a server needs it.
+            caller_owns_host = functools.partial(
+                _own_host_exempts_agent_update,
+                user_id,
+                conv,
+                agent,
+                conversation_store,
+                getattr(request.app.state, "host_store", None),
+                routing_ancestry,
+            )
         # Run bundle validation (tar extraction + spec parse, both
         # blocking) off the event loop -- mirrors the POST
         # /sessions/bundled path. A malicious bundle that blocks here
@@ -696,6 +787,9 @@ def register_agent_routes(
             bundle_bytes,
             enforce_handler_allowlist=True,
             validate_policy_params=True,
+            reject_unsafe_mcp_servers=reject_unsafe_mcp_servers,
+            count_unsafe_mcp_servers=count_unsafe_mcp_servers,
+            caller_owns_host=caller_owns_host,
         )
         if spec.name is None:
             raise OmnigentError("spec missing name", code=ErrorCode.INVALID_INPUT)
@@ -717,14 +811,23 @@ def register_agent_routes(
                 harness_override=conv.harness_override,
             )
 
-        from omnigent.runner.routing import routing_host_id
+        if reject_unsafe_mcp_servers:
+            routed_host_id = await asyncio.to_thread(
+                routing_host_id,
+                conv,
+                conversation_store,
+                label_keys=ROUTING_LABEL_KEYS,
+                ancestry=routing_ancestry,
+            )
+        else:
+            routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+
         from omnigent.server.runtime_compatibility import (
             registry_services,
             require_runtime_support,
             uses_tcp_egress,
         )
 
-        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
         # The wrong-replica check reads the host store; keep it off the event loop.
         await asyncio.to_thread(
             require_runtime_support,

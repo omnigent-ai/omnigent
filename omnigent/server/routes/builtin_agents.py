@@ -38,7 +38,11 @@ from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_config import agent_config_object, edit_agent_bundle
 from omnigent.server.auth import AuthProvider
-from omnigent.server.bundles import content_bundle_location, validate_agent_bundle
+from omnigent.server.bundles import (
+    bundle_mcp_server_guard_flags,
+    content_bundle_location,
+    validate_agent_bundle,
+)
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._auth_helpers import require_user as _require_user
 from omnigent.server.routes._content_type import require_json_content_type
@@ -601,11 +605,17 @@ def create_builtin_agents_router(
         if bundle.size is not None and bundle.size > MAX_INSTALL_BUNDLE_BYTES:
             raise _too_large()
         bundle_bytes = await bundle.read()
+        # Gates may read a rollout flag that blocks, so they run off the event loop.
+        reject_unsafe_mcp_servers, count_unsafe_mcp_servers = await asyncio.to_thread(
+            bundle_mcp_server_guard_flags
+        )
         spec = await asyncio.to_thread(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
             validate_policy_params=True,
+            reject_unsafe_mcp_servers=reject_unsafe_mcp_servers,
+            count_unsafe_mcp_servers=count_unsafe_mcp_servers,
         )
         if spec.name is None:  # validate_agent_bundle rejects this; narrows the type
             raise OmnigentError("agent spec has no name", code=ErrorCode.INVALID_INPUT)

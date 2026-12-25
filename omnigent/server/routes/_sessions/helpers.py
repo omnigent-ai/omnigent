@@ -115,7 +115,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RoutedRunner,
+    RunnerRouter,
+    read_conversation_once,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -13161,13 +13166,21 @@ def _lineage_session_owner(
 
 
 def _runner_launch_owner(
-    conversation_store: ConversationStore, conv: Conversation, runner_id: str
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    runner_id: str,
+    *,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Return the owner of the topmost session bound to the runner."""
     top = conv
     for _ in range(_MAX_OWNER_LINEAGE_DEPTH):
         parent_id = top.parent_conversation_id
-        parent = conversation_store.get_conversation(parent_id) if parent_id is not None else None
+        parent = (
+            read_conversation_once(conversation_store, parent_id, None, ancestry=ancestry)
+            if parent_id is not None
+            else None
+        )
         if parent is None or parent.runner_id != runner_id:
             return conversation_store.get_session_owner(top.id, owner_only=True)
         top = parent
@@ -13180,6 +13193,7 @@ async def _inheritable_parent_runner_id(
     user_id: str | None,
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Return the parent's runner only when its owner permits inheritance."""
     runner_id = parent_conv.runner_id
@@ -13189,7 +13203,13 @@ async def _inheritable_parent_runner_id(
     if runner_owner is None:
         # Offline runners take their owner from the launch session.
         runner_owner = await asyncio.to_thread(
-            _runner_launch_owner, conversation_store, parent_conv, runner_id
+            partial(
+                _runner_launch_owner,
+                conversation_store,
+                parent_conv,
+                runner_id,
+                ancestry=ancestry,
+            )
         )
     if runner_owner is None or runner_owner != user_id:
         return None
@@ -13204,6 +13224,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     reuse_authorized_parent: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> tuple[Conversation | None, str | None]:
     """
     Authorize a bundled create's parent link and resolve runner affinity.
@@ -13225,6 +13246,8 @@ async def _authorize_bundled_parent_and_inherit_runner(
     :param runner_router: Router for the runner-ownership check;
         ``None`` skips it.
     :param reuse_authorized_parent: Reuse the row read for this access check.
+    :param ancestry: Request-scoped rows shared with the access check and the
+        later routing reads, so each ancestor is read once.
     :returns: The authorized parent and inherited runner id. The runner id
         is ``None`` when absent or ownership disallows inheritance.
     :raises OmnigentError: 403/404 when the caller may not access the
@@ -13237,6 +13260,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
         permission_store,
         conversation_store,
         read_conversation=reuse_authorized_parent,
+        ancestry=ancestry,
     )
     if parent_conv is None:
         parent_conv = await asyncio.to_thread(
@@ -13249,6 +13273,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
         user_id=user_id,
         runner_router=runner_router,
         conversation_store=conversation_store,
+        ancestry=ancestry,
     )
     return parent_conv, inherited_runner_id
 
