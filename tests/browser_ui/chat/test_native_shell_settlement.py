@@ -8,6 +8,29 @@ from playwright.sync_api import Page, expect
 from tests.browser_ui.chat.session_contract import ChatSessionContract, message_item
 
 _USER = '[data-testid="message-bubble"][data-role="user"]'
+# The transcript mounts only the rows near its viewport, so a turn scrolled out
+# of view is not in the DOM. Walk it top to bottom and read each user bubble as
+# its row mounts, keyed by row so a duplicated bubble still shows.
+_USER_TURNS = """async () => {
+  const el = document.querySelector('[data-virtualized-transcript]');
+  const frame = () => new Promise((done) => requestAnimationFrame(done));
+  const turns = new Map();
+  for (let top = 0; ; top += el.clientHeight / 2) {
+    el.scrollTop = top;
+    await frame();
+    await frame();
+    for (const bubble of el.querySelectorAll('[data-testid="message-bubble"][data-role="user"]')) {
+      const link = bubble.querySelector('[data-testid="copy-message-link"]');
+      turns.set(Number(bubble.closest('[data-index]').dataset.index), {
+        id: bubble.dataset.userMessageId,
+        text: bubble.innerText,
+        linkEnabled: link !== null && !link.disabled,
+      });
+    }
+    if (el.scrollTop >= el.scrollHeight - el.clientHeight - 1) break;
+  }
+  return [...turns].sort(([a], [b]) => a - b).map(([, turn]) => turn);
+}"""
 
 
 @pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
@@ -158,18 +181,20 @@ def test_terminal_shell_commands_keep_their_user_turns(
     chat.emit_idle(None)
     expect(page.get_by_text("Command 3 finished.", exact=True)).to_be_visible()
     page.screenshot(path=str(artifacts / "terminal-shell-live.png"), full_page=True)
-    expect(page.locator(_USER)).to_have_count(4)
+    user_ids = ["greeting-user", *(f"shell-{index}-input" for index in range(len(commands)))]
+    turns = page.evaluate(_USER_TURNS)
+    assert [turn["id"] for turn in turns] == user_ids
     assert chat.event_posts == []
-    for index, (command, _) in enumerate(commands):
-        shell = page.locator(f'{_USER}[data-user-message-id="shell-{index}-input"]')
-        expect(shell).to_contain_text(f"!{command}")
-        expect(shell.get_by_test_id("copy-message-link")).to_be_enabled()
+    for turn, (command, _) in zip(turns[1:], commands, strict=True):
+        assert f"!{command}" in turn["text"]
+        assert turn["linkEnabled"]
 
     chat.set_items(list(reversed(items)))
     page.reload()
     chat.wait_for_stream()
-    expect(page.locator(_USER)).to_have_count(4)
-    for index, (command, _) in enumerate(commands):
-        shell = page.locator(f'{_USER}[data-user-message-id="shell-{index}-input"]')
-        expect(shell).to_contain_text(f"!{command}")
+    expect(page.get_by_text("Command 3 finished.", exact=True)).to_be_visible()
     page.screenshot(path=str(artifacts / "terminal-shell-reloaded.png"), full_page=True)
+    turns = page.evaluate(_USER_TURNS)
+    assert [turn["id"] for turn in turns] == user_ids
+    for turn, (command, _) in zip(turns[1:], commands, strict=True):
+        assert f"!{command}" in turn["text"]

@@ -6,6 +6,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -16,16 +17,19 @@ from omnigent.planes.api import (
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     RoleSessionRequest,
+    SessionInterruptRequest,
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import HttpTurnDelivery
 from omnigent.planes.inprocess import InProcessTurnDelivery
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import STUCK_NOTIFIED_LABEL_KEY, DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.factory_delivery import receipt_bucket
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.planes._fixtures import assert_fixture_hashes, fixture_pairs
@@ -62,6 +66,40 @@ FIXTURE_HASHES = {
         "8afb5b3507312c534e074670e7830fa60789d21f102a4cda8a00a0de88f65ee1"
     ),
 }
+
+
+@pytest.mark.asyncio
+async def test_a_session_closed_after_an_earlier_delivery_is_refused_at_delivery(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    # The outbox may hold an answer read before the close; the delivery re-reads the session.
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(
+            project_id=PROJECT, agent_id=uuid.uuid4().hex, runner_id="plane-runner"
+        )
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory,factory_digest_writes", host_sharded=True)
+        app.state.session_inputs = inputs
+        app.state.tunnel_registry = {"plane-runner": object()}
+        SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
+        app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
+        delivery = InProcessTurnDelivery(app, inputs)
+
+        def request(stable_id: str) -> TurnDeliveryRequest:
+            return TurnDeliveryRequest(
+                workspace_id=WORKSPACE,
+                project_id=PROJECT,
+                stable_id=stable_id,
+                text="A saved turn",
+                user_id=None,
+                automatic="ticket_update",
+            )
+
+        assert await delivery.deliver(conv.id, request("c" * 32)) is True
+        store.set_labels(conv.id, {"omnigent.closed": "true"})
+        assert await delivery.deliver(conv.id, request("e" * 32)) is False
+        assert len(store.list_pending_inputs(conv.id)) == 1
 
 
 @pytest.mark.asyncio
@@ -1102,6 +1140,43 @@ async def test_an_older_session_plane_skips_withdrawing_forwards(
         else:
             assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
     assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["project", "workspace", "grant-limit"])
+async def test_interrupt_receiver_refuses_other_scope(
+    runtime_init: None, db_uri: str, tmp_path: Path, scope: str
+) -> None:
+    with workspace_scope(WORKSPACE):
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        app = _app(
+            db_uri,
+            tmp_path,
+            "factory",
+            auth_provider=UnifiedAuthProvider(source="header"),
+            permission_store=permissions,
+        )
+        inputs = app.state.session_inputs
+        target = inputs.conversations.create_conversation(project_id=PROJECT)
+        try:
+            if scope == "grant-limit":
+                permissions.grant("owner@example.test", target.id, LEVEL_OWNER)
+                for index in range(100):
+                    permissions.grant(f"reader{index}@example.test", target.id, LEVEL_READ)
+            saved = await _queue_forward(inputs, target.id, "e" * 32)
+            app.state.session_interrupt = AsyncMock()
+            body = SessionInterruptRequest(
+                workspace_id=WORKSPACE + 1 if scope == "workspace" else WORKSPACE,
+                project_id="b" * 32 if scope == "project" else PROJECT,
+                session_id=target.id,
+            )
+            with pytest.raises(OmnigentError) as error:
+                await app.state.turn_delivery.interrupt(body)
+            assert error.value.code == ErrorCode.FORBIDDEN
+            app.state.session_interrupt.assert_not_called()
+            assert inputs.conversations.get_item(target.id, saved) is not None
+        finally:
+            await inputs.shutdown()
 
 
 @pytest.mark.asyncio

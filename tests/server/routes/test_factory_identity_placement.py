@@ -193,8 +193,9 @@ async def test_choice_resource_grid_and_sparse_copy(
     assert copied.status_code == 200, copied.text
     stored = identities.get_identity(project_id, identity_id)
     assert stored is not None and all(
-        stored.session_overrides[key] == value for key, value in kept.items()
+        stored.session_overrides[key] == value for key, value in kept.items() if key != "harness"
     )
+    assert "harness" not in stored.session_overrides
     assert {
         key: stored.session_overrides[key]
         for key in ("host_id", "workspace", "use_worktree", "base_branch")
@@ -218,6 +219,9 @@ async def test_choice_resource_grid_and_sparse_copy(
         ),
     )
     agents.create(acp_id, "Curated", acp_location)
+    overrides_without_mode = {
+        key: value for key, value in kept.items() if key != "permission_mode"
+    }
     with inference_config_scope(
         {
             "providers": {
@@ -237,19 +241,44 @@ async def test_choice_resource_grid_and_sparse_copy(
             },
         }
     ):
+        identities.update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            session_overrides={**overrides_without_mode, "model": "model-a"},
+        )
+        fresh = (await client.get(url, headers=AS_BOB)).json()["expected"]
         native_override = await client.put(
             url,
             headers=AS_BOB,
-            json={"agent": {"from": "server", "agent_id": acp_id}, "expected": copied.json()},
+            json={"agent": {"from": "server", "agent_id": acp_id}, "expected": fresh},
         )
         assert native_override.status_code == 200, native_override.text
-        for harness, model, valid in (
-            ("claude-native", "example-model", True),
-            (None, "example-model", False),
-            ("acp", "example-model", False),
-            ("acp", "model-a", True),
+        project = projects.get(project_id, user_id=ALICE)
+        assert project is not None
+        for harness, model, valid, reselected_agent, project_only_model in (
+            ("claude-native", "example-model", True, None, False),
+            (None, "example-model", False, None, False),
+            ("acp", "example-model", False, None, False),
+            ("acp", "model-a", True, None, False),
+            ("claude-native", "example-model", True, str(uuid.UUID(acp_id)), False),
+            (None, "example-model", False, None, True),
         ):
-            overrides = {**kept, "model": model}
+            overrides = {**overrides_without_mode, "model": model}
+            if project_only_model:
+                projects.update(
+                    project_id,
+                    user_id=ALICE,
+                    config={
+                        **{
+                            key: value
+                            for key, value in project.config.items()
+                            if key not in {"agent_id", "harness"}
+                        },
+                        "model": model,
+                    },
+                )
+                overrides.pop("model")
             if harness is None:
                 overrides.pop("harness")
             else:
@@ -262,13 +291,26 @@ async def test_choice_resource_grid_and_sparse_copy(
             repaired = await client.put(
                 url,
                 headers=AS_BOB,
-                json={"placement": {"from": "project"}, "expected": current["expected"]},
+                json={
+                    "placement": {"from": "project"},
+                    "expected": current["expected"],
+                    **(
+                        {"agent": {"from": "server", "agent_id": reselected_agent}}
+                        if reselected_agent
+                        else {}
+                    ),
+                },
             )
             assert repaired.status_code == (200 if valid else 422), repaired.text
+            if reselected_agent:
+                stored = identities.get_identity(project_id, identity_id)
+                assert stored is not None and stored.agent_id == acp_id
+                assert stored.session_overrides["harness"] == harness
             if not valid:
                 assert "model" in repaired.text.lower(), repaired.text
+        projects.update(project_id, user_id=ALICE, config=project.config)
     identities.update_identity(
-        project_id, identity_id, actor_user_id=ALICE, session_overrides=kept
+        project_id, identity_id, actor_user_id=ALICE, session_overrides=overrides_without_mode
     )
     for choice, agent_id in (
         ({"from": "identity", "identity_id": source.id}, owner_agent_id),
@@ -373,7 +415,8 @@ async def test_project_placement_grid(client_for: Any, db_uri: str, state: str) 
         assert "Ask the owner to fix the project's host and folder" in result.text
     if before is not None:
         assert SqlAlchemyConversationStore(db_uri).get_conversation(before.id) == before
-        assert identities.get_identity(project_id, identity_id).active_session_id == before.id
+        current_identity = identities.get_identity(project_id, identity_id)
+        assert current_identity is not None and current_identity.active_session_id == before.id
 
 
 # Guard concurrent repairs and revoked access through real transactional writes.
@@ -409,9 +452,53 @@ async def test_repair_conflicts_and_live_access(client_for: Any, db_uri: str) ->
 
 
 # Guard the repaired owner's host and folder at the external launch boundary.
+@pytest.mark.parametrize(
+    ("repair_agent", "permission_mode", "project_harness"),
+    [
+        (False, None, None),
+        (True, None, None),
+        (True, "default", None),
+        (True, "read-only", None),
+        (True, None, "claude-native"),
+        (True, "read-only", "claude-native"),
+        (True, "default", "codex-native"),
+        ("project", "read-only", "codex-native"),
+    ],
+    ids=[
+        "placement",
+        "agent-and-harness",
+        "compatible-mode",
+        "incompatible-mode",
+        "codex-over-claude-project",
+        "codex-read-only-over-claude-project",
+        "claude-manual-over-codex-project",
+        "reset-to-codex-project-mode",
+    ],
+)
 async def test_lead_starts_repaired_role_as_owner(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    client_for: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    repair_agent: bool | str,
+    permission_mode: str | None,
+    project_harness: str | None,
 ) -> None:
+    reset_to_project = repair_agent == "project"
+    replacement_harness = "codex-native" if project_harness == "claude-native" else "claude-native"
+    original_harness = (
+        "codex-native" if reset_to_project or not project_harness else replacement_harness
+    )
+    if project_harness:
+        monkeypatch.setitem(
+            sessions.AGENT_SPECS,
+            sessions.IDENTITY_AGENT_ID,
+            ("original-native", f"harness: {replacement_harness}"),
+        )
+        monkeypatch.setitem(
+            sessions.AGENT_SPECS,
+            sessions.NATIVE_AGENT_ID,
+            ("replacement-native", f"harness: {replacement_harness}"),
+        )
     client = client_for("factory")
     app = client._transport.app
     project_id, identity_id = await sessions._project_with_identity(
@@ -434,7 +521,10 @@ async def test_lead_starts_repaired_role_as_owner(
         config={
             "host_id": host_id,
             "workspace": "/project",
-            "agent_id": sessions.PROJECT_AGENT_ID,
+            "agent_id": sessions.NATIVE_AGENT_ID
+            if reset_to_project
+            else sessions.PROJECT_AGENT_ID,
+            **({"harness": project_harness} if project_harness else {}),
         },
     )
     identities = SqlAlchemyProjectIdentityStore(db_uri)
@@ -442,16 +532,38 @@ async def test_lead_starts_repaired_role_as_owner(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={"host_id": uuid.uuid4().hex, "workspace": "/unavailable"},
+        session_overrides={
+            "host_id": uuid.uuid4().hex,
+            "workspace": "/unavailable",
+            **({"harness": original_harness} if repair_agent else {}),
+            **({"permission_mode": permission_mode} if permission_mode else {}),
+        },
     )
+    before = identities.get_identity(project_id, identity_id)
     url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
     expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
-    assert (
-        await client.put(
-            url, headers=AS_BOB, json={"placement": {"from": "project"}, "expected": expected}
-        )
-    ).status_code == 200
+    repair = await client.put(
+        url,
+        headers=AS_BOB,
+        json={
+            "placement": {"from": "project"},
+            "expected": expected,
+            **(
+                {"agent": {"from": "project"}}
+                if reset_to_project
+                else {"agent": {"from": "server", "agent_id": sessions.NATIVE_AGENT_ID}}
+                if repair_agent
+                else {}
+            ),
+        },
+    )
     assert not frames
+    if permission_mode == "read-only" and not project_harness:
+        assert repair.status_code == 422, repair.text
+        assert "the owner must choose a mode first" in repair.json()["detail"]
+        assert identities.get_identity(project_id, identity_id) == before
+        return
+    assert repair.status_code == 200, repair.text
     headers = sessions._agent_in(db_uri, project_id, host_id=host_id)
     identities.set_active_session(
         project_id, "orchestrator", headers[sessions.ORCHESTRATION_SOURCE_HEADER]
@@ -460,6 +572,42 @@ async def test_lead_starts_repaired_role_as_owner(
     assert result.status_code == 200, result.text
     stored = SqlAlchemyConversationStore(db_uri).get_conversation(result.json()["session_id"])
     assert stored is not None and (stored.host_id, stored.workspace) == (host_id, "/project")
+    if repair_agent:
+        repaired = identities.get_identity(project_id, identity_id)
+        assert repaired is not None
+        if reset_to_project:
+            assert repaired.agent_id is None
+            assert "harness" not in repaired.session_overrides
+        expected_harness = (
+            None if reset_to_project else replacement_harness if project_harness else None
+        )
+        launch_harness = "codex-native" if reset_to_project else replacement_harness
+        assert repaired.session_overrides.get("harness") == expected_harness
+        assert repaired.session_overrides.get("permission_mode") == permission_mode
+        assert stored.agent_id == sessions.NATIVE_AGENT_ID
+        assert stored.harness_override == (
+            project_harness if reset_to_project else expected_harness
+        )
+        if launch_harness == "claude-native":
+            expected_args = ["--permission-mode", "default" if permission_mode else "auto"]
+        elif permission_mode == "read-only":
+            expected_args = ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+        else:
+            expected_args = [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="auto_review"',
+            ]
+        assert stored.terminal_launch_args == expected_args
+        assert any(
+            isinstance(frame, HostLaunchRunnerFrame)
+            and frame.session_id == stored.id
+            and frame.harness == launch_harness
+            for frame in frames
+        )
     owner = SqlAlchemyPermissionStore(db_uri).get(ALICE, stored.id)
     assert owner is not None and owner.level == LEVEL_OWNER
     assert any(

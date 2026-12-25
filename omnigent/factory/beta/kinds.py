@@ -160,6 +160,8 @@ class DocKind:
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param max_decoded_bytes: Largest JSON a document may decompress to, read as damaged
+        beyond it; ``None`` keeps the envelope's limit.
     """
 
     code: int
@@ -171,6 +173,7 @@ class DocKind:
     ttl_days: int | None = None
     held_by: HeldBy | None = None
     project_total_cap: int = PROJECT_DOC_CAP
+    max_decoded_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -210,6 +213,10 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
+#: Largest JSON one connection rule may hold, enforced on read and write. It keeps a
+#: 50-rule page to about 200 KiB of JSON for the server to encode.
+CONNECTION_RULE_MAX_BYTES = 4 * 1024
+
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
 DOC_KINDS: dict[str, DocKind] = {
@@ -230,6 +237,11 @@ DOC_KINDS: dict[str, DocKind] = {
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
     # The project counter enforces one binding in the channel claim transaction.
     "slack_binding": DocKind(code=105, cap=1, key=key_format(ID)),
+    # Room for multiple scopes per provider while bounding project watcher inventory.
+    # A rule stays small, so a page of them stays small to decode and to return.
+    "connection_rule": DocKind(
+        code=122, cap=100, key=key_format(ID), max_decoded_bytes=CONNECTION_RULE_MAX_BYTES
+    ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     # Two documents per reply, enough for 20 replies an hour over 30 days.
@@ -322,10 +334,19 @@ DOC_KINDS: dict[str, DocKind] = {
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* on duplicate or reserved codes, or a claim holder outside a project.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate or reserved code, or such claim.
     """
+    seen: dict[int, str] = {}
+    for name, kind in registry.items():
+        if kind.code < FEATURE_CODE_MIN:
+            raise ValueError(f"kind code {kind.code} is reserved ({name!r} may not use it)")
+        if kind.code in seen:
+            raise ValueError(
+                f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
+            )
+        seen[kind.code] = name
     for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (
@@ -336,10 +357,32 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 is retired; never reuse it.
+#: Retired stream codes. Never reuse one for another stream.
+RESERVED_STREAM_CODES = frozenset({101})
+
+#: Feature event streams by name.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
     "ticket_intakes": EventStream(code=104, ttl_days=30),
 }
+
+
+def check_event_streams(registry: Mapping[str, EventStream]) -> None:
+    """Refuse *registry* on duplicate or reserved stream codes.
+
+    :raises ValueError: Naming the first duplicate or reserved code.
+    """
+    seen: dict[int, str] = {}
+    for name, stream in registry.items():
+        if stream.code < FEATURE_CODE_MIN or stream.code in RESERVED_STREAM_CODES:
+            raise ValueError(f"stream code {stream.code} is reserved ({name!r} may not use it)")
+        if stream.code in seen:
+            raise ValueError(
+                f"stream code {stream.code} is shared by {seen[stream.code]!r} and {name!r}"
+            )
+        seen[stream.code] = name
+
+
+check_event_streams(EVENT_STREAMS)

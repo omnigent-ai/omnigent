@@ -57,7 +57,8 @@ def resolve_diff_base(run: TextRun, base: str) -> str:
 
     :param base: Base branch name, e.g. ``"main"``.
     :returns: A ref (SHA or name) to diff against.
-    :raises OmnigentError: If the base is unavailable or shallow ancestry is missing.
+    :raises OmnigentError: If the base is unavailable, the history cannot be read, or
+        shallow ancestry is missing.
     """
     from omnigent.errors import ErrorCode, OmnigentError
 
@@ -78,16 +79,24 @@ def resolve_diff_base(run: TextRun, base: str) -> str:
     rc, out = run(["merge-base", resolved, "HEAD"])
     if rc == 0 and out.strip():
         return out.strip()
-    if rc == 1:
-        shallow_rc, shallow = run(["rev-parse", "--is-shallow-repository"])
-        if shallow_rc == 0 and shallow.strip() == "true":
-            raise OmnigentError(
-                f"No merge base found between HEAD and {resolved!r} in this shallow repository. "
-                "Fetch more history with `git fetch --deepen=100 origin` or "
-                "`git fetch --unshallow origin`, then retry. "
-                "Include both branch refspecs if origin tracks only one branch.",
-                code=ErrorCode.INVALID_INPUT,
-            )
+    # Only exit 1 means "no common ancestor". Any other failure (a missing promisor commit,
+    # a timeout) leaves the history unknown, and the base tip would be a wrong diff base.
+    if rc != 1:
+        raise OmnigentError(
+            f"Could not read the history between HEAD and {resolved!r}. Check repository "
+            "access and connectivity, then retry; a partial clone may need to fetch missing "
+            "commits.",
+            code=ErrorCode.INTERNAL_ERROR,
+        )
+    shallow_rc, shallow = run(["rev-parse", "--is-shallow-repository"])
+    if shallow_rc == 0 and shallow.strip() == "true":
+        raise OmnigentError(
+            f"No merge base found between HEAD and {resolved!r} in this shallow repository. "
+            "Fetch more history with `git fetch --deepen=100 origin` or "
+            "`git fetch --unshallow origin`, then retry. "
+            "Include both branch refspecs if origin tracks only one branch.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     return resolved
 
 
