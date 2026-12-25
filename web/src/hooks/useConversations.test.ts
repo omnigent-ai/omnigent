@@ -1764,6 +1764,51 @@ describe("recently-created keep-alive (project folders)", () => {
       queryClient.clear();
     });
 
+    it("nor the one an Undo re-armed before a newer archive that then failed", async () => {
+      const row = created({ id: "conv_a" });
+      markRecentlyCreated(row);
+      const archives: ((response: Response) => void)[] = [];
+      fetchMock.mockImplementation((_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method !== "PATCH") return Promise.resolve(listResponse([]));
+        const { archived } = JSON.parse(String(init.body)) as { archived: boolean };
+        if (!archived) return Promise.resolve(updated("conv_a", false));
+        return new Promise<Response>((resolve) => {
+          archives.push(resolve);
+        });
+      });
+      const queryClient = clientWithProjects();
+      const { result } = renderHook(() => useArchiveConversation(), {
+        wrapper: wrapperFor(queryClient),
+      });
+
+      let first: Promise<unknown> | undefined;
+      let second: Promise<unknown> | undefined;
+      act(() => {
+        first = result.current.mutateAsync({ id: "conv_a", archived: true });
+      });
+      await waitFor(() => expect(archives).toHaveLength(1));
+      await act(() => undoArchiveConversations(queryClient, [row]));
+      act(() => {
+        second = result.current
+          .mutateAsync({ id: "conv_a", archived: true })
+          .catch(() => undefined);
+      });
+      await waitFor(() => expect(archives).toHaveLength(2));
+      // The first archive lands while the second still owns the session...
+      archives[0](updated("conv_a", true));
+      await act(async () => {
+        await first;
+      });
+      // ...and the second fails, so the session stays in the list.
+      archives[1](mockResponse({ detail: "boom" }, { ok: false, status: 400 }));
+      await act(async () => {
+        await second;
+      });
+
+      expect(await folderIds("Sprint 42", queryClient)).toEqual(["conv_a"]);
+      queryClient.clear();
+    });
+
     it("when the session is deleted", async () => {
       markRecentlyCreated(created({ id: "conv_a" }));
       // stop_session, then the DELETE.
