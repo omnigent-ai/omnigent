@@ -1167,6 +1167,7 @@ async def test_relay_executor_sends_codex_side_chat_messages_as_the_side_chat(
     }
     state = forwarder._CodexForwarderState(parent_session_id=parent)
     state.note_child_thread("thread_side", "conv_side")
+    state.note_side_chat_thread("thread_side")
     codex_client = Mock()
 
     async def call_from(thread_id: str | None, name: str) -> None:

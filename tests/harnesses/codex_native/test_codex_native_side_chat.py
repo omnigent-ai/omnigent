@@ -1279,97 +1279,45 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
 async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
     tmp_path: Path,
 ) -> None:
-    labels = {
-        "omnigent.wrapper": "codex-native-ui-subagent",
-        "omnigent.codex_native.subagent_thread_id": "thread_side",
-        "omnigent.codex_native.agent_nickname": "Side chat",
-    }
-    children = {
-        "conv_side": {"kind": "sub_agent", "parent_session_id": "conv_parent", "labels": labels},
-        "conv_worker": {
-            "kind": "sub_agent",
-            "parent_session_id": "conv_parent",
-            "labels": {
-                **labels,
-                "omnigent.codex_native.subagent_thread_id": "thread_worker",
-                "omnigent.codex_native.agent_nickname": "Worker",
-            },
-        },
-    }
-    reads: list[tuple[str, dict[str, str]]] = []
-
-    def _child(request: httpx.Request) -> httpx.Response:
-        session_id = request.url.path.rsplit("/", 1)[-1]
-        reads.append((session_id, dict(request.url.params)))
-        return httpx.Response(200, json=children[session_id])
-
     parent_state = fwd._CodexForwarderState(parent_session_id="conv_parent")
     parent_state.note_child_thread("thread_side", "conv_side")
     parent_state.note_child_thread("thread_worker", "conv_worker")
+    parent_state.note_side_chat_thread("thread_side")
     other_state = fwd._CodexForwarderState(parent_session_id="conv_other")
     other_state.note_child_thread("thread_other_side", "conv_side")
+    other_state.note_side_chat_thread("thread_other_side")
     clients = (_FakeCodexClient({}), _FakeCodexClient({}))
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(_child), base_url="http://test"
-    ) as ap_client:
-        for bridge_dir, codex_client, state in zip(
-            (tmp_path / "other", tmp_path / "parent"),
-            clients,
-            (other_state, parent_state),
-            strict=True,
-        ):
-            side_chat.register_side_chat_forwarder(
-                bridge_dir, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
-            )
-        try:
-            resolved = [
-                await side_chat.side_chat_session_for_thread(parent, thread_id)
-                for parent, thread_id in (
-                    ("conv_parent", "thread_side"),
-                    ("conv_parent", "thread_worker"),
-                    ("conv_parent", "thread_parent"),
-                    ("conv_parent", "thread_other_side"),
-                    ("conv_other", "thread_other_side"),
-                )
-            ]
-        finally:
-            side_chat.unregister_side_chat_forwarder(tmp_path / "other", clients[0])
-            side_chat.unregister_side_chat_forwarder(tmp_path / "parent", clients[1])
-
-    assert resolved == ["conv_side", None, None, None, None]
-    metadata_only = {
-        "include_items": "false",
-        "include_liveness": "false",
-        "include_usage": "false",
-        "include_live_status": "false",
-    }
-    assert reads == [
-        ("conv_side", metadata_only),
-        ("conv_worker", metadata_only),
-        ("conv_side", metadata_only),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_side_chat_session_for_thread_returns_none_when_metadata_read_fails(
-    tmp_path: Path,
-) -> None:
-    """A failed metadata read must not fail the message; the caller keeps the parent."""
-    state = fwd._CodexForwarderState(parent_session_id="conv_parent")
-    state.note_child_thread("thread_side", "conv_side")
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(lambda request: httpx.Response(500)),
-        base_url="http://test",
-    ) as ap_client:
-        codex_client = _FakeCodexClient({})
+    for bridge_dir, codex_client, state in zip(
+        (tmp_path / "other", tmp_path / "parent"),
+        clients,
+        (other_state, parent_state),
+        strict=True,
+    ):
         side_chat.register_side_chat_forwarder(
-            tmp_path, codex_client=codex_client, ap_client=ap_client, forwarder_state=state
+            bridge_dir,
+            codex_client=codex_client,
+            ap_client=AsyncMock(),
+            forwarder_state=state,
         )
-        try:
-            resolved = await side_chat.side_chat_session_for_thread("conv_parent", "thread_side")
-        finally:
-            side_chat.unregister_side_chat_forwarder(tmp_path, codex_client)
-    assert resolved is None
+    try:
+        resolved = [
+            await side_chat.side_chat_session_for_thread(parent, thread_id)
+            for parent, thread_id in (
+                ("conv_parent", "thread_side"),
+                ("conv_parent", "thread_worker"),
+                ("conv_parent", "thread_parent"),
+                ("conv_parent", "thread_other_side"),
+                ("conv_other", "thread_other_side"),
+            )
+        ]
+    finally:
+        side_chat.unregister_side_chat_forwarder(tmp_path / "other", clients[0])
+        side_chat.unregister_side_chat_forwarder(tmp_path / "parent", clients[1])
+
+    # The worker is mapped but never verified as a side chat, so it keeps the
+    # parent's identity, as do the parent's own thread and the other parent's
+    # unverified threads.
+    assert resolved == ["conv_side", None, None, None, "conv_side"]
 
 
 @pytest.mark.asyncio

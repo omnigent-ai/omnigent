@@ -7456,6 +7456,8 @@ def create_runner_app(
         ) -> _JsonObject:
             caller_session_id = _captured_session_id
             # A Codex side chat shares its parent's relay; it messages as its own session.
+            # The lookup reads the forwarder's verified registration state only,
+            # so unmapped threads and ordinary sub-agents keep the parent here.
             if name == "sys_session_message" and (thread_id := relay_caller_thread_id()):
                 from omnigent.harnesses.codex_native.side_chat import (
                     side_chat_session_for_thread,
