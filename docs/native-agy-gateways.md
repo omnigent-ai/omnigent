@@ -8,6 +8,13 @@ does not make that endpoint compatible with agy.
 These settings apply to the native Antigravity CLI. The `antigravity` Python
 SDK harness has [separate authentication settings](AGENT_YAML_SPEC.md#antigravity-gemini).
 
+## Workspace trust
+
+When you answer agy's workspace trust prompt, Omnigent remembers that folder for
+later Antigravity sessions on this host. Run `omni agy --forget-trusted-folders`
+to forget Omnigent's record. This clears Omnigent's record only; it does not
+change agy's own settings or sessions already running.
+
 ## Choose a connection
 
 Run `omni setup` → **Antigravity** → **Configure native agy API key / gateway**

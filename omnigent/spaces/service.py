@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import jsonschema
 
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.server.scheduled.rrule import RRuleValidationError, validate_rrule
 from omnigent.spaces.access import (
     MAX_SHARED_SPACES,
@@ -899,7 +900,11 @@ class SpaceService:
         on_access_lost: Callable[[str], None] | None = None,
         cached_space: str | None = None,
         on_created: Callable[[str], None] | None = None,
-        home_router: Callable[[str, str, str], Any] | None = None,
+        home_router: Callable[[str, str | None, str, str | None, HomeSpaceReads], Any]
+        | None = None,
+        is_home_delivery: Callable[[str, str], bool] | None = None,
+        home_reads: HomeSpaceReads | None = None,
+        home_space_restricted: bool = False,
     ) -> None:
         """
         :param store: Where spaces are kept.
@@ -921,9 +926,14 @@ class SpaceService:
             removed it after a failure: a request that read the space while it was made may
             have cached it half made, and that is dropped.
         :param home_router: Returns the router conversation a project's Home space routes actions
-            to, as ``home_router(space_id, project_id, viewer_id)``, or ``None`` when the project
-            does not route this space to it. Consulted only for a space-session lookup that names
-            a project; any exception, including the eligibility check, counts as no route.
+            to, as ``home_router(space_id, project_id, viewer_id, session_id, home_reads)``.
+            Returns ``None`` when there is none.
+            Without a project, resolve it from the target session and reuse that conversation.
+            Any exception, including the eligibility check, counts as no route.
+        :param is_home_delivery: Whether delivery to this session targets its project's current
+            Home. Other deliveries keep the ordinary registered-session checks.
+        :param home_space_restricted: Admitted through the shared-project Home exception;
+            revisions cannot request access to the viewer's sessions or tickets.
         """
         self.store = store
         self.access = access
@@ -949,6 +959,9 @@ class SpaceService:
         # delete that did not finish), so the viewers watching it are checked again.
         self._on_access_lost = on_access_lost
         self._home_router = home_router
+        self._home_reads = home_reads if home_reads is not None else HomeSpaceReads()
+        self._is_home_delivery = is_home_delivery
+        self._home_space_restricted = home_space_restricted
         self._salts: dict[str, str] = {}
 
     # -- resolving spaces and permissions ------------------------------------
@@ -1334,11 +1347,19 @@ class SpaceService:
 
     # -- spaces ---------------------------------------------------------------
 
-    def create(self, name: Any, description: Any = None, as_template: Any = False) -> dict:
+    def create(
+        self,
+        name: Any,
+        description: Any = None,
+        as_template: Any = False,
+        *,
+        initialize: Callable[[Space], None] | None = None,
+    ) -> dict:
         """A new private space. With a *description*, it is the build the viewer means to
         start: kept with the space while nothing builds it, so it can be resumed. With
         *as_template*, it is a template from the start: its share mode is set here and
-        never changes (see :meth:`set_share_mode`)."""
+        never changes (see :meth:`set_share_mode`). An internal *initialize* callback can
+        write server-owned provenance; a failure discards the new space."""
         text = _draft_description(description)
         if not isinstance(as_template, bool):
             raise InvalidInput("as_template must be a boolean")
@@ -1347,6 +1368,8 @@ class SpaceService:
         )
         try:
             self._after_owned_write()
+            if initialize is not None:
+                initialize(space)
             # The name, mode and owner a template reads from code/ alone.
             if as_template:
                 self._make_template(space)
@@ -2259,7 +2282,11 @@ class SpaceService:
             hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
             # else's, or shared with edit access), it only shows the space there.
-            if permissions.publish and handles_actions and self._takes_actions(session_id):
+            if (
+                permissions.publish
+                and handles_actions
+                and self._takes_space_actions(space, permissions, session_id)
+            ):
                 self._register_space_session(space, session_id)
         elif app_id in shown:
             shown = [value for value in shown if value != app_id]
@@ -2415,6 +2442,16 @@ class SpaceService:
 
     # -- revisions and publication ------------------------------------------------
 
+    def _check_home_capabilities(self, capabilities: Sequence[str]) -> None:
+        if self._home_space_restricted and {"sessions.read", "tickets.read"}.intersection(
+            capabilities
+        ):
+            raise InvalidInput(
+                "A Home space that project roles build or maintain in a shared project can't "
+                "read sessions or tickets; the project owner can add those capabilities by "
+                "editing it directly"
+            )
+
     def create_revision(self, app_id: str, body: dict) -> dict:
         """Upload a revision: a full one, or one derived from ``base_revision_id``.
 
@@ -2451,6 +2488,7 @@ class SpaceService:
         html, capabilities, collections, guide, constraints, actions, automation = _frontend_input(
             body
         )
+        self._check_home_capabilities(capabilities)
         revision_id = uuid.uuid4().hex
         value: dict[str, Any] = {
             "id": revision_id,
@@ -2551,6 +2589,7 @@ class SpaceService:
         self, space: Space, permissions: Any, body: dict, outcome: WriteOutcome | None = None
     ) -> dict:
         revision = self._frontend(space, body.get("revision_id"))
+        self._check_home_capabilities(revision["capabilities"])
         expected = body.get("if_version")
         if expected is not None and (not isinstance(expected, str) or len(expected) > 2048):
             raise InvalidInput("Invalid publication version")
@@ -2884,14 +2923,24 @@ class SpaceService:
         home_id, checked_project_id = home if home is not None else (None, None)
         # A session the Home check just validated needs no second check for the registration.
         result = self._registered_space_session(
-            space, validated=home_id, checked_project_id=checked_project_id
+            space,
+            permissions,
+            validated=home_id,
+            checked_project_id=checked_project_id,
+            home_checked=project_id is not None,
         )
         if project_id is not None:
             result["home_session_id"] = home_id
         return result
 
     def _registered_space_session(
-        self, space: Space, *, validated: str | None = None, checked_project_id: str | None = None
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        *,
+        validated: str | None = None,
+        checked_project_id: str | None = None,
+        home_checked: bool = False,
     ) -> dict:
         record = self._viewer_record(space)
         if record is None:
@@ -2900,7 +2949,13 @@ class SpaceService:
         if (
             isinstance(session_id, str)
             and session_id != validated
-            and not self._takes_actions(session_id, checked_project_id=checked_project_id)
+            and not self._takes_space_actions(
+                space,
+                permissions,
+                session_id,
+                checked_project_id=checked_project_id,
+                home_checked=home_checked,
+            )
         ):
             # A deleted or archived session, or one since shared with edit access, no longer
             # takes the space's work; the next one started from the space replaces it.
@@ -2908,7 +2963,12 @@ class SpaceService:
         return {"session_id": session_id, "version": record.version}
 
     def _home_session(
-        self, space: Space, permissions: SpacePermissions, project_id: str
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        project_id: str | None,
+        *,
+        session_id: str | None = None,
     ) -> tuple[str, str | None] | None:
         """The Home router session and its already-checked project, or ``None`` when refused.
 
@@ -2917,12 +2977,18 @@ class SpaceService:
         if self._home_router is None or not permissions.publish:
             return None
         try:
-            found = self._home_router(space.id, project_id, self.viewer.user_id)
+            found = self._home_router(
+                space.id, project_id, self.viewer.user_id, session_id, self._home_reads
+            )
             if found is None:
                 return None
             router = found.conversation
+            if session_id is not None and router.id != session_id:
+                return None
+            # The resolver verified this project's live router role. Project shares don't
+            # disqualify that role; its direct session grants still need checking.
             if self.sessions is not None and not self.sessions.home_eligible(
-                router, project_input_checked=found.project_input_checked
+                router, project_input_checked=True
             ):
                 return None
             session_id = router.id
@@ -2931,6 +2997,25 @@ class SpaceService:
             _log.warning("could not resolve a Home space's router session", exc_info=True)
             return None
         return (session_id, checked_project_id) if isinstance(session_id, str) else None
+
+    def _takes_space_actions(
+        self,
+        space: Space,
+        permissions: SpacePermissions,
+        session_id: str,
+        *,
+        checked_project_id: str | None = None,
+        home_checked: bool = False,
+    ) -> bool:
+        # Resolve from the session for clients that send only session_id. Never persist
+        # an authorization: Home, router binding, caps and grants are checked on each request.
+        # A Home check this request already made and refused isn't repeated.
+        if checked_project_id is not None or home_checked:
+            return self._takes_actions(session_id, checked_project_id=checked_project_id)
+        home = self._home_session(space, permissions, None, session_id=session_id)
+        if home is not None:
+            return True
+        return self._takes_actions(session_id, checked_project_id=checked_project_id)
 
     def _takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
         return self.sessions is None or self.sessions.takes_actions(
@@ -2943,7 +3028,7 @@ class SpaceService:
         self._require(permissions, "publish")
         session_id = _session_id(body.get("session_id"))
         self._require_session(session_id)
-        if not self._takes_actions(session_id):
+        if not self._takes_space_actions(space, permissions, session_id):
             raise SpaceError(
                 "PERMISSION_DENIED",
                 "That session can't do this space's actions: use one of your own sessions "
@@ -3169,6 +3254,14 @@ class SpaceService:
         viewer = self._viewer_record(space)
         if viewer is None or viewer.value.get("session_id") != session_id:
             raise InvalidInput("Deliver actions only to your registered space session")
+        if (
+            self._is_home_delivery is not None
+            and self._is_home_delivery(space.id, session_id)
+            and not self._takes_space_actions(space, permissions, session_id)
+        ):
+            raise SpaceError(
+                "PERMISSION_DENIED", "That session can't do this space's actions", 403
+            )
         open_records = self._open_records(viewer)
         record = next((record for record in open_records if record.get("id") == action_id), None)
         if record is None:

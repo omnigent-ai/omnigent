@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { useProjects } from "@/hooks/useConversations";
 import { factoryKeys, setBoardReaders, writeErrorMessage } from "@/lib/factoryApi";
+import { FactoryAccessRow } from "./FactoryAccessRow";
 
 const MAX_BOARD_READERS = 20;
 
@@ -46,12 +47,19 @@ export function FactoryBoardReadersField({
 
   const name = (id: string) => projects.find((project) => project.id === id)?.name ?? id;
   if (!draft) {
-    const summary = readers.map(name).join(", ") || "None configured";
     return (
-      <div className="flex flex-wrap items-center gap-2">
-        <p className="min-w-0 flex-1 truncate" title={summary}>
-          Board readers: {summary}
-        </p>
+      <div className="space-y-2">
+        {readers.length ? (
+          <ul aria-label="Board readers" className="space-y-2">
+            {readers.map((id) => (
+              <li key={id}>
+                <FactoryAccessRow id={id} name={name(id)} />
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>Board readers: None configured</p>
+        )}
         <Button
           size="sm"
           variant="outline"
@@ -66,7 +74,11 @@ export function FactoryBoardReadersField({
   const { original, ids } = draft;
   const changedElsewhere = original.join() !== readers.join();
   const atLimit = ids.length >= MAX_BOARD_READERS;
-  const choices = projects.filter(({ id }) => id && id !== projectId && !ids.includes(id));
+  // A server that doesn't report Factory status leaves every project offered, as before.
+  const choices = projects.filter(
+    ({ id, factory_enabled }) =>
+      factory_enabled !== false && id && id !== projectId && !ids.includes(id),
+  );
   const pickerLabel = atLimit
     ? "Remove a reader to add another"
     : choices.length
@@ -84,19 +96,29 @@ export function FactoryBoardReadersField({
       </p>
       <ul>
         {ids.map((id) => (
-          <li key={id} className="flex items-center gap-2">
-            <span className="min-w-0 flex-1 truncate" title={name(id)}>
-              {name(id)}
-            </span>
-            <Button
-              size="sm"
-              variant="ghost"
-              aria-label={`Remove ${name(id)}`}
-              disabled={save.isPending}
-              onClick={() => edit("remove", id)}
-            >
-              Remove
-            </Button>
+          <li key={id}>
+            <FactoryAccessRow
+              id={id}
+              name={name(id)}
+              trailing={
+                <>
+                  {projects.find((project) => project.id === id)?.factory_enabled === false && (
+                    <span className="shrink-0 text-muted-foreground">
+                      Not a Factory project, has no Lead
+                    </span>
+                  )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-label={`Remove ${name(id)}`}
+                    disabled={save.isPending}
+                    onClick={() => edit("remove", id)}
+                  >
+                    Remove
+                  </Button>
+                </>
+              }
+            />
           </li>
         ))}
       </ul>

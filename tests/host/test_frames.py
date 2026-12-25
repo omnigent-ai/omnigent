@@ -843,7 +843,7 @@ def test_model_options_frames_round_trip() -> None:
     ]
 
 
-def test_encode_injects_traceparent_under_active_span() -> None:
+def test_encode_injects_traceparent_under_active_span(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     Encoding a host frame inside an active span stamps a W3C
     ``traceparent`` into the JSON envelope so the Host Daemon ↔ Server
@@ -865,8 +865,9 @@ def test_encode_injects_traceparent_under_active_span() -> None:
     assert "traceparent" not in json.loads(encode_host_frame(frame))
 
     provider = TracerProvider()
-    otel_trace._TRACER_PROVIDER = provider  # type: ignore[attr-defined]
-    otel_trace._TRACER_PROVIDER_SET_ONCE._done = True  # type: ignore[attr-defined]
+    # monkeypatch restores the global provider, so later tests keep the no-op one.
+    monkeypatch.setattr(otel_trace, "_TRACER_PROVIDER", provider)
+    monkeypatch.setattr(otel_trace._TRACER_PROVIDER_SET_ONCE, "_done", True)
     tracer = otel_trace.get_tracer("tests.host.frames")
     with tracer.start_as_current_span("rest"):
         encoded = encode_host_frame(frame)
