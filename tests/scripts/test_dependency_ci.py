@@ -945,7 +945,7 @@ def test_workflows_connect_selection_to_jobs():
     assert download["with"]["merge-multiple"] is True
     blob_guard = next(step for step in merge_steps if step.get("id") == "coverage-blobs")
     assert "if" not in blob_guard
-    assert "-ne 4" in blob_guard["run"]
+    assert "-ne 8" in blob_guard["run"]
     merge_run = next(step for step in merge_steps if step.get("name") == "Merge coverage reports")
     assert "if" not in merge_run
     assert merge_run["run"] == (
@@ -962,7 +962,7 @@ def test_workflows_connect_selection_to_jobs():
         assert merge_steps.index(merge_run) < merge_steps.index(step)
     assert "web-coverage" in workflows["web-tests"]["jobs"]["result"]["needs"]
     assert vitest["strategy"]["fail-fast"] is False
-    assert vitest["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    assert vitest["strategy"]["matrix"]["shard"] == [1, 2, 3, 4, 5, 6, 7, 8]
     vitest_step = next(step for step in vitest["steps"] if step.get("name") == "Run tests")
     assert vitest_step["if"] == "github.event_name == 'pull_request'"
     vitest_run = vitest_step["run"]
@@ -1134,7 +1134,7 @@ def test_workflows_connect_selection_to_jobs():
             assert validate["env"]["EVENT_NAME"] == "${{ github.event_name }}"
 
 
-@pytest.mark.parametrize("blob_count", [0, 3, 4, 5])
+@pytest.mark.parametrize("blob_count", [0, 7, 8, 9])
 def test_web_coverage_requires_all_blobs(tmp_path: Path, blob_count: int):
     workflow = yaml.safe_load((ROOT / ".github/workflows/web-tests.yml").read_text())
     guard = next(
@@ -1153,9 +1153,9 @@ def test_web_coverage_requires_all_blobs(tmp_path: Path, blob_count: int):
         text=True,
         check=False,
     )
-    assert (process.returncode == 0) == (blob_count == 4)
-    if blob_count != 4:
-        assert f"Expected 4 coverage blobs, found {blob_count}" in process.stdout
+    assert (process.returncode == 0) == (blob_count == 8)
+    if blob_count != 8:
+        assert f"Expected 8 coverage blobs, found {blob_count}" in process.stdout
 
 
 def _run_merge_gate(
