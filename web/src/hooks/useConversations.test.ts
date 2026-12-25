@@ -5372,6 +5372,7 @@ describe("useDeleteProject", () => {
     "delete-race",
     "ticketed",
     "older-server",
+    "factory-off",
   ] as const)("accounts for the combined deletion flow (%s)", async (fault) => {
     vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
     resetRateLimitWindowForTests();
@@ -5415,6 +5416,18 @@ describe("useDeleteProject", () => {
           409,
         );
       if (method === "DELETE") {
+        if (fault === "factory-off") {
+          const url = new URL(path, "https://example.com");
+          if (url.searchParams.get("require_session_cleanup") === "true")
+            return json(
+              {
+                error: { code: "conflict", cleanup_code: "factory_off", message: "Factory is off" },
+              },
+              409,
+            );
+          deleted = true;
+          return json({ deleted: true });
+        }
         if (fault === "delete-race" && cleanupCalls > 0 && !raced) {
           raced = true;
           remaining = 1;
@@ -5463,11 +5476,13 @@ describe("useDeleteProject", () => {
     await act(async () => {
       const preview = result.current.mutateAsync({ id: "p_1", name: "Board" });
       if (fault === "older-server") await expect(preview).rejects.toThrow("Upgrade the server");
+      else if (fault === "factory-off") await expect(preview).rejects.toThrow("Factory is off");
       else expect((await preview).status).toBe("needs_cleanup_confirmation");
     });
     expect(requests).toHaveLength(1);
-    if (fault === "older-server") {
+    if (fault === "older-server" || fault === "factory-off") {
       expect(deleted).toBe(false);
+      expect(result.current.isSuccess).toBe(false);
       return;
     }
     requests.length = 0;

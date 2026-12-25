@@ -23384,6 +23384,17 @@
               "title": "Project Id",
               "type": "string"
             }
+          },
+          {
+            "description": "Require available session cleanup and empty membership.",
+            "in": "query",
+            "name": "require_session_cleanup",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Require Session Cleanup",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {

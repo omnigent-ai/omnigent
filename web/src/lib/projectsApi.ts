@@ -205,9 +205,10 @@ export async function updateProjectConfig(id: string, config: ProjectConfig): Pr
  * (never cascade-deleted). Their `project_id` is left dangling server-side, but
  * the dual-read listing joins against the (now-absent) project, so they surface
  * as unfiled. Returns 404 if not found / not owned.
+ * An attempt requires session cleanup; an unavailable rollout refuses deletion.
  */
 export async function deleteProject(id: string, attempt?: ProjectDeletionAttempt): Promise<void> {
-  const path = `/v1/projects/${encodeURIComponent(id)}`;
+  const path = `/v1/projects/${encodeURIComponent(id)}${attempt ? "?require_session_cleanup=true" : ""}`;
   const res = attempt
     ? await attempt.request(path, { method: "DELETE" })
     : await authenticatedFetch(path, { method: "DELETE", retryRateLimited: true });

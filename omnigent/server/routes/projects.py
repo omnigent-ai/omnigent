@@ -608,7 +608,11 @@ def create_projects_router(
             return await cleanup_factory_project_members(request, user_id, project)
 
     @router.delete("/projects/{project_id}")
-    async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
+    async def delete_project(
+        request: Request,
+        project_id: str,
+        require_session_cleanup: bool = Query(default=False),
+    ) -> dict[str, Any]:
         """Delete one of the caller's projects.
 
         Member sessions are not deleted; they are left for the caller to
@@ -622,6 +626,7 @@ def create_projects_router(
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to delete.
+        :param require_session_cleanup: Require available session cleanup and empty membership.
         :returns: ``{"id": ..., "object": "project.deleted", "deleted": True}``.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
             owned by the caller; 409 if tickets remain or another bounded
@@ -636,14 +641,27 @@ def create_projects_router(
             factory_data_available = False
             live_cleanup = False
             cleanup_fields: dict[str, Any] = {}
-            if factory is not None:
+            if factory is not None or require_session_cleanup:
                 project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
                 factory_data_available = (
-                    factory.tables_ready() and project is not None and "factory" in project.config
+                    factory is not None
+                    and factory.tables_ready()
+                    and project is not None
+                    and "factory" in project.config
                 )
                 live_cleanup = project is not None and project_uses_factory(
                     project, getattr(request.app.state, "factory", None)
                 )
+                if require_session_cleanup:
+                    if project is None:
+                        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                    if not live_cleanup:
+                        raise OmnigentError(
+                            "Session cleanup is unavailable because Factory is off; archive "
+                            "and unfile sessions individually before deleting the project.",
+                            code=ErrorCode.CONFLICT,
+                            fields={"cleanup_code": "factory_off"},
+                        )
                 if live_cleanup:
                     if conversation_store is None:
                         raise OmnigentError("Session cleanup unavailable", code=ErrorCode.CONFLICT)
@@ -663,6 +681,7 @@ def create_projects_router(
                     )
                 if factory_data_available:
                     assert project is not None
+                    assert factory is not None
                     remaining = await asyncio.to_thread(
                         factory.tickets.count_project_tickets, project.id, limit=1
                     )
@@ -691,14 +710,19 @@ def create_projects_router(
                     assert project is not None
                     cleanup_users = await asyncio.to_thread(factory.project_cleanup_users, project)
                     if not await asyncio.to_thread(
-                        factory.prepare_project_deletion, project, require_empty=live_cleanup
+                        factory.prepare_project_deletion,
+                        project,
+                        require_empty=live_cleanup or require_session_cleanup,
                     ):
                         raise OmnigentError(
                             "Project cleanup is incomplete; retry deletion",
                             code=ErrorCode.CONFLICT,
                         )
                 deleted = await asyncio.to_thread(
-                    project_store.delete, project_id, user_id=user_id, require_empty=live_cleanup
+                    project_store.delete,
+                    project_id,
+                    user_id=user_id,
+                    require_empty=live_cleanup or require_session_cleanup,
                 )
             except OmnigentError as exc:
                 if live_cleanup and exc.fields.get("cleanup_code") == "members_remaining":
