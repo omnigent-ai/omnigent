@@ -471,6 +471,36 @@ describe("useMarkConversationSeen", () => {
     expect(lastPutBody()).toEqual({ last_seen: 6_000, unread: false });
   });
 
+  it("marks the thread seen on window focus as a focus_refresh host task", async () => {
+    const mod = await loadFresh();
+    // The module and host are loaded from the same fresh registry, so this
+    // config is the one the hook's focus listener reads.
+    const host = await import("@/lib/host");
+    mod.seedReadState([]);
+    setWindowFocused(false);
+    vi.useFakeTimers({ now: 5_000_000 });
+    const kinds: string[] = [];
+    host.setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => host.setOmnigentHostConfig({}));
+
+    renderHook(() => mod.useMarkConversationSeen("conv-1", 4_000));
+    expect(kinds).toEqual([]);
+
+    setWindowFocused(true);
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+
+    expect(mod.isConversationUnseen("conv-1", 4_000, "idle")).toBe(false);
+    expect(lastPutBody()).toEqual({ last_seen: 5_000, unread: false });
+    expect(kinds).toEqual(["focus_refresh"]);
+  });
+
   it("does NOT mark seen while the window is blurred", async () => {
     const mod = await loadFresh();
     mod.seedReadState([]);

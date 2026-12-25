@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -43,6 +44,172 @@ from omnigent.tools.builtins.spawn import (
     SysSessionSendTool,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.child_questions import question_event, question_family
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "direct",
+        "sibling",
+        "grandchild",
+        "mirror",
+        "stale",
+        "permission",
+        "generation",
+        "content",
+        "reused",
+        "metadata_type",
+        "question_count",
+        "question_options",
+        "question_text",
+        "question_extra",
+        "question_depth",
+        "answer_text",
+        "answer_unicode",
+        "answer_count",
+        "answer_array",
+    ],
+)
+async def test_answer_question_authority(
+    db_uri: str, scenario: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.tools.builtins.spawn import SysSessionAnswerQuestionTool
+
+    async with question_family(db_uri, "claude-native") as family:
+        caller_id = family.parent_id
+        if scenario == "sibling":
+            caller_id = family.store.create_conversation(
+                kind="sub_agent", parent_conversation_id=family.parent_id, title="worker:sibling"
+            ).id
+        if scenario == "grandchild":
+            family.child_id = family.store.create_conversation(
+                kind="sub_agent",
+                parent_conversation_id=family.child_id,
+                title="worker:grandchild",
+                agent_id=family.store.get_conversation(family.child_id).agent_id,
+                harness_override="claude-native",
+            ).id
+        event = question_event("claude-native", "Color?", ["Blue"])
+        if scenario == "metadata_type":
+            event["params"]["extra"] = {"value": False}
+        questions = event["params"]["ask_user_question"]["questions"]
+        if scenario == "question_count":
+            questions.extend(
+                question_event("claude-native", str(index), ["Blue"])["params"][
+                    "ask_user_question"
+                ]["questions"][0]
+                for index in range(32)
+            )
+        if scenario == "question_options":
+            questions[0]["options"] = [{"label": str(index)} for index in range(33)]
+        if scenario == "question_text":
+            questions[0]["question"] = "x" * 16001
+        if scenario == "question_extra":
+            event["params"]["extra"] = "x" * 16001
+        if scenario == "question_depth":
+            nested = []
+            for _ in range(18):
+                nested = [nested]
+            event["params"]["extra"] = nested
+        encode_json = json.dumps
+
+        def encode_bounded(value: Any, *args: Any, **kwargs: Any) -> str:
+            if isinstance(value, dict):
+                if (
+                    scenario.startswith("question_")
+                    and value.get("ask_user_question") is event["params"]["ask_user_question"]
+                ):
+                    pytest.fail("Oversized question reached JSON encoding")
+                if scenario.startswith("answer_") and (
+                    "Color?" in value or (scenario == "answer_count" and len(value) == 33)
+                ):
+                    pytest.fail("Oversized answer reached JSON encoding")
+            return encode_json(value, *args, **kwargs)
+
+        if scenario.startswith(("question_", "answer_")):
+            monkeypatch.setattr(json, "dumps", encode_bounded)
+        if scenario == "permission":
+            event["params"]["tool_name"] = "Bash"
+        await family.offer(event, "claude-native")
+        if scenario.startswith("question_"):
+            assert not family.deliveries
+            pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+            assert pending is not None and "assigned_parent" not in pending[1]["params"]
+            response = await family.client.post(
+                f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                json={"action": "decline"},
+            )
+            assert response.status_code == 202, response.text
+            assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+            return
+        generation = family.deliveries[-1]["generation"] if family.deliveries else "missing"
+        if scenario == "reused":
+            assert await family.answer() == {"status": "answered"}
+            await family.offer(event, "claude-native")
+            assert family.deliveries[-1]["generation"] != generation
+        if scenario == "mirror":
+            event["params"]["target_session_id"] = family.parent_id
+            pending_elicitations.record_publish(family.child_id, event)
+        if scenario == "metadata_type":
+            event["params"]["extra"] = {"value": 0}
+            pending_elicitations.record_publish(family.child_id, event)
+        if scenario == "stale":
+            pending_elicitations.resolve(family.child_id, "question")
+        content = {"Wrong key" if scenario == "content" else "Color?": "Blue"}
+        if scenario == "answer_text":
+            content = {"Color?": "x" * 16001}
+        if scenario == "answer_unicode":
+            content = {"Color?": "\u2603" * 3000}
+        if scenario == "answer_count":
+            content = {str(index): "Blue" for index in range(33)}
+        if scenario == "answer_array":
+            content = {"Color?": ["Blue"] * 513}
+        result = json.loads(
+            await SysSessionAnswerQuestionTool().dispatch_async(
+                parent_task_id="task",
+                parent_conversation_id=caller_id,
+                agent_id="agent",
+                agent_name="parent",
+                workspace_path=None,
+                arguments=json.dumps(
+                    {
+                        "conversation_id": family.child_id,
+                        "elicitation_id": "question",
+                        "generation": "old" if scenario == "generation" else generation,
+                        "action": "answer",
+                        "content": content,
+                    }
+                ),
+            )
+        )
+        if scenario == "direct":
+            assert result == {"status": "answered"}
+            assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        else:
+            expected_error = (
+                "not_direct_child"
+                if scenario in ("sibling", "grandchild")
+                else "invalid_content"
+                if scenario == "content" or scenario.startswith("answer_")
+                else "stale"
+            )
+            assert result == {"error": expected_error}
+            if scenario.startswith("answer_") or scenario == "metadata_type":
+                pending = pending_elicitations.lookup("question", conversation_id=family.child_id)
+                assert pending is not None
+                if scenario != "metadata_type":
+                    assert "assigned_parent" in pending[1]["params"]
+                response = await family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Blue"}},
+                )
+                assert response.status_code == 202, response.text
+                assert (
+                    pending_elicitations.lookup("question", conversation_id=family.child_id)
+                    is None
+                )
 
 
 @dataclass
