@@ -5001,8 +5001,14 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
         host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
     )
 
-    assert fake.resumed == ([host.sandbox_id] if resumed else [])
-    assert len(fake.host_starts) == (1 if resumed else 0)
+    # A resume re-arms the row for the token its restarted host presents; a skip keeps
+    # the sleeping host's token.
+    original = "tok-" + host.host_id[:6]
+    assert (host_store.resolve_launch_token(host.host_id, original) is None) is resumed
+    if resumed:
+        (started,) = fake.host_starts
+        assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+        assert host_store.is_online(host.host_id) is True
     # The wake finished its lease, so the next wake can claim it.
     current = host_store.get_host(host.host_id)
     assert current is not None
