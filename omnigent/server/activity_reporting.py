@@ -30,13 +30,16 @@ didn't reach is absent.
     ``"denied"`` (an input policy denied it), ``"rejected"`` (the dispatcher refused it)
     or ``"persisted_as_failure"`` (stored as a failed turn), for an event that starts,
     steers or stops a turn. ``policy_verdict``: ``"allow"`` when an input policy ran and
-    passed, its verdict when it denied the event.
+    passed, its verdict when it denied the event. A run of transcript items an events
+    batch stores in one call reports each item once the run is stored; a run that fails
+    reports none of its items.
 ``session.status``
     A status edge a session's harness reported, reported at once rather than with the
     ``session.input`` that carried it. A trailing idle that a failed session holds back
     from its shown status is still reported. ``status``, ``response_id``,
-    ``turn_outcome``, ``turn_completed``, ``error_code`` (the turn error's code), and
-    ``harness`` when the server resolved the session's harness to handle the status.
+    ``turn_outcome`` (a string), ``turn_completed`` (a bool), each ``None`` when the
+    harness sent another type, ``error_code`` (the turn error's code), and ``harness``
+    when the server resolved the session's harness to handle the status.
 ``session.turn_ended``
     A turn relayed from a session's runner ended, reported once the relay has stored
     its terminal event; ``body`` is that event. ``response_id`` (the turn's),

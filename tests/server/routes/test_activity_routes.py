@@ -342,7 +342,7 @@ async def _transcript_items_in_a_batch(
         "type": "external_conversation_item",
         "data": {"item_type": "message", "item_data": item_data, "response_id": "resp_1"},
     }
-    # A run of transcript items is stored in one call, and each reports as it would alone.
+    # A run of transcript items is stored in one call, and each reports once the run is stored.
     response = await _post(client, session_id, [item])
     assert response.status_code == 202, response.text
     (reported,) = observer.reports
@@ -607,7 +607,8 @@ async def test_each_status_reports_once_in_order(
     session_id = await _session(client, _OPENCODE)
     observer = observe_activity()
     events = [
-        _status("running", "resp_1"),
+        # Turn fields that aren't a string and a bool are reported as None.
+        _status("running", "resp_1", turn_outcome={}, turn_completed=[]),
         _status("idle", "resp_1", turn_completed=True, turn_outcome="completed"),
         _status("running", "resp_2"),
         _status("failed", "resp_2", output="It broke."),

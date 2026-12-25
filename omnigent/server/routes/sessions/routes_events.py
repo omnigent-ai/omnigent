@@ -1648,7 +1648,7 @@ def register_events_routes(
                         ],
                         conversation_store,
                     )
-                    # Stored in one call, each item reports as it would posted alone.
+                    # Each item reports once the run is stored; a run that fails reports none.
                     for event in events:
                         report_activity(
                             "session.input",
@@ -4016,14 +4016,17 @@ def register_events_routes(
                 background_tasks=bg_tasks,
                 blocked_on=blocked_on,
             )
+            # The event's data isn't checked for these, so another type is reported as None.
+            sent_outcome = data.get("turn_outcome")
+            sent_completed = data.get("turn_completed")
             report_activity(
                 "session.status",
                 session_id=session_id,
                 conversation=conv,
                 status=status,
                 response_id=response_id,
-                turn_outcome=data.get("turn_outcome"),
-                turn_completed=data.get("turn_completed"),
+                turn_outcome=sent_outcome if isinstance(sent_outcome, str) else None,
+                turn_completed=sent_completed if isinstance(sent_completed, bool) else None,
                 error_code=status_error.code if status_error is not None else None,
                 **({"harness": harness} if harness_resolved else {}),
             )
