@@ -855,6 +855,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
         "OMNIGENT_CLAUDE_LAUNCHER",
+        # Claude native project .mcp.json consent switch (decline); not a secret.
+        "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS",
         # claude-sdk executor reads this and forwards it as CLAUDE_CODE_ENTRYPOINT;
         # the daemon→runner strip would otherwise drop it. Not a secret.
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",

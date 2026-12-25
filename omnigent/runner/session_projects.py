@@ -307,7 +307,7 @@ async def _updatable_snapshot(
         return None, f"session could not be read: {exc}"
     level = current.get("permission_level")
     # Refuse here so a readable foreign session is never "unchanged".
-    if isinstance(level, int) and level < LEVEL_OWNER:
+    if isinstance(level, int) and level != LEVEL_OWNER:
         if set_project:
             return None, "only the session's owner can change its project"
         return None, "only the session's owner can update it"
