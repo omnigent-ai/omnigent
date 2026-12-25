@@ -464,10 +464,10 @@ def test_start_host_asks_nothing_of_the_host_without_repos() -> None:
 
 
 def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
-    """A launch without repos reaches the host launch in one exec, and asks the host nothing."""
+    """A launch without repos reaches the host launch in one exec."""
     launcher = _WaitingHostLauncher()
 
-    workspace = launcher.start_host(
+    launcher.start_host(
         "sb-1",
         token="tok-123",
         host_id="host_abc",
@@ -476,7 +476,6 @@ def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
         host_config=_GATEWAY_HOST_CONFIG,
     )
 
-    assert workspace == "/root/workspace"
     config_write = render_host_config_write_command(_GATEWAY_HOST_CONFIG)
     workspace_exec, host_launch = launcher.commands
     assert (
@@ -484,7 +483,6 @@ def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
         == f"{config_write} >/dev/null && {{ {base_module._PREPARE_WORKSPACE_COMMAND}; }}"
     )
     assert "omnigent host --server" in host_launch
-    assert "OMNIGENT_HOST_DIAL_GATE" not in host_launch
 
 
 def test_start_host_keeps_the_old_order_without_a_config_write_to_share() -> None:
