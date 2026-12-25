@@ -224,6 +224,7 @@ from fastapi import HTTPException
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.sandboxes.base import (
@@ -319,6 +320,8 @@ def _managed_host_online_timeout_s() -> int:
 
 MANAGED_HOST_ONLINE_TIMEOUT_S = _managed_host_online_timeout_s()
 _MANAGED_RECOVERY_HEARTBEAT_S = 20
+_RECOVERY_POLL_INTERVAL_S = 0.5
+_RECOVERY_POLL_MAX_INTERVAL_S = 2.0
 _ONLINE_POLL_INTERVAL_S = 1.0
 _ONLINE_POLL_MAX_INTERVAL_S = 5.0
 
@@ -4528,6 +4531,22 @@ async def launch_managed_host(
         )
 
 
+# Only the lease holder signals completion. Each sibling reads its own result from the store.
+_local_recoveries: WorkspaceScopedCache[tuple[asyncio.AbstractEventLoop, str], asyncio.Event] = (
+    WorkspaceScopedCache()
+)
+
+
+async def _wait_for_host_change(delay: float, signal: asyncio.Event | None) -> None:
+    """A local change can wake the next store check early; other replicas need the timer."""
+    if signal is None:
+        await asyncio.sleep(delay)
+    else:
+        with suppress(TimeoutError):
+            async with asyncio.timeout(delay):
+                await signal.wait()
+
+
 async def relaunch_managed_host(
     *,
     config: ManagedSandboxDeployment,
@@ -4545,10 +4564,15 @@ async def relaunch_managed_host(
         claimed = await asyncio.to_thread(host_store.claim_managed_recovery, host, token)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    key = (asyncio.get_running_loop(), host.host_id)
     if not claimed:
         try:
             async with asyncio.timeout(MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S):
+                deadline = time.monotonic() + MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S
+                poll_interval_s = _RECOVERY_POLL_INTERVAL_S
                 while True:
+                    # Capture before the read so completion during the read is not lost.
+                    finished = _local_recoveries.get(key)
                     try:
                         result = await asyncio.to_thread(
                             host_store.managed_recovery_result, host.host_id
@@ -4562,7 +4586,14 @@ async def relaunch_managed_host(
                             sandbox_id=result[1],
                             sandbox_provider=host.sandbox_provider,
                         )
-                    await asyncio.sleep(0.5)
+                    # Leave room for a final check at the original cadence.
+                    remaining = deadline - time.monotonic()
+                    delay = min(
+                        poll_interval_s,
+                        max(_RECOVERY_POLL_INTERVAL_S, remaining - _RECOVERY_POLL_INTERVAL_S),
+                    )
+                    await _wait_for_host_change(delay, finished)
+                    poll_interval_s = min(poll_interval_s * 2, _RECOVERY_POLL_MAX_INTERVAL_S)
         except TimeoutError as exc:
             raise HTTPException(
                 status_code=504,
@@ -4581,6 +4612,8 @@ async def relaunch_managed_host(
                 _logger.warning("Failed to renew sandbox recovery lease", exc_info=True)
 
     heartbeat = asyncio.create_task(renew())
+    finished = asyncio.Event()
+    _local_recoveries[key] = finished
     result = None
     try:
         result = await _relaunch_managed_host(
@@ -4611,6 +4644,10 @@ async def relaunch_managed_host(
                 )
             except Exception:
                 _logger.warning("Failed to finish sandbox recovery lease", exc_info=True)
+            finally:
+                if _local_recoveries.get(key) is finished:
+                    _local_recoveries.pop(key)
+                finished.set()
 
 
 async def _relaunch_managed_host(
@@ -5181,12 +5218,7 @@ async def _wait_for_host_online(
             if remaining <= 0:
                 break
             delay = min(poll_interval_s, remaining)
-            if registered is None:
-                await asyncio.sleep(delay)
-            else:
-                with suppress(TimeoutError):
-                    async with asyncio.timeout(delay):
-                        await registered.wait()
+            await _wait_for_host_change(delay, registered)
             poll_interval_s = min(poll_interval_s * 2, _ONLINE_POLL_MAX_INTERVAL_S)
     raise HTTPException(
         status_code=502,
