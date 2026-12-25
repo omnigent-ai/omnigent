@@ -1733,6 +1733,7 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
 
     env = startup_env
     session_id = await _create(env, initial_input=_INPUT if with_first else None)
+    observer = observe_activity()
     texts = [_TEXT] if with_first else []
     for text in ("Second startup instruction", "Third startup instruction"):
         event = {
@@ -1824,6 +1825,19 @@ async def test_accepts_followups_before_provisioning_and_delivers_in_order(
     turns = [event for event in forwarded if event.get("type") == "message"]
     assert [turn["content"][-1]["text"] for turn in turns] == texts
     assert env.conv_store.list_pending_inputs(session_id) == []
+    for text in ("Second startup instruction", "Third startup instruction"):
+        # Saving a follow-up logs 202 with no outcome, as its retry does, and
+        # delivering it logs its outcome with no HTTP status.
+        logs = [
+            (r.session_id, r.http_status, r.attributes.get("outcome"))
+            for r in observer.named("session.input")
+            if r.body.data["content"][-1]["text"] == text
+        ]
+        assert logs == [
+            (session_id, 202, None),
+            (session_id, 202, None),
+            (session_id, None, "accepted"),
+        ]
     if question_wake:
         assert wake_rejection is not None
         assert wake_rejection.http_status == 409

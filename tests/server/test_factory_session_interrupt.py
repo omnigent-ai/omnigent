@@ -643,16 +643,16 @@ async def test_lead_interrupt_matches_a_persons_stop(
                     assert turn.cancelled()
                     if state in ("lead", "remote"):
                         # Tool stops have no HTTP response, including across replicas.
-                        # Ignore logs from replicas that refused routing.
+                        # Ignore logs from replicas that refused routing, and the
+                        # interruption marker the runner saves once the turn is cancelled.
                         (stop,) = [
                             r
                             for r in observer.named("session.input")
-                            if r.session_id == target and r.error is None
+                            if r.session_id == target
+                            and r.error is None
+                            and r.body.type == "interrupt"
                         ]
-                        assert (stop.body.type, stop.http_status) == (
-                            "interrupt",
-                            None if as_tool else 202,
-                        )
+                        assert stop.http_status == (None if as_tool else 202)
                     assert target not in receiver.state.active_turns
                     assert store.get_item(target, original[0].id).data == original[0].data
                     outcomes.append(
