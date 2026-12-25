@@ -10517,6 +10517,7 @@ async def _forward_event_to_runner(
                 runner_body["content"] = await role_backlog.content(
                     conv, runner_body["content"], waiting_inputs, context_harness
                 )
+    runner_body.pop(LLM_POLICY_ALLOW_FIELD, None)
     if body.type == "message" and agent is not None:
         llm_policy_allow_seconds = await asyncio.to_thread(_llm_policy_allow_seconds, conv, agent)
         if llm_policy_allow_seconds is not None:

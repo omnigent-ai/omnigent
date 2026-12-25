@@ -11294,8 +11294,9 @@ def _llm_policy_allow_seconds(conv: Conversation, agent: Agent) -> float | None:
     """How long the runner may allow the session's LLM-phase checks without asking.
 
     The window is no longer than the server's own policy caches would reuse the
-    same no-policy answer, so a policy change reaches the LLM phases as soon as
-    it reaches every server replica.
+    same no-policy answer, so a policy added through the API reaches the LLM
+    phases at the next turn or within that window; ``sys_add_policy`` closes it
+    at once.
 
     :param conv: The session's conversation row, read in this request.
     :param agent: The session's agent row, read in this request.
