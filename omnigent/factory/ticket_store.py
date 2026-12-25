@@ -2808,6 +2808,54 @@ class SqlAlchemyProjectTicketStore:
             self._session_immediate, "update_ticket_notification_route", write
         )
 
+    def save_agent_mentions(
+        self,
+        event: TicketEvent,
+        mention_ids: Sequence[str],
+        *,
+        enabled: Callable[[], bool],
+        accepted: bool = False,
+    ) -> TicketEvent | None:
+        """Claim one fan-out, or acknowledge a standalone claim, without advancing its route."""
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("mention delivery requires its workspace scope")
+
+        def write(session: Session) -> TicketEvent | None:
+            row = get_envelope_row(
+                session,
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                with_for_update=True,
+            )
+            if row is None or row.notification_state != NOTIFICATION_PENDING:
+                return None
+            metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
+            route = metadata.get("immediate_route")
+            # Session lookups run outside the lock. Any change invalidates their exclusions.
+            if route != event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route"):
+                return None
+            if accepted:
+                saved = metadata.get(AGENT_MENTIONS_KEY, {})
+                if route or not all(key in saved for key in mention_ids):
+                    return None
+                claims = {**saved, **dict.fromkeys(mention_ids, "accepted")}
+            else:
+                if AGENT_MENTIONS_KEY in metadata:
+                    return None
+                claims = dict.fromkeys(mention_ids, "spent")
+            payload = {
+                **row.payload,
+                BATCH_PAYLOAD_KEY: {**metadata, AGENT_MENTIONS_KEY: claims},
+            }
+            if not enabled() or not _update_notifications(
+                session, [(row, NOTIFICATION_PENDING)], [payload]
+            ):
+                return None
+            set_committed_value(row, "payload", payload)
+            return _event(row, self._session_ids)
+
+        return run_write_transaction(self._session_immediate, "save_ticket_agent_mentions", write)
+
     def reserve_notification_batch(
         self,
         events: Sequence[TicketEvent],
