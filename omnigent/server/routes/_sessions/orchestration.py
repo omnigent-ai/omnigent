@@ -201,7 +201,7 @@ from omnigent.server.bundles import (
 from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, runner_status_snapshot_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
@@ -11742,6 +11742,7 @@ def _relinquish_session_live_state(session_id: str) -> None:
     _session_response_opener_cache.pop(session_id, None)
     _session_forwarded_input_ids.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
+    _runner_relayed_elicitation_ids.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
 
 
@@ -12593,7 +12594,7 @@ async def _relay_runner_stream_once(
             "GET",
             f"/v1/sessions/{session_id}/stream"
             "?accepts_inferred_status=true&accepts_input_only_failures=true"
-            "&accepts_status_snapshot=true",
+            + ("&accepts_status_snapshot=true" if runner_status_snapshot_enabled() else ""),
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()

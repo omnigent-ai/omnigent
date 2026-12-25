@@ -66,7 +66,7 @@ def _listed_status(client: httpx.Client, session_id: str) -> str | None:
 def test_stop_clears_a_stale_running_session(
     tmp_path: Path, isolated_mock_llm_server_url: str, stop_type: str
 ) -> None:
-    """A lost idle edge heals when the runner stream reopens, and Stop keeps it ``idle``."""
+    """Stop on an idle session whose row still says ``running`` settles it to ``idle``."""
     mock = isolated_mock_llm_server_url
     env = {
         "OMNIGENT_AUTH_PROVIDER": "header",
@@ -115,8 +115,8 @@ def test_stop_clears_a_stale_running_session(
             stored = store.get_conversation(session_id)
             assert stored is not None and stored.live_status == "running", "precondition"
             stack.restart_server()
-            poll_until(lambda: _snapshot_status(client, session_id) == "idle", timeout_s=30)
-            assert _listed_status(client, session_id) == "idle"
+            assert _snapshot_status(client, session_id) == "running", "precondition"
+            assert _listed_status(client, session_id) == "running", "precondition"
 
             stopped = client.post(f"/v1/sessions/{session_id}/events", json={"type": stop_type})
             assert stopped.status_code < 400, stopped.text
