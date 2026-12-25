@@ -117,10 +117,11 @@ export function useSpacesEnabled(): boolean {
 }
 
 /** The spaces the viewer owns. */
-export function useSpaces() {
+export function useSpaces(enabled = true) {
   return useQuery({
     queryKey: SPACE_LIST_KEY,
     queryFn: ({ signal }) => listSpaces(signal),
+    enabled,
   });
 }
 

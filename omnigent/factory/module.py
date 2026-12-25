@@ -346,6 +346,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
+        require_no_home_space = (
+            "expected_home_space_id" in changes
+            and changes["expected_home_space_id"] is None
+            and changes.get("home_space_id") is not None
+        )
         expected_home_space_id = changes.pop("expected_home_space_id", None)
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
@@ -367,6 +372,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             changes=changes,
             expected_config=request.headers.get("if-match"),
             expected_home_space_id=expected_home_space_id,
+            require_no_home_space=require_no_home_space,
             authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
         )
         if project is None:

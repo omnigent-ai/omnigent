@@ -1807,7 +1807,7 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
 export async function setHomeSpace(
   projectId: string,
   spaceId: string | null,
-  expectedHomeSpaceId?: string,
+  expectedHomeSpaceId?: string | null,
 ): Promise<FactorySettings> {
   const path = projectPath(projectId, "/factory/settings");
   const res = await authenticatedFetch(path, {

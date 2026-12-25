@@ -113,6 +113,8 @@ function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
 
 function stubServer({
   homeSpaceId,
+  mandate = "",
+  betaAvailable = true,
   omitHomeSpaceField = false,
   refusesExpectedHomeSpace = false,
   spaces = [
@@ -123,6 +125,8 @@ function stubServer({
   missingSpaceIds = new Set<string>(),
 }: {
   homeSpaceId: string | null;
+  mandate?: string;
+  betaAvailable?: boolean;
   omitHomeSpaceField?: boolean;
   refusesExpectedHomeSpace?: boolean;
   spaces?: Space[];
@@ -138,8 +142,8 @@ function stubServer({
   const settings = () => ({
     project_id: PROJECT_ID,
     enabled: true,
-    beta_available: true,
-    mandate: "",
+    beta_available: betaAvailable,
+    mandate,
     stages: { stages: [{ id: "open", name: "Open" }] },
     permission_level: LEVEL_MANAGE,
     ...(ownership.owned
@@ -182,7 +186,7 @@ function stubServer({
         }
         const patch = body as {
           home_space_id?: string | null;
-          expected_home_space_id?: string;
+          expected_home_space_id?: string | null;
         };
         if (refusesExpectedHomeSpace && "expected_home_space_id" in patch) {
           return Response.json(
@@ -301,12 +305,144 @@ function renderWithProviders(
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
   ownership.owned = true;
   ownership.real = false;
   vi.unstubAllGlobals();
 });
 
 describe("Factory Home Space", () => {
+  it.each([
+    { label: "no spaces", spaces: [] },
+    {
+      label: "only templates",
+      spaces: [makeSpace("tpl_1", "Blueprint", { share_mode: "template" })],
+    },
+  ])("keeps the unlinked Home state without a suggestion for $label", async ({ spaces }) => {
+    const server = stubServer({ homeSpaceId: null, mandate: "Ship the board.", spaces });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    await screen.findByRole("navigation", { name: "Project views" });
+    await waitFor(() => expect(server.requests.some((r) => r.path === "/v1/spaces")).toBe(true));
+    expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
+    expect(screen.queryByTestId("factory-home-space")).not.toBeInTheDocument();
+  });
+
+  it.each([false, true])(
+    "conditionally accepts one Home candidate (conflict: %s)",
+    async (conflict) => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        spaces: [
+          makeSpace("overview_1", "Project Overview"),
+          makeSpace("tpl_1", "Blueprint", { share_mode: "template" }),
+        ],
+      });
+      renderWithProviders(
+        <>
+          <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+          <Toaster />
+        </>,
+      );
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      expect(notice).toHaveTextContent("Project Overview is ready for this project's Home tab.");
+      expect(within(notice).getByRole("button", { name: "Choose…" })).toBeInTheDocument();
+      const readsBefore = server.requests.filter((r) => r.path === `${PROJECT}/factory`).length;
+      if (conflict) server.homeSpaceId = "overview_1";
+      fireEvent.click(within(notice).getByRole("button", { name: "Set as Home" }));
+      await screen.findByRole("link", { name: "Home" });
+      await waitFor(() =>
+        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
+      );
+      expect(server.requests.filter((r) => r.method === "PATCH")).toEqual([
+        {
+          method: "PATCH",
+          path: `${PROJECT}/factory/settings`,
+          body: { home_space_id: "overview_1", expected_home_space_id: null },
+        },
+      ]);
+      await waitFor(() =>
+        expect(
+          server.requests.filter((r) => r.path === `${PROJECT}/factory`).length,
+        ).toBeGreaterThan(readsBefore),
+      );
+      if (conflict)
+        expect(
+          await screen.findByText(
+            "The Home space was already set. Showing the current Home space.",
+          ),
+        ).toBeInTheDocument();
+      const nav = screen.getByRole("navigation", { name: "Project views" });
+      expect(within(nav).getByRole("link", { name: "Board" })).toHaveAttribute(
+        "aria-current",
+        "page",
+      );
+      fireEvent.click(within(nav).getByRole("link", { name: "Home" }));
+      expect(await screen.findByText("Space content for Project Overview")).toBeInTheDocument();
+    },
+  );
+
+  it("opens the existing picker for several candidates", async () => {
+    stubServer({ homeSpaceId: null, mandate: "Ship the board." });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Choose Home space…" }));
+    const dialog = await screen.findByTestId("factory-home-space-dialog");
+    expect(await within(dialog).findAllByRole("radio")).toHaveLength(2);
+    expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
+  });
+
+  it.each(["viewer", "linked", "spaces off", "beta off", "old server"])(
+    "does not suggest or read candidates for %s",
+    async (scenario) => {
+      ownership.owned = scenario !== "viewer";
+      const server = stubServer({
+        homeSpaceId: scenario === "linked" ? "overview_1" : null,
+        mandate: "Ship the board.",
+        betaAvailable: scenario !== "beta off",
+        omitHomeSpaceField: scenario === "old server",
+      });
+      renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+        { spaces: scenario !== "spaces off" },
+      );
+      if (scenario === "beta off") await screen.findByTestId("factory-ticket-board");
+      else await screen.findByRole("navigation", { name: "Project views" });
+      expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+      expect(server.requests.filter((r) => r.path === "/v1/spaces")).toHaveLength(0);
+    },
+  );
+
+  it("keeps the mandate notice ahead of a Home space suggestion", async () => {
+    stubServer({ homeSpaceId: null });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    expect(await screen.findByRole("note", { name: "Project mandate" })).toBeInTheDocument();
+    expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+  });
+
+  it("keeps dismissal for this project after a remount", async () => {
+    stubServer({ homeSpaceId: null, mandate: "Ship the board." });
+    const view = renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss Home space suggestion" }));
+    expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+    view.unmount();
+    const server = stubServer({ homeSpaceId: null, mandate: "Ship the board." });
+    renderWithProviders(
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+    );
+    await screen.findByRole("navigation", { name: "Project views" });
+    await waitFor(() => expect(server.requests.some((r) => r.path === "/v1/spaces")).toBe(true));
+    expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+  });
+
   it("hides the Home tab when no space is linked, and shows Home first once linked while keeping Board default", async () => {
     const unlinked = stubServer({ homeSpaceId: null });
     const { unmount } = renderWithProviders(
@@ -325,7 +461,7 @@ describe("Factory Home Space", () => {
       "page",
     );
     expect(screen.queryByTestId("factory-home-space")).not.toBeInTheDocument();
-    expect(unlinked.requests.some((r) => r.path.startsWith("/v1/spaces"))).toBe(false);
+    expect(unlinked.requests.some((r) => /^\/v1\/spaces\//.test(r.path))).toBe(false);
     unmount();
 
     const linked = stubServer({ homeSpaceId: "overview_1" });

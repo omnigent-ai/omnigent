@@ -1,0 +1,97 @@
+import { useMemo } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { HouseIcon, XIcon } from "lucide-react";
+import { toast } from "sonner";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { factoryKeys, setHomeSpace, writeErrorMessage } from "@/lib/factoryApi";
+import { ApiError } from "@/lib/sessionsApi";
+import { createStoredPreference } from "@/lib/storedChoicePreference";
+import type { Space } from "@/spaces/api/spaceApi";
+
+export function FactoryHomeSpaceNotice({
+  projectId,
+  candidates,
+  onChoose,
+}: {
+  projectId: string;
+  candidates: readonly Space[];
+  onChoose: () => void;
+}) {
+  const queryClient = useQueryClient();
+  const dismissal = useMemo(
+    () =>
+      createStoredPreference<boolean>(
+        `omnigent.factoryBoard.homeSpaceDismissed.${projectId}`,
+        (stored) => stored === "true",
+        false,
+      ),
+    [projectId],
+  );
+  const dismissed = dismissal.use();
+  const save = useMutation({
+    mutationFn: (spaceId: string) => setHomeSpace(projectId, spaceId, null),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(factoryKeys.settings(projectId), updated);
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+        toast("The Home space was already set. Showing the current Home space.");
+      }
+    },
+  });
+  if (dismissed || candidates.length === 0) return null;
+  const onlyCandidate = candidates.length === 1 ? candidates[0] : null;
+  return (
+    <div className="mx-4 mb-3">
+      <Alert
+        role="note"
+        aria-label="Home space"
+        className="flex flex-wrap items-center gap-3 *:[svg]:translate-y-0"
+      >
+        <HouseIcon aria-hidden className="size-4 shrink-0" />
+        <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
+          {onlyCandidate
+            ? `${onlyCandidate.name} is ready for this project's Home tab.`
+            : "Choose a space for this project's Home tab."}
+        </AlertDescription>
+        {onlyCandidate ? (
+          <>
+            <Button
+              size="sm"
+              disabled={save.isPending}
+              onClick={() => save.mutate(onlyCandidate.id)}
+            >
+              {save.isPending && <Spinner className="size-4" aria-label="Saving Home space" />}
+              Set as Home
+            </Button>
+            <Button variant="outline" size="sm" disabled={save.isPending} onClick={onChoose}>
+              Choose…
+            </Button>
+          </>
+        ) : (
+          <Button size="sm" onClick={onChoose}>
+            Choose Home space…
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Dismiss Home space suggestion"
+          title="Not now"
+          onClick={() => dismissal.write(true)}
+        >
+          <XIcon aria-hidden className="size-4" />
+        </Button>
+        {save.isError && !(save.error instanceof ApiError && save.error.status === 409) && (
+          <p role="alert" className="w-full text-sm text-destructive">
+            Couldn’t set the Home space: {writeErrorMessage(save.error)}
+          </p>
+        )}
+      </Alert>
+    </div>
+  );
+}

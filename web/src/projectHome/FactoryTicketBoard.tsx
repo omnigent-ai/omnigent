@@ -111,12 +111,13 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
-import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryHomeSpaceNotice } from "./FactoryHomeSpaceNotice";
+import { homeSpaceCandidates, FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useSpaces, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
@@ -968,6 +969,15 @@ function FactoryProjectHome({
     canManageMandate &&
     mandateProposals.known &&
     (proposalWaiting || (setupVisible === false && mandateEmpty));
+  // Suggest a Home space only once setup is known to be done, so one prompt shows at a time.
+  const homeSpaceNotice =
+    setupVisible === false &&
+    owner &&
+    spacesEnabled &&
+    settings.data?.beta_available === true &&
+    "home_space_id" in settings.data &&
+    !settings.data.home_space_id;
+  const homeSpaces = useSpaces(homeSpaceNotice);
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -1101,7 +1111,7 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
-              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              // With the Lead's chat open, the setup prompt moves into it, so one shows at a time.
               setupPrompt={
                 mandateNotice ? (
                   <div className="mx-4 mb-3">
@@ -1125,6 +1135,13 @@ function FactoryProjectHome({
                   </div>
                 ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
+                ) : homeSpaceNotice ? (
+                  <FactoryHomeSpaceNotice
+                    key={projectId}
+                    projectId={projectId}
+                    candidates={homeSpaceCandidates(homeSpaces.data ?? [])}
+                    onChoose={() => setHomeSpaceDialogOpen(true)}
+                  />
                 ) : null
               }
               viewerId={viewerId}

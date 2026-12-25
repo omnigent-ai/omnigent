@@ -638,6 +638,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
         expected_home_space_id: str | None = None,
+        require_no_home_space: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -654,6 +655,7 @@ class SqlAlchemyFactorySettingsStore:
         :param expected_config: The full project config for opt-in, or the quoted work rules
             ETag for a registry edit. Both are checked under the project lock.
         :param expected_home_space_id: If given, unlink only this Home space under the lock.
+        :param require_no_home_space: Link only if no Home space is set under the lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -679,6 +681,8 @@ class SqlAlchemyFactorySettingsStore:
             or checked[HOME_SPACE_SETTING] is not None
         ):
             raise _invalid("expected_home_space_id requires unlinking a valid Home space id")
+        if require_no_home_space and checked.get(HOME_SPACE_SETTING) is None:
+            raise _invalid("require_no_home_space requires linking a Home space")
         enabled = checked.get("enabled")
 
         def write(session: Session) -> Project | None:
@@ -698,7 +702,7 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
-            if expected_home_space_id is not None:
+            if expected_home_space_id is not None or require_no_home_space:
                 current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
                 if current != expected_home_space_id:
                     raise OmnigentError(

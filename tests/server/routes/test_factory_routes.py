@@ -1074,19 +1074,22 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("current_id", "expectation", "status", "remaining_id"),
+    ("current_id", "target_id", "expectation", "status", "remaining_id"),
     [
-        ("overview_1", {"expected_home_space_id": "overview_1"}, 200, None),
-        ("ops_2", {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
-        (None, {"expected_home_space_id": "overview_1"}, 409, None),
-        ("overview_1", {}, 200, None),
+        ("overview_1", None, {"expected_home_space_id": "overview_1"}, 200, None),
+        ("ops_2", None, {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
+        (None, None, {"expected_home_space_id": "overview_1"}, 409, None),
+        ("overview_1", None, {}, 200, None),
+        (None, "overview_1", {"expected_home_space_id": None}, 200, "overview_1"),
+        ("ops_2", "overview_1", {"expected_home_space_id": None}, 409, "ops_2"),
     ],
 )
-async def test_home_space_unlink_compares_the_expected_id(
+async def test_home_space_write_compares_the_expected_id(
     server: Any,
     db_uri: str,
     current_id: str | None,
-    expectation: dict[str, str],
+    target_id: str | None,
+    expectation: dict[str, str | None],
     status: int,
     remaining_id: str | None,
 ) -> None:
@@ -1097,7 +1100,7 @@ async def test_home_space_unlink_compares_the_expected_id(
     assert linked.status_code == 200, linked.text
 
     unlinked = await client.patch(
-        url, json={"home_space_id": None, **expectation}, headers=AS_ALICE
+        url, json={"home_space_id": target_id, **expectation}, headers=AS_ALICE
     )
     assert unlinked.status_code == status, unlinked.text
     if status == 409:
@@ -1106,7 +1109,7 @@ async def test_home_space_unlink_compares_the_expected_id(
         assert error["message"] == "The Home space changed."
         assert error["details"] == {"home_space_id": current_id}
     else:
-        assert unlinked.json()["home_space_id"] is None
+        assert unlinked.json()["home_space_id"] == target_id
     settings = (await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)).json()
     assert settings["home_space_id"] == remaining_id
 
