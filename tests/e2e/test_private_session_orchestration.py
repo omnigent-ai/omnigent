@@ -468,7 +468,7 @@ def test_private_manager_launch_send_read_and_sharing(
                 )
                 assert delivered.get("queued") is True or "item_id" in delivered
                 model_requests = json.dumps(get_mock_requests(mock))
-                # No owner-private refusal, in its current or earlier wording, reached the model.
+                # No owner-private refusal reached the model.
                 # Compare a short list, so a failure doesn't diff the whole request log.
                 refusals = [
                     phrase
