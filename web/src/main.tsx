@@ -193,7 +193,16 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   );
 }
 
-const bootConversationId = conversationIdFromPath(window.location.pathname, (path) => path);
+function decodedBootConversationId(): string | undefined {
+  const pathId = conversationIdFromPath(window.location.pathname, (path) => path);
+  try {
+    return pathId === undefined ? undefined : decodeURIComponent(pathId);
+  } catch {
+    return undefined;
+  }
+}
+
+const bootConversationId = decodedBootConversationId();
 const beforeFirstRender =
   bootConversationId === undefined || isTempConvId(bootConversationId)
     ? Promise.resolve()

@@ -370,7 +370,7 @@ export function switchToBeforeRender(conversationId: string, maxWaitMs: number):
     };
     const timer = setTimeout(done, maxWaitMs);
     streamSlotListeners.add(onSlot);
-    void useChatStore.getState().switchTo(conversationId).finally(done);
+    useChatStore.getState().switchTo(conversationId).then(done, done);
   });
 }
 
@@ -6937,8 +6937,22 @@ async function withSnapshotRetries<T>(
       }
       // eslint-disable-next-line no-await-in-loop
       await new Promise<void>((resolve) => {
-        if (offline) window.addEventListener("online", () => resolve(), { once: true });
-        else setTimeout(resolve, queryRetryDelay(failures, error));
+        if (!offline) {
+          setTimeout(resolve, queryRetryDelay(failures, error));
+          return;
+        }
+        const finish = () => {
+          window.removeEventListener("online", finish);
+          clearInterval(poll);
+          resolve();
+        };
+        const poll = setInterval(
+          () => {
+            if (navigator.onLine || !stillOpen()) finish();
+          },
+          queryRetryDelay(failures, error),
+        );
+        window.addEventListener("online", finish);
       });
       if (!stillOpen()) throw error;
       if (!offline) failures += 1;
