@@ -28,8 +28,12 @@ import {
   type SlackLinkInput,
   type SlackManagerRecovery,
 } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
-import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import {
+  projectHomePath,
+  PROJECT_CONNECTIONS_PARAM,
+  PROJECT_CONNECTION_PARAM,
+} from "@/projectHome/projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 import { useFactoryFeature } from "./useFactoryProject";
 
@@ -255,6 +259,7 @@ function EnabledSlackLinksSettings({
   const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const selectedRow = useConnectionSelection<HTMLLIElement>({
     selectedId: selectedConnectionId,
+    provider: "slack",
     found: currentLinks.some((candidate) => candidate.id === selectedConnectionId),
     pending: links.isPending,
     fetching: links.isFetching,
@@ -567,9 +572,34 @@ function LinkErrorMessage({ error }: { error: unknown }) {
   );
 }
 
+/** Clear a resolved deep link while retaining failed reads for Retry. */
+export function useResolvedConnectionLink(
+  provider: string | undefined,
+  id: string | undefined,
+  resolved: boolean,
+) {
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  useEffect(() => {
+    if (
+      !resolved ||
+      !provider ||
+      !id ||
+      searchParams.get(PROJECT_CONNECTIONS_PARAM) !== provider ||
+      searchParams.get(PROJECT_CONNECTION_PARAM) !== id
+    )
+      return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_CONNECTIONS_PARAM);
+    next.delete(PROJECT_CONNECTION_PARAM);
+    replaceSearchParams(next);
+  }, [provider, id, resolved, searchParams, replaceSearchParams]);
+}
+
 /** Resolve a connection only while a deep link is pending, paging sequentially if needed. */
 export function useConnectionSelection<Element extends HTMLElement>({
   selectedId,
+  provider,
   found,
   pending,
   fetching,
@@ -579,6 +609,7 @@ export function useConnectionSelection<Element extends HTMLElement>({
   onUnavailable,
 }: {
   selectedId?: string;
+  provider?: string;
   found: boolean;
   pending: boolean;
   fetching: boolean;
@@ -587,6 +618,11 @@ export function useConnectionSelection<Element extends HTMLElement>({
   fetchNextPage?: () => Promise<unknown>;
   onUnavailable?: () => void;
 }) {
+  useResolvedConnectionLink(
+    provider,
+    selectedId,
+    !pending && !fetching && !failed && (found || !hasNextPage),
+  );
   const selectedRow = useRef<Element>(null);
   const resolvedId = useRef<string | undefined>(undefined);
   useEffect(() => {

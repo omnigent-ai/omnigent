@@ -403,7 +403,7 @@ function TaskMenuItems({
     watcherLock: watcher.lock,
   };
   const actions = automationDetailActions(facts);
-  const shareAvailability = actions.find((action) => action.id === "share")!.availability;
+  const shareAvailability = actions.find((candidate) => candidate.id === "share")!.availability;
   const shareReason = shareAvailability.available ? undefined : shareAvailability.reason;
   // One action: disabled with the owner-only reason on a shared automation.
   function action(

@@ -5,7 +5,11 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { FactorySlackLinksSettings, useConnectionSelection } from "./FactorySlackLinksSettings";
+import {
+  FactorySlackLinksSettings,
+  useConnectionSelection,
+  useResolvedConnectionLink,
+} from "./FactorySlackLinksSettings";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   decodeTriggerPrompt,
@@ -22,7 +26,7 @@ import { automationPagePath } from "@/lib/automationFromSession";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { PROJECT_CONNECTIONS_PARAM, PROJECT_CONNECTION_PARAM } from "./projectHomeNavigation";
-import { Link, useRebasePath, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import { Link, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   factoryKeys,
@@ -94,12 +98,16 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
   const [slackOpen, setSlackOpen] = useState(false);
   const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
   const [requestedConnection, setRequestedConnection] = useState<{
     provider: string;
     id: string;
   } | null>(null);
   const [connectionUnavailable, setConnectionUnavailable] = useState(false);
+  useResolvedConnectionLink(
+    requestedConnection?.provider,
+    requestedConnection?.id,
+    connectionUnavailable,
+  );
   const onConnectionUnavailable = useCallback(() => {
     setConnectionUnavailable(true);
     setSlackOpen(false);
@@ -124,12 +132,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
       if (props.slackAvailable) setSlackOpen(true);
       else setConnectionUnavailable(true);
     }
-    if (provider !== "slack") return;
-    const next = new URLSearchParams(searchParams);
-    next.delete(PROJECT_CONNECTIONS_PARAM);
-    next.delete(PROJECT_CONNECTION_PARAM);
-    replaceSearchParams(next);
-  }, [available, searchParams, replaceSearchParams, setOpen, props.slackAvailable]);
+  }, [available, searchParams, setOpen, props.slackAvailable]);
   const [source, setSource] = useState<Source | null>(null);
   const preset =
     source &&
@@ -583,8 +586,6 @@ function RuleReadView({
   provider: ConnectionRuleProvider;
   selectedId?: string;
 }) {
-  const [searchParams] = useSearchParams();
-  const replaceSearchParams = useReplaceSearchParams();
   const item = useQuery({
     ...RULE_READ_OPTIONS,
     queryKey: ["factory", projectId, "connection-rule", provider, selectedId],
@@ -604,33 +605,14 @@ function RuleReadView({
   });
   const missing =
     item.error instanceof ApiError && item.error.status === 404 && item.error.code === "not_found";
-  useEffect(() => {
-    if (!selectedId || (!missing && !(item.isSuccess && rules.isSuccess))) return;
-    if (
-      searchParams.get(PROJECT_CONNECTION_PARAM) !== selectedId ||
-      searchParams.get(PROJECT_CONNECTIONS_PARAM) !== provider
-    )
-      return;
-    const next = new URLSearchParams(searchParams);
-    next.delete(PROJECT_CONNECTION_PARAM);
-    next.delete(PROJECT_CONNECTIONS_PARAM);
-    replaceSearchParams(next);
-  }, [
-    selectedId,
-    provider,
-    item.isSuccess,
-    rules.isSuccess,
-    missing,
-    searchParams,
-    replaceSearchParams,
-  ]);
   const selected = !missing && item.isSuccess ? item.data : undefined;
   const selectedRow = useConnectionSelection<HTMLLIElement>({
-    selectedId: selected?.id,
+    selectedId,
+    provider,
     found: selected != null,
-    pending: item.isPending,
+    pending: item.isPending || (!missing && !rules.isSuccess),
     fetching: item.isFetching,
-    failed: false,
+    failed: item.isError && !missing,
   });
   const rows = missing
     ? []

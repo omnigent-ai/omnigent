@@ -2694,14 +2694,13 @@ describe("Factory watcher detail controls", () => {
       else if (interaction === "click") await user.click(wrapper);
       else {
         if (control === "task-detail-edit" && state === "active") {
-          for (let step = 0; step < 20 && document.activeElement !== wrapper; step++) {
-            await user.tab();
-            if (
-              document.activeElement !== wrapper &&
-              screen.queryByRole("dialog", { name: "Automation connection" })
-            )
-              await user.keyboard("{Escape}");
-          }
+          await user.tab();
+          expect(screen.getByTestId("task-detail-back")).toHaveFocus();
+          await user.tab();
+          await user.keyboard("{Escape}");
+          await user.tab();
+          await user.keyboard("{Escape}");
+          await user.tab();
         } else act(() => wrapper.focus());
         expect(wrapper).toHaveFocus();
         expect(screen.getByRole("dialog", { name: "Automation connection" })).toBeVisible();

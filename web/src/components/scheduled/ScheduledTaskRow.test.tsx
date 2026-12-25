@@ -418,7 +418,9 @@ describe("Factory watcher restrictions", () => {
       {},
       { factory: true },
     );
-    while (document.activeElement !== screen.getByTestId("task-row-menu")) await user.tab();
+    await user.tab();
+    await user.tab();
+    expect(screen.getByTestId("task-row-menu")).toHaveFocus();
     await user.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}");
     const item = screen.getByTestId("task-edit");
     const guidance = await screen.findByRole("dialog", { name: "Automation connection" });
