@@ -356,6 +356,24 @@ export function onSendDelivered(listener: (id: string) => void): () => void {
   return () => deliveredSendListeners.delete(listener);
 }
 
+const streamSlotListeners = new Set<(id: string) => void>();
+
+export function switchToBeforeRender(conversationId: string, maxWaitMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      streamSlotListeners.delete(onSlot);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onSlot = (id: string) => {
+      if (id === conversationId) done();
+    };
+    const timer = setTimeout(done, maxWaitMs);
+    streamSlotListeners.add(onSlot);
+    void useChatStore.getState().switchTo(conversationId).finally(done);
+  });
+}
+
 /** `work`, or a rejection once `signal` aborts; the work itself runs on. */
 function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
   if (!signal) return work;
@@ -6902,20 +6920,28 @@ async function withSnapshotRetries<T>(
   const entry = conversationRegistry.peek(id);
   const stillOpen = () =>
     entry !== undefined && conversationRegistry.peek(id) === entry && !entry.disposed;
+  let failures = 0;
   // Sequential by design: each attempt waits for the one before it to fail.
-  for (let failures = 0; ; failures += 1) {
+  for (;;) {
     try {
       // eslint-disable-next-line no-await-in-loop
       return await load(failures);
     } catch (error) {
-      if (failures >= SNAPSHOT_LOAD_RETRIES || !isRetryableRequestError(error) || !stillOpen()) {
+      const offline = !navigator.onLine;
+      if (
+        (!offline && failures >= SNAPSHOT_LOAD_RETRIES) ||
+        !isRetryableRequestError(error) ||
+        !stillOpen()
+      ) {
         throw error;
       }
       // eslint-disable-next-line no-await-in-loop
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, queryRetryDelay(failures, error));
+        if (offline) window.addEventListener("online", () => resolve(), { once: true });
+        else setTimeout(resolve, queryRetryDelay(failures, error));
       });
       if (!stillOpen()) throw error;
+      if (!offline) failures += 1;
     }
   }
 }
@@ -6986,6 +7012,7 @@ async function bindStream(
   // own LRU background stream to make room. A fresh tab that finds every slot
   // held by other tabs opens over budget (no slot) and raises the banner.
   await acquireStreamSlot(id, controller);
+  streamSlotListeners.forEach((listener) => listener(id));
   if (isConversationDisposed(id)) {
     // Switched away / evicted while awaiting the slot — don't open a dead
     // entry's stream, and hand any slot we took back to the origin.

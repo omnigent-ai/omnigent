@@ -39,7 +39,9 @@ import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginat
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { applyFullWidthChat, readFullWidthChat } from "./lib/fullWidthChatPreferences";
-import { initChatStore } from "./store/chatStore";
+import { isTempConvId } from "./lib/tempConversationId";
+import { conversationIdFromPath } from "./lib/warmSessionSwitch";
+import { initChatStore, switchToBeforeRender } from "./store/chatStore";
 import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
@@ -191,20 +193,28 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   );
 }
 
+const bootConversationId = conversationIdFromPath(window.location.pathname, (path) => path);
+const beforeFirstRender =
+  bootConversationId === undefined || isTempConvId(bootConversationId)
+    ? Promise.resolve()
+    : switchToBeforeRender(bootConversationId, 100);
+
 // Mount immediately so the shell renders before the server probes settle.
 // The CapabilitiesProvider starts with "loading"; bootServerInfo.settled
 // updates it once /v1/info returns (see RootApp's useEffect above).
 const root = createRoot(document.getElementById("root")!);
-root.render(
-  <StrictMode>
-    <RootApp initialInfo="loading" />
-  </StrictMode>,
+const firstRender = beforeFirstRender.then(() =>
+  root.render(
+    <StrictMode>
+      <RootApp initialInfo="loading" />
+    </StrictMode>,
+  ),
 );
 
 // `/v1/me` came back 401 with a login page and we're already on our way
 // there. Replace the shell to stop its queries firing against an invalid
 // session mid-redirect. Header mode never lands here (no login page), so
 // a proxy-less deploy is unaffected.
-void bootIdentityGate.then(() => {
+void Promise.all([bootIdentityGate, firstRender]).then(() => {
   if (isLoginRedirectPending()) root.render(<PageLoading label="Opening sign-in…" />);
 });
