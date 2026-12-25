@@ -3,17 +3,22 @@
 from __future__ import annotations
 
 import contextlib
+import gc
+import logging
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from typing import Any, get_args
 from weakref import WeakKeyDictionary
 
 import pytest
+import sqlalchemy
 from sqlalchemy import Engine, event
 from sqlalchemy.engine import Connection
 
@@ -80,6 +85,10 @@ os.environ.setdefault("OMNIGENT_AUTH_PROVIDER", "header")
 # monkeypatch.delenv-ing this var.
 os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
+# A server freezes its startup heap after a full collection, which would walk
+# every module and test in the worker each time a test starts an app.
+os.environ.setdefault("OMNIGENT_SERVER_GC_FREEZE", "0")
+
 from omnigent.db.utils import _engine_cache, _engine_lock, get_or_create_engine  # noqa: E402
 from tests import _model_pools  # noqa: E402
 
@@ -117,9 +126,20 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 _PROGRESS_LOG_PATH: str | None = None
 
 
+def pytest_collection_finish() -> None:
+    """Keep full collections during the run from walking every collected module and test."""
+    gc.collect()
+    gc.freeze()
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Resolve the per-worker progress log path and run guardrails."""
     global _PROGRESS_LOG_PATH
+
+    # The visual-snapshot plugin installs a formatter that pretty-prints every
+    # frame's locals, which costs seconds per logged traceback.
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(logging.Formatter())
 
     log_dir = os.environ.get("PYTEST_PROGRESS_LOG_DIR")
     if log_dir:
@@ -989,21 +1009,77 @@ def _worker_db_uri() -> Generator[str, None, None]:
     root_engine2.dispose()
 
 
-@pytest.fixture(scope="session")
-def _sqlite_db_template() -> Path | None:
-    """Suites may supply a migrated SQLite snapshot; the default runs migrations."""
-    return None
+@pytest.fixture(scope="session", autouse=True)
+def _reuse_request_validators() -> Generator[None, None, None]:
+    """Build each distinct request field's validator once per worker.
+
+    Every ``create_app`` declares the same few hundred routes, and building their
+    validators takes most of the time that an app fixture needs.
+    """
+    from fastapi._compat import v2
+
+    build = v2.TypeAdapter
+    validators: dict[tuple[Any, str], Any] = {}
+
+    def reuse_or_build(annotated: Any, *, config: Any = None) -> Any:
+        annotation, *metadata = get_args(annotated)
+        key = (annotation, repr((annotation, metadata, config)))
+        try:
+            if key not in validators:
+                validators[key] = build(annotated, config=config)
+            return validators[key]
+        except TypeError:  # An unhashable annotation.
+            return build(annotated, config=config)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(v2, "TypeAdapter", reuse_or_build)
+        yield
+
+
+_migrated_sqlite_schema: sqlite3.Connection | None = None
+_migrated_sqlite_schema_lock = threading.Lock()
+
+
+@pytest.fixture(autouse=True)
+def _reuse_migrated_sqlite_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Migrate one empty SQLite database per worker and copy it into later ones.
+
+    A database that already has tables still migrates for real. Suites that test
+    migrations override this fixture.
+    """
+    from omnigent.db import utils
+
+    run_migrations = utils._run_migrations
+
+    def copy_or_migrate(engine: Engine, uri: str) -> None:
+        global _migrated_sqlite_schema
+
+        if engine.dialect.name != "sqlite" or sqlalchemy.inspect(engine).get_table_names():
+            run_migrations(engine, uri)
+            return
+        with _migrated_sqlite_schema_lock:
+            if _migrated_sqlite_schema is None:
+                run_migrations(engine, uri)
+                schema = sqlite3.connect(":memory:", check_same_thread=False)
+                with engine.connect() as connection:
+                    connection.connection.driver_connection.backup(schema)
+                _migrated_sqlite_schema = schema
+                return
+            with engine.connect() as connection:
+                _migrated_sqlite_schema.backup(connection.connection.driver_connection)
+
+    monkeypatch.setattr(utils, "_run_migrations", copy_or_migrate)
 
 
 @pytest.fixture()
 def db_uri(
-    tmp_path: Path, _worker_db_uri: str, _sqlite_db_template: Path | None
+    tmp_path: Path, _worker_db_uri: str, _reuse_migrated_sqlite_schema: None
 ) -> Generator[str, None, None]:
     """
     Per-test database URI.
 
-    * **SQLite** (default): fresh file per test, optionally copied from
-      a suite's migrated template. Engines and data remain fully isolated.
+    * **SQLite** (default): fresh file per test. Engines and data remain
+      fully isolated.
     * **Postgres / MySQL / CockroachDB** (``OMNIGENT_TEST_DB_URI`` set):
       reuses the session-scoped worker database and clears all non-alembic
       tables between tests so each test starts clean without re-migrating.
@@ -1013,8 +1089,6 @@ def db_uri(
     if not _worker_db_uri:
         # SQLite: per-test file.
         db_path = tmp_path / "test.db"
-        if _sqlite_db_template is not None:
-            shutil.copyfile(_sqlite_db_template, db_path)
         uri = f"sqlite:///{db_path}"
         engine = get_or_create_engine(uri)
         yield uri

@@ -838,6 +838,7 @@ async def test_run_turn_emits_usage_on_turn_complete(monkeypatch: pytest.MonkeyP
     )
 
     executor = QwenExecutor(model="qwen/qwen3-coder")
+    executor._active_model = "qwen/qwen3-coder"
     executor._initialized = True
     executor._session_id = "sess-usage"
     executor._proc = MagicMock()

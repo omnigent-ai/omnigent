@@ -84,6 +84,11 @@ def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
         yield
 
 
+@pytest.fixture(autouse=True)
+def _reuse_migrated_sqlite_schema() -> None:
+    """Run every migration for real here, instead of copying a migrated schema."""
+
+
 @pytest.fixture(scope="session")
 def crdb_schema_lock() -> AbstractContextManager[object]:
     """Hold the schema lock for DDL that may run outside a locked test.
