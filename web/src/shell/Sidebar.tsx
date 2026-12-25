@@ -8059,7 +8059,19 @@ function ConversationRowImpl({
     (isOwner || gridsEnabled) &&
     !((familyIndented || isIndentedSibling(conversation)) && !gridsEnabled && !canMoveNest) &&
     !nestMoves?.saving;
-  const swipeActions = useSwipeActions();
+  const storedSwipeActions = useSwipeActions();
+  // A Factory role's current session can't be archived from the UI (#19361/#19386),
+  // so its archive swipe is inert.
+  const swipeActions = useMemo(
+    () =>
+      roleActionsHidden
+        ? {
+            left: storedSwipeActions.left === "archive" ? "none" : storedSwipeActions.left,
+            right: storedSwipeActions.right === "archive" ? "none" : storedSwipeActions.right,
+          }
+        : storedSwipeActions,
+    [roleActionsHidden, storedSwipeActions],
+  );
   const hasSwipeLeft = swipeActions.left !== "none";
   const hasSwipeRight = swipeActions.right !== "none";
   // The sequence's pointerType owns recognition, so hardware capability
