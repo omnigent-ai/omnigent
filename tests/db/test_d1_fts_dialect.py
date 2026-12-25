@@ -166,6 +166,36 @@ def test_upgrade_from_pre_workspace_revision_on_d1(d1_engine):
     assert row == (0, "migration-user")
 
 
+@pytest.mark.parametrize("d1_engine", ["3fd1939f09ed"], indirect=True)
+def test_downgrade_session_comment_level_with_grants_on_d1(d1_engine):
+    """Demote comment grants without entering an unsupported D1 autocommit block."""
+    with d1_engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO session_permissions "
+                "(workspace_id, user_id, conversation_id, level) "
+                "VALUES (0, 'migration-user', 'AAAAAAAAAAAAAAAAAAAAAQ==', 5)"
+            )
+        )
+
+    uri = str(d1_engine.url)
+    config = _build_alembic_config(uri)
+    with d1_engine.connect() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "4ba762d9ce13")
+        conn.commit()
+
+    with d1_engine.connect() as conn:
+        level = conn.execute(
+            text(
+                "SELECT level FROM session_permissions "
+                "WHERE workspace_id = 0 AND user_id = 'migration-user' "
+                "AND conversation_id = 'AAAAAAAAAAAAAAAAAAAAAQ=='"
+            )
+        ).scalar_one()
+    assert level == 1
+
+
 def test_fts_lifecycle_on_d1(d1_engine):
     """End-to-end FTS on a D1 engine: create the index, write to it, search it,
     clear it — all through the real dialect over the mocked REST API."""
