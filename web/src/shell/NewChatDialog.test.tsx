@@ -16117,9 +16117,9 @@ describe("starter card project mode", () => {
     renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
     fireEvent.click(await screen.findByRole("button", { name: CARD }));
     const chip = screen.getByTestId("new-chat-landing-permission-chip");
-    await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Ask every time"));
+    await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Accept edits"));
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
-      "Projects don’t skip approvals, so it uses Ask every time instead of Skip permissions.",
+      "Projects don’t skip approvals, so it uses Accept edits instead of Skip permissions.",
     );
     // Ordinary sessions keep the skip picked last.
     expect(
@@ -16129,7 +16129,7 @@ describe("starter card project mode", () => {
     expect(
       screen.getByTestId("new-chat-landing-permission-option-bypassPermissions"),
     ).toHaveAttribute("data-disabled");
-    fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-acceptEdits"));
+    fireEvent.click(screen.getByTestId("new-chat-landing-permission-option-plan"));
 
     const submit = screen.getByTestId("new-chat-landing-submit");
     await waitFor(() => expect(submit).toBeEnabled());
@@ -16138,7 +16138,7 @@ describe("starter card project mode", () => {
     expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
       agentId: "a_agy",
       harness: "antigravity-acp",
-      permissionMode: "acceptEdits",
+      permissionMode: "plan",
     });
   });
 

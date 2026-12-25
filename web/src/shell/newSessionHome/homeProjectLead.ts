@@ -55,16 +55,19 @@ export function homeProjectLeadIssue({
 }
 
 /**
- * The mode a project uses in place of one that skips approval: the harness's
- * automatic-review mode when a project can save it, else the harness default.
+ * The mode a project uses in place of one that skips approval: the harness's most
+ * hands-off mode Factory offers when a project can save it, else the harness default.
+ *
+ * @param roleModes - The server's declared role modes; an ACP harness offers its
+ *   modes, Accept edits last, only once they are declared.
  */
 export function homeProjectFallbackMode(
   harness: string | null,
   modesSaved: boolean,
+  roleModes: Readonly<Record<string, string>> = {},
 ): string | null {
   // Factory offers modes from most to least careful, so the last is the automatic reviewer.
-  const offered = modesSaved ? identityPermissionModes(harness) : [];
-  // An ACP harness has no reviewer, so it falls back to its default, which asks.
+  const offered = modesSaved ? identityPermissionModes(harness, roleModes) : [];
   const acpDefault = acpPermissionOptions(harness).length > 0 ? ACP_DEFAULT_PERMISSION_MODE : null;
   return offered[offered.length - 1]?.value ?? nativeDefaultPermissionMode(harness) ?? acpDefault;
 }

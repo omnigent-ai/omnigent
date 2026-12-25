@@ -5342,12 +5342,14 @@ function NewChatLandingContent({
   // Read while the starter cards show, so a card's project rarely waits on them.
   const factoryRoleModes = useFactoryRoleModes(showFactoryIdeas || homeProjectDraft !== null);
   // Factory projects don't skip approvals, so project mode trades a skipping mode for a reviewed one.
+  // It waits for the declared role modes, which decide an ACP harness's replacement.
   const projectFallbackMode =
     homeProjectDraft !== null &&
     projectLeadHarness !== null &&
+    factoryRoleModes !== undefined &&
     selectedDirectMode !== undefined &&
     APPROVAL_SKIPPING_PERMISSION_MODES.has(selectedDirectMode)
-      ? homeProjectFallbackMode(projectLeadHarness, projectModesSaved)
+      ? homeProjectFallbackMode(projectLeadHarness, projectModesSaved, factoryRoleModes)
       : null;
   // Roles take only the modes Factory offers them, on a server that can save one;
   // otherwise the project keeps the harness default.
