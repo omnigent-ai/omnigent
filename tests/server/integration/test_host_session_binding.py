@@ -4554,19 +4554,15 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
-@pytest.mark.parametrize("requested", [False, True], ids=["no-request", "request"])
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    requested: bool,
 ) -> None:
     """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
 
-    A wake a request started keeps the forced resume; one with no request leaves a sandbox
-    its provider reports running alone.
+    A wake that drops this replica's tunnel keeps the forced resume even with no request: that
+    tunnel's heartbeats can keep the row online.
     """
-    from starlette.requests import Request
-
     from omnigent.server.routes import sessions as sessions_module
 
     host_store = HostStore(db_uri)
@@ -4619,9 +4615,10 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
         tracker.begin(conv.id)
         tracker.finish(conv.id)
 
-    def _deregister_host(host_id: str) -> None:
+    def _deregister_host(host_id: str) -> bool:
         host_deregistered.append(host_id)
         host_registry_state["conn"] = None
+        return True
 
     monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
     app_state = SimpleNamespace(
@@ -4647,14 +4644,9 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             conv=conv,
             app_state=app_state,
             conversation_store=conv_store,
-            request=(
-                Request({"type": "http", "method": "POST", "path": "/", "headers": []})
-                if requested
-                else None
-            ),
         )
     assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == [f"wake skip_if_running={not requested}"]
+    assert calls == ["wake skip_if_running=False"]
     assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
     # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
     assert runner_deregistered == [("runner_stale_tunnel", False)]

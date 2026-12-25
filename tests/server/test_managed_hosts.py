@@ -4977,23 +4977,20 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 
 
 @pytest.mark.parametrize(
-    ("running", "row_online", "dropped_before_row_s", "resumed"),
+    ("running", "row_online", "resumed"),
     [
         # Only a running sandbox whose host is live on another replica is left alone.
-        (True, True, None, False),
-        # A heartbeat after this replica dropped its stale tunnel is another replica's.
-        (True, True, 1, False),
+        (True, True, False),
         # Running but online nowhere: the forced resume re-execs the host, as before.
-        (True, False, None, True),
+        (True, False, True),
         # An idle-paused host can keep a fresh row after its tunnel drops, so only a
         # provider that reports the sandbox running skips.
-        (False, True, None, True),
-        (None, True, None, True),
-        (click.ClickException("status lookup failed"), True, None, True),
+        (False, True, True),
+        (None, True, True),
+        (click.ClickException("status lookup failed"), True, True),
     ],
     ids=[
         "running-online-skips",
-        "heartbeat-after-dropped-tunnel-skips",
         "running-offline-resumes",
         "fresh-row-stopped-resumes",
         "unknown-resumes",
@@ -5002,11 +4999,7 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 )
 @pytest.mark.usefixtures("resume_single_flight")
 async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
-    db_uri: str,
-    running: bool | Exception | None,
-    row_online: bool,
-    dropped_before_row_s: int | None,
-    resumed: bool,
+    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
 ) -> None:
     """A wake no request started leaves a host alone only while it is live on another replica."""
     host_store = HostStore(db_uri)
@@ -5018,14 +5011,7 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
     )
 
     await resume_managed_host(
-        host.host_id,
-        host_store,
-        _injected_config(fake),
-        force=True,
-        skip_if_running=True,
-        stale_tunnel_dropped_at=(
-            None if dropped_before_row_s is None else host.updated_at - dropped_before_row_s
-        ),
+        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
     )
 
     # A resume re-arms the row for the token its restarted host presents; a skip keeps
@@ -5043,17 +5029,23 @@ async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_liv
 
 
 @pytest.mark.parametrize(
-    "caller", ["request-starts-wake", "request-joins-wake", "timer-starts-wake"]
+    ("caller", "single_flight"),
+    [("request-joins-wake", True), ("timer-starts-wake", True), ("timer-starts-wake", False)],
+    ids=["request-joins-wake", "timer-starts-wake-on", "timer-starts-wake-off"],
 )
-@pytest.mark.usefixtures("resume_single_flight")
-async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, caller: str
+async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_single_flight: set[Feature],
+    caller: str,
+    single_flight: bool,
 ) -> None:
-    """A wake behind this replica's stale tunnel resumes the host the provider reports running.
+    """A wake resumes a running host this replica has no live tunnel to, as with the flag off.
 
-    A side chat's recovery passes no request on, so its routing key doesn't guard the source's
-    wake. A request that joins a wake no request started still gets the host resumed once that
-    wake skips it. A timer's wake resumes it too: only the dropped tunnel kept its row online.
+    A timer's wake that drops this replica's stale tunnel resumes it: that tunnel's heartbeats
+    kept the row online. A side chat's request that joins a timer's wake that skipped a host live
+    elsewhere still gets it resumed; recovery passes no request on, so its routing key doesn't
+    guard the source's wake.
     """
     from starlette.requests import Request
 
@@ -5067,18 +5059,21 @@ async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
         SIDE_CHAT_SOURCE_LABEL_KEY,
     )
 
+    if not single_flight:
+        resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
     monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
-    # The row is still fresh, but this replica's tunnel to the host has gone silent.
     host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
     registry = HostRegistry()
-    registry.register(
-        host.host_id,
-        SimpleNamespace(),  # type: ignore[arg-type]
-        HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
-        owner=_OWNER,
-    ).last_frame_at = time.time() - 3600
+    if caller == "timer-starts-wake":
+        # The row is still fresh, but this replica's tunnel to the host has gone silent.
+        registry.register(
+            host.host_id,
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
+            owner=_OWNER,
+        ).last_frame_at = time.time() - 3600
     source = conv_store.create_conversation(
         agent_id=None, host_id=host.host_id, workspace="/root/workspace"
     )
@@ -5097,7 +5092,15 @@ async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
         host_registry=registry,
         tunnel_registry=None,
     )
-    requestless: asyncio.Task[bool] | None = None
+    timer = orchestration.ensure_runner_connected(
+        session_id=source.id,
+        conv=source,
+        app_state=app_state,
+        conversation_store=conv_store,
+        runner_router=None,
+        unattended=True,
+    )
+    requestless: asyncio.Task[object] | None = None
     release = threading.Event()
     if caller == "request-joins-wake":
         status_calls = 0
@@ -5108,37 +5111,17 @@ async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
             nonlocal status_calls
             status_calls += 1
             if status_calls == 2:
-                # Another replica's tunnel heartbeats after this one dropped its own, so the
-                # requestless wake skips; its skip check waits until the request has joined it.
-                host_store.heartbeat(host.host_id, observed_at=now_epoch() + 1)
+                # With no tunnel here, the timer's wake skips the host the row shows live
+                # elsewhere; its skip check waits until the request has joined it.
                 held.set()
                 assert release.wait(10)
             return report_status(sandbox_id)
 
         fake.is_running = _hold_resume_decision  # type: ignore[method-assign]
-        requestless = asyncio.create_task(
-            orchestration._maybe_wake_stale_resumable_managed_sandbox(
-                session_id=source.id,
-                conv=source,
-                app_state=app_state,
-                conversation_store=conv_store,
-            )
-        )
+        requestless = asyncio.create_task(timer)
         assert await asyncio.to_thread(held.wait, 10)
         host_reads = _record_host_reads(monkeypatch, host_store)
-
-    recovery = asyncio.create_task(
-        # A timer dispatch wakes the session itself, with no request.
-        orchestration.ensure_runner_connected(
-            session_id=source.id,
-            conv=source,
-            app_state=app_state,
-            conversation_store=conv_store,
-            runner_router=None,
-            unattended=True,
-        )
-        if caller == "timer-starts-wake"
-        else orchestration._recover_side_chat_runner_via_source(
+        waker = orchestration._recover_side_chat_runner_via_source(
             side_chat,
             request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
             app_state=app_state,
@@ -5147,9 +5130,11 @@ async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
             user_id=None,
             permission_store=None,
         )
-    )
+    else:
+        waker = timer
+    recovery = asyncio.create_task(waker)
     if requestless is not None:
-        # The request reads the host to find the stale tunnel, then again as it joins the wake.
+        # The request reads the host in its stale-tunnel check, then again as it joins the wake.
         await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
         release.set()
     with pytest.raises(OmnigentError) as exc:
@@ -5158,7 +5143,7 @@ async def test_waking_a_running_host_behind_a_stale_tunnel_resumes_it(
         await asyncio.gather(requestless, return_exceptions=True)
     await asyncio.gather(*list(orchestration._managed_launch_tasks))
 
-    # The restarted host connected on another replica's tunnel, so the caller is sent there.
+    # Flag on or off, the host restarts on another replica's tunnel: the caller is sent there.
     assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert fake.resumed == [host.sandbox_id]
     (started,) = fake.host_starts
