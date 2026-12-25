@@ -49,6 +49,7 @@ const FACTS: SessionCommandFacts = {
   pinned: false,
   indentedSibling: false,
   factoryRole: false,
+  factoryRoleCurrent: false,
   atPinCapacity: false,
   pinSaving: false,
   unread: false,
@@ -394,37 +395,18 @@ describe("sessionCommands against the sidebar row's menu", () => {
     expectMenuToList(rowMenu(facts), listedCommands(facts));
   });
 
-  it("matches the row menu for a role's old session, once its cached roster names another", () => {
-    const facts = { ...FACTS, factoryRole: true };
-    expectMenuToList(rowMenu(facts, "conv_current"), listedCommands(facts));
-  });
-
-  // The palette still offers Pin and Archive there; only the menus leave them out.
+  // A role's current session offers no Pin or Archive; once replaced, it offers both again.
+  const ROW_ID = conversation.id;
   it.each([
-    {
-      session: "a role session with no cached roster",
-      facts: { ...FACTS, factoryRole: true },
-      paletteOnly: ["Pin", "Archive"],
-    },
-    {
-      session: "a role's pinned current session",
-      facts: { ...FACTS, factoryRole: true, pinned: true },
-      active: conversation.id,
-      paletteOnly: ["Unpin", "Archive"],
-    },
-    {
-      session: "a role's archived current session",
-      facts: { ...FACTS, factoryRole: true, archived: true },
-      active: conversation.id,
-      paletteOnly: ["Unarchive"],
-    },
-  ])("lists all but Pin and Archive in the row menu for $session", (row) => {
-    const { facts, active, paletteOnly } = row;
+    { session: "a role's current session, with no cached roster", current: true },
+    { session: "a role's pinned current session", current: true, pinned: true, active: ROW_ID },
+    { session: "a role's archived current session", current: true, archived: true, active: ROW_ID },
+    { session: "a role's replaced session", current: false, active: "conv_current" },
+  ])("lists and greys what the row menu does for $session", (row) => {
+    const { current, pinned = false, archived = false, active } = row;
+    const facts = { ...FACTS, factoryRole: true, factoryRoleCurrent: current, pinned, archived };
     const commands = listedCommands(facts);
-    expect(commands.filter(isPinOrArchive).map((command) => command.label)).toEqual(paletteOnly);
-    expectMenuToList(
-      rowMenu(facts, active),
-      commands.filter((command) => !isPinOrArchive(command)),
-    );
+    expect(commands.some(isPinOrArchive)).toBe(!current);
+    expectMenuToList(rowMenu(facts, active), commands);
   });
 });
