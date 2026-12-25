@@ -32,6 +32,8 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
+    level_rank,
+    level_satisfies,
     local_single_user_enabled,
 )
 from omnigent.server.permissions import (
@@ -44,7 +46,7 @@ from omnigent.server.permissions import (
 from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
-_LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner"}
+_LEVEL_NAMES = {1: "read", 2: "edit", 3: "manage", 4: "owner", 5: "comment"}
 
 
 def _require_persisted_session_id(conversation_id: str) -> None:
@@ -127,7 +129,7 @@ def is_root_owner(
     if user_id is None:
         return False
     grant = permission_store.get(user_id, root_conversation_id)
-    return grant is not None and grant.level >= LEVEL_OWNER
+    return grant is not None and level_satisfies(grant.level, LEVEL_OWNER)
 
 
 def require_user(
@@ -442,10 +444,11 @@ def require_access_and_level_sync(
             # Top-level session: the access-governing grant lives on this same
             # conversation, so reuse the rows already fetched, then add its project's.
             via_project = project_level(user_id, conv, level)
+            # A Comment grant's raw level (5) is above every project level, so rank levels.
             if via_project is not None:
-                level = via_project if level is None else max(level, via_project)
-            allowed = resolved_allows(access, required_level) or (
-                via_project is not None and via_project >= required_level
+                level = via_project if level is None else max(level, via_project, key=level_rank)
+            allowed = resolved_allows(access, required_level) or level_satisfies(
+                via_project, required_level
             )
         else:
             # Sub-agent: access delegates to the parent chain. Defer to the
@@ -551,7 +554,7 @@ def get_session_owner_id(
         return None
     grants, _ = permission_store.list_for_session(conversation_id, limit=1000)
     for g in grants:
-        if g.level >= LEVEL_OWNER:
+        if g.level == LEVEL_OWNER:
             return g.user_id
     return None
 
