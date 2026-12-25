@@ -2849,6 +2849,11 @@ async def test_receive_progress_keeps_a_runner_mid_message_alive(
             "last_received_at": lambda: time.monotonic() if receiving else 0.0
         }
     }
+    flag_off_ws = SimpleNamespace(scope=scope)
+    monkeypatch.setattr(runner_tunnel, "fast_runner_liveness_enabled", lambda: False)
+    assert runner_tunnel._ping_interval_s(flag_off_ws) == runner_tunnel.PING_INTERVAL_S
+    assert runner_tunnel._ping_miss_threshold(flag_off_ws) == runner_tunnel.PING_MISS_THRESHOLD
+    monkeypatch.setattr(runner_tunnel, "fast_runner_liveness_enabled", lambda: True)
     communicator = ApplicationCommunicator(route_app.app, scope)
     try:
         await communicator.send_input({"type": "websocket.connect"})

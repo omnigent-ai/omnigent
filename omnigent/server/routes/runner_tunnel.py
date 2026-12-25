@@ -60,6 +60,7 @@ from omnigent.runner.transports.ws_tunnel.registry import (
 )
 from omnigent.server import managed_host_keepalive, session_live_state, shutdown_state
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
+from omnigent.server.feature_flags import fast_runner_liveness_enabled
 from omnigent.server.host_registry import RunnerExitReports
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
@@ -1126,6 +1127,8 @@ def _touch_keepalive(runner_id: str) -> bool:
 
 
 def _receive_progress(ws: WebSocket) -> Callable[[], float] | None:
+    if not fast_runner_liveness_enabled():
+        return None
     progress = (ws.scope.get("extensions") or {}).get(RECEIVE_PROGRESS_EXTENSION)
     return progress.get("last_received_at") if isinstance(progress, dict) else None
 
@@ -1179,12 +1182,14 @@ async def _ping_loop(
     """
     last_received_at = _receive_progress(ws)
     interval_s = _ping_interval_s(ws)
-    miss_threshold = _ping_miss_threshold(ws)
     last_liveness_touch = -math.inf
     stalled = False
     if last_received_at is None and not managed_host_keepalive.is_enabled():
         stalled = await _sleep_reports_stall(interval_s)
     while True:
+        last_received_at = _receive_progress(ws)
+        interval_s = _ping_interval_s(ws)
+        miss_threshold = _ping_miss_threshold(ws)
         # Check if any frame arrived recently (not just pongs).
         elapsed = registry.seconds_since_last_frame(session)
         if elapsed is None:

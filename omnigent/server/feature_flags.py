@@ -125,6 +125,7 @@ class Feature(StrEnum):
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
+    FAST_RUNNER_LIVENESS = "fast_runner_liveness"
     BOUNDED_STORE_READS = "bounded_store_reads"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
 
@@ -936,6 +937,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.FAST_RUNNER_LIVENESS,
+        description=(
+            "Ping runner tunnels every 5 s and declare one dead after 45 s without received "
+            "bytes, instead of 30 s pings and 90 s without a frame"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.BOUNDED_STORE_READS,
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
@@ -1151,6 +1162,11 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def fast_runner_liveness_enabled() -> bool:
+    """Whether runner tunnels use the 5 s ping, byte-progress liveness check."""
+    return _serving_feature_enabled(Feature.FAST_RUNNER_LIVENESS)
 
 
 def bounded_store_reads_enabled() -> bool:
