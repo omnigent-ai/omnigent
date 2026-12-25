@@ -1805,6 +1805,56 @@ describe("SessionUpdatesProvider list invalidation", () => {
     clearRecentlyCreated();
   });
 
+  it("keeps the server's row as the kept-alive copy, so a failed archive leaves it listed", async () => {
+    let settlePatch: (res: Response) => void = () => {};
+    const lagging = {
+      data: [{ ...conv("conv_s"), project_id: "proj_42" }],
+      first_id: "conv_s",
+      last_id: "conv_s",
+      has_more: false,
+    };
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? new Promise<Response>((resolve) => {
+            settlePatch = resolve;
+          })
+        : Promise.resolve(new Response(JSON.stringify(lagging))),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient();
+    seedProjects(client);
+    seedFolder(client, "Sprint 42", ["conv_s"], true);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const fresh = { ...conv("conv_new"), project_id: "proj_42", updated_at: 20 };
+    act(() => handler({ type: "changed", items: [fresh] }));
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const archive = renderHook(() => useArchiveConversation(), { wrapper });
+
+    archive.result.current.mutate({ id: "conv_new", archived: true });
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ method: "PATCH" }),
+      ),
+    );
+    // A frame while the archive is in flight shows the row archived, then the archive fails.
+    act(() => handler({ type: "changed", items: [{ ...fresh, title: "Late edit" }] }));
+    settlePatch(new Response(JSON.stringify({ error: { message: "nope" } }), { status: 400 }));
+    await waitFor(() => expect(archive.result.current.isError).toBe(true));
+    // The folder's lagging refetch has dropped the last cached copy.
+    client.setQueryData(["project-sessions", "Sprint 42", "updated_at", false], {
+      pages: [lagging],
+      pageParams: [undefined],
+    });
+
+    const page = await fetchProjectSessionsPage("Sprint 42", client);
+    expect(page.data.map((c) => c.id)).toEqual(["conv_new", "conv_s"]);
+    clearRecentlyCreated();
+  });
+
   it("refetches only the folder whose next-page cursor row moved", () => {
     vi.useFakeTimers();
     try {

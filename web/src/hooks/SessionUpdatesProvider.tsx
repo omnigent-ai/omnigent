@@ -135,6 +135,11 @@ function applyItemsToCache(
   const readMarker = muteReadMarker();
   for (const item of items) {
     if (isSessionDeleting(item.id)) continue;
+    // A kept-alive row's own copy stands in once no cache holds the row, so it
+    // follows the stream too, or a remote move would restore it where it was.
+    // It takes the server's row: reads overlay pending writes, which a failed
+    // archive or move must not leave behind in it.
+    refreshRecentlyCreated(nullsToUndefined(item));
     itemsById.set(
       item.id,
       nullsToUndefined(
@@ -147,9 +152,6 @@ function applyItemsToCache(
       ),
     );
   }
-  // A kept-alive row's own copy stands in once no cache holds the row, so it
-  // follows the stream too: a remote move must not restore it where it was.
-  for (const item of itemsById.values()) refreshRecentlyCreated(item);
   // The open session is always in the watch-set, so its row arrives with every
   // snapshot whether or not the server lists it. Another user's open session
   // (e.g. opened by a link shared only through a group) is never inserted: list
