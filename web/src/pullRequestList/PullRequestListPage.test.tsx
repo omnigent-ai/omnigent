@@ -1600,6 +1600,33 @@ describe("PullRequestListPage", () => {
       expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
     });
 
+    it("starts no rest for the keyboard's row when the catalog turns on in a hidden tab", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { grid, rerender } = renderList();
+      act(() => grid.focus());
+      const setVisibility = (state: "hidden" | "visible") => {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => state,
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+
+      try {
+        setVisibility("hidden");
+        const hoverRow = vi.fn();
+        fixture.hoverRow = hoverRow;
+        rerender();
+        act(() => vi.advanceTimersByTime(100));
+        setVisibility("visible");
+        act(() => vi.advanceTimersByTime(1000));
+
+        expect(hoverRow).not.toHaveBeenCalled();
+      } finally {
+        setVisibility("visible");
+      }
+    });
+
     it("asks for the keyboard's row once it rests there, and nothing once the list loses focus first", () => {
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       const hoverRow = vi.fn();
