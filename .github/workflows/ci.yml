@@ -212,7 +212,7 @@ jobs:
               || { rc=$?; [ "$rc" -eq 5 ] && [ "$DEPENDENCY" != "true" ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
 
       - name: Test installed sandbox profile example
-        if: ${{ !cancelled() && matrix.group == 'server-rest' }}
+        if: ${{ !cancelled() && matrix.group == 'server-rest' && !matrix.shard_id }}
         run: |
           trap 'uv pip uninstall --python .venv/bin/python omnigent-sandbox-profile-example' EXIT
           uv pip install --python .venv/bin/python --no-deps -e examples/sandbox-profile-provider
