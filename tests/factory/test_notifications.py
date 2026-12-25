@@ -2887,13 +2887,14 @@ def _failed_specialist_read(board: _Board, session_id: str, failure: str) -> Ite
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_unreadable_specialist_cannot_hold_review(
-    board: _Board, failure: str, kind: str
+    board: _Board, failure: str, kind: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Permanent damage isolates one recipient while a transient read retries the whole ask."""
+    """Skip damaged sessions without logging role names and retry transient reads."""
     project, ticket, author, reviewer = _legacy_review(board)
     if kind == "outside":
         tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="done")
-    qa = board.role(project, "QA").active_session_id
+    specialist = board.role(project, "Quality Sentinel")
+    qa = specialist.active_session_id
     assert qa
     design = None
     if failure == "decode" and kind != "info-only":
@@ -2902,19 +2903,28 @@ async def test_unreadable_specialist_cannot_hold_review(
     await board.worker.run_pass()
     board.sent.turns.clear()
     board.sent.attempts.clear()
-    targets = "@QA @Design" if design else "@QA"
+    targets = f"@{specialist.name}" + (" @Design" if design else "")
     text = "pushed 4f9c2ab." if kind == "head" else "check the logs."
     board.comment(project, ticket, f"{targets} {text}", by=author)
 
-    with _failed_specialist_read(board, qa, failure):
+    caplog.clear()
+    with (
+        caplog.at_level(logging.WARNING, logger=notifications.__name__),
+        _failed_specialist_read(board, qa, failure),
+    ):
         await board.worker.run_pass()
     key = (0, project.id, ticket)
+    store = board.factory.tickets
+    [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
     if failure == "decode":
         expected = ([reviewer] if kind == "head" else []) + ([design] if design else [])
         assert board.sent.attempts == board.sent.to() == expected
+        [record] = [r for r in caplog.records if r.name == notifications.__name__]
+        assert specialist.name not in repr(vars(record))
+        assert specialist.id in record.getMessage()
+        assert set(record.args or ()) == {specialist.id, project.id, ticket, event.id}
+        assert record.exc_info is None
     else:
-        store = board.factory.tickets
-        [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
         assert event.notification_state == NOTIFICATION_PENDING
         assert ticket_store.BATCH_PAYLOAD_KEY not in event.payload
         assert board.sent.attempts == []
@@ -3392,7 +3402,7 @@ async def test_agent_mentions_disabled_resume_full_window(
     ],
 )
 @pytest.mark.asyncio
-async def test_reserved_review_with_late_specialist_in_full_window(
+async def test_held_review_in_full_window_defers_and_releases_relay_retry(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """A frozen review stays deferred through lookup faults and releases its slot on settlement."""

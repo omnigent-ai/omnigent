@@ -386,12 +386,12 @@ def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
 
 @lru_cache(maxsize=CANDIDATE_CURSORS_MAX * AGENT_MENTION_LIMIT)
 def _warn_unreadable_specialist(
-    project_id: str, ticket_id: str, event_id: str, role_name: str
+    project_id: str, ticket_id: str, event_id: str, identity_id: str
 ) -> None:
-    """Suppress repeat warnings if another recipient's lookup forces the event to retry."""
+    """Deduplicate retries by ID so decrypted names stay out of the cache and logs."""
     _logger.warning(
-        "Skipping unreadable specialist %r for project %s, ticket %s, event %s",
-        role_name,
+        "Skipping unreadable specialist %s for project %s, ticket %s, event %s",
+        identity_id,
         project_id,
         ticket_id,
         event_id,
@@ -2088,7 +2088,7 @@ class FactoryNotifications:
                     return None
                 event = reserved
                 if relay_retry_at is not None:
-                    # A failed claim must still be eligible for the next pass.
+                    # Failed claims use singleton backoff only with a session lookup hook.
                     self._schedule_retry(relay_key, relay_retry_at)
             if reserve_primary:
                 route = event.payload[BATCH_PAYLOAD_KEY].get("immediate_route", {})
@@ -3134,9 +3134,7 @@ class FactoryNotifications:
                         session = self._role_session(project, roles[target])
                     except EnvelopeDecodeError:
                         # A retry cannot repair permanent damage to a specialist's session.
-                        _warn_unreadable_specialist(
-                            project.id, ticket.id, event.id, roles[target].name
-                        )
+                        _warn_unreadable_specialist(project.id, ticket.id, event.id, target)
                         exhausted = True
                         continue
                 if session is not None:
@@ -3214,7 +3212,7 @@ class FactoryNotifications:
                 if mention_event is None:
                     raise
                 _warn_unreadable_specialist(
-                    project.id, mention_event.ticket_id, mention_event.id, roles[identity_id].name
+                    project.id, mention_event.ticket_id, mention_event.id, identity_id
                 )
                 continue
             if session is not None:
