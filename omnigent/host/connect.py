@@ -4909,12 +4909,7 @@ class HostProcess:
             )
 
     async def _give_first_runner_a_head_start(self) -> None:
-        """Wait until a server-launched host's first runner has connected.
-
-        Discovery's CLI probes and the warm-up imports are worth seconds of CPU.
-        Returns at once on any other host or once that head start has been
-        given, and gives up when no launch arrives or the launch fails.
-        """
+        """Wait, bounded and once, for a server-launched host's first runner to connect."""
         from omnigent.host.identity import HOST_TOKEN_ENV_VAR
 
         if self._first_runner_head_start_given or not os.environ.get(HOST_TOKEN_ENV_VAR):
