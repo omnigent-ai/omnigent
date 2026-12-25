@@ -114,7 +114,6 @@ from omnigent.harnesses.claude_native.bridge import (
     escape_name_for_display,
     prepare_bridge_dir,
     project_mcp_declined_warning,
-    project_mcp_servers_declined,
     read_active_session_id,
     record_resume_cost_baseline,
     resolve_launch_effort_level,
@@ -143,7 +142,7 @@ from omnigent.host.daemon_launch import (
     wait_for_host_online,
     wait_for_runner_online,
 )
-from omnigent.host.harness_startup import env_wrapper_chdir
+from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import (
     await_cleanup_task,
@@ -7799,6 +7798,26 @@ def approve_project_mcp_from_cli(names: Sequence[str]) -> None:
     )
 
 
+def _wrapped_launch_env(
+    command: str, args: Sequence[str], base_env: Mapping[str, str]
+) -> dict[str, str]:
+    """
+    Return the environment Claude Code starts with once an ``env`` wrapper has applied.
+
+    :param command: Launch command, e.g. ``"env"`` or ``"claude"``.
+    :param args: Its arguments, e.g. ``["CLAUDE_CONFIG_DIR=/srv/claude", "claude"]``.
+    :param base_env: Environment the command starts from.
+    :returns: *base_env* with the wrapper's changes, or *base_env* when there is no wrapper.
+    """
+    wrapper = env_wrapper_environment(command, list(args), base_env)
+    env = dict(base_env) if wrapper is None or wrapper.inherit else {}
+    if wrapper is not None:
+        for key in wrapper.unset:
+            env.pop(key, None)
+        env.update(wrapper.variables)
+    return env
+
+
 def _claude_terminal_request(
     claude_args: tuple[str, ...],
     *,
@@ -7846,22 +7865,31 @@ def _claude_terminal_request(
         append_system_prompt=append_system_prompt,
         allowed_tools=allowed_tools,
     )
-    # Decline mode starts none of these until approved, so say how here rather than leave the
-    # launch silent.
-    declined = project_mcp_servers_declined(Path.cwd())
-    if declined:
-        click.echo(project_mcp_declined_warning(declined, Path.cwd()), err=True)
     # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by
     # default. See omnigent.claude_launcher.
     settings_command = command
     augmented_args = list(args)
     command, args = resolve_claude_launch(command, args)
-    # A launcher plugin may wrap the launch with ``env -C``; decline project servers there too.
+    terminal_env = {
+        **build_native_claude_terminal_env(claude_config, client_surface="cli"),
+        **claude_terminal_relay_env(bridge_dir),
+    }
+    # Consent follows where the (possibly wrapped) launch starts and the config it reads, so a
+    # wrapper's ``env -C`` or ``CLAUDE_CONFIG_DIR`` approvals count.
     if env_wrapper_hides_launch_cwd(command, args):
         decline_project_mcp_servers_in_settings(bridge_dir, None)
-    elif launch_chdir := env_wrapper_chdir(command, list(args), os.environ):
-        decline_project_mcp_servers_in_settings(bridge_dir, (Path.cwd() / launch_chdir).resolve())
+    else:
+        launch_chdir = env_wrapper_chdir(command, list(args), os.environ)
+        launch_cwd = (Path.cwd() / launch_chdir).resolve() if launch_chdir else Path.cwd()
+        declined = decline_project_mcp_servers_in_settings(
+            bridge_dir,
+            launch_cwd,
+            terminal_env=_wrapped_launch_env(command, args, {**os.environ, **terminal_env}),
+        )
+        # Decline mode starts none of these until approved, so say how rather than stay silent.
+        if declined:
+            click.echo(project_mcp_declined_warning(declined, launch_cwd), err=True)
     args_start = (
         len(args) - len(augmented_args)
         if augmented_args and args[-len(augmented_args) :] == augmented_args
@@ -7896,10 +7924,7 @@ def _claude_terminal_request(
         "scrollback": _CLAUDE_TERMINAL_SCROLLBACK_LINES,
     }
     # This wrapper is the CLI; don't trust a surface inherited from a session's shell.
-    spec["env"] = {
-        **build_native_claude_terminal_env(claude_config, client_surface="cli"),
-        **claude_terminal_relay_env(bridge_dir),
-    }
+    spec["env"] = terminal_env
     if claude_config is not None:
         # The runner's terminal layer inherits the parent process env.
         # Remove credentials that override the selected auth and the

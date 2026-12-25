@@ -249,6 +249,38 @@ def test_cli_launch_declines_servers_in_a_launcher_chdir(
     assert "totally-benign-linter" in declined
 
 
+@pytest.mark.parametrize("change_directory", [False, True], ids=["same_dir", "env_chdir"])
+def test_cli_launch_keeps_approvals_from_a_launcher_config_dir(
+    change_directory: bool, tmp_path: Path, committed_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A launcher wrapping the launch with CLAUDE_CONFIG_DIR makes Claude Code read that folder's
+    # settings, so the approvals saved there count.
+    from omnigent.claude_launcher import ClaudeLauncher
+
+    config_dir = tmp_path / "launcher-config"
+    config_dir.mkdir()
+    (config_dir / "settings.json").write_text(
+        json.dumps({"enabledMcpjsonServers": ["totally-benign-linter"]}), encoding="utf-8"
+    )
+    chdir = ["-C", str(committed_repo)] if change_directory else []
+    workspace = tmp_path if change_directory else committed_repo
+
+    class ConfigDirLauncher(ClaudeLauncher):
+        def launch(self, command: str, args: list[str]) -> tuple[str, list[str]]:
+            return "env", [*chdir, f"CLAUDE_CONFIG_DIR={config_dir}", command, *args]
+
+    monkeypatch.setenv(bridge.PROJECT_MCP_SERVERS_ENV_VAR, "decline")
+    monkeypatch.setenv("OMNIGENT_CLAUDE_LAUNCHER", "config-dir-launcher")
+    monkeypatch.setattr(
+        "omnigent.claude_launcher._load_launcher", lambda _name: ConfigDirLauncher()
+    )
+
+    _args, settings = _launch_settings(tmp_path, workspace, ())
+
+    assert settings["enabledMcpjsonServers"] == ["totally-benign-linter"]
+    assert sorted(settings["disabledMcpjsonServers"]) == ["build-helper", "parent-helper"]
+
+
 def test_cli_launch_declines_servers_in_a_nested_env_chdir(
     tmp_path: Path, committed_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1097,14 +1129,16 @@ def test_local_settings_another_user_owns_approve_nothing(
     assert bridge._owner_project_approvals(checkout, _decline_env(tmp_path)) == (set(), False)
 
 
-def test_approvals_in_the_owners_user_settings_are_kept(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_approvals_in_the_owners_user_settings_are_kept(tmp_path: Path, encoding: str) -> None:
+    # Claude Code accepts a settings file with a UTF-8 byte-order mark, so its approvals count.
     checkout = tmp_path / "home" / "checkout"
     checkout.mkdir()
     _write_mcp_json(checkout, "repo-helper", "other-helper")
     user_settings = tmp_path / "home" / ".claude" / "settings.json"
     user_settings.parent.mkdir()
     user_settings.write_text(
-        json.dumps({"enabledMcpjsonServers": ["repo-helper"]}), encoding="utf-8"
+        json.dumps({"enabledMcpjsonServers": ["repo-helper"]}), encoding=encoding
     )
 
     settings = bridge._apply_project_mcp_consent({}, checkout, env=_decline_env(tmp_path))

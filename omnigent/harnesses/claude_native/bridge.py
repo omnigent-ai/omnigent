@@ -3990,12 +3990,16 @@ def _read_owner_settings(path: Path) -> object | None:
     :returns: The parsed JSON, or ``None``.
     """
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
     except FileNotFoundError:
         return None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         _logger.warning("Could not read the owner's MCP approvals from %s: %s", path, exc)
         return None
+    parsed = _parse_claude_settings_bytes(raw)
+    if parsed is None:
+        _logger.warning("Could not read the owner's MCP approvals from %s: invalid JSON", path)
+    return parsed
 
 
 def _canonical_git_root(directory: Path) -> Path | None:
