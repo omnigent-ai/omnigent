@@ -13,6 +13,8 @@ equivalents:
   all of its descendants, using the process-group fast path on POSIX and
   :mod:`psutil` walking on every platform.
 * :func:`process_alive` — liveness check that doesn't rely on ``os.kill(pid, 0)``.
+* :func:`kill_tree_and_reap` — :func:`kill_tree`, then a bounded reap of the
+  leader that a pipe-holding survivor cannot block.
 * :func:`run_isolated` — ``subprocess.run`` built on the above, so a timeout
   kills the child's whole tree instead of only the direct child.
 
@@ -562,6 +564,34 @@ def _kill_surviving_leader(process: subprocess.Popen[Any]) -> None:
             process.kill()
 
 
+def kill_tree_and_reap(process: subprocess.Popen[Any]) -> tuple[Any, Any] | None:
+    """
+    Kill ``process``'s tree, then reap its leader without waiting on held pipes.
+
+    A descendant that left the process group can keep captured pipes open after
+    the group is gone, so draining them is bounded; on POSIX, pipes that did not
+    drain are closed. The teardown still runs if :func:`kill_tree` raises, and
+    that error propagates.
+
+    :param process: A ``Popen`` handle started with :func:`spawn_kwargs`.
+    :returns: The drained ``(stdout, stderr)``, or ``None`` if draining did not finish.
+    """
+    reaped: tuple[Any, Any] | None = None
+    try:
+        kill_tree(process)
+    finally:
+        with suppress(Exception):
+            reaped = process.communicate(timeout=_RUN_ISOLATED_REAP_TIMEOUT_S)
+        # Windows communicate() leaves reader threads blocked on these streams.
+        if reaped is None and IS_POSIX:
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
+        _kill_surviving_leader(process)
+    return reaped
+
+
 def run_isolated(
     args: Sequence[str],
     *,
@@ -604,26 +634,12 @@ def run_isolated(
             remember_process_group(process)
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
-            try:
-                kill_tree(process)
-            finally:
-                # Run teardown even if kill_tree raised: reap the leader without
-                # blocking on a surviving descendant holding the pipes, then end
-                # the leader directly so Popen.__exit__'s wait() cannot hang.
-                with suppress(Exception):
-                    reaped: tuple[Any, Any] = process.communicate(
-                        timeout=_RUN_ISOLATED_REAP_TIMEOUT_S
-                    )
-                    exc.stdout, exc.stderr = reaped
-                _kill_surviving_leader(process)
+            reaped = kill_tree_and_reap(process)
+            if reaped is not None:
+                exc.stdout, exc.stderr = reaped
             raise
         except BaseException:
-            try:
-                kill_tree(process)
-            finally:
-                with suppress(Exception):
-                    process.communicate(timeout=_RUN_ISOLATED_REAP_TIMEOUT_S)
-                _kill_surviving_leader(process)
+            kill_tree_and_reap(process)
             raise
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
 

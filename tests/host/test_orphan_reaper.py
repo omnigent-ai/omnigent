@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -20,6 +21,7 @@ from omnigent.host.frames import HostLaunchRunnerFrame
 from omnigent.host.identity import HostIdentity
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc
 from omnigent.runner.identity import RUNNER_FINISH_WORK_SIGNAL
+from tests._helpers.polling import poll_until_async
 
 pytestmark = pytest.mark.posix_only
 
@@ -442,6 +444,68 @@ async def test_launch_protects_child_until_spawn_worker_returns(
         finally:
             resume.set()
             await asyncio.wait_for(asyncio.gather(launch, return_exceptions=True), timeout=5.0)
+
+
+def _exit_status_collected(pid: int) -> bool:
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    return False
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs waitid to observe reaping")
+@pytest.mark.asyncio
+async def test_timed_out_account_probe_does_not_stop_orphan_cleanup(
+    host: HostProcess,
+    tmp_path: Path,
+    zombie_child: Callable[[], int],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    helper_pid_path = tmp_path / "helper.pid"
+    claude = bin_dir / "claude"
+    # The status command leaves a detached background helper holding its output pipes.
+    claude.write_text(
+        f"#!{sys.executable}\n"
+        """import os, time
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        path = os.environ['HELPER_PID_PATH']
+        with open(path + '.tmp', 'w') as stream:
+            stream.write(str(os.getpid()))
+        os.replace(path + '.tmp', path)
+        time.sleep(60)
+    os._exit(0)
+os.wait()
+print('{"loggedIn": false}')
+raise SystemExit(1)
+"""
+    )
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setenv("HELPER_PID_PATH", str(helper_pid_path))
+    monkeypatch.setattr("omnigent.host.connect.HARNESS_ACCOUNT_PROBE_TIMEOUT_S", 1.0)
+    monkeypatch.setattr("omnigent.host.connect._ORPHAN_REAP_INTERVAL_S", 0.05)
+    probe = asyncio.create_task(host._probe_harness_accounts(explicit_refresh=False))
+    reaper = asyncio.create_task(host._orphan_reaper_loop())
+    try:
+        await poll_until_async(helper_pid_path.exists, timeout_s=10)
+        orphan = zombie_child()
+
+        await asyncio.wait_for(probe, timeout=10)
+
+        await poll_until_async(lambda: _exit_status_collected(orphan), timeout_s=10)
+    finally:
+        reaper.cancel()
+        await asyncio.gather(reaper, return_exceptions=True)
+        if helper_pid_path.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(helper_pid_path.read_text()), signal.SIGKILL)
+        await asyncio.gather(probe, return_exceptions=True)
+        await poll_until_async(lambda: host._owned_subprocess_ops == 0, timeout_s=10)
 
 
 def test_hangup_signals_live_runners_but_not_the_zygote(

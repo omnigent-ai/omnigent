@@ -209,8 +209,7 @@ def _run_json_command(
         try:
             process.communicate(timeout=1)
         except subprocess.TimeoutExpired:
-            _proc.kill_tree(process)
-            process.communicate()
+            _proc.kill_tree_and_reap(process)
         return 1, None
     try:
         payload = json.loads(stdout)

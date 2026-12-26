@@ -748,6 +748,54 @@ def test_run_isolated_kills_the_leader_even_if_kill_tree_raises(
                 psutil.Process(leader_pid).kill()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="setsid is POSIX-only")
+@_HANG_GUARD
+def test_kill_tree_and_reap_closes_pipes_held_by_a_detached_descendant(tmp_path: Path) -> None:
+    helper_pid_path = tmp_path / "helper.pid"
+    script = (
+        "import os, pathlib, time\n"
+        "path = pathlib.Path(os.environ['HELPER_PID_PATH'])\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        "        pending = path.with_suffix('.pending')\n"
+        "        pending.write_text(str(os.getpid()))\n"
+        "        pending.replace(path)\n"
+        "        time.sleep(300)\n"
+        "    os._exit(0)\n"
+        "os.wait()\n"
+        "time.sleep(300)\n"
+    )
+    env = {**os.environ, "HELPER_PID_PATH": str(helper_pid_path)}
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        **_proc.spawn_kwargs(),
+    )
+    _proc.remember_process_group(proc)
+    try:
+        deadline = time.monotonic() + 10
+        while not helper_pid_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert helper_pid_path.exists()
+
+        assert _proc.kill_tree_and_reap(proc) is None
+
+        assert proc.stdout is not None and proc.stdout.closed
+        assert proc.stderr is not None and proc.stderr.closed
+        assert proc.wait(timeout=5) != 0
+        assert _proc.process_alive(int(helper_pid_path.read_text()))
+    finally:
+        if helper_pid_path.exists():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(helper_pid_path.read_text()), signal.SIGKILL)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def test_run_isolated_returns_the_completed_process() -> None:
     completed = _proc.run_isolated(
         [sys.executable, "-c", "import sys; print('out'); sys.exit(3)"],
