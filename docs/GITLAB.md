@@ -128,6 +128,17 @@ Account selection remains in `glab`; the panel has no GitLab account or base
 remote switcher. Repository picking, webhook events, and managed sandbox
 credential provisioning are separate features.
 
+## Factory and automation intake
+
+GitLab is also a polling trigger source for automations and Factory intake
+(**Connections → GitLab**), alongside Jira, Linear, GitHub and PagerDuty. It
+watches projects for newly opened issues and/or merge requests — there is no
+webhook. Scope entries are `group/project` paths (nested groups included) on
+the configured instance (`GITLAB_HOST`/`GLAB_HOST`, else gitlab.com), or full
+project URLs naming a self-managed or Dedicated instance. Runs use the
+owner's `glab` login or GitLab MCP tools where the automation runs; no GitLab
+OAuth connection in Omnigent is involved. See `docs/AUTOMATIONS.md`.
+
 To verify manually:
 
 1. Sign in with `glab auth login`, then start a session in a GitLab checkout with

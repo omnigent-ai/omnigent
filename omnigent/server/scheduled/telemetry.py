@@ -182,6 +182,7 @@ def log_task_created(
         "jira",
         "slack",
         "github",
+        "gitlab",
         "linear",
         "pagerduty",
         "google_calendar",

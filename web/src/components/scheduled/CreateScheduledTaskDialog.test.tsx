@@ -4466,7 +4466,15 @@ describe("automation trigger type", () => {
       );
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
+      for (const label of [
+        "Jira",
+        "Slack",
+        "GitHub",
+        "GitLab",
+        "Linear",
+        "PagerDuty",
+        "Google Calendar",
+      ]) {
         expect(screen.getByRole("option", { name: label })).toHaveAttribute(
           "aria-disabled",
           "true",
@@ -4525,7 +4533,15 @@ describe("automation trigger type", () => {
       fireEvent.keyDown(screen.getByLabelText("Trigger type"), { key: "Enter" });
       await screen.findByRole("listbox");
       expect(screen.queryByRole("option", { name: "Schedule" })).not.toBeInTheDocument();
-      for (const label of ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]) {
+      for (const label of [
+        "Jira",
+        "Slack",
+        "GitHub",
+        "GitLab",
+        "Linear",
+        "PagerDuty",
+        "Google Calendar",
+      ]) {
         expect(screen.getByRole("option", { name: label })).toBeInTheDocument();
       }
     });

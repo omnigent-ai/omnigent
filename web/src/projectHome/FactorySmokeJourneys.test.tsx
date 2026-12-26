@@ -1532,6 +1532,7 @@ it.each([
   ["jira", false, true],
   ["linear", false, false],
   ["github", false, false],
+  ["gitlab", false, false],
   ["pagerduty", false, false],
   ["github", true, false],
   ["github", true, "google_calendar"],
@@ -1618,7 +1619,7 @@ it.each([
       }
     }
     fireEvent.change(screen.getByTestId("task-trigger-scope"), {
-      target: { value: provider === "github" ? "example/repo" : "PAY" },
+      target: { value: provider === "github" || provider === "gitlab" ? "example/repo" : "PAY" },
     });
     if (ordinary) {
       expect(screen.getByTestId("task-trigger-instructions")).toHaveValue("");

@@ -30,7 +30,7 @@ const CreateScheduledTaskDialog = lazy(() =>
     default: module.CreateScheduledTaskDialog,
   })),
 );
-const SOURCES = ["jira", "linear", "github", "pagerduty"] as const;
+const SOURCES = ["jira", "linear", "github", "gitlab", "pagerduty"] as const;
 type Source = (typeof SOURCES)[number];
 
 interface ConnectionsProps {

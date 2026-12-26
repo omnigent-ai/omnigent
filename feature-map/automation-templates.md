@@ -14,7 +14,7 @@ to customize.
 - `preview`: empty and populated lists show suggested automations in the All
   filter with no search; searches and Active/Paused filters hide the preview.
 - `create`: New automation opens with Trigger type set to Schedule. Choose
-  Jira, Slack, GitHub, Linear, PagerDuty, or Google Calendar in the same form to configure matching
+  Jira, Slack, GitHub, GitLab, Linear, PagerDuty, or Google Calendar in the same form to configure matching
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
@@ -29,7 +29,7 @@ to customize.
   automations list read "Runs on <events>" with no next run. On a sandbox, Save
   needs Continue one session.
 - `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
-  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+  GitHub, GitLab and PagerDuty intake presets with the project and initial stage filled in.
   A generated title follows the provider; a custom title carries into new provider
   drafts, and a revisited provider restores its draft's title. Instructions
   ask for a bounded, best-effort search by source key/title and matching output
@@ -38,6 +38,15 @@ to customize.
   The automation posts its session link only after explicit opt-in; presets save
   an explicit off in their trigger header on Factory servers, which support those
   headers. Ordinary template defaults are unchanged.
+- `gitlab`: **Issue opened**, **Merge request opened**, or both, scoped to
+  `group/project` paths (nested groups included) on the configured instance
+  (`GITLAB_HOST`/`GLAB_HOST`, else gitlab.com), or full project URLs naming a
+  self-managed or Dedicated instance. Conditions: Label, Author, Assignee,
+  Reviewer (merge requests only), and advanced API parameters that can't
+  override scope, state, time, ordering or pagination. Runs poll with the
+  owner's `glab` login or GitLab MCP tools and report access failures instead
+  of reading them as no matches. No review-requested event: GitLab shows
+  current reviewers but no stable request time.
 - `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
@@ -63,7 +72,7 @@ to customize.
   doesn't equal, is empty, or is set. Create stays disabled and the incomplete-condition
   hint shows until the row has a name, even for is empty and is set.
 - `link-posting`: a checkbox below the trigger controls posting the session link
-  back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
+  back to Jira, Slack, GitHub, GitLab (as a note), Linear, PagerDuty (as an incident note), or Google
   Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
   later replies in a handled message's thread to the session that handled it. The
@@ -215,7 +224,7 @@ to customize.
   such as hourly 9 AM to 5 PM on weekdays, opens on RRULE, and an edit that leaves it alone
   saves it unchanged. Summaries show such rules as written. Rules with `COUNT=1` stay
   unsupported in the form.
-- `capabilities`: Jira, Slack, GitHub, Linear, PagerDuty, and Google Calendar templates require session continuity
+- `capabilities`: Jira, Slack, GitHub, GitLab, Linear, PagerDuty, and Google Calendar templates require session continuity
   and orchestration. Unsupported servers still allow creation from scratch.
 - `tools-note`: the form says which tools the agent needs where the task runs,
   except on an Arclet sandbox, which already has them. Neither the template form

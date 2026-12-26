@@ -276,7 +276,7 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
-  **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
+  **Connections** opens a menu over the owner's Jira, Linear, GitHub, GitLab and PagerDuty
   automations for this project. It reads the existing automation list only while
   open, keeps cached rows after a failed refresh, and shows task state separately
   from the last run. Setup opens an intake preset with this project, its initial
@@ -2849,7 +2849,7 @@ its discoverability.
   session onto the list never removes it from its project there.
 - The rail's **Automations** tool lists every automation filed under the project,
   including ones shared with you. It is not the **Connections** menu, which lists
-  only your own Jira, Linear, GitHub and PagerDuty automations for the project.
+  only your own Jira, Linear, GitHub, GitLab and PagerDuty automations for the project.
 - Without `scheduled_task_shared_with_me` the panel lists only your own automations
   and shows no notice that shared ones are missing.
 - A trigger automation (continue-session, with a trigger prompt) reads "Runs when

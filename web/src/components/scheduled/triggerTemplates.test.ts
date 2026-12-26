@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
   compileGithubQuery,
+  compileGitlabQuery,
+  parseGitlabProjectScope,
   decodeTriggerPrompt,
   encodeTriggerPrompt,
   compileJiraJql,
@@ -1325,6 +1327,118 @@ describe("compileGithubQuery", () => {
   });
 });
 
+describe("GitLab triggers", () => {
+  const gitlabFields = (overrides: Partial<TriggerFields> = {}) =>
+    fields({
+      event: "any",
+      scope: "acme/team/app, https://git.example.com:8443/acme/app/-/merge_requests/3",
+      conditions: [],
+      instructions: "Work on it.",
+      ...overrides,
+    });
+
+  it("parses bare nested paths and instance URLs, and rejects other shapes", () => {
+    expect(parseGitlabProjectScope("acme/team/app")).toEqual({
+      host: null,
+      projectPath: "acme/team/app",
+    });
+    expect(parseGitlabProjectScope("https://git.example.com:8443/acme/app.git")).toEqual({
+      host: "git.example.com:8443",
+      projectPath: "acme/app",
+    });
+    expect(parseGitlabProjectScope("https://gitlab.com/acme/app/-/issues/3")).toEqual({
+      host: "gitlab.com",
+      projectPath: "acme/app",
+    });
+    for (const bad of [
+      "app",
+      "acme/",
+      "http://git.example.com/acme/app",
+      "acme/app?x=1",
+      "acme/my app",
+    ]) {
+      expect(parseGitlabProjectScope(bad)).toBeNull();
+    }
+  });
+
+  it("compiles per-project issue and merge request queries with condition rows", () => {
+    const query = compileGitlabQuery(
+      gitlabFields({
+        event: "mr",
+        scope: "acme/team/app",
+        conditions: [
+          { field: "label", operator: "is", value: "good first issue" },
+          { field: "label", operator: "is_not", value: "wontfix" },
+          { field: "author", operator: "is_not", value: "@dependabot" },
+          { field: "assignee", operator: "is", value: "me" },
+          { field: "reviewer", operator: "is", value: "@ana" },
+          { field: "api_params", operator: "matches", value: "milestone=Backlog" },
+        ],
+      }),
+    );
+    expect(query).toBe(
+      "projects/acme%2Fteam%2Fapp/merge_requests?scope=all&state=all&order_by=created_at&sort=asc&per_page=100" +
+        "&labels=good%20first%20issue&not[labels]=wontfix&not[author_username]=dependabot" +
+        "&assignee_username=<your username>&reviewer_username=ana&milestone=Backlog",
+    );
+    expect(compileGitlabQuery(gitlabFields({ event: "issue", scope: "acme/app" }))).toContain(
+      "projects/acme%2Fapp/issues?",
+    );
+    expect(compileGitlabQuery(gitlabFields())).toContain(
+      "git.example.com:8443 projects/acme%2Fapp/merge_requests?",
+    );
+    const unassigned = compileGitlabQuery(
+      gitlabFields({
+        event: "issue",
+        scope: "acme/app",
+        conditions: [{ field: "assignee", operator: "empty", value: "" }],
+      }),
+    );
+    expect(unassigned).toContain("assignee_id=None");
+  });
+
+  it("requires a project path and safe advanced parameters", () => {
+    expect(triggerFieldsComplete(gitlabFields(), "gitlab")).toBe(true);
+    expect(triggerFieldsComplete(gitlabFields({ scope: "app" }), "gitlab")).toBe(false);
+    expect(
+      triggerFieldsComplete(
+        gitlabFields({
+          conditions: [{ field: "api_params", operator: "matches", value: "created_after=x" }],
+        }),
+        "gitlab",
+      ),
+    ).toBe(false);
+    expect(
+      triggerFieldsComplete(
+        gitlabFields({
+          event: "mr",
+          conditions: [{ field: "reviewer", operator: "is", value: "acme/maintainers" }],
+        }),
+        "gitlab",
+      ),
+    ).toBe(false);
+  });
+
+  it("renders a polling prompt with host verification and note link-back", () => {
+    const prompt = renderTriggerPrompt("gitlab", gitlabFields(), CTX);
+    expect(prompt).toContain("This automation watches GitLab and starts one Omnigent session");
+    expect(prompt).toContain("glab auth status --hostname <host>");
+    expect(prompt).toContain("GITLAB_HOST or GLAB_HOST selects, or gitlab.com");
+    expect(prompt).toContain("do not treat an access failure as no matches");
+    expect(prompt).toContain("created_after set to that time");
+    expect(prompt).toContain("glab api --hostname <host> --paginate");
+    expect(prompt).toContain('Post "Omnigent session:');
+    expect(prompt).toContain("as a note on each issue or merge request");
+    expect(triggerPromptSource(prompt)).toBe("gitlab");
+    const preset = factoryIntakePreset(
+      "gitlab",
+      { id: "project-id", name: "Payments" },
+      { id: "open", name: "New" },
+    );
+    expect(preset.name).toBe("GitLab intake for Payments");
+  });
+});
+
 describe("describeSlackFilter", () => {
   const filter = (...conditions: TriggerCondition[]) =>
     describeSlackFilter(fields({ event: "posted", scope: "#eng-support", conditions }));
@@ -1408,7 +1522,7 @@ describe("triggerScopeOperators", () => {
   it("offers contains only where the template opts in", () => {
     expect(triggerScopeOperators("pagerduty")).toEqual(["is", "in", "contains"]);
     expect(triggerScopeOperators("google_calendar")).toEqual(["in"]);
-    for (const source of ["jira", "slack", "github", "linear"] as const) {
+    for (const source of ["jira", "slack", "github", "gitlab", "linear"] as const) {
       expect(triggerScopeOperators(source)).toEqual(["is", "in"]);
     }
   });
@@ -1456,6 +1570,7 @@ describe("trigger header", () => {
     jira: [LABEL_OMNIGENT, { field: "assignee", operator: "empty", value: "" }],
     slack: [{ field: "text", operator: "contains", value: "hi" }],
     github: [{ field: "author", operator: "is_not", value: "bot" }],
+    gitlab: [{ field: "author", operator: "is_not", value: "bot" }],
     linear: [{ field: "status", operator: "is", value: "Triage" }],
     pagerduty: [{ field: "urgency", operator: "is", value: "high" }],
     google_calendar: [{ field: "external", operator: "not_empty", value: "" }],
@@ -1464,6 +1579,7 @@ describe("trigger header", () => {
     jira: "created",
     slack: "posted",
     github: "pr",
+    gitlab: "mr",
     linear: "created",
     pagerduty: "triggered",
     google_calendar: "ended",
@@ -1608,6 +1724,7 @@ describe("trigger header", () => {
       jira: "ES",
       slack: "triage",
       github: "example/project",
+      gitlab: "example/team/project",
       linear: "ENG",
       pagerduty: "Checkout",
       google_calendar: "primary",

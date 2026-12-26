@@ -621,7 +621,7 @@ export interface ProjectConnections {
   configured_count_more: boolean;
   source_scan_complete: boolean;
   sources: {
-    provider: "jira" | "linear" | "github" | "pagerduty";
+    provider: "jira" | "linear" | "github" | "gitlab" | "pagerduty";
     automation_count: number;
     states: string[];
   }[];
