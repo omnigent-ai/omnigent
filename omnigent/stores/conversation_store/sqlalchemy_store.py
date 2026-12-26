@@ -6804,8 +6804,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                             "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                         )
 
+            # updated_at drives the unread dot and sidebar order, so hidden
+            # context (is_meta messages) and resource events must not advance it.
             has_new_conversation_activity = any(
                 item.type != "resource_event"
+                and not (isinstance(item.data, MessageData) and item.data.is_meta)
                 and (item.stable_id is None or item.stable_id not in deduped_by_id)
                 for item in items
             )
