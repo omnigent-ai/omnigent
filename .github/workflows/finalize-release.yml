@@ -198,6 +198,10 @@ jobs:
               echo ""
               echo "Advisory, not blocking. Merge/close these before merging the docs-publish PR:"
               echo "$open"
+              echo ""
+              echo "Any still open after the docs-publish PR merges are swept by docs-leftovers.yml:"
+              echo "closed if their docs are already on main, moved to main if they still apply,"
+              echo "otherwise labeled docs-leftover for a redraft."
             } | tee -a "$GITHUB_STEP_SUMMARY"
             echo "::warning::${count} open doc PR(s) still target ${docs_branch} (non-blocking) — see the run summary."
           else

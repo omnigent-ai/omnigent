@@ -130,13 +130,13 @@ export function useFactoryProject(projectName: string): {
     shared.isError &&
     (shared.data === undefined || shared.data === null || sharedAmbiguous);
   const candidateId =
-    (featureOn ? requestedId : null) ??
-    ownId ??
-    (lookShared ? resolvedSharedProjectId(shared) : null);
+    featureOn && ownProject?.factory_enabled !== false
+      ? (requestedId ?? ownId ?? (lookShared ? resolvedSharedProjectId(shared) : null))
+      : null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),
-    enabled: featureOn && candidateId !== null,
+    enabled: candidateId !== null && !projects.isPending,
     retry: false,
     staleTime: 30_000,
   });
