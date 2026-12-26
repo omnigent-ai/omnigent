@@ -5696,6 +5696,7 @@ async def _launch_codex_native_tui(
             or hook_trust_version >= _MIN_BYPASS_HOOK_TRUST_CODEX_VERSION
         ),
         configured_codex_args=terminal_cli.codex_args,
+        cwd=Path(workspace),
     )
     configured_codex_command = terminal_cli.command
     codex_command = configured_codex_command or app_server.codex_path

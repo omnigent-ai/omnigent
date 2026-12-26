@@ -1,5 +1,6 @@
 """Codex remote-resume compatibility for CLI spellings and user profiles."""
 
+import json
 import ntpath
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     redact_codex_launch_args,
     without_codex_positional_prompt,
 )
+from omnigent.runtime import filesystem_registry
 
 
 def test_codex_paths_expand_home_without_resolving_symlinks(
@@ -734,3 +736,84 @@ def test_reject_reserved_codex_transport_args_allows(allowed_args: list[str]) ->
     )
     # Omnigent still appends exactly its own single attach.
     assert result[-2:] == ["--remote", "ws://127.0.0.1:9876"]
+
+
+def _make_linked_worktree(tmp_path: Path, name: str = "feature") -> tuple[Path, Path, Path]:
+    common_dir = tmp_path / "repo" / ".git"
+    (common_dir / "objects").mkdir(parents=True)
+    (common_dir / "refs").mkdir()
+    (common_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    worktree_git_dir = common_dir / "worktrees" / name
+    worktree_git_dir.mkdir(parents=True)
+    workspace = tmp_path / name
+    workspace.mkdir()
+    (worktree_git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (worktree_git_dir / "gitdir").write_text(f"{workspace / '.git'}\n", encoding="utf-8")
+    (workspace / ".git").write_text(f"gitdir: {worktree_git_dir}\n", encoding="utf-8")
+    return workspace, worktree_git_dir.resolve(), common_dir.resolve()
+
+
+def test_linked_worktree_git_dir_validates_worktree_metadata_only(tmp_path: Path) -> None:
+    workspace, worktree_git_dir, common_dir = _make_linked_worktree(tmp_path)
+    assert filesystem_registry.linked_worktree_git_dir(workspace) == worktree_git_dir
+    assert filesystem_registry.linked_worktree_git_dir(workspace) != common_dir
+
+    normal_repo = tmp_path / "normal"
+    (normal_repo / ".git").mkdir(parents=True)
+    assert filesystem_registry.linked_worktree_git_dir(normal_repo) is None
+
+    (worktree_git_dir / "gitdir").write_text(str(tmp_path / "other" / ".git"), encoding="utf-8")
+    assert filesystem_registry.linked_worktree_git_dir(workspace) is None
+
+    (worktree_git_dir / "gitdir").write_text(f"{workspace / '.git'}\n", encoding="utf-8")
+    (worktree_git_dir / "commondir").unlink()
+    assert filesystem_registry.linked_worktree_git_dir(workspace) is None
+
+
+def test_codex_workspace_roots_includes_linked_worktree_git_dir(tmp_path: Path) -> None:
+    workspace, worktree_git_dir, common_dir = _make_linked_worktree(tmp_path)
+    effective_cwd, roots = launch_args.codex_workspace_roots(
+        ("--add-dir", "extra", "--add-dir", str(worktree_git_dir)),
+        workspace,
+    )
+    assert effective_cwd == workspace
+    assert roots == [str(workspace / "extra"), str(worktree_git_dir)]
+    assert str(common_dir) not in roots
+
+
+def test_build_codex_remote_args_preserves_writable_roots_with_worktree(tmp_path: Path) -> None:
+    workspace, worktree_git_dir, _common_dir = _make_linked_worktree(tmp_path)
+    configured = str(tmp_path / "configured")
+    configured_json = json.dumps([configured])
+    args = (
+        "--add-dir",
+        "extra",
+        "-c",
+        f"sandbox_workspace_write.writable_roots={configured_json}",
+        "--",
+        "hello",
+    )
+    result = app_server.build_codex_remote_args(
+        codex_args=args,
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        cwd=workspace,
+    )
+    expected_roots = json.dumps([configured, str(workspace / "extra"), str(worktree_git_dir)])
+    assert result == [
+        "-c",
+        f"sandbox_workspace_write.writable_roots={configured_json}",
+        "-c",
+        f"sandbox_workspace_write.writable_roots={expected_roots}",
+        "--",
+        "hello",
+        "--remote",
+        "ws://127.0.0.1:9876",
+    ]
+    plain = app_server.build_codex_remote_args(
+        codex_args=("--model", "gpt-test"),
+        thread_id=None,
+        remote_url="ws://127.0.0.1:9876",
+        cwd=workspace,
+    )
+    assert plain == ["--model", "gpt-test", "--remote", "ws://127.0.0.1:9876"]

@@ -6184,6 +6184,7 @@ def build_codex_remote_args(
     bypass_sandbox: bool = False,
     bypass_hook_trust: bool = False,
     configured_codex_args: tuple[str, ...] = (),
+    cwd: Path | None = None,
 ) -> list[str]:
     """
     Build Codex CLI args for an app-server-backed TUI session.
@@ -6252,6 +6253,8 @@ def build_codex_remote_args(
     :param configured_codex_args: Codex args from the harness config that
         lead the argv verbatim, e.g. ``("--sandbox", "danger-full-access")``.
         A resume that omits permission args strips them from these too.
+    :param cwd: Launch directory used to retain automatic worktree and
+        ``--add-dir`` roots when CLI overrides specify ``writable_roots``.
     :returns: Codex argv tail after the executable.
     """
     # The runner owns the app-server and the TUI ``--remote`` attach it appends
@@ -6281,10 +6284,56 @@ def build_codex_remote_args(
     if thread_id is None:
         # Codex refuses --add-dir with --remote; app-server startup writes
         # those roots into the private config (see CodexNativeAppServer.start).
+        remote_passthrough = without_codex_add_dirs(passthrough)
+        extra_root_args: list[str] = []
+        if cwd is not None:
+            effective_cwd, additional_roots = codex_workspace_roots(codex_args, cwd)
+            if additional_roots:
+                permission_params = _codex_resume_permission_params(
+                    (*configured_codex_args, *override_args, *passthrough)
+                )
+                config = cast(CodexParams, permission_params.get("config", {}))
+                sandbox_config = config.get("sandbox_workspace_write", {})
+                if not isinstance(sandbox_config, dict):
+                    raise ValueError("sandbox_workspace_write must be a table")
+                roots = config.get(
+                    "sandbox_workspace_write.writable_roots",
+                    sandbox_config.get("writable_roots"),
+                )
+                if roots is not None:
+                    if not isinstance(roots, list) or not all(
+                        isinstance(root, str) for root in roots
+                    ):
+                        raise ValueError(
+                            "sandbox_workspace_write.writable_roots must be an array of paths"
+                        )
+                    merged = list(
+                        dict.fromkeys(
+                            [
+                                *(absolute_codex_path(root, effective_cwd) for root in roots),
+                                *additional_roots,
+                            ]
+                        )
+                    )
+                    extra_root_args = [
+                        "-c",
+                        f"sandbox_workspace_write.writable_roots={json.dumps(merged)}",
+                    ]
+        if extra_root_args:
+            cut = (
+                remote_passthrough.index("--")
+                if "--" in remote_passthrough
+                else len(remote_passthrough)
+            )
+            remote_passthrough = [
+                *remote_passthrough[:cut],
+                *extra_root_args,
+                *remote_passthrough[cut:],
+            ]
         return [
             *configured_codex_args,
             *override_args,
-            *without_codex_add_dirs(passthrough),
+            *remote_passthrough,
             "--remote",
             remote_url,
         ]

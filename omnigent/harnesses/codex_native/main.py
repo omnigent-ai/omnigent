@@ -3313,6 +3313,7 @@ async def _launch_codex_terminal(
         remote_url=remote_url,
         config_overrides=config_overrides,
         codex_cli_version=codex_cli_version,
+        cwd=Path.cwd(),
     )
     body = {
         "terminal": _TERMINAL_NAME,

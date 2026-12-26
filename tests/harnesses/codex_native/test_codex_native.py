@@ -37,6 +37,13 @@ from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec import load
 
+
+@pytest.fixture(autouse=True)
+def _non_git_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Permission transport tests must not inherit a real linked checkout's gitdir.
+    monkeypatch.chdir(tmp_path)
+
+
 # The default-stance auto-review override normalize_codex_permission_launch_args
 # adds when no explicit approval/sandbox/reviewer/profile choice is present.
 

@@ -20,6 +20,12 @@ from tests.harnesses.codex_native.session._support import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _non_git_workspace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # Permission transport tests must not inherit a real linked checkout's gitdir.
+    monkeypatch.chdir(tmp_path)
+
+
 def test_clear_bridge_state_removes_stale_runtime_state(tmp_path: Path) -> None:
     """
     Clearing bridge state removes the stale runtime pointer.
@@ -676,3 +682,46 @@ def test_preload_resolves_configured_and_session_args_like_fresh_argv(
         codex_native_app_server._codex_resume_permission_params([*configured_args, *session_args])
         == expected
     )
+
+
+def test_preload_codex_thread_includes_linked_worktree_git_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    common_dir = tmp_path / "repo" / ".git"
+    (common_dir / "objects").mkdir(parents=True)
+    (common_dir / "refs").mkdir()
+    (common_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    worktree_git_dir = common_dir / "worktrees" / "feature"
+    worktree_git_dir.mkdir(parents=True)
+    workspace = tmp_path / "feature"
+    workspace.mkdir()
+    (worktree_git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (worktree_git_dir / "gitdir").write_text(f"{workspace / '.git'}\n", encoding="utf-8")
+    (workspace / ".git").write_text(f"gitdir: {worktree_git_dir}\n", encoding="utf-8")
+
+    fake_client = _FakeCodexAppServerClient()
+
+    async def fake_request(method: str, params: dict[str, object]) -> dict[str, object]:
+        fake_client.requests.append((method, params))
+        if method == "config/read":
+            return {"result": {"config": {}}}
+        return {}
+
+    fake_client.request = fake_request  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        codex_native_app_server, "client_for_transport", lambda *_args, **_kwargs: fake_client
+    )
+
+    asyncio.run(
+        codex_native_app_server.preload_codex_thread_for_resume(
+            "ws://127.0.0.1:9876",
+            "thread_test",
+            cwd=workspace,
+            terminal_launch_args=("--sandbox", "workspace-write"),
+        )
+    )
+    resume = dict(fake_client.requests[-1][1])
+    assert resume["runtimeWorkspaceRoots"] == [
+        str(workspace),
+        str(worktree_git_dir.resolve()),
+    ]
