@@ -103,12 +103,14 @@ the header menu), and each place is a separate entry point.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
-  The QuickPick palette (`quick_pick_palette`) always lists them; the default
-  palette lists them where `workspace_sidebar_v2` shows feature commands. They're
-  offered to the session's owner, as the header menu is; one that can't run
-  stays listed with the reason, and a dialog such as Rename opens with focus in
-  it. With `quick_pick_palette`, **Go to Session…** turns the open palette into
-  the session switcher; Escape returns focus to where ⌘K was opened.
+  Like the header menu, it leaves out Pin and Archive for a Factory role's
+  current session. The QuickPick palette (`quick_pick_palette`) always lists
+  them; the default palette lists them where `workspace_sidebar_v2` shows
+  feature commands. They're offered to the session's owner, as the header menu
+  is; one that can't run stays listed with the reason, and a dialog such as
+  Rename opens with focus in it. With `quick_pick_palette`, **Go to Session…**
+  turns the open palette into the session switcher; Escape returns focus to
+  where ⌘K was opened.
 - `palette-session-actions`: with `quick_pick_palette` on, ⌘↵ (Ctrl+Enter) on
   any session's ⌘K row lists that session's row-menu actions, such as Open in
   new window, Pin, Rename, Add to project, Mute, Archive and Delete; Back
@@ -301,7 +303,15 @@ the header menu), and each place is a separate entry point.
   or **Unpin from sidebar**. Pins belong to the viewer and project in this browser,
   including for Viewers; toggling a pin does not open the session. The Lead is pinned
   by default, and unpinning it is remembered. A role with no session says **No session** and opens
-  in the Team dialog, where it starts. On desktop the
+  in the Team dialog, where it starts. Roles with a session show a small line below
+  their name: the harness icon and name, then an environment icon, matching the sidebar
+  session metadata. Hover the harness or the environment icon to see its tooltip: the
+  harness product name (for example **Claude Code**), and the local machine, sandbox provider or connected
+  host name. The icons aren't separate tab stops. Starting or failed sandboxes show
+  that state; unavailable host details fall back to **Sandbox** or **Remote host**.
+  The row's accessible description includes the harness, environment and live status.
+  Roles without a session have no metadata line.
+  On desktop the
   rail and its open tool run the window's full height, beside the project header.
   **Edit team**, in the tool's header beside close, opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
@@ -325,7 +335,7 @@ the header menu), and each place is a separate entry point.
   It explains: “The reviewer gets each ticket when it moves to <review stage name>.”
   The configured stage name falls back to “the review stage” when unresolved.
   Any selected reviewer can approve changes; tickets entering review go to every
-  listed reviewer. Additional reviewers must be roles created by a person.
+  listed reviewer. The owner or a Manager in person can add roles created by the Lead.
   On a project whose Factory was first turned on since the Lead could, the Lead's
   own session can also choose them, once, with its `reviewer_set` tool, as
   `/setup-project` does. Any choice of reviewers, or deleting a reviewing role, ends
@@ -387,6 +397,17 @@ the header menu), and each place is a separate entry point.
   when project Factory or beta storage is off. The server's ownership, channel
   uniqueness and route gating contracts are covered by
   `tests/server/test_factory_beta_slack_link.py`.
+  Jira, Linear, GitHub and PagerDuty connection rules are read-only through the server
+  for now: `GET /v1/projects/{project_id}/connections/rules` (optional `provider`,
+  `after` and `limit` up to 50, filtered by provider before paging) and
+  `GET /v1/projects/{project_id}/connections/rules/{rule_id}`. Every member sees each
+  rule's source label, events, destination kind, desired state, whether **Post a link to
+  the Factory ticket** is on (off unless saved on), and its watcher health state. Only the
+  project owner, not Managers, also gets the provider instance, scope, filters,
+  destination stage, revision, the connecting account and health's action and reason
+  (`can_manage: true`). Non-members, opted-out projects and Factory off get 404, and
+  rules that can't be read are left out of the list. The reads never change a rule or
+  its watcher (`tests/server/test_factory_connection_rule_reads.py`).
   Managers, the owner included, also get **Share** in the project's ⋯ menu to
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
@@ -543,6 +564,18 @@ the header menu), and each place is a separate entry point.
   have owner-level access, because the session response carries no owner.
 - `delete`: confirmed, then removed from the list and the server.
 - `export`: Export in the header menu saves the transcript as a local file.
+- `share`: Share in the header menu or ⌘K opens the session's Share dialog. The
+  role menu on the add form and each person's role menu offer Viewer and Editor.
+  With the server's `comment_sharing` feature on, both also offer **Commenter**
+  between them: a Commenter reads the session and its files and can leave
+  comments, but can't send messages or change files. With the feature off,
+  Commenter isn't offered, but an existing Commenter grant still shows as
+  Commenter. Under read-only sharing the add form drops Editor, so it offers
+  Viewer, plus Commenter with the feature on, and each person's role shows as a
+  fixed label. General access offers only Viewer and Editor. The info button
+  beside **Viewers can see files** explains file access by role: Commenters
+  always see files and can comment, and Editors can also change files
+  (`tests/e2e_ui/collaboration/test_comment_permission_level.py`).
 - `unread`: Mark as unread flags a session to revisit and survives a reload,
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the
@@ -572,10 +605,16 @@ the header menu), and each place is a separate entry point.
   [session orchestration](session-orchestration.md)). With live Factory availability,
   canonical Factory role rows show their project as information and hide direct
   project/nest reassignment in the header, sidebar, drag actions, bulk filing and
-  session palette. Rename, pin and reorder remain available. Factory off restores
-  the normal actions. This is a UI convenience: an ordinary nest representative
-  can still file its whole family, including a hidden role member; API and CLI
-  filing rules are unchanged.
+  session palette. Rename and reorder remain available. A role's current session
+  also offers no global Pin or Archive: the header and row menus, the row's quick
+  buttons, ⌘K and the Pin and Archive shortcuts leave them out, bulk archive skips
+  it and archives the rest, and dragging it into Pinned doesn't pin it. Kanban card
+  menus never offered Pin, so they only hide Archive. A role's replaced old session
+  keeps both once the project's roster is cached; they stay hidden while it isn't
+  cached or the role has no active session. The project Team pin is separate and
+  unchanged. Factory off restores the normal actions. This is a UI
+  convenience: an ordinary nest representative can still file its whole family,
+  including a hidden role member; API and CLI filing rules are unchanged.
   `omnigent claude|codex --project NAME` files a new native session at creation,
   creating the project if missing and keeping the launch directory as workspace.
 - `project-create-run-on`: New project's **Run on** picks a connected host or a
@@ -852,7 +891,10 @@ the header menu), and each place is a separate entry point.
   returns. Two remembered modes, kept in this browser, decide how a space opens.
   A space opened from the Spaces page, its pin under **Spaces** in the sidebar,
   or a space link (new tab or in-app) uses the mode last chosen for that space,
-  and fills the screen if none was chosen. Opened from the Spaces page or a pin,
+  and fills the screen if none was chosen. A plain click on this server's space
+  link in a chat message opens it in the app, the desktop app included; a
+  modifier click or a copy keeps the link's own URL
+  (`ChatMarkdown.externalLinkFallback.test.tsx`). Opened from the Spaces page or a pin,
   the page stays while the space's session is looked up (the row shows a
   spinner), then the session opens with the space loading in its own place: the
   side panel, or the full-screen space area. On a phone, where a space fills the
@@ -1119,7 +1161,8 @@ browser.
   Lane headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
-  lanes that don't fit collapse from the right. Phones show one stage at a time
+  lanes collapse only by hand, and the row scrolls sideways when lanes overflow.
+  Phones show one stage at a time
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** in the project's ⋯ menu, or
@@ -1330,9 +1373,11 @@ Other rows retain pin/custom ordering. Removal targets appear over the sidebar
 footer, keeping session rows in place and available as drop targets. While Factory
 is available, canonical role rows offer no project/nest reassignment or nest drop
 target, and selecting a role row disables bulk filing. Their project display has
-no picker; rename and pin/custom ordering still work. Factory off uses the normal
-controls. This does not enforce family-wide restrictions on ordinary representative
-rows or change server/API authority.
+no picker; rename and pin/custom ordering still work, but while the row is the
+role's current session no menu, shortcut, bulk archive or drag into Pinned pins
+or archives it. Factory off uses the normal controls. This does not enforce
+family-wide restrictions on ordinary representative rows or change server/API
+authority.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;
@@ -2665,7 +2710,9 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it). With
+  copied link in a new tab (sidebar stays as it was; the space opens in the mode last chosen for it).
+  Ask a session to reply with the copied link and click it in the reply: the space opens in the
+  app, while a Ctrl- or Cmd-click opens the copied URL in a new tab. With
   `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
   tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
   `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
@@ -2710,8 +2757,9 @@ its discoverability.
   is also absent where the app header is hidden, including the desktop terminal
   push panel.
 - Family membership is owner-only navigation context, not a sharing grant.
-  Siblings start private even if the source has readers. Edit-shared sources
-  cannot create siblings. Shared viewers see flat rows.
+  Siblings start private even if the source has readers. Sharing the source,
+  even with edit access, does not block creating siblings. Shared viewers see
+  flat rows.
 - Families are bounded to 100 retained members, including archived members.
   Use the row chevron to **Collapse session family** or **Expand session family**.
   Desktop title placement removes that chevron across sidebar lists; use the
