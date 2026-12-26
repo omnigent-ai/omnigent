@@ -1460,6 +1460,161 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     ], plan
 
 
+def test_bounded_list_latest_message_items_uses_per_conversation_limit_and_matches_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded latest-message reads replace ROW_NUMBER() with per-conversation LIMIT reads."""
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    convs = [conversation_store.create_conversation(title=f"c{i}") for i in range(5)]
+    # Seed varied counts: 15 messages interleaved with reasoning, 2 messages, 0 messages, etc.
+    conversation_store.append(
+        convs[0].id,
+        [
+            item
+            for idx in range(15)
+            for item in (_message(f"c0-{idx}"), *([_reasoning()] if idx % 3 == 0 else []))
+        ],
+    )
+    conversation_store.append(convs[1].id, [_reasoning(), _message("c1-0"), _message("c1-1")])
+    conversation_store.append(convs[2].id, [_reasoning(), _reasoning()])
+    conversation_store.append(convs[3].id, [_message(f"c3-{idx}") for idx in range(6)])
+    with workspace_scope(7):
+        other_ws = conversation_store.create_conversation(title="other-ws")
+        conversation_store.append(other_ws.id, [_message("ws7-msg")])
+
+    from omnigent.db.utils import shared_read_scope
+
+    assert store_mod._LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION <= 10_001
+
+    unknown_id = uuid.uuid4().hex
+    # Include both canonical-before-hyphenated and hyphenated-before-canonical UUID spellings
+    # to prove equivalent DB identities are queried once and never duplicate messages.
+    query_ids = [
+        str(uuid.UUID(convs[1].id)).upper(),
+        *[c.id for c in convs],
+        unknown_id,
+        convs[0].id,
+        str(uuid.UUID(convs[0].id)),
+        other_ws.id,
+    ]
+
+    monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 4)
+    monkeypatch.setattr(store_mod, "_LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION", 8)
+    monkeypatch.setattr(store_mod, "_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION", 4)
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    @contextmanager
+    def _capture_sql_and_txns() -> Iterator[tuple[list[tuple[str, Any]], list[int]]]:
+        captured: list[tuple[str, Any]] = []
+        # [begins, ends]
+        txn_counts = [0, 0]
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txn_counts[0] += 1
+
+        def _on_end(_conn: Any) -> None:
+            txn_counts[1] += 1
+
+        eng = conversation_store._conv_engine
+        event.listen(eng, "before_cursor_execute", _on_exec)
+        event.listen(eng, "begin", _on_begin)
+        event.listen(eng, "rollback", _on_end)
+        event.listen(eng, "commit", _on_end)
+        try:
+            yield captured, txn_counts
+        finally:
+            event.remove(eng, "before_cursor_execute", _on_exec)
+            event.remove(eng, "begin", _on_begin)
+            event.remove(eng, "rollback", _on_end)
+            event.remove(eng, "commit", _on_end)
+
+    with serving_features(set()) as active:
+        for limit in (0, 1, 3, 4, 10, 20):
+            active.discard(Feature.BOUNDED_STORE_READS)
+            expected = conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=limit
+            )
+            active.add(Feature.BOUNDED_STORE_READS)
+            actual = conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=limit
+            )
+            assert actual == expected, limit
+            assert list(actual) == list(expected)
+            assert len(actual[convs[0].id]) <= limit
+            assert len(actual[convs[1].id]) <= limit
+
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_and_txns() as (off_stmts, _):
+            conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=3
+            )
+        off_selects = [s for s, _ in off_stmts if "FROM conversation_items" in s]
+        assert len(off_selects) == 1 and "row_number()" in off_selects[0].lower()
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        # Run inside an active shared_read_scope() to prove page-level transaction rollover
+        # starts and closes real DB transactions instead of sharing the ambient scope.
+        with shared_read_scope():
+            assert conversation_store.get_conversation(convs[0].id) is not None
+            with _capture_sql_and_txns() as (on_stmts, multi_txns):
+                multi_res = conversation_store.list_latest_message_items_for_conversations(
+                    query_ids, per_conversation_limit=10
+                )
+            # Single conversation spanning multiple transactions (15 msgs -> 4+4 in txn 1,
+            # then keyset-continued 4+3 in txn 2) must return all 15 newest-first messages.
+            with _capture_sql_and_txns() as (single_stmts, single_txns):
+                single_res = conversation_store.list_latest_message_items_for_conversations(
+                    [convs[0].id], per_conversation_limit=15
+                )
+
+        assert len(multi_res[convs[0].id]) == 10
+        assert len(single_res[convs[0].id]) == 15
+        assert [item.data.content[0]["text"] for item in single_res[convs[0].id]] == [
+            f"c0-{idx}" for idx in range(14, -1, -1)
+        ]
+        # 4 chunks (4+4 | 4+3) under 8-row transaction budget -> 2 isolated DB transactions.
+        assert len([s for s, _ in single_stmts if "FROM conversation_items" in s]) == 4
+        assert single_txns == [2, 2]
+
+        selects = [(s, p) for s, p in on_stmts if "FROM conversation_items" in s]
+        # 7 unique DB conversations (equivalent UUID spellings queried once):
+        # c1(1) + c0(3: 4+4+2) + c2(1) + c3(2: 4+2) + c4(1) + unknown(1) + other_ws(1) = 10 reads.
+        assert len(selects) == 10
+        # Row budget 8 splits across 5 isolated DB transactions (mid-conversation on c0 and c3).
+        assert multi_txns == [5, 5]
+        assert not any("row_number()" in s.lower() for s, _ in selects)
+        cursor_pages = [s for s, _ in selects if "<" in s]
+        assert len(cursor_pages) == 3  # c0 pages 2 & 3 + c3 page 2
+        for stmt, params in selects:
+            assert "ORDER BY conversation_items.position DESC" in stmt
+            assert "search_text" not in stmt.split("FROM", 1)[0]
+            limits = _extract_limits(stmt, params)
+            assert len(limits) == 1 and 1 <= limits[0] <= 4
+            if conversation_store._conv_engine.dialect.name == "mysql":
+                assert "FORCE INDEX (ix_conversation_items_conv_type_position)" in stmt
+
+
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
     conv = conversation_store.create_conversation()
     updated = conversation_store.update_conversation(conv.id, title="Chat 1")

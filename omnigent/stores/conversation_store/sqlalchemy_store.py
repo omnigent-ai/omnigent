@@ -1983,6 +1983,67 @@ def _latest_message_items_query(
     )
 
 
+# Page-level transaction budgets for bounded latest-message reads (strictly <= 10,001 rows/txn).
+_LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION = 10_000
+_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION = 200
+_SELECT_LATEST_MESSAGE_ROWS = (
+    select(
+        _CONVERSATION_ITEMS.c.conversation_id,
+        _CONVERSATION_ITEMS.c.id,
+        _CONVERSATION_ITEMS.c.response_id,
+        _CONVERSATION_ITEMS.c.created_at,
+        _CONVERSATION_ITEMS.c.status,
+        _CONVERSATION_ITEMS.c.position,
+        _CONVERSATION_ITEMS.c.type,
+        _CONVERSATION_ITEMS.c.data,
+        _CONVERSATION_ITEMS.c.created_by,
+    )
+    # Pin the covering type+position index on MySQL so LIMIT stops without filtering type.
+    .with_hint(
+        _CONVERSATION_ITEMS,
+        "FORCE INDEX (ix_conversation_items_conv_type_position)",
+        dialect_name="mysql",
+    )
+    .where(
+        _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+        _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+        _CONVERSATION_ITEMS.c.type == bindparam("message_type"),
+    )
+    .order_by(desc(_CONVERSATION_ITEMS.c.position))
+)
+
+
+def _latest_message_chunk(
+    session: Session,
+    workspace_id: int,
+    conversation_id: str,
+    message_type: int,
+    chunk_size: int,
+    last_position: int | None,
+) -> list[Row[Any]]:
+    """Read one bounded index-ordered chunk of latest message rows for *conversation_id*."""
+    stmt = _SELECT_LATEST_MESSAGE_ROWS
+    if last_position is not None:
+        stmt = stmt.where(
+            keyset_after(
+                session.get_bind().dialect.name,
+                (_CONVERSATION_ITEMS.c.position,),
+                (last_position,),
+                descending=True,
+            )
+        )
+    return list(
+        session.execute(
+            stmt.limit(chunk_size),
+            {
+                "workspace_id": workspace_id,
+                "conversation_id": conversation_id,
+                "message_type": message_type,
+            },
+        ).all()
+    )
+
+
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
 _SATELLITE_LIMIT = 100
 
@@ -6154,6 +6215,64 @@ class SqlAlchemyConversationStore(ConversationStore):
         unique_ids = list(dict.fromkeys(conversation_ids))
         result: dict[str, list[ConversationItem]] = {cid: [] for cid in unique_ids}
         if not unique_ids or per_conversation_limit <= 0:
+            return result
+
+        if bounded_store_reads_enabled():
+            workspace_id = current_workspace_id()
+            message_type = encode_item_type("message")
+            # Deduplicate DB-equivalent UUID spellings (e.g. bare hex vs hyphenated) so each
+            # conversation is queried once while keeping the exact caller keys in ``result``.
+            query_ids: list[str] = []
+            seen_canonical: set[bytes] = set()
+            for cid in unique_ids:
+                try:
+                    canonical = uuid_to_bytes(cid)
+                except ValueError:
+                    canonical = cid.encode()
+                if canonical not in seen_canonical:
+                    seen_canonical.add(canonical)
+                    query_ids.append(cid)
+
+            # Roll over a fresh unshared transaction at the page-budget boundary, carrying
+            # ``last_position`` across transactions so even a large ``per_conversation_limit``
+            # or ambient ``shared_read_scope()`` cannot hold an unbounded transaction open.
+            bounded_rows: list[Row[Any]] = []
+            pending: list[tuple[str, int, int | None]] = [
+                (cid, per_conversation_limit, None) for cid in query_ids
+            ]
+            idx = 0
+            while idx < len(pending):
+                txn_rows = 0
+                txn_stmts = 0
+                with self._conv_unshared_session(
+                    "list_latest_message_items_for_conversations"
+                ) as session:
+                    while idx < len(pending):
+                        cid, remaining, last_position = pending[idx]
+                        chunk_size = min(
+                            remaining,
+                            _LIST_ITEMS_MAX_ROWS_PER_STATEMENT,
+                            _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION,
+                        )
+                        if txn_stmts > 0 and (
+                            txn_stmts >= _LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION
+                            or txn_rows + chunk_size > _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION
+                        ):
+                            break
+                        chunk = _latest_message_chunk(
+                            session, workspace_id, cid, message_type, chunk_size, last_position
+                        )
+                        txn_stmts += 1
+                        txn_rows += chunk_size
+                        bounded_rows.extend(chunk)
+                        remaining -= len(chunk)
+                        if len(chunk) < chunk_size or remaining <= 0:
+                            idx += 1
+                        else:
+                            pending[idx] = (cid, remaining, chunk[-1].position)
+            decoded = self._decode_item_data_batch([row.data for row in bounded_rows])
+            for row, data_json in zip(bounded_rows, decoded, strict=True):
+                result[row.conversation_id].append(_to_item(row, data_json))
             return result
 
         with self._conv_session("list_latest_message_items_for_conversations") as session:
