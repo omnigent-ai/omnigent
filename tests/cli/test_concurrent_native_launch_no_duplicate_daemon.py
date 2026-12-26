@@ -54,7 +54,7 @@ _PID_B = 7772  # second-entry spawner (loser)
 @pytest.fixture(autouse=True)
 def _stable_host_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate from the developer's real host identity file."""
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_abc")
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: "host_abc")
 
 
 def test_concurrent_ensure_host_daemon_does_not_leave_orphaned_record(
