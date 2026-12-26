@@ -41,7 +41,8 @@ local; automatic client sync and shared/machine scope controls remain deferred.
 project. Use `omnigent config list` to inspect the files and
 `omnigent config unset [--global] model` to remove a value. Startup commands
 and argument lists are configured in the user file's per-harness mappings, as is
-`harness.codex-native.app_server`, a wrapper for Codex's session app-servers;
+`harness.codex-native.app_server`, a wrapper for Codex's session app-servers,
+model and account probes, and background titles;
 `config list` names any project-file entries it ignores.
 
 **Launch:** run `omnigent run` with an agent/default agent and optional model

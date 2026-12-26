@@ -326,6 +326,46 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     assert Path(env["CODEX_HOME"]).is_dir()
 
 
+@pytest.mark.asyncio
+async def test_probe_codex_model_options_starts_through_the_app_server_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``model/list`` may call the provider, so the probe runs the configured wrapper."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    class _Started(Exception):
+        pass
+
+    started: list[tuple[str, list[str]]] = []
+
+    async def _fake_start(
+        *, codex_path: str, launch_args: tuple[str, ...] = (), **_: object
+    ) -> object:
+        started.append((codex_path, list(launch_args)))
+        raise _Started
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "resolve_native_codex_launch",
+        lambda *, model: NativeCodexLaunch(config_overrides=[], model="gpt-5.4", profile=None),
+    )
+    monkeypatch.setattr(codex_native_app_server, "_clean_codex_env", lambda: {"PATH": "/bin"})
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.codex_command",
+        lambda codex_path, cfg=None: ("wrap", "--", codex_path),
+    )
+    monkeypatch.setattr(
+        codex_native_app_server, "_start_codex_model_discovery_process", _fake_start
+    )
+
+    with pytest.raises(_Started):
+        await codex_native_app_server.probe_codex_model_options(codex_path="/test/codex")
+
+    assert started == [("wrap", ["--", "/test/codex"])]
+
+
 @pytest.mark.parametrize("reader", ["probe", "catalog", "reprobe"])
 @pytest.mark.parametrize("supplied", [False, True], ids=["ambient", "supplied-provider"])
 @pytest.mark.parametrize("config_model", [None, "gpt-5.5"])
