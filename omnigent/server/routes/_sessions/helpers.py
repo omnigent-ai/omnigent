@@ -318,9 +318,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _next_status_intake,
     _pending_policy_ask_writes,
     _pushed_model_options_cache,
-    _read_explicit_unread,
-    _read_last_seen,
-    _read_state_revision,
+    _read_state_by_session,
     _session_active_response_cache,
     _session_background_agents_cache,
     _session_background_task_count_cache,
@@ -729,11 +727,8 @@ def _read_state_entry(user_id: str | None, session_id: str) -> tuple[int | None,
         flag, and the epoch-microsecond revision of the latest write (or
         ``None`` when there is none).
     """
-    key = _discovery_key(user_id)
-    last_seen = _read_last_seen.get(key, {}).get(session_id)
-    unread = session_id in _read_explicit_unread.get(key, set())
-    revision = _read_state_revision.get(session_id, {}).get(key)
-    return last_seen, unread, revision
+    viewers = _read_state_by_session.get(session_id, {})
+    return viewers.get(_discovery_key(user_id), (None, False, None))
 
 
 def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread: bool) -> int:
@@ -748,38 +743,23 @@ def _set_read_state(user_id: str | None, session_id: str, last_seen: int, unread
         greater than the session's previous revision for this user.
     """
     key = _discovery_key(user_id)
-    _read_last_seen.setdefault(key, {})[session_id] = last_seen
-    revisions = _read_state_revision.setdefault(session_id, {})
-    revision = max(now_epoch_us(), revisions.get(key, 0) + 1)
-    revisions[key] = revision
-    if unread:
-        _read_explicit_unread.setdefault(key, set()).add(session_id)
-    else:
-        unread_set = _read_explicit_unread.get(key)
-        if unread_set is not None:
-            unread_set.discard(session_id)
+    viewers = _read_state_by_session.setdefault(session_id, {})
+    _, _, previous_revision = viewers.get(key, (0, False, 0))
+    revision = max(now_epoch_us(), previous_revision + 1)
+    viewers[key] = (last_seen, unread, revision)
     return revision
 
 
 def _prune_session_read_state(session_id: str) -> None:
     """
-    Drop a session's read-state from every user's caches.
+    Drop every viewer's read-state on archive or delete.
 
-    Called when a session leaves the default view for good — on delete, and
-    on archive (archived sessions are hidden and never show the unread dot).
-    This bounds the otherwise-monotonic ``_read_last_seen`` growth to live,
-    non-archived sessions. Read-state is a session-level removal (the session
-    is gone/archived for everyone), so it clears across all users. Unarchiving
-    does NOT restore the prior state — the session reads as seen, which is the
-    intended "done with it" semantics of archiving.
+    Unarchiving leaves the session seen, even for a viewer who previously
+    marked it unread.
 
     :param session_id: Session/conversation identifier.
     """
-    for seen in _read_last_seen.values():
-        seen.pop(session_id, None)
-    for unread in _read_explicit_unread.values():
-        unread.discard(session_id)
-    _read_state_revision.pop(session_id, None)
+    _read_state_by_session.pop(session_id, None)
 
 
 def _discovery_key(user_id: str | None) -> str:

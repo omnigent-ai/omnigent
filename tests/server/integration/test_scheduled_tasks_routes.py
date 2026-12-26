@@ -5093,11 +5093,9 @@ def clean_session_read_state() -> Iterator[None]:
     """Clear the module-level session read-state cache around a test."""
     from omnigent.server.routes._sessions import helpers
 
-    helpers._read_last_seen.clear()
-    helpers._read_explicit_unread.clear()
+    helpers._read_state_by_session.clear()
     yield
-    helpers._read_last_seen.clear()
-    helpers._read_explicit_unread.clear()
+    helpers._read_state_by_session.clear()
 
 
 @pytest.mark.usefixtures("clean_session_read_state")

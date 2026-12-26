@@ -788,15 +788,11 @@ _session_background_agents_cache: WorkspaceScopedCache[str, list[BackgroundTaskI
 _session_blocked_on_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 
 
-_read_last_seen: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
-
-
-_read_explicit_unread: WorkspaceScopedCache[str, set[str]] = WorkspaceScopedCache()
-
-
-# Session -> viewer -> epoch-us revision: removing a session must not scan viewers.
-# Revisions order updates from the user's other devices.
-_read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScopedCache()
+# Keep (last seen, explicit unread, revision) together for each viewer. Archive
+# and delete can then drop the entire session without scanning unrelated users.
+_read_state_by_session: WorkspaceScopedCache[str, dict[str, tuple[int, bool, int]]] = (
+    WorkspaceScopedCache()
+)
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
@@ -1461,9 +1457,7 @@ __all__ = [
     "_next_status_intake",
     "_pending_policy_ask_writes",
     "_pushed_model_options_cache",
-    "_read_explicit_unread",
-    "_read_last_seen",
-    "_read_state_revision",
+    "_read_state_by_session",
     "_recent_mirrored_tool_calls",
     "_runner_relay_tasks",
     "_runner_status_probe_backoff",

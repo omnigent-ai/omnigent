@@ -6,8 +6,7 @@
     embedded per-user in the ``GET /v1/sessions`` list items (built by
     ``_build_session_list_item``).
 
-Read state is per-user and in-memory on the server (module-level dicts in
-``omnigent.server.routes.sessions``); each test resets those globals so
+Read state is per-user and in-memory on the server. Each test resets the cache so
 state doesn't leak between cases. Runs without auth (``permission_store``
 is ``None``), so the caller is the single-user ``None`` identity and the
 PUT's access check short-circuits.
@@ -95,17 +94,10 @@ def _build_item(user_id: str | None, conv: Conversation) -> object:
 
 @pytest.fixture(autouse=True)
 def _reset_read_state() -> Iterator[None]:
-    """Clear the module-level read-state caches around each test."""
-    caches = (
-        sessions_mod._read_last_seen,
-        sessions_mod._read_explicit_unread,
-        sessions_mod._read_state_revision,
-    )
-    for cache in caches:
-        cache.clear()
+    """Clear the module-level read-state cache around each test."""
+    sessions_mod._read_state_by_session.clear()
     yield
-    for cache in caches:
-        cache.clear()
+    sessions_mod._read_state_by_session.clear()
 
 
 def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
@@ -120,8 +112,8 @@ def test_put_mark_unread_updates_cache_and_returns_revision() -> None:
     assert resp.content == b""
     # The single-user (None) caller maps to the shared discovery key.
     key = sessions_mod._discovery_key(None)
-    assert sessions_mod._read_last_seen[key]["conv_a"] == 4_999
-    assert "conv_a" in sessions_mod._read_explicit_unread[key]
+    revision = int(resp.headers["X-Omnigent-Read-State-Revision"])
+    assert sessions_mod._read_state_by_session["conv_a"][key] == (4_999, True, revision)
 
 
 def test_put_mark_seen_clears_unread_and_advances_baseline(
@@ -144,9 +136,7 @@ def test_put_mark_seen_clears_unread_and_advances_baseline(
         int(resp.headers["X-Omnigent-Read-State-Revision"]),
     ) == (1_000, 1_001)
     assert resp.headers["Access-Control-Expose-Headers"] == "X-Omnigent-Read-State-Revision"
-    key = sessions_mod._discovery_key(None)
-    assert sessions_mod._read_last_seen[key]["conv_a"] == 9_000
-    assert "conv_a" not in sessions_mod._read_explicit_unread.get(key, set())
+    assert sessions_mod._read_state_entry(None, "conv_a") == (9_000, False, 1_001)
 
 
 def test_list_item_embeds_viewer_read_state() -> None:
@@ -241,7 +231,7 @@ def test_prune_clears_read_state_across_all_users() -> None:
         )
 
     sessions_mod._prune_session_read_state("conv_a")
-    assert sessions_mod._read_state_revision.get("conv_a") is None
+    assert sessions_mod._read_state_by_session.get("conv_a") is None
 
     # conv_a is gone for both users...
     assert sessions_mod._read_state_entry("alice@example.com", "conv_a") == (None, False, None)
@@ -254,3 +244,27 @@ def test_prune_clears_read_state_across_all_users() -> None:
             True,
             other_workspace_revision,
         )
+
+
+def test_prune_does_not_visit_unrelated_viewers_or_keep_empty_buckets() -> None:
+    class SessionId(str):
+        probes = 0
+
+        def __hash__(self) -> int:
+            self.probes += 1
+            return super().__hash__()
+
+    def prune_one() -> int:
+        session_id = SessionId("target")
+        sessions_mod._set_read_state(None, session_id, 20, True)
+        session_id.probes = 0
+        sessions_mod._prune_session_read_state(session_id)
+        return session_id.probes
+
+    baseline = prune_one()
+    for i in range(100):
+        sessions_mod._set_read_state(f"viewer-{i}", "other", i, True)
+
+    assert prune_one() == baseline
+    assert sessions_mod._read_state_by_session.keys() == ["other"]
+    assert sessions_mod._read_state_entry("viewer-0", "other")[:2] == (0, True)
