@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -294,3 +295,42 @@ async def test_gate_off_does_not_log_a_failed_collaborator_write(
         resp = await _put(auth_client, session_id, EDITOR, GATED_PATH)
     assert resp.status_code == 500, resp.text
     assert not [r for r in caplog.records if GATE_OFF_LOG in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_gate_refuses_a_commenter_who_edits_through_the_project(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A Comment grant's raw level (5) is above Owner's, yet a commenter who may edit
+    through the session's project is no owner, so the gate refuses their write.
+
+    Defence in depth: the caller's combined level is a ranked max (Edit here), so the
+    owner-only gate alone refuses this too. The test fails only when the gate and that
+    combination both compare raw levels."""
+    from omnigent.server.auth import LEVEL_COMMENT
+    from omnigent.server.permissions import project_session_access_scope
+
+    agent = await create_test_agent(auth_client, user=OWNER)
+    session = await _create_session_as(auth_client, agent["id"], OWNER)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(EDITOR)
+    permissions.grant(EDITOR, session["id"], LEVEL_COMMENT)
+
+    class ProjectEditors:
+        """A project giving the editor edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            return {item.id: LEVEL_EDIT for item in sessions} if user_id == EDITOR else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    with project_session_access_scope(ProjectEditors()):
+        resp = await auth_client.put(
+            _url(session["id"], GATED_PATH),
+            json={"content": "{}", "encoding": "utf-8"},
+            headers={"X-Forwarded-Email": EDITOR},
+        )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["details"] == {"owner_only": True, "entry": ".claude"}
