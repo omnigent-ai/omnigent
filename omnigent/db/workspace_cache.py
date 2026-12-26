@@ -34,7 +34,7 @@ from __future__ import annotations
 import logging
 import threading
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from contextlib import contextmanager, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from typing import Any, Generic, TypeVar, overload
 
 from omnigent.db.db_models import current_workspace_id
@@ -48,6 +48,8 @@ _logger = logging.getLogger(__name__)
 # Sentinel distinguishing "no default supplied" from an explicit ``None``
 # default in :meth:`WorkspaceScopedCache.pop`.
 _MISSING: object = object()
+# nullcontext has no entry/exit state, so non-recovering operations can share it.
+_NO_ERROR_RECOVERY = nullcontext()
 
 
 class WorkspaceScopedCache(Generic[K, V]):
@@ -123,8 +125,13 @@ class WorkspaceScopedCache(Generic[K, V]):
         self._indexed_backing = None
         self._workspace_entries.clear()
 
+    def _reset_on_backing_error(self, operation: str) -> AbstractContextManager[None]:
+        if not self._reset_on_error:
+            return _NO_ERROR_RECOVERY
+        return self._recover_backing_error(operation)
+
     @contextmanager
-    def _reset_on_backing_error(self, operation: str) -> Iterator[None]:
+    def _recover_backing_error(self, operation: str) -> Iterator[None]:
         """Caller holds the lock so a failed operation and reset stay atomic."""
         try:
             yield

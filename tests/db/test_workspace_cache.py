@@ -7,9 +7,11 @@ workspace can't read another's cached value.
 
 from __future__ import annotations
 
+import inspect
+import sys
 import threading
 import time
-from types import MappingProxyType
+from types import FrameType, MappingProxyType
 from typing import Any
 
 import cachetools
@@ -42,6 +44,27 @@ def test_get_and_contains_scoped() -> None:
         assert cache.get("k") is None
         assert cache.get("k", -1) == -1
         assert "k" not in cache
+
+
+def test_cache_hits_without_recovery_do_not_start_generators() -> None:
+    cache: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+    cache["k"] = 7
+    generator_calls = 0
+
+    def count_generators(frame: FrameType, event: str, _argument: Any) -> None:
+        nonlocal generator_calls
+        if event == "call" and frame.f_code.co_flags & inspect.CO_GENERATOR:
+            generator_calls += 1
+
+    previous_profile = sys.getprofile()
+    sys.setprofile(count_generators)
+    try:
+        values = [cache.get("k") for _ in range(10)]
+    finally:
+        sys.setprofile(previous_profile)
+
+    assert values == [7] * 10
+    assert generator_calls == 0, "ordinary cache hits must not allocate generator guards"
 
 
 def test_setdefault_returns_mutable_inner_for_nested_dicts() -> None:
