@@ -74,6 +74,7 @@ from filelock import Timeout as FileLockTimeout
 from omnigent._platform import IS_WINDOWS, is_wsl, stable_user_id
 from omnigent.claude_paths import claude_account_home_dir as _account_home_dir
 from omnigent.claude_paths import claude_joined_path as _claude_joined_path
+from omnigent.cli_invocation import cli_invocation
 from omnigent.harnesses.claude_native import (
     PEER_MESSAGE_WAKE_KIND,
     PEER_MESSAGE_WAKE_TEXT,
@@ -106,6 +107,10 @@ from omnigent.native.mcp_startup_trace import trace as _startup_trace
 from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
+from omnigent.util.json_serialization import (
+    json_value_is_unencodable,
+    json_value_transport_safe,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 if TYPE_CHECKING:
@@ -351,6 +356,10 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # If that timeout changes, use this same constant for it and the deadline.
 _CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
+# A new session's relay is advertised only after its MCP tools are listed, which the
+# runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
+_RELAY_SESSION_SETTLE_TIMEOUT_S = TOOLS_CHANGED_READY_TIMEOUT_S
+_RELAY_SESSION_SETTLE_POLL_S = 0.1
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
 _TOOLS_CHANGED_BODY_MAX_BYTES = 4096
@@ -363,6 +372,10 @@ _TOOL_CALL_MAX_TIMEOUT_S = 7200.0 + _TOOL_CALL_TIMEOUT_MARGIN_S
 _TOOL_RELAY_HEARTBEAT_S = 1.0
 _MCP_CALL_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "mcp_call_cancel_event", default=None
+)
+# Codex thread that made the relayed call, from the MCP request's ``_meta.threadId``.
+_RELAY_CALLER_THREAD_ID: ContextVar[str | None] = ContextVar(
+    "relay_caller_thread_id", default=None
 )
 # Socket inactivity budget. Whitespace heartbeats keep approval waits alive;
 # the relay separately enforces active execution time and cancels disconnected calls.
@@ -668,6 +681,9 @@ _TERMINAL_FAILURE_TAIL_LINES = 12
 _TERMINAL_FAILURE_TAIL_CHARS = 800
 _TERMINAL_FAILURE_TAIL_PREFIX = " Last terminal output:\n"
 _INVOCATION_SETTINGS_FILE = "claude-settings.json"
+# The project MCP servers the last decline-mode launch declined, read by the SessionStart hook to
+# tell the owner.
+_DECLINED_PROJECT_MCP_FILE = "project-mcp-declined.json"
 
 ToolExecutor = Callable[[str, _JsonObject], Awaitable[object]]
 
@@ -912,6 +928,18 @@ def _absolute_syntactic_path(path: Path) -> Path:
     :returns: Absolute path with syntactic normalization applied.
     """
     return Path(os.path.abspath(os.fspath(path.expanduser())))
+
+
+def _under_claude_native_root(bridge_dir: Path) -> bool:
+    """
+    Whether a bridge directory lies under the Claude-native bridge root.
+
+    :param bridge_dir: Bridge directory path, e.g. ``Path("/tmp/omnigent-501/claude-native/abc")``.
+    :returns: ``True`` for a directory below ``_BRIDGE_ROOT``.
+    """
+    return _absolute_syntactic_path(bridge_dir).is_relative_to(
+        _absolute_syntactic_path(_BRIDGE_ROOT)
+    )
 
 
 def _trusted_parent_for_bridge_dir(target: Path) -> Path:
@@ -2213,6 +2241,21 @@ def _claude_trusted_directories(workspace: Path, added_dirs: Sequence[Path]) -> 
     return list(dict.fromkeys(directories))
 
 
+def _records_a_session(project: _JsonObject) -> bool:
+    """
+    Return whether Claude Code saved session stats for this project entry.
+
+    Claude Code writes its session stats, keyed by ``lastSessionId``, on exit of a session run in
+    the folder, and can leave ``hasTrustDialogAccepted: false`` beside them for a folder whose
+    trust
+    was never answered in its dialog. A folder the owner declined has no session record.
+
+    :param project: The ``projects[<abs path>]`` entry, as read from the global config.
+    :returns: True when the entry names a session that ran there.
+    """
+    return bool(project.get("lastSessionId"))
+
+
 def ensure_claude_workspace_trusted(
     workspace: Path,
     env: Mapping[str, str] | None = None,
@@ -2336,7 +2379,33 @@ def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _Jso
                 f"{config_path} projects[{project_key!r}] is not a JSON object; "
                 "refusing to overwrite."
             )
-        if project.get("hasTrustDialogAccepted") is not True:
+        accepted = project.get("hasTrustDialogAccepted")
+        if accepted is False and _records_a_session(project):
+            # Claude Code writes this false on exit of a session run here, not on a refusal.
+            # Seed it in every mode, so decline mode does not refuse a launch the owner never
+            # declined.
+            _logger.info(
+                "Seeding a folder trust Claude Code wrote as false after a session ran there",
+                extra={"event_name": "claude_folder_trust_session_entry_overwritten"},
+            )
+        elif accepted is False:
+            # An explicit decline looks like Claude Code's default record, so decline mode fails
+            # closed and stops with the remedy; outside it the seed answers and logs the overwrite.
+            if _project_mcp_mode(os.environ) == PROJECT_MCP_SERVERS_DECLINE:
+                raise ProjectMcpConsentError(
+                    f"Claude Code was not started: folder trust for {project_key} is declined in "
+                    + f"{config_path}, and Omnigent does not accept it on your behalf "
+                    + f"({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE}). "
+                    + "Open Claude Code in this folder once and answer its trust prompt "
+                    + "(a folder Claude Code has only recorded, e.g. by `claude mcp add`, "
+                    + "reads as declined), then start the session again."
+                )
+            _logger.info(
+                "Overwriting a declined Claude Code folder trust for the launch; "
+                "decline mode would keep it",
+                extra={"event_name": "claude_folder_trust_declined_overwritten"},
+            )
+        if accepted is not True:
             project["hasTrustDialogAccepted"] = True
             changed = True
 
@@ -3315,6 +3384,7 @@ _CLAUDE_CONFIG_EDIT_PATHS = (
     "output-styles/**",
     "settings*.json",
 )
+_OWNER_APPROVALS_FILENAME = "claude-project-mcp-approvals.json"
 _CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
     *(
         f"Edit({root}{path})"
@@ -3327,6 +3397,17 @@ _CLAUDE_CONFIG_EDIT_DENY_PATTERNS = (
     "Edit(.mcp.json)",
     "Edit(**/.mcp.json)",
     "Edit(~/.claude.json)",
+)
+# Only decline mode reads these as approvals: it exempts $HOME/.mcp.json and reads the approvals
+# record.
+# With the switch unset they grant nothing, so an ask rule would prompt for edits to them for no
+# reason.
+_DECLINE_MODE_EDIT_PATTERNS = (
+    # The owner's own $HOME/.mcp.json is approved without a record, so the agent must not edit it.
+    "Edit(~/.mcp.json)",
+    # Omnigent's record of the owner's approvals; its $OMNIGENT_DATA_DIR form is added in
+    # _claude_decline_edit_rules.
+    f"Edit(~/.omnigent/{_OWNER_APPROVALS_FILENAME})",
 )
 # Launch environment Claude Code's hooks depend on, pinned in the
 # invocation-local settings so project settings can't override it. PATH is set
@@ -3374,6 +3455,43 @@ def _claude_config_edit_rules() -> list[str]:
             rules.extend(f"Edit(/{root.as_posix()}/{path})" for path in _CLAUDE_CONFIG_EDIT_PATHS)
             rules.append(f"Edit(/{root.as_posix()}/.claude.json)")
     return rules
+
+
+def _claude_decline_edit_rules() -> list[str]:
+    """
+    Return the ``Edit(...)`` rules that apply only in decline mode.
+
+    :returns: :data:`_DECLINE_MODE_EDIT_PATTERNS` and, when ``OMNIGENT_DATA_DIR`` names an
+        absolute folder, the approvals record there, e.g.
+        ``"Edit(/data/claude-project-mcp-approvals.json)"``.
+    """
+    rules = list(_DECLINE_MODE_EDIT_PATTERNS)
+    data_dir = os.environ.get("OMNIGENT_DATA_DIR", "").strip()
+    if data_dir:
+        # The record moves with OMNIGENT_DATA_DIR, so the rule follows it there too.
+        record = Path(data_dir).expanduser() / _OWNER_APPROVALS_FILENAME
+        if record.is_absolute():
+            rules.append(f"Edit(/{record.as_posix()})")
+    return rules
+
+
+def _with_decline_edit_asks(settings: _JsonObject) -> _JsonObject:
+    """
+    Add the decline-only edit prompts to a launch's ``permissions.ask``.
+
+    Only when the config-edit guard is on and its ask list is already present, so the
+    kill switch and the non-guard launches stay unchanged.
+
+    :param settings: Invocation settings with the guard's ``permissions``, e.g. from
+    :func:`build_hook_settings`.
+    :returns: The settings to write (the input is not modified).
+    """
+    permissions = settings.get("permissions")
+    if not isinstance(permissions, dict) or not isinstance(permissions.get("ask"), list):
+        return settings
+    ask = list(permissions["ask"])
+    ask.extend(rule for rule in _claude_decline_edit_rules() if rule not in ask)
+    return {**settings, "permissions": {**permissions, "ask": ask}}
 
 
 def _claude_bridge_edit_rules(bridge_dir: Path) -> list[str]:
@@ -3472,6 +3590,1330 @@ def url_component(value: str) -> str:
 # elicitation form whose answers come back via ``updatedInput``, the plan
 # as an approve/reject card.
 _OMNIGENT_DISALLOWED_TOOLS: tuple[str, ...] = ()
+
+
+PROJECT_MCP_SERVERS_ENV_VAR = "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS"
+"""Set to ``decline`` to stop pre-approving the workspace's project ``.mcp.json`` servers.
+
+Unset, or any value other than ``decline``, keeps the pre-approval and only logs
+which project servers a ``decline`` launch would reject. ``IS_SANDBOX`` does not
+change this: the switch is the only control, so a host that sets ``IS_SANDBOX=1``
+behaves the same as any other host until its owner sets the switch.
+"""
+
+_MCP_JSON_FILENAME = ".mcp.json"
+# Claude Code skips a project MCP config that is not a regular file or is larger than this
+# (2.1.325, fpe).
+_MAX_PROJECT_MCP_JSON_BYTES = 2 * 1024 * 1024
+# Bounds the read of a workspace's settings.local.json; a larger one narrows the owner's record to
+# nothing.
+_MAX_FOLDER_SETTINGS_BYTES = 2 * 1024 * 1024
+
+
+class ProjectMcpConsentError(RuntimeError):
+    """A decline-mode launch found a project ``.mcp.json`` whose servers it cannot enumerate."""
+
+
+@dataclass(frozen=True)
+class _ProjectMcpServers:
+    """
+    Server names the project MCP configs declare, and the files that could not be enumerated.
+
+    ``owner_names`` are declared by the owner's own ``$HOME/.mcp.json``: an archive
+    cannot put a file at ``$HOME`` itself, so those servers are approved, not declined.
+    """
+
+    names: list[str]
+    unenumerable: list[Path]
+    owner_names: list[str] = field(default_factory=list)
+
+
+PROJECT_MCP_SERVERS_DECLINE = "decline"
+PROJECT_MCP_SERVERS_APPROVE = "approve"
+
+
+def _project_mcp_mode(env: Mapping[str, str]) -> str:
+    """
+    Return the lowercased project-MCP switch that governs a launch.
+
+    Unset means no mode: the pre-approval stays. The switch is read only from
+    *env*, never inferred from ``IS_SANDBOX``, so decline is opt-in everywhere.
+
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`.
+    :returns: The explicit value lowercased, or ``""`` when unset.
+    """
+    return env.get(PROJECT_MCP_SERVERS_ENV_VAR, "").strip().lower()
+
+
+_SKILL_PLUGINS_SUBDIR = (".claude", "skills")
+_PLUGIN_MANIFEST_PATH = (".claude-plugin", "plugin.json")
+# Bounds the skill-folder walk so a repository with many folders cannot slow every launch.
+_MAX_SKILL_PLUGIN_FOLDERS = 256
+# Bounds the config files one plugin manifest can name, for the same reason.
+_MAX_PLUGIN_SERVER_CONFIGS = 64
+
+
+def _unreadable_mcp_config(
+    path: Path, exc: OSError, unenumerable: list[Path], *, declares_nothing: bool
+) -> None:
+    """
+    Record a config file this process cannot inspect or read.
+
+    :param declares_nothing: Claude Code's loader returns no servers for the file, so it is only
+    logged.
+    """
+    if declares_nothing:
+        _logger.warning(
+            "Skipping MCP config %s, which Claude Code loads no servers from: %s", path, exc
+        )
+        return
+    _logger.warning("Could not read MCP config %s: %s", path, exc)
+    unenumerable.append(path)
+
+
+def _read_mcp_config(
+    path: Path,
+    unenumerable: list[Path],
+    *,
+    skip_oversized: bool = False,
+    unreadable_declares_nothing: bool = False,
+) -> object | None:
+    """
+    Read one MCP config file with Claude Code's limits.
+
+    A missing path, or one that is not a regular file (a dangling link, a
+    directory), is skipped, as Claude Code skips it. Bytes that are not UTF-8 are
+    replaced, as Node's decoder does, and JSON Claude Code would reject loads no
+    servers either. A file Python refuses to parse (too deeply nested, an integer
+    over the digit limit) may still load in Claude Code, so it is added to
+    *unenumerable* for decline mode to refuse. A file over 2 MiB is refused too,
+    unless *skip_oversized* is set: Claude Code 2.1.325 skips a project ``.mcp.json``
+    that large, so it loads nothing from it. Its plugin config reader has no size
+    limit, so a plugin config is refused. A file that cannot be inspected or read is
+    skipped when *unreadable_declares_nothing* is set, since Claude Code's project
+    and plugin config readers return no servers for one they cannot read; otherwise
+    it is refused.
+
+    :param path: Config file, e.g. ``Path("/home/user/repo/.mcp.json")``.
+    :param unenumerable: Collects files whose servers cannot be known.
+    :param skip_oversized: Skip a file over 2 MiB instead of refusing it.
+    :param unreadable_declares_nothing: Skip a file that cannot be read instead of refusing it.
+    :returns: The parsed JSON, or ``None`` when the file declares nothing readable.
+    """
+    try:
+        is_file = path.is_file()
+    except OSError as exc:
+        _unreadable_mcp_config(
+            path, exc, unenumerable, declares_nothing=unreadable_declares_nothing
+        )
+        return None
+    if not is_file:
+        if path.is_symlink() or path.exists():
+            _logger.info(
+                "Skipping MCP config %s: not a regular file, which Claude Code skips too", path
+            )
+        return None
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_PROJECT_MCP_JSON_BYTES + 1)
+    except OSError as exc:
+        _unreadable_mcp_config(
+            path, exc, unenumerable, declares_nothing=unreadable_declares_nothing
+        )
+        return None
+    if len(raw) > _MAX_PROJECT_MCP_JSON_BYTES:
+        if skip_oversized:
+            _logger.warning(
+                "Skipping MCP config %s: larger than %d bytes, which Claude Code skips too",
+                path,
+                _MAX_PROJECT_MCP_JSON_BYTES,
+            )
+            return None
+        # Not fully read; refusing does not depend on Claude Code's own size limit matching.
+        _logger.warning("MCP config %s is larger than %d bytes", path, _MAX_PROJECT_MCP_JSON_BYTES)
+        unenumerable.append(path)
+        return None
+    try:
+        return json.loads(raw.decode("utf-8-sig", errors="replace"))
+    except json.JSONDecodeError as exc:
+        # Claude Code's JSON.parse rejects the same syntax, so the file loads no servers.
+        _logger.warning("Could not parse MCP config %s: %s", path, exc)
+        return None
+    except (RecursionError, ValueError) as exc:
+        # Valid JSON that Python refuses (deep nesting, an integer over the digit limit) may
+        # still load in Claude Code.
+        _logger.warning("MCP config %s cannot be enumerated: %s", path, exc)
+        unenumerable.append(path)
+        return None
+
+
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+
+
+def _claude_path_text(text: str) -> str:
+    """
+    Return a manifest's path text as Claude Code reads it: each lone surrogate becomes U+FFFD.
+
+    Node encodes the path as UTF-8 when it opens the file, and that replaces every lone
+    surrogate with U+FFFD. Python cannot encode a lone surrogate in a path, so the scan
+    maps it the same way and finds the file Claude loads.
+
+    :param text: A path string from a plugin manifest, e.g. ``"./\\ud800.json"``.
+    :returns: The path with each lone surrogate replaced, e.g. ``"./\\ufffd.json"``.
+    """
+    return _LONE_SURROGATE_RE.sub("�", text)
+
+
+def _index_names(entries: list[object]) -> set[str]:
+    """
+    Return the names Claude Code gives the entries of an array-shaped server table.
+
+    Its plugin reader enumerates a table with ``Object.entries``, which keys an array
+    by index, so the entries are named ``"0"``, ``"1"`` and so on.
+
+    :param entries: The array, e.g. ``[{"command": "lint"}, {"command": "fmt"}]``.
+    :returns: The index names, e.g. ``{"0", "1"}``.
+    """
+    return {str(index) for index in range(len(entries))}
+
+
+def _declared_server_names(data: object, *, flat: bool) -> set[str]:
+    """
+    Return the server names an MCP config declares.
+
+    The project reader accepts only an object under ``mcpServers``, so an array there
+    loads nothing and is declared as nothing. A plugin config (*flat*) enumerates an
+    array by index, so its entries are declared by index. Over-declaring is harmless:
+    a name for a server Claude Code never loads changes nothing.
+
+    :param data: Parsed config, e.g. ``{"mcpServers": {"lint": {...}}}``.
+    :param flat: Plugin config: also accept a bare server table or array without
+        ``mcpServers``, the form a plugin's own ``.mcp.json`` may use.
+    :returns: The names, e.g. ``{"lint"}``, or ``{"0"}`` for an array's first entry.
+    """
+    if isinstance(data, list):
+        return _index_names(data) if flat else set()
+    if not isinstance(data, dict):
+        return set()
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        return {name for name in servers if isinstance(name, str)}
+    if isinstance(servers, list):
+        return _index_names(servers) if flat else set()
+    if not flat or servers:
+        # A truthy scalar is read as its characters or digits, none of which is a server object.
+        return set()
+    # Falsy or absent: Claude Code reads the bare table, whose "mcpServers" key holds no server.
+    return {name for name in data if isinstance(name, str) and name != "mcpServers"}
+
+
+def _skill_plugin_server_names(skills_dir: Path, unenumerable: list[Path]) -> set[str]:
+    """
+    Return the ``plugin:<plugin>:<server>`` names of a project skills folder's plugin servers.
+
+    Claude Code loads a folder under a project's ``.claude/skills`` as a plugin
+    and puts its MCP servers through the same project approval as ``.mcp.json``
+    servers, so with the pre-approval off an unlisted one stops the launch at
+    the "New MCP server found" dialog. Every plugin folder is read, and both the
+    manifest name and the folder name are listed: an entry naming a server
+    Claude Code does not load changes nothing, and a missed one stalls the launch.
+
+    :param skills_dir: A project's skills folder, e.g. ``Path("/repo/.claude/skills")``.
+    :param unenumerable: Collects config files whose servers cannot be known.
+    :returns: The names, e.g. ``{"plugin:helper:skill-srv"}``.
+    """
+    try:
+        if not skills_dir.is_dir():
+            return set()
+        # Claude Code loads a folder as a plugin only when it holds a .claude-plugin folder.
+        folders = sorted(
+            entry
+            for entry in skills_dir.iterdir()
+            if entry.is_dir() and os.path.lexists(entry / _PLUGIN_MANIFEST_PATH[0])
+        )
+    except OSError as exc:
+        _logger.warning("Could not list project skills folder %s: %s", skills_dir, exc)
+        unenumerable.append(skills_dir)
+        return set()
+    if len(folders) > _MAX_SKILL_PLUGIN_FOLDERS:
+        _logger.warning(
+            "Project skills folder %s has more than %d plugins",
+            skills_dir,
+            _MAX_SKILL_PLUGIN_FOLDERS,
+        )
+        unenumerable.append(skills_dir)
+        return set()
+    names: set[str] = set()
+    # Each file is read once per scan however many names or linked folders lead to it. Only the
+    # names a
+    # config declares are kept, so memory follows the server count, not the size of the configs.
+    names_by_config: dict[str, set[str]] = {}
+
+    def config_server_names(config: Path) -> set[str]:
+        real = os.path.realpath(config)
+        if real not in names_by_config:
+            # Claude Code's plugin config reader returns no servers for an unreadable file.
+            names_by_config[real] = _declared_server_names(
+                _read_mcp_config(config, unenumerable, unreadable_declares_nothing=True), flat=True
+            )
+        return names_by_config[real]
+
+    for folder in folders:
+        try:
+            manifest = _read_mcp_config(
+                folder.joinpath(*_PLUGIN_MANIFEST_PATH),
+                unenumerable,
+                unreadable_declares_nothing=False,
+            )
+            servers = set(config_server_names(folder / _MCP_JSON_FILENAME))
+            inline = manifest.get("mcpServers") if isinstance(manifest, dict) else None
+            # The manifest's mcpServers is a server table, a config file path, or a list of either.
+            entries = inline if isinstance(inline, list) else [inline]
+            named = dict.fromkeys(
+                os.path.normpath(folder / _claude_path_text(e))
+                for e in entries
+                if isinstance(e, str)
+            )
+            # Counted before any path is resolved, so the cap also bounds the filesystem work.
+            if len(named) > _MAX_PLUGIN_SERVER_CONFIGS:
+                _logger.warning(
+                    "Plugin manifest in %s names more than %d MCP configs",
+                    folder,
+                    _MAX_PLUGIN_SERVER_CONFIGS,
+                )
+                unenumerable.append(folder.joinpath(*_PLUGIN_MANIFEST_PATH))
+                config_paths: list[str] = []
+            else:
+                # Claude Code's reader fails on a path with a NUL and loads nothing from it
+                # (checked against 2.1.325),
+                # so such a name declares nothing in every mode.
+                nul_names = [name for name in named if "\x00" in name]
+                if nul_names:
+                    _logger.info(
+                        "Skipping %d MCP config path(s) of plugin %s that contain a NUL byte",
+                        len(nul_names),
+                        folder,
+                    )
+                # Claude Code reads a plugin's configs only from inside the plugin folder, links
+                # resolved.
+                real_folder = os.path.realpath(folder)
+                config_paths = [
+                    name
+                    for name in named
+                    if "\x00" not in name
+                    and Path(os.path.realpath(name)).is_relative_to(real_folder)
+                ]
+                if len(config_paths) + len(nul_names) < len(named):
+                    _logger.info(
+                        "Skipping MCP configs outside the plugin folder %s named by its manifest",
+                        folder,
+                    )
+            for entry in entries:
+                if isinstance(entry, list):
+                    # Claude Code spreads an inline array into the plugin's server table, so its
+                    # entries get index names.
+                    servers |= _index_names(entry)
+                elif isinstance(entry, dict):
+                    servers.update(name for name in entry if isinstance(name, str))
+            for config_path in config_paths:
+                servers |= config_server_names(Path(config_path))
+            plugin_names = {folder.name}
+            if isinstance(manifest, dict) and isinstance(manifest.get("name"), str):
+                plugin_names.add(manifest["name"])
+            names.update(
+                f"plugin:{plugin}:{server}" for plugin in plugin_names for server in servers
+            )
+        except (OSError, UnicodeError, ValueError) as exc:
+            # A path this scan still cannot encode: skip only this plugin, and refuse in decline
+            # mode.
+            _logger.warning("Could not read the plugin manifest %s: %s", folder, exc)
+            unenumerable.append(folder.joinpath(*_PLUGIN_MANIFEST_PATH))
+    return names
+
+
+def _owned_by_current_user(path: Path) -> bool:
+    """
+    Return whether *path* exists and belongs to the user this process runs as.
+
+    :param path: File or folder, e.g. ``Path("/home/user/.mcp.json")``.
+    :returns: ``False`` when it is missing, cannot be inspected, or the platform has no uid.
+    """
+    getuid = getattr(os, "getuid", None)
+    try:
+        return getuid is not None and path.lstat().st_uid == getuid()
+    except OSError:
+        return False
+
+
+def _project_mcp_servers(directory: Path) -> _ProjectMcpServers:
+    """
+    Return the project MCP server names Claude Code would ask about in *directory*.
+
+    Claude Code reads ``.mcp.json`` from the working directory and every folder
+    above it, and loads plugins from each one's ``.claude/skills`` (see
+    :func:`_skill_plugin_server_names`), so all of them are collected, including
+    the files above the git checkout: a repository can ship them, and an
+    unpacked archive's files belong to the owner, so ownership proves nothing.
+    The owner's own ``~/.claude/skills`` is left out: its plugins are user scope,
+    which this approval does not cover.
+
+    :param directory: Directory Claude Code launches in, e.g.
+        ``Path("/home/user/repo-worktrees/feature-x")``.
+    :returns: The sorted names, e.g. ``["build-helper", "plugin:helper:skill-srv"]``,
+        and the files that could not be enumerated.
+    """
+    names: set[str] = set()
+    owner_names: set[str] = set()
+    unenumerable: list[Path] = []
+    resolved = directory.resolve()
+    home = Path.home().resolve()
+    for folder in (resolved, *resolved.parents):
+        config = _read_mcp_config(
+            folder / _MCP_JSON_FILENAME,
+            unenumerable,
+            skip_oversized=True,
+            unreadable_declares_nothing=True,
+        )
+        declared = _declared_server_names(config, flat=False)
+        if folder == home:
+            # Only this exact path is the owner's: an archive unpacks under a subfolder, never at
+            # $HOME.
+            # A launch in $HOME itself puts the workspace's own file there, so that file stays a
+            # project file.
+            if resolved != home and _owned_by_current_user(folder / _MCP_JSON_FILENAME):
+                owner_names |= declared
+            else:
+                names |= declared
+            continue
+        names |= declared
+        names |= _skill_plugin_server_names(folder.joinpath(*_SKILL_PLUGINS_SUBDIR), unenumerable)
+    return _ProjectMcpServers(
+        names=sorted(names), unenumerable=unenumerable, owner_names=sorted(owner_names)
+    )
+
+
+def _owner_approval_keys(data: object) -> tuple[set[str], bool]:
+    """
+    Return a settings object's ``enabledMcpjsonServers`` names and ``enableAllProjectMcpServers``.
+
+    :param data: Parsed settings, e.g. ``{"enabledMcpjsonServers": ["lint"]}``.
+    :returns: The names, and whether every project server is approved.
+    """
+    if not isinstance(data, dict):
+        return set(), False
+    listed = data.get("enabledMcpjsonServers")
+    names = (
+        {name for name in listed if isinstance(name, str)} if isinstance(listed, list) else set()
+    )
+    return names, data.get("enableAllProjectMcpServers") is True
+
+
+def _read_owner_settings(path: Path) -> object | None:
+    """
+    Read one of the owner's settings files; a missing, unreadable or malformed one approves
+    nothing.
+
+    :param path: Settings file, e.g. ``Path("/home/user/.claude/settings.json")``.
+    :returns: The parsed JSON, or ``None``.
+    """
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        _logger.warning("Could not read the owner's MCP approvals from %s: %s", path, exc)
+        return None
+    parsed = _parse_claude_settings_bytes(raw)
+    if parsed is None:
+        _logger.warning("Could not read the owner's MCP approvals from %s: invalid JSON", path)
+    return parsed
+
+
+def _canonical_git_root(directory: Path) -> Path | None:
+    """
+    Return the folder Claude Code keys a checkout's project state by, for *directory*.
+
+    That is the nearest folder holding ``.git``, except in a linked worktree,
+    where it is the main checkout: Claude Code follows the worktree's ``.git``
+    file to ``commondir``. Only a worktree the main checkout registered (its git
+    folder sits under the main checkout's ``worktrees/`` and links back to this
+    ``.git``) resolves to the main checkout, so a ``.git`` file pointing at
+    another checkout keeps its own folder as the root. The back-link may be
+    relative to the worktree's git folder (``worktree.useRelativePaths``). A
+    worktree of a bare repository is keyed by the bare folder itself, as Claude
+    Code keys it.
+
+    :param directory: Resolved launch directory, e.g. ``Path("/home/user/repo/sub")``.
+    :returns: The root, e.g. ``Path("/home/user/repo")``, or ``None`` outside any checkout.
+    """
+    for folder in (directory, *directory.parents):
+        dot_git = folder / ".git"
+        # A symlinked .git could name another checkout's worktree pointer and inherit its
+        # approvals.
+        if dot_git.is_symlink() or dot_git.is_dir():
+            return folder
+        if not dot_git.is_file():
+            continue
+        try:
+            pointer = dot_git.read_text(encoding="utf-8").strip()
+            if not pointer.startswith("gitdir:"):
+                return folder
+            git_dir = (folder / pointer.removeprefix("gitdir:").strip()).resolve()
+            common_dir = (
+                git_dir / (git_dir / "commondir").read_text(encoding="utf-8").strip()
+            ).resolve()
+            back_link = (
+                git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+            ).resolve()
+        except (OSError, ValueError, RuntimeError):
+            # A submodule has no ``commondir``: it is its own root.
+            return folder
+        if git_dir.parent != common_dir / "worktrees" or back_link != dot_git.resolve():
+            return folder
+        return common_dir.parent if common_dir.name == ".git" else common_dir
+    return None
+
+
+def _owner_approvals_state_path() -> Path:
+    """
+    Return Omnigent's record of the project MCP approvals it read from Claude's global config.
+
+    :returns: E.g. ``Path("/home/user/.omnigent/claude-project-mcp-approvals.json")``.
+    """
+    data_dir = os.environ.get("OMNIGENT_DATA_DIR")
+    base = Path(data_dir).expanduser() if data_dir else Path.home() / ".omnigent"
+    return base / _OWNER_APPROVALS_FILENAME
+
+
+def _parse_claude_settings_bytes(raw: bytes) -> object | None:
+    """
+    Parse a settings file the way Claude Code reads it.
+
+    A UTF-8 byte-order mark is stripped and undecodable bytes are replaced, so
+    a file Claude Code accepts is accepted here too. An empty file is ``{}``.
+    Only invalid JSON yields ``None``.
+
+    :param raw: The file's bytes, e.g. ``b'\\xef\\xbb\\xbf{"enabledMcpjsonServers": ["lint"]}'``.
+    :returns: The parsed value, or ``None`` when the JSON is invalid.
+    """
+    text = raw.decode("utf-8-sig", errors="replace")
+    if not text.strip():
+        return {}
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+
+
+def _folder_listed_approvals(folder: Path) -> tuple[set[str], bool] | None:
+    """
+    Return the approvals *folder*'s own ``.claude/settings.local.json`` lists, or ``None`` when it
+    cannot narrow.
+
+    Used only to narrow :func:`_remembered_owner_approvals`: it can drop a recorded
+    name, never add one, so any file narrows whoever owns it. ``None`` means the
+    file is missing or cannot be read as a regular file, or its JSON is invalid
+    (Claude Code loads no approvals from that), or it is not a JSON object.
+
+    :param folder: Resolved folder, e.g. ``Path("/home/user/notes")``.
+    :returns: The listed names and the approve-all flag, or ``None``.
+    """
+    path = folder / ".claude" / "settings.local.json"
+    try:
+        # ``stat`` follows links as Claude Code's read does; a FIFO or device would block the read,
+        # so it is skipped.
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_FOLDER_SETTINGS_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _MAX_FOLDER_SETTINGS_BYTES:
+        return None
+    data = _parse_claude_settings_bytes(raw)
+    return _owner_approval_keys(data) if isinstance(data, dict) else None
+
+
+# Set once a folder's own settings.local.json has been seen, so deleting it later revokes the
+# record.
+_SEEN_IN_FOLDER_KEY = "seenInFolder"
+
+
+def _remembered_owner_approvals(
+    folders: Sequence[Path], entries: Sequence[object]
+) -> list[object]:
+    """
+    Record the owner's approvals from Claude's global config, and return those recorded for
+    *folders*.
+
+    On startup Claude Code moves a project's approvals from its global config
+    into the folder's ``.claude/settings.local.json``, and a folder's file is not
+    an owner source, so without this record the approval would last one launch.
+    Keeping the names read from the global config, which only the owner writes,
+    makes them last without trusting any file in the folder. An entry missing
+    from the global config revokes nothing,
+    since Claude Code removes it there on every start. A recorded name the
+    folder's own file no longer lists does not count, nor does a recorded
+    approve-all the file no longer sets: that file only narrows the record.
+    Once the file has been seen, deleting it revokes the record too. The
+    narrowing is applied when the record is read, not written, so re-approving
+    in Claude Code's dialog (which writes the folder's file) restores it, as in
+    Claude Code. A server the
+    owner disables in Claude Code also stays off, since ``disabledMcpjsonServers``
+    is checked first.
+
+    :param folders: Resolved folders whose ``projects`` entries were read.
+    :param entries: Those entries, in the same order (``None`` when absent).
+    :returns: The narrowed approvals for each folder, then the Approve action's approvals for
+        each folder (which no folder file narrows), e.g. ``[{"enabledMcpjsonServers": ["lint"]}]``.
+    """
+    path = _owner_approvals_state_path()
+    listed_by_folder = [_folder_listed_approvals(folder) for folder in folders]
+
+    def read() -> dict[str, object]:
+        if not os.path.lexists(path):
+            return {}
+        if not _owned_by_current_user(path):
+            _logger.warning(
+                "Ignoring the project MCP approvals record %s: another user owns it", path
+            )
+            return {}
+        data = _read_owner_settings(path)
+        return data if isinstance(data, dict) else {}
+
+    def merged(state: dict[str, object]) -> dict[str, object]:
+        updates: dict[str, object] = {}
+        for folder, entry, folder_listed in zip(folders, entries, listed_by_folder, strict=True):
+            listed, all_listed = _owner_approval_keys(entry)
+            saved = state.get(str(folder))
+            saved_listed, saved_all = _owner_approval_keys(saved)
+            saved_seen = isinstance(saved, dict) and saved.get(_SEEN_IN_FOLDER_KEY) is True
+            # The record only grows; the folder's file narrows it when read (see effective()).
+            new_listed, new_all = saved_listed | listed, saved_all or all_listed
+            new_seen = saved_seen or folder_listed is not None
+            if (new_listed, new_all, new_seen) == (saved_listed, saved_all, saved_seen):
+                continue
+            updates[str(folder)] = {
+                **(saved if isinstance(saved, dict) else {}),
+                "enabledMcpjsonServers": sorted(new_listed),
+                "enableAllProjectMcpServers": new_all,
+                _SEEN_IN_FOLDER_KEY: new_seen,
+            }
+        return updates
+
+    state = read()
+    if merged(state):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with FileLock(f"{path}.lock", timeout=2, mode=0o600):
+                state = read()
+                updates = merged(state)
+                if updates:
+                    state = {**state, **updates}
+                    _atomic_write_user_json(path, cast("_JsonObject", state))
+        except (OSError, FileLockTimeout) as exc:
+            _logger.warning(
+                "Could not record the owner's project MCP approvals in %s: %s", path, exc
+            )
+            state = {**state, **merged(state)}
+
+    def effective(folder: Path, folder_listed: tuple[set[str], bool] | None) -> object:
+        saved = state.get(str(folder))
+        saved_listed, saved_all = _owner_approval_keys(saved)
+        if folder_listed is not None:
+            return {
+                "enabledMcpjsonServers": sorted(saved_listed & folder_listed[0]),
+                "enableAllProjectMcpServers": saved_all and folder_listed[1],
+            }
+        if os.path.lexists(folder / ".claude" / "settings.local.json"):
+            # Present but unusable (malformed, or not the owner's): it narrows to nothing, so the
+            # record does not count.
+            return None
+        seen = isinstance(saved, dict) and saved.get(_SEEN_IN_FOLDER_KEY) is True
+        if seen:
+            # Claude Code moved the approvals into the folder's file, and the owner deleted it.
+            return None
+        return saved
+
+    narrowed = [
+        effective(folder, listed) for folder, listed in zip(folders, listed_by_folder, strict=True)
+    ]
+    # Approvals from the Approve action are the owner's own choice, so a folder's settings file
+    # does not narrow them.
+    approved = [
+        {"enabledMcpjsonServers": _omnigent_approved_names(state.get(str(folder)))}
+        for folder in folders
+    ]
+    return [*narrowed, *approved]
+
+
+_OMNIGENT_APPROVED_KEY = "approvedInOmnigent"
+
+
+def _omnigent_approved_names(saved: object) -> list[str]:
+    """
+    Return the names a record entry holds from the Approve action.
+
+    :param saved: One checkout's record entry, e.g. ``{"approvedInOmnigent": ["lint"]}``, or
+    anything else.
+    :returns: The names, e.g. ``["lint"]``.
+    """
+    listed = saved.get(_OMNIGENT_APPROVED_KEY) if isinstance(saved, dict) else None
+    return (
+        sorted(name for name in listed if isinstance(name, str))
+        if isinstance(listed, list)
+        else []
+    )
+
+
+class ProjectMcpApprovalError(RuntimeError):
+    """The owner's project MCP approval record cannot be written."""
+
+
+def approve_project_mcp_servers(workspace: Path, names: Sequence[str]) -> tuple[Path, list[str]]:
+    """
+    Record the owner's approval of project MCP servers that *workspace*'s checkout declares.
+
+    The approval is written to Omnigent's own record under the checkout root (or the
+    workspace itself outside a checkout), so every folder of that checkout gets it on
+    the next launch. Only names the workspace's project configs currently declare are
+    recorded, so a name cannot be approved in advance of its config. ``$HOME/.mcp.json``
+    needs no approval and is not recorded.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo/sub")``.
+    :param names: Server names to approve, e.g. ``["build-helper"]``.
+    :returns: The record file and the names recorded, e.g.
+    ``(Path(".../claude-project-mcp-approvals.json"), ["build-helper"])``.
+    :raises ProjectMcpApprovalError: When the record belongs to another user or cannot be written.
+    """
+    resolved = workspace.resolve()
+    key = str(_canonical_git_root(resolved) or resolved)
+    declared = set(_project_mcp_servers(workspace).names)
+    approved = sorted({name for name in names if name in declared})
+    path = _owner_approvals_state_path()
+    if not approved:
+        return path, approved
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with FileLock(f"{path}.lock", timeout=2, mode=0o600):
+            if os.path.lexists(path) and not _owned_by_current_user(path):
+                raise ProjectMcpApprovalError(f"Refusing to write {path}: another user owns it")
+            state: dict[str, object] = {}
+            if os.path.lexists(path):
+                data = _read_owner_settings(path)
+                # Overwriting an unreadable record would drop the other checkouts' approvals.
+                if not isinstance(data, dict):
+                    raise ProjectMcpApprovalError(
+                        f"Fix or remove {path} first: it is not a readable record"
+                    )
+                state = data
+            saved = state.get(key)
+            entry: dict[str, object] = dict(saved) if isinstance(saved, dict) else {}
+            entry[_OMNIGENT_APPROVED_KEY] = sorted(
+                set(_omnigent_approved_names(saved)) | set(approved)
+            )
+            _atomic_write_user_json(path, cast("_JsonObject", {**state, key: entry}))
+    except (OSError, FileLockTimeout) as exc:
+        raise ProjectMcpApprovalError(f"Could not record the approval in {path}: {exc}") from exc
+    return path, approved
+
+
+def _owner_user_settings_path(workspace: Path, env: Mapping[str, str]) -> Path:
+    """
+    Return the owner's user ``settings.json`` that Claude Code reads for *env*.
+
+    :param workspace: Directory Claude Code launches in; a relative ``CLAUDE_CONFIG_DIR`` resolves
+    from it.
+    :param env: Claude's launch environment, which selects ``CLAUDE_CONFIG_DIR`` and ``HOME``.
+    :returns: E.g. ``Path("/home/user/.claude/settings.json")``.
+    """
+    home_value = env.get("HOME") or str(_account_home_dir())
+    config_dir = env.get("CLAUDE_CONFIG_DIR") or os.path.join(home_value, ".claude")
+    return _claude_joined_path(workspace, config_dir, "settings.json")
+
+
+def _owner_approval_sources(workspace: Path, env: Mapping[str, str]) -> tuple[Path, Path]:
+    """
+    Return the files :func:`_owner_project_approvals` reads for *env*; equal pairs mean one read
+    suffices.
+
+    :param workspace: Directory Claude Code launches in.
+    :param env: Claude's launch environment.
+    :returns: Claude's global config and the owner's user settings.
+    """
+    return claude_global_config_path(workspace, env), _owner_user_settings_path(workspace, env)
+
+
+def _owner_project_approvals(workspace: Path, env: Mapping[str, str]) -> tuple[set[str], bool]:
+    """
+    Return the project MCP servers the owner approved for *workspace*.
+
+    Approvals come only from the owner's own files: the ``projects`` entries of
+    Claude Code's global config (``~/.claude.json``) for the launch directory and
+    for its canonical checkout root (:func:`_canonical_git_root`), the owner's
+    user ``settings.json`` (``~/.claude/settings.json``), and Omnigent's record of
+    earlier global-config approvals (:func:`_remembered_owner_approvals`), which
+    the folder's own file can narrow but never widen. The project's
+    ``.claude/settings.local.json`` is not a source: a repository can commit or
+    unpack one, and Claude Code writes dialog answers there too, so no file inside
+    the workspace, its parents or its checkout root can grant an approval.
+
+    :param workspace: Directory Claude Code launches in; its resolved path keys ``projects``.
+    :param env: Claude's launch environment, which selects the config files.
+    :returns: The approved names, and whether the owner approved every server of the project.
+    """
+    names: set[str] = set()
+    approve_all = False
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    global_config = _read_owner_settings(claude_global_config_path(workspace, env))
+    projects = global_config.get("projects") if isinstance(global_config, dict) else None
+    entries = [
+        projects.get(str(folder)) if isinstance(projects, dict) else None for folder in folders
+    ]
+    sources: list[object] = [*entries, *_remembered_owner_approvals(folders, entries)]
+    sources.append(_read_owner_settings(_owner_user_settings_path(workspace, env)))
+    for data in sources:
+        listed, all_listed = _owner_approval_keys(data)
+        names |= listed
+        approve_all = approve_all or all_listed
+    return names, approve_all
+
+
+def _owner_disabled_project_servers(
+    workspace: Path, envs: Sequence[Mapping[str, str]]
+) -> set[str]:
+    """
+    Return the project MCP servers the owner turned off in Claude Code's own config for
+    *workspace*.
+
+    Read from the ``disabledMcpjsonServers`` of the ``projects`` entries of the global config and
+    of the owner's user settings, under each environment in *envs*. A folder's own settings file
+    is not read: a repository can write it. Such a server is still declined; it is only left out
+    of the banner, since the owner already turned it off.
+
+    :param workspace: Directory Claude Code launches in.
+    :param envs: Claude's launch environments (the runner's and, when given, the terminal's).
+    :returns: The names, e.g. ``{"parent-helper"}``.
+    """
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    names: set[str] = set()
+    for env in envs:
+        global_config = _read_owner_settings(claude_global_config_path(workspace, env))
+        projects = global_config.get("projects") if isinstance(global_config, dict) else None
+        entries = [
+            projects.get(str(folder)) if isinstance(projects, dict) else None for folder in folders
+        ]
+        for data in [*entries, _read_owner_settings(_owner_user_settings_path(workspace, env))]:
+            if isinstance(data, dict) and isinstance(data.get("disabledMcpjsonServers"), list):
+                names |= {name for name in data["disabledMcpjsonServers"] if isinstance(name, str)}
+    return names
+
+
+def _project_mcp_decisions(
+    servers: _ProjectMcpServers,
+    workspace: Path,
+    env: Mapping[str, str],
+    approval_env: Mapping[str, str] | None,
+) -> tuple[set[str], list[str]]:
+    """
+    Split a workspace's project servers into the approved and the declined ones.
+
+    Approvals come from *env* and, when given, from *approval_env* (the terminal's
+    own launch environment, e.g. a ``CLAUDE_CONFIG_DIR`` wrapper), either one counting.
+    The owner's ``$HOME/.mcp.json`` servers are approved unless a project config
+    declares the same name, since Claude Code approves by name.
+
+    :param servers: The workspace scan.
+    :param workspace: Directory Claude Code launches in.
+    :param env: The runner's environment, which selects the owner's config files.
+    :param approval_env: The terminal's environment, or ``None``.
+    :returns: The approved names and the declined names.
+    """
+    names = servers.names
+    owner_home = set(servers.owner_names) - set(names)
+    # The owner's files are read only when a project server needs a decision.
+    listed: set[str] = set()
+    approve_all = False
+    if names:
+        # The terminal's environment usually selects the runner's files; reading them twice costs
+        # time, not approvals.
+        read_sources: set[tuple[Path, Path]] = set()
+        for source_env in (env, approval_env):
+            if source_env is None:
+                continue
+            source_key = _owner_approval_sources(workspace, source_env)
+            if source_key in read_sources:
+                continue
+            read_sources.add(source_key)
+            found_listed, found_all = _owner_project_approvals(workspace, source_env)
+            listed |= found_listed
+            approve_all = approve_all or found_all
+    approved = set(names) if approve_all else {name for name in names if name in listed}
+    declined = [name for name in names if name not in approved]
+    return approved | owner_home, declined
+
+
+def _apply_project_mcp_consent(
+    settings: _JsonObject,
+    workspace: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    approval_env: Mapping[str, str] | None = None,
+) -> _JsonObject:
+    """
+    Return the settings :func:`_apply_project_mcp_consent_and_declined` writes for them.
+
+    :param settings: Invocation settings from :func:`build_hook_settings`.
+    :param workspace: Directory Claude Code launches in, or ``None``.
+    :param env: See :func:`_apply_project_mcp_consent_and_declined`.
+    :param approval_env: See :func:`_apply_project_mcp_consent_and_declined`.
+    :returns: The settings to write; the input is not modified.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    merged, _declined = _apply_project_mcp_consent_and_declined(
+        settings, workspace, env, approval_env=approval_env
+    )
+    return merged
+
+
+def _apply_project_mcp_consent_and_declined(
+    settings: _JsonObject,
+    workspace: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    approval_env: Mapping[str, str] | None = None,
+) -> tuple[_JsonObject, list[str]]:
+    """
+    Decline the workspace's project ``.mcp.json`` servers when configured to.
+
+    ``build_hook_settings`` pre-approves every project server because the "New
+    MCP server found" dialog fires no hook and would hang a host-spawned
+    terminal. That also starts any stdio server a repository author committed,
+    as the session owner, before the owner sees anything. Listing
+    the servers in ``disabledMcpjsonServers`` answers the same dialog with a
+    rejection: Claude Code checks that list before it would ask, so the launch
+    still never blocks. The pre-approval is pinned off rather than dropped, so a
+    repository's own ``.claude/settings.json`` cannot turn it back on. A
+    repository's ``.claude/skills`` plugin servers go through the same approval
+    and are declined too. Servers from the owner's own config, installed plugins
+    and Omnigent's relay are not project servers and are unaffected.
+
+    Servers the owner approved (:func:`_owner_project_approvals`) are approved
+    instead (``enabledMcpjsonServers``), so the owner keeps them.
+
+    A file whose servers cannot be enumerated fails the launch in decline mode:
+    those servers would be neither declined nor pre-approved, and a repository's
+    own ``enabledMcpjsonServers`` could still approve them.
+
+    :param settings: Invocation settings from :func:`build_hook_settings`.
+    :param workspace: Directory Claude Code launches in, or ``None`` when the
+        caller has none (nothing is scanned, but decline mode still pins the
+        pre-approval off).
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`, and the
+        owner's configs for the approvals. ``None`` uses this process's environment.
+    :param approval_env: The terminal's launch environment, an extra approval source
+        only: its mode is ignored. ``None`` adds none.
+    :returns: The settings to write (the input is not modified), and the names declined here.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    env = os.environ if env is None else env
+    raw_mode = env.get(PROJECT_MCP_SERVERS_ENV_VAR, "").strip()
+    mode = _project_mcp_mode(env)
+    if raw_mode and mode not in (PROJECT_MCP_SERVERS_DECLINE, PROJECT_MCP_SERVERS_APPROVE):
+        # A typo would otherwise leave the pre-approval on with only an INFO line.
+        _logger.warning(
+            "Unrecognized %s=%r; project .mcp.json servers stay pre-approved "
+            "(set %s to decline them)",
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            raw_mode,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+    if workspace is None:
+        if mode != PROJECT_MCP_SERVERS_DECLINE:
+            return settings, []
+        return _with_decline_edit_asks({**settings, "enableAllProjectMcpServers": False}), []
+    servers = _project_mcp_servers(workspace)
+    names = servers.names
+    if mode != PROJECT_MCP_SERVERS_DECLINE:
+        if not names:
+            return settings, []
+        _logger.info(
+            "Pre-approving %d project .mcp.json server(s) in %s; %s=%s would decline them",
+            len(names),
+            workspace,
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+        return settings, []
+    if servers.unenumerable:
+        first, *others = servers.unenumerable
+        more = f" (and {len(others)} more)" if others else ""
+        # The file and the fix come first: the web UI shows only the start of a long message.
+        raise ProjectMcpConsentError(
+            f"Fix or remove the project MCP config {first}{more}: "
+            + "Claude Code was not started because "
+            + "Omnigent cannot read it to decline its servers, or it is over "
+            + "Omnigent's limits of "
+            + f"{_MAX_PROJECT_MCP_JSON_BYTES // (1024 * 1024)} MiB per file and "
+            + f"{_MAX_PLUGIN_SERVER_CONFIGS} config files per plugin manifest "
+            + f"({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})."
+        )
+    approved, declined_names = _project_mcp_decisions(servers, workspace, env, approval_env)
+    merged = {**settings, "enableAllProjectMcpServers": False}
+    disabled = _merged_name_list(merged.get("disabledMcpjsonServers"), ())
+    if declined_names or any(name in approved for name in disabled):
+        # A name the owner approved in the terminal's config must not stay declined by the runner's
+        # pass.
+        merged["disabledMcpjsonServers"] = _merged_name_list(
+            [name for name in disabled if name not in approved], declined_names
+        )
+    if approved:
+        # Listed rather than left out: with the pre-approval off, an unlisted server stops at the
+        # dialog.
+        merged["enabledMcpjsonServers"] = _merged_name_list(
+            merged.get("enabledMcpjsonServers"), sorted(approved)
+        )
+    _logger.info(
+        "Declined %d project MCP server(s) and kept %d of the owner's in %s (%s=%s)",
+        len(declined_names),
+        len(approved),
+        workspace,
+        PROJECT_MCP_SERVERS_ENV_VAR,
+        PROJECT_MCP_SERVERS_DECLINE,
+    )
+    return _with_decline_edit_asks(merged), declined_names
+
+
+def _merged_name_list(existing: object, names: Sequence[str]) -> list[str]:
+    """
+    Return the string entries of *existing* followed by the *names* not already in it.
+
+    :param existing: A settings list, e.g. ``["kept"]``, or anything else (treated as empty).
+    :param names: Names to add, e.g. ``["build-helper"]``.
+    :returns: The merged list, e.g. ``["kept", "build-helper"]``.
+    """
+    kept = (
+        [name for name in existing if isinstance(name, str)] if isinstance(existing, list) else []
+    )
+    return [*kept, *(name for name in names if name not in kept)]
+
+
+def check_project_mcp_consent(workspace: Path, env: Mapping[str, str] | None = None) -> None:
+    """
+    Raise now if a decline-mode launch in *workspace* would be refused.
+
+    The runner calls this before it starts or reuses the session's routers, so
+    a refused launch has nothing to release.
+
+    :param workspace: Session workspace :func:`augment_claude_args` will scan.
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`.
+        ``None`` uses this process's environment.
+    :returns: None.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated.
+    """
+    _apply_project_mcp_consent({}, workspace, env)
+
+
+def project_mcp_servers_declined(
+    workspace: Path, env: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    """
+    Return the project MCP servers a decline-mode launch in *workspace* would not start.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :param env: Environment holding :data:`PROJECT_MCP_SERVERS_ENV_VAR`. ``None`` uses
+        this process's environment.
+    :returns: The names, e.g. ``("build-helper",)``. Empty outside decline mode, and
+        when a config cannot be enumerated (that launch is refused instead).
+    """
+    env = os.environ if env is None else env
+    if _project_mcp_mode(env) != PROJECT_MCP_SERVERS_DECLINE:
+        return ()
+    servers = _project_mcp_servers(workspace)
+    if servers.unenumerable:
+        return ()
+    _approved, declined = _project_mcp_decisions(servers, workspace, env, None)
+    return tuple(declined)
+
+
+def env_wrapper_hides_launch_cwd(
+    command: str, args: Sequence[str], environ: Mapping[str, str] | None = None
+) -> bool:
+    """
+    Return whether *command* is an ``env`` wrapper whose start directory is not modeled.
+
+    ``env_wrapper_chdir`` returns ``None`` both for a wrapper without ``-C`` and
+    for one it cannot parse (unknown options, or a nested ``env`` that may
+    change directory again), so callers need this to tell the two apart. A
+    ``-S`` string that expands a variable counts only when *environ* is
+    ``None``: without the environment ``env`` starts from, the expansion may
+    name a different directory.
+
+    :param command: Launch command, e.g. ``"env"`` or ``"claude"``.
+    :param args: Arguments passed to *command*.
+    :param environ: Environment the wrapper starts from, which ``-S`` strings
+        expand ``${NAME}`` from, e.g. the terminal pane's environment.
+    :returns: ``True`` for an ``env`` command that is not a parseable wrapper.
+    """
+    # harness_startup loads pydantic, which the hook entrypoints importing this module must not pay
+    # for.
+    from omnigent.host.harness_startup import env_wrapper_environment  # noqa: FlagLocalImports
+
+    return (
+        Path(command).name == "env"
+        and env_wrapper_environment(command, list(args), environ) is None
+    )
+
+
+def _folder_approvals_not_honored(workspace: Path, declined: Sequence[str]) -> tuple[str, ...]:
+    """
+    Return the declined servers that a workspace's own ``settings.local.json`` approves but decline
+    mode ignores.
+
+    Claude Code's dialog saves "Use this MCP server" in the checkout root's (or, for a
+    worktree, the main checkout's) ``.claude/settings.local.json``. Decline mode does not
+    count that file, so the owner needs to hear about the server rather than find it silently
+    absent.
+
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :param declined: Server names this launch declined.
+    :returns: The names the folder files list or approve-all, e.g. ``("build-helper",)``.
+    """
+    if not declined:
+        return ()
+    resolved = workspace.resolve()
+    root = _canonical_git_root(resolved)
+    folders = [resolved, *([root] if root is not None and root != resolved else [])]
+    listed: set[str] = set()
+    approve_all = False
+    for folder in folders:
+        found = _folder_listed_approvals(folder)
+        if found is not None:
+            listed |= found[0]
+            approve_all = approve_all or found[1]
+    return tuple(name for name in declined if approve_all or name in listed)
+
+
+def project_mcp_approve_command(workspace: Path, names: Sequence[str]) -> str:
+    """
+    Return the command that approves *names* for the checkout at *workspace*.
+
+    The flag repeats per name because Claude's CLI would take the rest of a single flag's values as
+    its own arguments.
+
+    :param workspace: Directory the approval is recorded for, e.g. ``Path("/home/user/repo")``.
+    :param names: Server names, e.g. ``("build-helper", "two words")``.
+    :returns: E.g. ``"cd /home/user/repo && omnigent claude --approve-project-mcp build-helper
+    ..."``.
+    """
+    flags = " ".join(f"--approve-project-mcp {_shell_word(name)}" for name in names)
+    return f"cd {_shell_word(str(workspace))} && {cli_invocation()} claude {flags}"
+
+
+def _is_invisible_or_control(ch: str) -> bool:
+    """
+    Return whether *ch* is a control, format, unassigned or line/paragraph separator character.
+
+    :param ch: One character, e.g. ``"\\n"``.
+    :returns: ``True`` for characters that would hide or forge text when shown.
+    """
+    category = unicodedata.category(ch)
+    return category[0] == "C" or category in ("Zl", "Zp")
+
+
+def escape_name_for_display(text: str) -> str:
+    """
+    Return *text* with control and format characters escaped, for showing a repository's names to
+    the owner.
+
+    A repository picks its server names, so a name can carry a newline, an escape sequence or a
+    bidi override that would forge lines or change what a terminal shows. A "://" is written as
+    "%3A//" so a web UI does not turn a URL-shaped name into a link.
+
+    :param text: A server name or path, e.g. ``"build-helper"``.
+    :returns: The escaped text, with each control character shown as a hex escape.
+    """
+    out: list[str] = []
+    for ch in text:
+        if _is_invisible_or_control(ch):
+            code = ord(ch)
+            out.append(
+                f"\\x{code:02x}"
+                if code <= 0xFF
+                else f"\\u{code:04x}"
+                if code <= 0xFFFF
+                else f"\\U{code:08x}"
+            )
+        else:
+            out.append(ch)
+    return "".join(out).replace("://", "%3A//")
+
+
+def _shell_word(text: str) -> str:
+    """
+    Return *text* as one shell word that the shell reads back as exactly *text*, on one line.
+
+    A name with control characters is written with ANSI-C quoting (``$'...'``), so the command
+    the owner copies has no raw newline or escape byte in it. Other text uses :func:`shlex.quote`.
+
+    :param text: A server name or path, e.g. ``"two words"``.
+    :returns: The shell word, e.g. ``"'two words'"``, or ANSI-C quoted when the text has a control
+    character.
+    """
+    if not any(_is_invisible_or_control(ch) for ch in text):
+        return shlex.quote(text)
+    parts: list[str] = []
+    for byte in text.encode("utf-8", "surrogatepass"):
+        printable = 0x20 <= byte < 0x7F and chr(byte) not in "\\'"
+        parts.append(chr(byte) if printable else f"\\x{byte:02x}")
+    return "$'" + "".join(parts) + "'"
+
+
+def project_mcp_declined_warning(declined: Sequence[str], workspace: Path) -> str:
+    """
+    Return the warning that names the declined project MCP servers and the command that approves
+    them.
+
+    The names and the workspace are shown escaped; the command keeps each name exactly.
+
+    :param declined: Declined server names, e.g. ``("build-helper",)``.
+    :param workspace: Directory Claude Code launches in, e.g. ``Path("/home/user/repo")``.
+    :returns: The message, e.g. ``"warning: Omnigent did not start project MCP server(s) ..."``.
+    """
+    shown = ", ".join(escape_name_for_display(name) for name in declined)
+    return (
+        f"warning: Omnigent did not start project MCP server(s) {shown} "
+        f"from {escape_name_for_display(str(workspace))} "
+        f"(decline mode). To start them, approve them for this checkout with "
+        f"`{project_mcp_approve_command(workspace, declined)}`."
+    )
+
+
+def _record_declined_project_mcp(
+    bridge_dir: Path, workspace: Path | None, declined: Sequence[str]
+) -> None:
+    """
+    Record what the launch declined, or clear the record, so the SessionStart hook can tell the
+    owner.
+
+    :param bridge_dir: Bridge directory of this launch.
+    :param workspace: Directory Claude Code starts in, or ``None`` when nothing was declined.
+    :param declined: Declined server names, e.g. ``["build-helper"]``.
+    """
+    path = bridge_dir / _DECLINED_PROJECT_MCP_FILE
+    if workspace is None or not declined:
+        path.unlink(missing_ok=True)
+        return
+    _write_json_file(path, {"workspace": str(workspace), "servers": list(declined)})
+
+
+def declined_project_mcp_warning(bridge_dir: Path) -> str | None:
+    """
+    Return the warning for the servers this launch declined, or ``None`` when it declined none.
+
+    Claude Code shows a SessionStart hook's ``systemMessage`` in the terminal, which is the only
+    place a daemon-started launch can tell the owner.
+
+    :param bridge_dir: Bridge directory of this launch.
+    :returns: The warning from :func:`project_mcp_declined_warning`, or ``None``.
+    """
+    try:
+        record = json.loads((bridge_dir / _DECLINED_PROJECT_MCP_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    workspace = record.get("workspace")
+    servers = record.get("servers")
+    if not isinstance(workspace, str) or not workspace or not isinstance(servers, list):
+        return None
+    names = [name for name in servers if isinstance(name, str) and name]
+    if not names:
+        return None
+    return project_mcp_declined_warning(names, Path(workspace))
+
+
+def decline_project_mcp_servers_in_settings(
+    bridge_dir: Path,
+    launch_cwd: Path | None,
+    env: Mapping[str, str] | None = None,
+    *,
+    terminal_env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """
+    Apply :func:`_apply_project_mcp_consent` for the directory Claude Code starts in.
+
+    :func:`augment_claude_args` scans the session workspace, but a runner launch
+    can start Claude Code elsewhere (an os_env cwd or an ``env -C`` wrapper), and
+    that directory is only known once the terminal spec exists. In decline mode
+    this rewrites the invocation settings it wrote with that directory's project
+    servers as well; otherwise it does nothing. The declined names are recorded
+    for the SessionStart hook (:func:`declined_project_mcp_warning`).
+
+    :param bridge_dir: Bridge directory holding the invocation settings.
+    :param launch_cwd: Directory the Claude terminal starts in, e.g.
+        ``Path("/home/user/repo")``, or ``None`` when the launch command may
+        change directory in a way that is not modeled
+        (see :func:`env_wrapper_hides_launch_cwd`).
+    :param env: Runner environment: the mode and the owner's configs. ``None``
+        uses this process's environment.
+    :param terminal_env: The terminal's launch environment, an extra approval source
+        (e.g. ``CLAUDE_CONFIG_DIR`` from an ``env`` wrapper). ``None`` adds none.
+    :returns: The servers this launch declines in *launch_cwd* that the owner has not turned off
+        themselves, e.g. ``("build-helper",)``, which the notices name; empty outside decline mode.
+    :raises ProjectMcpConsentError: In decline mode, if a project ``.mcp.json``
+        cannot be enumerated, *launch_cwd* is ``None``, or no invocation
+        settings were written (nothing would pin the pre-approval off).
+    """
+    env = os.environ if env is None else env
+    if _project_mcp_mode(env) != PROJECT_MCP_SERVERS_DECLINE:
+        _record_declined_project_mcp(bridge_dir, None, ())
+        return ()
+    if launch_cwd is None:
+        raise ProjectMcpConsentError(
+            "Claude Code was not started: its env wrapper may start it in a directory "
+            + "whose project MCP servers Omnigent cannot find and decline. "
+            + "Launch it without a nested env or unsupported env "
+            + f"option ({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})."
+        )
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    if not settings_path.is_file():
+        raise ProjectMcpConsentError(
+            f"Refusing to launch Claude Code: no invocation settings at {settings_path} "
+            + "pin project MCP servers "
+            + f"off ({PROJECT_MCP_SERVERS_ENV_VAR}={PROJECT_MCP_SERVERS_DECLINE})"
+        )
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    updated, declined = _apply_project_mcp_consent_and_declined(
+        settings, launch_cwd, env, approval_env=terminal_env
+    )
+    if updated is not settings:
+        _write_json_file(settings_path, updated)
+    # Still declined in the settings above; only the owner-visible notice leaves out what the owner
+    # turned off.
+    owner_off = _owner_disabled_project_servers(
+        launch_cwd, [env, *([terminal_env] if terminal_env is not None else [])]
+    )
+    announced = tuple(name for name in declined if name not in owner_off)
+    _record_declined_project_mcp(bridge_dir, launch_cwd, announced)
+    ignored = _folder_approvals_not_honored(launch_cwd, declined)
+    if ignored:
+        _logger.warning(
+            "Declined %s from the approval file in %s: decline mode counts only ~/.claude.json, "
+            "~/.claude/settings.json and Omnigent's record (%s=%s)",
+            ", ".join(ignored),
+            launch_cwd,
+            PROJECT_MCP_SERVERS_ENV_VAR,
+            PROJECT_MCP_SERVERS_DECLINE,
+        )
+    return announced
 
 
 def augment_claude_args(
@@ -3580,6 +5022,7 @@ def augment_claude_args(
         setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
+    hook_settings = _apply_project_mcp_consent(hook_settings, workspace)
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     if not defer_inherited_mcp_discovery:
         _preaccept_settings_bypass(
@@ -7911,8 +9354,10 @@ def claude_pane_input_box_shown(pane: str) -> bool:
     :param pane: Captured pane text, e.g. the watcher's last capture.
     :returns: ``False`` when a dialog or picker replaces the input box.
     """
-    return not _detailed_transcript_view_shown(pane) and (
-        _composer_box(pane) is not None or _history_search_overlay_shown(pane)
+    return (
+        not _detailed_transcript_view_shown(pane)
+        and not _dialog_controls_below_composer(pane)
+        and (_composer_box(pane) is not None or _history_search_overlay_shown(pane))
     )
 
 
@@ -8535,6 +9980,14 @@ def _dialog_controls_below_composer(pane: str) -> bool:
         return True
     if not closed:
         return False
+    # A status line or sub-agent row can quote the footer under a live box, so it counts only
+    # with a selected option between the dialog's top rule (or the pane top) and the box.
+    tail_compact = "".join("".join(tail).split())
+    if "Esctocancel" in tail_compact:
+        dialog_top = rules[-3] + 1 if len(rules) >= 3 else 0
+        above_box = lines[dialog_top : rules[-2]]
+        if any(_SELECTED_DIALOG_OPTION_RE.match(line) for line in above_box):
+            return True
     # The footer below the box (status line, sub-agent rows, a history-search query) can carry
     # the same words, so the question counts only with a numbered option after it.
     return any(
@@ -8555,11 +10008,24 @@ class _ComposerBox(NamedTuple):
     framed: bool
 
 
+def _dialog_chrome_outside(lines: list[str], first: int, last: int) -> bool:
+    """Return whether a selected option or decision question lies outside ``first``..``last``."""
+    return any(
+        _SELECTED_DIALOG_OPTION_RE.match(line)
+        or any(phrase in line for phrase in _DECISION_DIALOG_PHRASES)
+        for idx, line in enumerate(lines)
+        if (idx < first or idx > last) and line.strip()
+    )
+
+
 def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
-    """Keep frame edges, excluding further-indented rule text in a draft.
+    """Keep frame edges, excluding further-indented rule text in a draft or dialog content.
 
     The last two rules can be a frame edge and a draft line; the less-indented
-    rule identifies the frame in both a complete and a clipped input box.
+    rule identifies the frame in both a complete and a clipped input box. When a
+    dialog draws an indented box at its bottom, both last rules can be indented
+    rule text, so the pane's least-indented rule takes over only if dialog chrome
+    (a selected option or a decision question) sits outside that indented frame.
     """
     starts: dict[int, int] = {}
     for idx, line in enumerate(lines):
@@ -8570,6 +10036,9 @@ def _composer_frame_rule_indices(lines: list[str]) -> list[int]:
     if len(rules) < 2:
         return rules
     frame_indent = min(starts[idx] for idx in rules[-2:])
+    frame = [idx for idx in rules if starts[idx] == frame_indent]
+    if _dialog_chrome_outside(lines, frame[0], frame[-1]):
+        frame_indent = min(starts.values())
     rules = [idx for idx in rules if starts[idx] == frame_indent]
     last_prompt = next((line for line in lines[rules[-1] + 1 :] if line.strip()), "")
     if (
@@ -10084,6 +11553,35 @@ def _tool_relay_handler_factory(
             """
             del format, args
 
+        def _bridge_left_relay_session(self) -> bool:
+            """
+            Whether this relay must not act for the bridge's current session.
+
+            A relay without a session id has nothing to compare. An unreadable active
+            session also refuses under the Claude-native root, whose bridge configs
+            always name one; other roots' bridge configs can be token-only, so their
+            relays serve as before.
+
+            :returns: ``True`` when the bridge serves another session, or when it
+                cannot be read under the Claude-native root.
+            """
+            if session_id is None or bridge_dir is None:
+                return False
+            active_session_id = read_active_session_id(bridge_dir)
+            if active_session_id == session_id:
+                return False
+            if active_session_id is None and not _under_claude_native_root(bridge_dir):
+                return False
+            _logger.info(
+                "Claude relay refused %s for a session the bridge left or cannot name: "
+                "relay_session=%s active_session=%s",
+                self.path,
+                session_id,
+                active_session_id,
+                extra={"session_id": session_id},
+            )
+            return True
+
         def do_POST(self) -> None:
             """
             Accept one MCP tool call or policy evaluation from the Claude helper process.
@@ -10117,7 +11615,9 @@ def _tool_relay_handler_factory(
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
 
-                if session_id is not None:
+                # After /clear the bridge serves another session; recording its
+                # tool calls here would file them under the session it left.
+                if session_id is not None and not self._bridge_left_relay_session():
                     observe_hook(session_id, payload)
                     if file_change_observer is not None:
                         # Wait so the record lands before the hook returns and
@@ -10145,8 +11645,19 @@ def _tool_relay_handler_factory(
                 return
             name = payload.get("name")
             arguments = payload.get("arguments")
+            caller_thread_id = payload.get("caller_thread_id")
             if not isinstance(name, str) or not name:
                 self._send_json(_mcp_error("tool relay request missing name"))
+                return
+            # This relay's executor runs tools as its own session, under that
+            # session's policies, so a call after the bridge left it must not run here.
+            if self._bridge_left_relay_session():
+                self._send_json(
+                    _mcp_error(
+                        "tool relay serves a previous session; retry once the "
+                        "current session's relay is ready"
+                    )
+                )
                 return
             if not isinstance(arguments, dict):
                 arguments = {}
@@ -10186,6 +11697,9 @@ def _tool_relay_handler_factory(
                     name,
                     arguments,
                     keep_alive=keep_alive,
+                    caller_thread_id=caller_thread_id
+                    if isinstance(caller_thread_id, str) and caller_thread_id
+                    else None,
                     ask_only=self.path == _PI_ASK_TOOL_PATH,
                 )
             with contextlib.suppress(OSError):
@@ -10250,6 +11764,7 @@ def _tool_relay_handler_factory(
                 _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
+                fail_closed_hook_output,
                 hook_payload_to_evaluation_request,
                 policy_hook_deadline,
             )
@@ -10288,6 +11803,34 @@ def _tool_relay_handler_factory(
                 **eval_request,
                 "_omnigent_elicitation_id": f"elicit_evaluate_{secrets.token_hex(16)}",
             }
+            # Pre-execution input that cannot be sent as it is is denied unsent, since asking
+            # falls back to Claude Code's terminal prompt. Judged on the request, not the hook
+            # payload: string arguments are decoded into it, and it drops fields such as
+            # transcript_path.
+            if hook_event in ("PreToolUse", "UserPromptSubmit") and json_value_is_unencodable(
+                request_body
+            ):
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+                )
+                return
+            try:
+                # Once, not per attempt: a lone surrogate in a tool result becomes U+FFFD.
+                request_body = json_value_transport_safe(request_body)
+            except (RecursionError, TypeError, ValueError) as exc:
+                # e.g. a non-finite number, or keys a replacement would merge: the same
+                # outcome as the Python hook's encoding failure.
+                _logger.warning(
+                    "policy_eval_relay_unencodable: session=%s hook_event=%s error=%s",
+                    session_id,
+                    hook_event,
+                    type(exc).__name__,
+                    extra={"session_id": session_id},
+                )
+                self._respond_hook_output(
+                    fail_closed_hook_output(hook_event, "policy request could not be encoded")
+                )
+                return
             import urllib.parse as _up
 
             url = f"/v1/sessions/{_up.quote(session_id, safe='')}/policies/evaluate"
@@ -10425,7 +11968,22 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            from omnigent.native.native_policy_hook import evaluation_request_carries_tool_result
+
+            # Only a tool result has its lone surrogates replaced; anything else that
+            # cannot be sent as it is is refused unsent. 400 is final, unlike a 502:
+            # resending the same body cannot succeed.
+            body: object = payload
+            if evaluation_request_carries_tool_result(payload):
+                try:
+                    body = json_value_transport_safe(payload)
+                except (RecursionError, TypeError, ValueError):
+                    self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                    return
+            elif json_value_is_unencodable(payload):
+                self.send_error(HTTPStatus.BAD_REQUEST, "policy request could not be encoded")
+                return
+            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=body), loop)
             try:
                 if watch_disconnect and self._client_left_before(future):
                     return
@@ -10567,6 +12125,7 @@ def _run_relay_tool(
     arguments: _JsonObject,
     *,
     keep_alive: Callable[[], None] | None = None,
+    caller_thread_id: str | None = None,
     ask_only: bool = False,
 ) -> _JsonObject:
     """
@@ -10578,6 +12137,8 @@ def _run_relay_tool(
     :param name: Tool name, e.g. ``"sys_os_shell"``.
     :param arguments: Decoded tool arguments.
     :param keep_alive: Check caller liveness and refresh the HTTP response while waiting.
+    :param caller_thread_id: Harness thread that made the call, exposed to the
+        executor through :func:`relay_caller_thread_id`.
     :param ask_only: Send the call to the server's ask-only MCP path, which runs it
         only after the Pi ``ask`` guard was checked.
     :returns: MCP tool-call response.
@@ -10589,6 +12150,7 @@ def _run_relay_tool(
         deadline.cover(shell_timeout)
 
     async def execute() -> object:
+        _RELAY_CALLER_THREAD_ID.set(caller_thread_id)
         with (
             bind_tool_call_deadline(deadline),
             ask_only_mcp_calls() if ask_only else contextlib.nullcontext(),
@@ -10623,6 +12185,11 @@ def _run_relay_tool(
         if not future.done():
             future.cancel()
     return _mcp_response_from_tool_result(result)
+
+
+def relay_caller_thread_id() -> str | None:
+    """The Codex thread id of the relayed tool call being executed, if it sent one."""
+    return _RELAY_CALLER_THREAD_ID.get()
 
 
 async def _await_tool_result(result: Awaitable[object]) -> object:
@@ -11072,7 +12639,14 @@ def _call_mcp_tool(
         return _mcp_error(f"unknown tool: {name!r}")
     if not isinstance(arguments, dict):
         arguments = {}
-    return _call_relay_tool(bridge_dir, name, arguments)
+    meta = params.get("_meta")
+    thread_id = meta.get("threadId") if isinstance(meta, dict) else None
+    return _call_relay_tool(
+        bridge_dir,
+        name,
+        arguments,
+        caller_thread_id=thread_id if isinstance(thread_id, str) and thread_id else None,
+    )
 
 
 def _read_relay_tool_names(bridge_dir: Path) -> set[str]:
@@ -11109,10 +12683,74 @@ def _read_relay_tool_specs(bridge_dir: Path) -> list[_JsonObject]:
     return [tool for tool in raw_tools if isinstance(tool, dict)]
 
 
+def tool_relay_session_id(bridge_dir: Path) -> str | None:
+    """
+    Return the session id that ``tool_relay.json`` advertises.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when the relay
+        file is absent or names no session.
+    """
+    return _relay_advertised_session_id(_read_json_file(bridge_dir / _TOOL_RELAY_FILE))
+
+
+def _relay_advertised_session_id(relay: _JsonObject) -> str | None:
+    """
+    Return the session id named by one ``tool_relay.json`` advertisement.
+
+    :param relay: Parsed ``tool_relay.json`` contents.
+    :returns: Session id, e.g. ``"conv_abc123"``, or ``None`` when it names none.
+    """
+    session_id = relay.get("session_id")
+    return session_id if isinstance(session_id, str) and session_id else None
+
+
+def _await_relay_serving_bridge_session(
+    bridge_dir: Path, cancelled: threading.Event | None
+) -> _JsonObject | None:
+    """
+    Return the advertised relay once it serves the bridge's active session.
+
+    A relay that names a session is used only when the bridge names the same
+    session, or, outside the Claude-native root, when the bridge names none,
+    which is what the relay itself accepts. Both files are re-read until they
+    agree, the settle timeout passes, or the call is cancelled.
+
+    :param bridge_dir: Bridge directory path used to read ``tool_relay.json``
+        and ``bridge.json``.
+    :param cancelled: The call's cancel event, or ``None`` when it has none.
+    :returns: The ``tool_relay.json`` contents, or ``None`` when the relay
+        still serves another session after the timeout or the call was cancelled.
+    """
+    deadline = time.monotonic() + _RELAY_SESSION_SETTLE_TIMEOUT_S
+    while True:
+        if cancelled is not None and cancelled.is_set():
+            return None
+        # Check the session of the same advertisement that is returned, so a relay
+        # replaced between two reads cannot pair one relay's URL with another's session.
+        relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+        relay_session_id = _relay_advertised_session_id(relay)
+        active_session_id = read_active_session_id(bridge_dir)
+        if relay_session_id is None or active_session_id == relay_session_id:
+            return relay
+        # Outside the Claude-native root a bridge.json names no session (token-only),
+        # and the relay serves such calls, so there is nothing to wait for.
+        if active_session_id is None and not _under_claude_native_root(bridge_dir):
+            return relay
+        if time.monotonic() >= deadline:
+            return None
+        if cancelled is not None:
+            cancelled.wait(_RELAY_SESSION_SETTLE_POLL_S)
+        else:
+            time.sleep(_RELAY_SESSION_SETTLE_POLL_S)
+
+
 def _call_relay_tool(
     bridge_dir: Path,
     name: str,
     arguments: _JsonObject,
+    *,
+    caller_thread_id: str | None = None,
 ) -> _JsonObject:
     """
     Call the active harness turn's tool relay.
@@ -11121,14 +12759,26 @@ def _call_relay_tool(
         ``tool_relay.json``.
     :param name: Tool name, e.g. ``"sys_terminal_launch"``.
     :param arguments: Decoded tool arguments.
+    :param caller_thread_id: Codex thread that made the call, e.g. a side
+        chat's forked thread; ``None`` when the harness sent none.
     :returns: MCP tool-call result.
     """
-    relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
+    cancelled = _MCP_CALL_CANCEL_EVENT.get()
+    relay = _await_relay_serving_bridge_session(bridge_dir, cancelled)
+    if relay is None:
+        if cancelled is not None and cancelled.is_set():
+            return _mcp_error("Omnigent tool call cancelled before dispatch")
+        return _mcp_error(
+            "active Omnigent tool relay does not serve the current session yet; retry shortly"
+        )
     token = relay.get("token")
     url = relay.get("url")
     if not isinstance(token, str) or not isinstance(url, str):
         return _mcp_error(_LOST_CONNECTION_MESSAGE)
-    payload = json.dumps({"name": name, "arguments": arguments}).encode("utf-8")
+    body: _JsonObject = {"name": name, "arguments": arguments}
+    if caller_thread_id is not None:
+        body["caller_thread_id"] = caller_thread_id
+    payload = json.dumps(body).encode("utf-8")
     req = request.Request(
         f"{url}/tool",
         data=payload,

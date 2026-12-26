@@ -2387,8 +2387,9 @@ async def test_list_card_query_budget_is_constant(
         return [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
 
     extra = len(selects(observed)) - len(selects(baseline))
-    assert extra == {"direct": 11, "project": 15, "restricted": 17}[access_mode], selects(observed)
-    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 21}[access_mode]
+    # The restricted directory check reuses loaded session rows, so it costs no extra reads.
+    assert extra == {"direct": 11, "project": 15, "restricted": 15}[access_mode], selects(observed)
+    assert len(selects(observed)) == {"direct": 14, "project": 19, "restricted": 19}[access_mode]
     assert len(listed["data"]) == count
     assert all(row["card_status"]["agents_total"] == 4 for row in listed["data"])
     assert all(len(row["card_status"]["agents"]) == 3 for row in listed["data"])
@@ -2909,19 +2910,35 @@ async def test_board_action_filters_page_and_count_the_same_asks(
     project = SqlAlchemyProjectStore(db_uri).get(board.project, user_id=ALICE)
     assert project is not None
     agent_session = _from_agent(db_uri, BOB)[ORCHESTRATION_SOURCE_HEADER]
-    for session_id, responders in ((agent_session, [ALICE]), (None, [ALICE, BOB])):
+    for reason, session_id, responders in (
+        ("question", agent_session, [ALICE]),
+        ("question", None, [ALICE, BOB]),
+        ("approved", agent_session, [ALICE, BOB]),
+    ):
         board.factory.tickets.append_event(
             board.project,
             asked["id"],
             kind="ask",
             actor=ticket_store.EventActor(user_id=BOB, session_id=session_id),
-            payload={"reason": "question", "responders": responders, "question": "Rerouted ask"},
+            payload={"reason": reason, "responders": responders, "question": "Rerouted ask"},
         )
         for viewer in (ALICE, BOB):
             listed = tickets.list_tickets(
                 board.factory, FactoryCaller(viewer, project, LEVEL_READ), needs="you"
             )
             assert (asked["id"] in {row["id"] for row in listed["data"]}) == (viewer == ALICE)
+            user = AS_ALICE if viewer == ALICE else AS_BOB
+            summary = await call("GET", "/summary?needs=you", user=user)
+            assert summary["stages"][0]["count"] == 1
+            grouped = await call(
+                "GET", "/counts?group=owner&value=" + ALICE + "&needs=you", user=user
+            )
+            assert grouped["lanes"][0]["stages"][0]["count"] == 1
+        if reason == "approved":
+            # The HTTP card projection, not list_tickets, is what names the approval's decider.
+            board_rows = (await call("GET", "?needs=you", user=AS_ALICE))["data"]
+            deciders = [row["ask"]["deciders"] for row in board_rows if row["id"] == asked["id"]]
+            assert deciders == [[ALICE]]
     await call("POST", "/" + asked["id"] + "/comments", text="Answered")
     assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
     # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
@@ -3053,7 +3070,10 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE)
         for matches, candidates in ((99, 99), (100, 100), (101, 101), (100, 600), (100, 601))
     ]
-    + [pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads")],
+    + [
+        pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads"),
+        pytest.param("needs=you", 2, 2, False, id="legacy-asks-without-events"),
+    ],
 )
 async def test_board_action_filter_totals_are_proved_within_one_budget(
     board: Any,
