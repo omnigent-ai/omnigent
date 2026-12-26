@@ -226,6 +226,13 @@ class Session:
     :param usage_included: ``False`` when the snapshot was fetched with
         ``include_usage=false``, so ``total_cost_usd`` and
         ``usage_by_model`` are unknown rather than zero.
+    :param pending_elicitations: Approval prompts still waiting on the user,
+        as the original ``response.elicitation_request`` event dicts, e.g.
+        ``[{"elicitation_id": "elicit_1", "params": {...}}]``. Empty when
+        none are outstanding or the server predates the field.
+    :param workspace: Absolute folder on the session's host the agent works
+        in, e.g. ``"/Users/dev/project"``, or a repository URL for a managed
+        host. ``None`` when the session has no workspace.
     """
 
     id: str
@@ -256,6 +263,8 @@ class Session:
     total_cost_usd: float | None = None
     usage_by_model: dict[str, dict[str, Any]] | None = None
     usage_included: bool = True
+    pending_elicitations: list[dict[str, Any]] = field(default_factory=list)
+    workspace: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -303,6 +312,12 @@ class Session:
             usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
             sandbox_status=raw.get("sandbox_status"),
+            pending_elicitations=[
+                prompt
+                for prompt in raw.get("pending_elicitations") or []
+                if isinstance(prompt, dict)
+            ],
+            workspace=raw.get("workspace"),
         )
 
 
@@ -345,6 +360,12 @@ class SessionListItem:
         sessions.
     :param parent_session_id: Parent session for a sub-agent child; ``None``
         for top-level sessions or when omitted by an older server.
+    :param workspace: Absolute folder on the session's host the agent works
+        in, e.g. ``"/Users/dev/project"``, or a repository URL for a managed
+        host. ``None`` when the session has no workspace.
+    :param viewer_last_seen: When the caller last saw the session, Unix
+        seconds, e.g. ``1717000000``; ``None`` when never recorded.
+    :param viewer_unread: Whether the caller flagged the session unread.
     """
 
     id: str
@@ -362,6 +383,9 @@ class SessionListItem:
     pending_elicitations_count: int = 0
     archived: bool = False
     parent_session_id: str | None = None
+    workspace: str | None = None
+    viewer_last_seen: int | None = None
+    viewer_unread: bool = False
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> SessionListItem:
@@ -389,6 +413,13 @@ class SessionListItem:
             pending_elicitations_count=raw.get("pending_elicitations_count", 0),
             archived=bool(raw.get("archived", False)),
             parent_session_id=raw.get("parent_session_id"),
+            workspace=raw.get("workspace"),
+            viewer_last_seen=(
+                int(raw["viewer_last_seen"])
+                if isinstance(raw.get("viewer_last_seen"), int)
+                else None
+            ),
+            viewer_unread=bool(raw.get("viewer_unread", False)),
         )
 
 
@@ -407,6 +438,39 @@ class LaunchHost:
     name: str
     launchable: bool = True
     unavailable_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class HostDirectoryEntry:
+    """
+    One entry of a directory on a host, from ``GET /v1/hosts/{id}/filesystem``.
+
+    :param name: Base name, e.g. ``"src"``.
+    :param path: Absolute path on the host, e.g. ``"/Users/dev/project/src"``.
+    :param type: ``"directory"``, ``"file"`` or ``"other"``, after symlinks.
+    :param bytes: Size of a regular file; ``None`` otherwise.
+    :param modified_at: Last modification, Unix epoch seconds, when known.
+    """
+
+    name: str
+    path: str
+    type: str
+    bytes: int | None = None
+    modified_at: int | None = None
+
+
+@dataclass(frozen=True)
+class HostDirectoryPage:
+    """
+    One page of a host directory listing.
+
+    :param entries: Entries in the host's order.
+    :param has_more: Whether a later page exists; pass the last entry's
+        ``path`` as ``after`` to read it.
+    """
+
+    entries: list[HostDirectoryEntry]
+    has_more: bool = False
 
 
 class SessionsNamespace:
@@ -818,6 +882,95 @@ class SessionsNamespace:
             )
         return result
 
+    async def list_host_model_options(
+        self, host_id: str, harness: str
+    ) -> builtins.list[dict[str, Any]]:
+        """
+        List the models a harness on one of the caller's hosts can run.
+
+        A preview of the host's default catalog, as the web UI's model picker
+        shows before launch: rows like ``{"id": "opus", "displayName":
+        "Opus", "isDefault": True}``.
+
+        :param host_id: Host id, e.g. ``"host_abc123"``.
+        :param harness: Harness id, e.g. ``"claude-sdk"``.
+        :returns: Model rows; empty when the host lists none.
+        :raises ValueError: If *host_id* or *harness* is not a single path segment.
+        :raises OmnigentError: On a non-2xx status: 409 when the host is
+            offline or can't list models for that harness.
+        """
+        for segment in (host_id, harness):
+            if not segment or segment in (".", "..") or "/" in segment:
+                raise ValueError(f"invalid path segment {segment!r}")
+        resp = await self._http.get(
+            f"{self._base}/v1/hosts/{quote(host_id, safe='')}"
+            f"/harnesses/{quote(harness, safe='')}/model-options"
+        )
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
+        models = require_json_object(
+            resp, "GET /v1/hosts/{host_id}/harnesses/{harness}/model-options"
+        ).get("models")
+        if not isinstance(models, builtins.list):
+            return []
+        return [row for row in models if isinstance(row, dict)]
+
+    async def list_host_directory(
+        self,
+        host_id: str,
+        path: str = "~",
+        *,
+        limit: int = 200,
+        after: str | None = None,
+    ) -> HostDirectoryPage:
+        """
+        List a directory on one of the caller's hosts.
+
+        Only the host's owner may browse it. The host expands ``~`` to its own
+        home directory.
+
+        :param host_id: Host id, e.g. ``"host_abc123"``.
+        :param path: Absolute path on the host, e.g. ``"/Users/dev/project"``,
+            or ``"~"`` for the host's home directory.
+        :param limit: Maximum entries in the page, 1 to 1000.
+        :param after: The ``path`` of the previous page's last entry.
+        :returns: One page of entries.
+        :raises ValueError: If *host_id* is not a single path segment.
+        :raises OmnigentError: On a non-2xx status: 404 when the host or the
+            directory does not exist, 403 when the host is someone else's,
+            409 when the host is offline.
+        """
+        if not host_id or host_id in (".", "..") or "/" in host_id:
+            raise ValueError(f"invalid host id {host_id!r}")
+        url = f"{self._base}/v1/hosts/{quote(host_id, safe='')}/filesystem"
+        if path != "~":
+            # The route re-adds the leading slash of a POSIX path.
+            url += "/" + quote(path.lstrip("/"), safe="/:~")
+        params: dict[str, Any] = {"limit": limit}
+        if after is not None:
+            params["after"] = after
+        resp = await self._http.get(url, params=params)
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
+        listing = require_json_object(resp, "GET /v1/hosts/{host_id}/filesystem")
+        entries: list[HostDirectoryEntry] = []
+        data = listing.get("data")
+        for item in data if isinstance(data, builtins.list) else []:
+            if not isinstance(item, dict):
+                continue
+            name, entry_path = item.get("name"), item.get("path")
+            if not isinstance(name, str) or not isinstance(entry_path, str):
+                continue
+            size, modified = item.get("bytes"), item.get("modified_at")
+            entries.append(
+                HostDirectoryEntry(
+                    name=name,
+                    path=entry_path,
+                    type=str(item.get("type") or "other"),
+                    bytes=size if isinstance(size, int) else None,
+                    modified_at=modified if isinstance(modified, int) else None,
+                )
+            )
+        return HostDirectoryPage(entries=entries, has_more=bool(listing.get("has_more")))
+
     async def list(
         self,
         *,
@@ -1025,6 +1178,33 @@ class SessionsNamespace:
         return Session.from_dict(
             require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
         )
+
+    async def set_read_state(
+        self,
+        session_id: str,
+        *,
+        last_seen: int,
+        unread: bool,
+    ) -> None:
+        """
+        Set the caller's read state for a session.
+
+        Calls ``PUT /v1/sessions/{session_id}/read-state``. The web UI shows a
+        session as unread when it changed after ``last_seen`` or when
+        ``unread`` is set.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param last_seen: When the caller last saw the session, Unix seconds,
+            e.g. ``1717000000``.
+        :param unread: Whether to flag the session unread.
+        :raises OmnigentError: On non-2xx status (403 without read access).
+        """
+        resp = await self._http.put(
+            f"{session_url(self._base, session_id)}/read-state",
+            json={"last_seen": last_seen, "unread": unread},
+        )
+        raise_for_status(resp.status_code, response_body(resp), resp.headers)
 
     async def set_archived(
         self,

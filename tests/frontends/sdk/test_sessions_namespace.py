@@ -42,6 +42,7 @@ from omnigent_client import OmnigentClient
 from omnigent_client._errors import OmnigentError
 from omnigent_client._sessions import (
     Session,
+    SessionListItem,
     SessionsNamespace,
 )
 from omnigent_client._timeouts import _HELD_INPUT_READ_TIMEOUT_S
@@ -344,6 +345,38 @@ async def test_get_agent_name_defaults_to_none_when_omitted() -> None:
     # None (not "" or a KeyError) is the contract for old servers —
     # the REPL's hydrate keeps its launch-time name on None.
     assert session.agent_name is None
+
+
+@pytest.mark.asyncio
+async def test_get_parses_pending_elicitations() -> None:
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Run deploy.sh?"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = _session_response_body() | {"pending_elicitations": [prompt, "malformed"]}
+        return httpx.Response(200, json=body)
+
+    ns, client = _make_namespace(handler)
+    try:
+        session = await ns.get("conv_abc")
+    finally:
+        await client.aclose()
+
+    # The AHP host shows these as tool calls awaiting confirmation when a
+    # client opens a session that is waiting on an approval.
+    assert session.pending_elicitations == [prompt]
+
+
+def test_session_and_list_item_parse_workspace() -> None:
+    body = _session_response_body() | {"workspace": "/Users/dev/project"}
+
+    # The AHP host sends this folder to VS Code, which groups sessions by it.
+    assert Session.from_dict(body).workspace == "/Users/dev/project"
+    assert SessionListItem.from_dict(body).workspace == "/Users/dev/project"
+    assert Session.from_dict(_session_response_body()).workspace is None
 
 
 # ── bind_runner() ────────────────────────────────────────────────────
@@ -2339,3 +2372,79 @@ async def test_resolve_agent_validates_the_whole_matching_page() -> None:
     async with client:
         with pytest.raises(OmnigentError, match="malformed agent row"):
             await namespace.resolve_agent("good")
+
+
+@pytest.mark.asyncio
+async def test_list_host_directory_reads_one_page() -> None:
+    seen: list[httpx.URL] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        if request.url.path.endswith("/missing"):
+            return httpx.Response(404, json={"detail": "path does not exist"})
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [
+                    {"name": "My Project", "path": "/Users/dev/My Project", "type": "directory"},
+                    {"name": "a.txt", "path": "/Users/dev/a.txt", "type": "file", "bytes": 3},
+                    {"name": None},
+                ],
+                "has_more": True,
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        home = await ns.list_host_directory("host_1")
+        folder = await ns.list_host_directory(
+            "host_1", "/Users/dev", limit=2, after="/Users/dev/a"
+        )
+        with pytest.raises(OmnigentError) as missing:
+            await ns.list_host_directory("host_1", "/missing")
+    finally:
+        await client.aclose()
+
+    assert seen[0].path == "/v1/hosts/host_1/filesystem"
+    assert seen[1].path == "/v1/hosts/host_1/filesystem/Users/dev"
+    assert seen[1].params["limit"] == "2"
+    assert seen[1].params["after"] == "/Users/dev/a"
+    assert [entry.name for entry in home.entries] == ["My Project", "a.txt"]
+    assert home.entries[1].bytes == 3
+    assert home.has_more is True
+    assert folder.entries[0].type == "directory"
+    assert missing.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_read_state_and_model_options_calls() -> None:
+    seen: list[tuple[str, str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.method, request.url.path, request.content))
+        if request.method == "PUT":
+            return httpx.Response(204)
+        return httpx.Response(
+            200,
+            json={
+                "models": [{"id": "opus", "displayName": "Opus"}, "junk"],
+                "routable_models": [],
+            },
+        )
+
+    ns, client = _make_namespace(handler)
+    try:
+        await ns.set_read_state("conv_abc", last_seen=1700000000, unread=True)
+        models = await ns.list_host_model_options("host_1", "claude-sdk")
+    finally:
+        await client.aclose()
+
+    assert seen[0][:2] == ("PUT", "/v1/sessions/conv_abc/read-state")
+    assert json.loads(seen[0][2]) == {"last_seen": 1700000000, "unread": True}
+    assert seen[1][1] == "/v1/hosts/host_1/harnesses/claude-sdk/model-options"
+    assert models == [{"id": "opus", "displayName": "Opus"}]
+    row = SessionListItem.from_dict(
+        _session_response_body() | {"viewer_last_seen": 1700000001, "viewer_unread": True}
+    )
+    assert (row.viewer_last_seen, row.viewer_unread) == (1700000001, True)
