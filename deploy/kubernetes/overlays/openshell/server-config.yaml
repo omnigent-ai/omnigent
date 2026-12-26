@@ -13,17 +13,16 @@ data:
       provider: openshell
       # Public URL that sandboxes dial back to (must be reachable from the
       # sandbox network namespace).
-      server_url: https://omnigent.example.com
+      server_url: http://omnigent.omnigent.svc.cluster.local
       openshell:
         # host-openshell image with your policy baked in (deploy/openshell/README.md).
         # image: registry.example.com/omnigent-host-openshell:latest
 
         # SERVER env var NAMES whose values are injected into sandboxes at
         # provision time: LLM keys, plus the proxy names hosts pass to runners.
+        # workspace: omnigent
+        providers: []
         env:
-          - ANTHROPIC_API_KEY
-          - OPENAI_API_KEY
-          - GEMINI_API_KEY
           - OMNIGENT_RUNNER_ENV_PASSTHROUGH
         # Gateway directory under ~/.config/openshell/gateways/ that the
         # deployment patch mounts from the openshell-gateway-config Secret.
