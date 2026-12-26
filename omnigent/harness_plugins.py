@@ -26,6 +26,7 @@ from omnigent._wrapper_labels import (
     HERMES_NATIVE_WRAPPER_VALUE,
     KIMI_NATIVE_WRAPPER_VALUE,
     KIRO_NATIVE_WRAPPER_VALUE,
+    MUSE_NATIVE_WRAPPER_VALUE,
     OPENCODE_NATIVE_WRAPPER_VALUE,
     PI_NATIVE_WRAPPER_VALUE,
     QWEN_NATIVE_WRAPPER_VALUE,
@@ -268,6 +269,15 @@ HERMES_NATIVE_CODING_AGENT = NativeCodingAgent(
     terminal_name="hermes",
 )
 
+MUSE_NATIVE_CODING_AGENT = NativeCodingAgent(
+    key="muse",
+    display_name="Muse",
+    agent_name="muse-native-ui",
+    harness="muse-native",
+    wrapper_label=MUSE_NATIVE_WRAPPER_VALUE,
+    terminal_name="muse",
+)
+
 
 # Native harnesses whose spawn-env builder takes a ``bridge_id=`` resolved from
 # a session label. Their label key follows the uniform
@@ -326,6 +336,7 @@ _BUILTIN_NATIVE_PROVIDERS: tuple[NativeHarnessProvider, ...] = tuple(
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
+        MUSE_NATIVE_CODING_AGENT,
     )
 )
 
@@ -622,6 +633,23 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
     ),
+    "muse-native": _C(
+        _IM.NATIVE_TUI,
+        _EL.NONE,
+        _RS.WARM_REATTACH,
+        _EF.CODEX_NATIVE,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        steering=True,
+        images=True,
+        shell_tool_name="shell",
+        shell_tool_prompt=_SHELL_PROMPT,
+        instruction_delivery=_ID.NOT_DELIVERED,
+        workspace_file_mentions=True,
+    ),
     # SDK / subprocess harnesses (run the vendor model directly). The first four
     # are bench-verified interrupt=streaming=True.
     "claude-sdk": _C(
@@ -783,6 +811,20 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.FIRST_USER_PREFIX,
     ),
+    "muse": _C(
+        _IM.CLI_SUBPROCESS,
+        _EL.JSONRPC,
+        _RS.COLD_ONLY,
+        _EF.CODEX_NATIVE,
+        _MF.MULTI,
+        _AU.OWN_AUTH,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        steering=True,
+        images=True,
+        instruction_delivery=_ID.FIRST_USER_PREFIX,
+    ),
     "copilot": _C(
         _IM.SDK_IN_PROCESS,
         _EL.NONE,
@@ -843,6 +885,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "kimi",
             "kimi-native",
             "kiro-native",
+            "muse",
+            "muse-native",
             "open-responses",
             "openai-agents",
             "opencode-native",
@@ -877,6 +921,8 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "kimi": "omnigent.inner.kimi_harness",
         "kimi-native": "omnigent.inner.kimi_native_harness",
         "kiro-native": "omnigent.inner.kiro_native_harness",
+        "muse": "omnigent.inner.muse_harness",
+        "muse-native": "omnigent.inner.muse_native_harness",
         "openai-agents": "omnigent.inner.openai_agents_sdk_harness",
         "opencode-native": "omnigent.inner.opencode_native_harness",
         "pi": "omnigent.inner.pi_harness",
@@ -902,6 +948,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "github-copilot": "copilot",
         "google-antigravity": "antigravity",
         "kimi-code": "kimi",
+        "muse-code": "muse",
         "native-agy": "antigravity-native",
         "native-antigravity": "antigravity-native",
         "native-devin": "devin-native",
@@ -909,6 +956,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "native-hermes": "hermes-native",
         "native-kimi": "kimi-native",
         "native-kiro": "kiro-native",
+        "native-muse": "muse-native",
         "native-opencode": "opencode-native",
         "native-pi": "pi-native",
         "native-qwen": "qwen-native",
@@ -928,6 +976,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "hermes-native",
             "kimi-native",
             "kiro-native",
+            "muse-native",
             "native-agy",
             "native-antigravity",
             "native-claude",
@@ -938,6 +987,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "native-hermes",
             "native-kimi",
             "native-kiro",
+            "native-muse",
             "native-opencode",
             "native-pi",
             "native-qwen",
@@ -959,6 +1009,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         KIMI_NATIVE_CODING_AGENT,
         HERMES_NATIVE_CODING_AGENT,
         DEVIN_NATIVE_CODING_AGENT,
+        MUSE_NATIVE_CODING_AGENT,
     ),
     native_providers=_BUILTIN_NATIVE_PROVIDERS,
     # Catalog rows gate readiness on their vendor binary; the install spec also
@@ -979,6 +1030,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "goose": "HARNESS_GOOSE_MODEL",
         "hermes": "HARNESS_HERMES_MODEL",
         "kimi": "HARNESS_KIMI_MODEL",
+        "muse": "HARNESS_MUSE_MODEL",
         "openai-agents": "HARNESS_OPENAI_AGENTS_MODEL",
         "pi": "HARNESS_PI_MODEL",
         "qwen": "HARNESS_QWEN_MODEL",
@@ -1010,6 +1062,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "devin-native": "Devin",
         "genie": "Genie",
         "hermes": "Hermes",
+        "muse": "Muse",
         # openai-agents is intentionally omitted from the picker catalog: it
         # stays a valid harness for YAML specs (and the credential-free
         # integration mock LLM), but is no longer offered as a UI pick.

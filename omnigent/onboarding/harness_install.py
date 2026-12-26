@@ -143,6 +143,7 @@ _CLAUDE_MIN_VERSION = "2.1.161"
 _CURSOR_MIN_VERSION = "2026.06.02"
 _KIMI_MIN_VERSION = "0.7.0"
 _ANTIGRAVITY_MIN_VERSION = "1.1.13"
+_MUSE_MIN_VERSION = "1.3.0"
 
 # OpenCode native harness CLI (``opencode serve`` plus the ``--server`` TUI),
 # installed via the ``@opencode/cli`` npm package. No login/logout/status argv
@@ -195,6 +196,12 @@ _HERMES_INSTALL_HINT = "curl -fsSL https://hermes-agent.nousresearch.com/install
 DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
+
+# Meta Muse Code ships via its native installer and authenticates via its own
+# ``muse login`` / ``muse auth set`` / ``META_API_KEY`` flow.
+MUSE_KEY = "muse"
+
+_MUSE_INSTALL_HINT = "curl -fsSL https://dev.meta.ai/install.sh | bash"
 
 # Genie Code CLI (``genie``) signs in by running the binary itself: its
 # onboarding picks a Databricks CLI profile and writes the provider to
@@ -432,6 +439,17 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _DEVIN_INSTALL_HINT),
         auth_hint="run `devin auth login` (Omnigent stores no Devin credential)",
     ),
+    MUSE_KEY: HarnessInstallSpec(
+        "Muse",
+        "muse",
+        package=None,
+        login_args=("login",),
+        logout_args=("logout",),
+        install_hint=_MUSE_INSTALL_HINT,
+        install_command=("bash", "-c", _MUSE_INSTALL_HINT),
+        auth_hint="run `muse login` or `muse auth set` (or set META_API_KEY)",
+        min_version=_MUSE_MIN_VERSION,
+    ),
     GENIE_KEY: HarnessInstallSpec(
         "Genie",
         "genie",
@@ -512,6 +530,10 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    MUSE_KEY: MUSE_KEY,
+    "muse-code": MUSE_KEY,
+    "muse-native": MUSE_KEY,
+    "native-muse": MUSE_KEY,
     GENIE_KEY: GENIE_KEY,
 }
 
