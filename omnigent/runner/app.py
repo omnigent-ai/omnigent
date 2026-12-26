@@ -247,13 +247,13 @@ from omnigent.runner.subagent_work import (
     _subagent_delivery_not_confirmed_response,
     _subagent_recovery_done,
     _subagent_recovery_locks,
-    _subagent_work_by_child,
-    _subagent_work_by_parent,
     _SubagentDeliveryAck,
     _SubagentWorkEntry,
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
+    has_active_subagent_work,
+    is_inbox_wake_message,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
@@ -5895,11 +5895,25 @@ def create_runner_app(
         target = _active_turns[conv_id]
         return not (isinstance(target, asyncio.Task) and target.done())
 
+    def _has_unread_inbox(conv_id: str) -> bool:
+        inbox = _session_inboxes.get(conv_id)
+        return inbox is not None and not inbox.empty()
+
+    def _awaits_subagent_results(conv_id: str) -> bool:
+        """Whether the session's own sub-agents still run, or a wake will bring their results."""
+        if has_active_subagent_work(conv_id):
+            return True
+        if not _has_unread_inbox(conv_id):
+            return False
+        return conv_id in _subagent_wake_pending or bool(_session_message_buffers.get(conv_id))
+
     def _settle_stop_without_turn(conv_id: str) -> None:
         """Publish ``idle`` after a stop that found no turn, so a stale server ``running`` clears.
 
         Skipped while work remains (a turn, an in-flight response or a buffered message), after a
-        failed setup, and for sessions this runner never initialized.
+        failed setup, and for sessions this runner never initialized. A sub-agent stopped while its
+        own sub-agents run or their results sit unread, even after a failed wake, reports
+        ``cancelled`` to its parent.
         """
         if conv_id in _active_turns or _session_message_buffers.get(conv_id):
             return
@@ -5912,6 +5926,10 @@ def create_runner_app(
         )
         if known:
             _publish_turn_status(conv_id, "idle")
+            if not _is_native_harness(conv_id) and (
+                has_active_subagent_work(conv_id) or _has_unread_inbox(conv_id)
+            ):
+                _mark_subagent_terminal_and_wake(conv_id, status="cancelled", output=None)
 
     def _settle_confirmed_antigravity_stop(
         conv_id: str, response: Response, *, had_live_turn: bool, epoch: int
@@ -5998,7 +6016,10 @@ def create_runner_app(
         # Transport-loss ending desyncs harness from runner; flag for clean rebind.
         if error is not None and error.get("code") == "connection_error":
             _desynced_sessions.add(conv_id)
-        has_buffered = bool(_session_message_buffers.get(conv_id))
+        buffered = _session_message_buffers.get(conv_id) or []
+        has_buffered = bool(buffered)
+        # A wake notice queued behind this turn may announce results the turn already read.
+        has_buffered_input = not all(is_inbox_wake_message(body) for body in buffered)
         inbox_recovery_checked = False
         was_interrupted = conv_id in _interrupted_sessions
         # Suppress terminal only if desync recovery claimed the token for THIS generation's epoch.
@@ -6044,13 +6065,7 @@ def create_runner_app(
                 # An intermediate idle lets headless clients stop the runner early.
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
-                children = _subagent_work_by_parent.get(conv_id, set())
-                has_running_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.status in ("launching", "running", "waiting")
-                    for child_id in children
-                )
-                waiting = has_running_children or conv_id in _subagent_wake_pending
+                waiting = has_active_subagent_work(conv_id) or conv_id in _subagent_wake_pending
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
         if was_interrupted or cancelled:
             if conv_id in _desynced_sessions and not has_buffered:
@@ -6076,7 +6091,12 @@ def create_runner_app(
                 status="failed",
                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
             )
-        elif not _is_native_harness(conv_id) and not has_buffered:
+        # A sub-agent still waiting on its own sub-agents reports from the turn that merges them.
+        elif (
+            not _is_native_harness(conv_id)
+            and not has_buffered_input
+            and not _awaits_subagent_results(conv_id)
+        ):
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="completed",

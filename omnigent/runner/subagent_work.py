@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -29,6 +30,7 @@ from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.errors import ErrorCode
 from omnigent.inner.executor import NativeTurnAcceptance
+from omnigent.inner.native_attachments import FRAMEWORK_NOTICE_BLOCK_TYPE
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
@@ -81,6 +83,7 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("omnigent.runner.app")
 
 _SUBAGENT_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
+_SUBAGENT_ACTIVE_STATUSES = frozenset({"launching", "running", "waiting"})
 
 
 # Bound how long a sub-agent dispatch can wait for a start acknowledgment.
@@ -767,6 +770,21 @@ def list_subagent_work(parent_session_id: str) -> list[_SubagentWorkEntry]:
         if (entry := _subagent_work_by_child.get(child_id)) is not None
     ]
     return sorted(entries, key=lambda entry: entry.created_at)
+
+
+def has_active_subagent_work(parent_session_id: str) -> bool:
+    """
+    Whether a sub-agent dispatched by this session is still launching, running or waiting.
+
+    :param parent_session_id: Dispatching session id, e.g. ``"conv_parent123"``.
+    :returns: ``True`` while any such dispatch has not reached a terminal status.
+    """
+    return any(
+        child_id != parent_session_id
+        and (entry := _subagent_work_by_child.get(child_id)) is not None
+        and entry.status in _SUBAGENT_ACTIVE_STATUSES
+        for child_id in _subagent_work_by_parent.get(parent_session_id, set())
+    )
 
 
 # Harness whose sub-agents live as threads inside the parent's own app-server.
@@ -1728,6 +1746,37 @@ def _format_async_result_wake_notice(
         f"[System: background task {handle_id} ({tool_name}) finished ({status}) — "
         f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
+
+
+# DOTALL: dispatch titles may span lines.
+_INBOX_WAKE_NOTICE = re.compile(
+    r"\[System: (?:sub-agent .+|background task \S+ \(.+\)) finished \(\w+\) — "
+    r"(?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.\]",
+    re.DOTALL,
+)
+
+
+def is_inbox_wake_message(body: Mapping[str, Any]) -> bool:
+    """
+    Whether a session message is only an inbox wake notice built by the formatters above.
+
+    :param body: Message body, e.g. ``{"role": "user", "content": [{"type":
+        "input_text", "text": "[System: sub-agent researcher/auth finished ..."}]}``.
+    :returns: ``True`` when its one text part is a wake notice. Framework notice
+        blocks, such as the server's sender context, may accompany it.
+    """
+    content = body.get("content")
+    if not isinstance(content, list):
+        return False
+    parts = [
+        part
+        for part in content
+        if not (isinstance(part, dict) and part.get("type") == FRAMEWORK_NOTICE_BLOCK_TYPE)
+    ]
+    if len(parts) != 1 or not isinstance(parts[0], dict) or parts[0].get("type") != "input_text":
+        return False
+    text = parts[0].get("text")
+    return isinstance(text, str) and _INBOX_WAKE_NOTICE.fullmatch(text.strip()) is not None
 
 
 # Max length of a child message preview mirrored to the parent stream.
