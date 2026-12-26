@@ -9844,6 +9844,110 @@ async def test_role_automation_authority_grid(
             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
 
 
+@pytest.mark.parametrize("caller", ["lead", "role", "unlabelled"])
+async def test_role_new_session_automation_defaults_to_its_project_through_mcp_dispatch(
+    auth_app, auth_client, db_uri, caller
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Factory project")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    factory = auth_app.state.factory
+    if caller != "unlabelled":
+        role = (
+            LEAD_IDENTITY_UUID
+            if caller == "lead"
+            else factory.identities.create_identity(
+                project,
+                actor_user_id="alice@example.com",
+                name="Worker",
+                agent_id=conversations.get_conversation(source).agent_id,
+            ).id
+        )
+        assert factory.identities.set_active_session(project, role, source)
+        conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+    conversations.append(source, [_message("assistant", "finished", "Ready")])
+
+    async def resolve_spec(agent_id, _session_id):
+        agent = factory.agent_store.get(agent_id)
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    arguments = {
+        "name": "Poll CI",
+        "prompt": "Poll CI and merge when green",
+        "rrule": "FREQ=HOURLY",
+        "timezone": "UTC",
+        "agent_id": conversations.get_conversation(source).agent_id,
+        "session_mode": "new",
+        "permission_mode": "default",
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: headers[RUNNER_TUNNEL_TOKEN_HEADER]},
+    ) as server_client:
+        runner = create_runner_app(server_client=server_client, spec_resolver=resolve_spec)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+        ) as runner_client:
+            previous = get_runner_client()
+            set_runner_client(runner_client)
+            params = {"name": "sys_scheduled_task_create", "arguments": arguments}
+            asked = False
+            try:
+                for rpc_id in (1, 2):
+                    response = await auth_client.post(
+                        f"/v1/sessions/{source}/mcp",
+                        headers=headers,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "method": "tools/call",
+                            "params": params,
+                        },
+                    )
+                    assert response.status_code == 200, response.text
+                    assert "result" in response.json(), response.text
+                    result = response.json()["result"]
+                    if result.get("resultType") != "input_required":
+                        break
+                    # Approve, so the create reaches the route's own scope check.
+                    asked = True
+                    params = {
+                        **params,
+                        "requestState": result["requestState"],
+                        "inputResponses": {
+                            elicitation: {"action": "accept"}
+                            for elicitation in result["inputRequests"]
+                        },
+                    }
+            finally:
+                set_runner_client(previous)
+    output = json.loads(result["content"][0]["text"])
+    tasks = auth_app.state.scheduled_task_store
+    if caller == "lead":
+        assert "error" not in output, output
+        task = tasks.get(output["id"])
+        assert task.project_id == project
+        assert task.session_mode == "new"
+        assert task.session_id is None
+        assert not asked
+    else:
+        assert "continue a session" in output["details"], output
+        assert asked
+        assert all(task.project_id != project for task in tasks.list())
+
+
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
 @pytest.mark.parametrize(
     "one_time,factory_on,project_case,update_kind",

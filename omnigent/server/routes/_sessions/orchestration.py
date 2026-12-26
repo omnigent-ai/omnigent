@@ -17848,6 +17848,18 @@ async def _handle_mcp_tools_call(
                 "automation_owner": authorized_caller,
             }
         )
+        if namespaced_name == "sys_scheduled_task_create" and isinstance(arguments, dict):
+            from omnigent.automation_permissions import role_automation_default_project
+
+            # Before review, so the first call and its retry carry the same arguments.
+            role_project = await asyncio.to_thread(
+                role_automation_default_project,
+                automation_context["automation_factory"],
+                conv,
+                arguments,
+            )
+            if role_project is not None:
+                arguments = {**arguments, "project_id": role_project}
 
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
