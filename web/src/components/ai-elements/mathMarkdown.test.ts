@@ -1,6 +1,41 @@
 // @vitest-environment node
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { normalizeExplicitMathDelimiters } from "./mathMarkdown";
+
+describe("normalizeExplicitMathDelimiters", () => {
+  it("slices long replies by replacement, not by character or line", () => {
+    const prefix = "Review the `example` before sharing the **result**.\n".repeat(150);
+    const slice = vi.spyOn(String.prototype, "slice");
+    try {
+      const plain = normalizeExplicitMathDelimiters(prefix);
+      const mixed = normalizeExplicitMathDelimiters(`${prefix}\\(x\\)\n${prefix}`);
+      const slices = slice.mock.calls.length;
+      expect(plain).toBe(prefix);
+      expect(mixed).toBe(`${prefix}$$x$$\n${prefix}`);
+      expect(slices).toBeLessThan(10);
+    } finally {
+      slice.mockRestore();
+    }
+  });
+
+  it("preserves literal regions between conversions, including a shorter fence run", () => {
+    const literal = [
+      String.raw`\\(escaped\\) and \$$ and $$\[existing\]$$`,
+      "   ~~~~",
+      "~~~",
+      String.raw`\[code\]`,
+      "   ~~~~",
+    ].join("\n");
+    expect(normalizeExplicitMathDelimiters(`\\(a\\)\n${literal}\n\\[b\\]`)).toBe(
+      `$$a$$\n${literal}\n$$b$$`,
+    );
+  });
+
+  it("lets a line-leading backtick run close an inline span before converting more text", () => {
+    const code = "show ```\\(literal\\)\n   ```";
+    expect(normalizeExplicitMathDelimiters(`${code} \\(x\\)`)).toBe(`${code} $$x$$`);
+  });
+});
 
 describe("normalizeExplicitMathDelimiters — dollar handling", () => {
   it("converts TeX delimiters to double dollars outside code", () => {
