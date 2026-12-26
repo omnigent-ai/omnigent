@@ -3826,6 +3826,9 @@ function AppShellImpl() {
               <div
                 data-workspace-panel-resizing={inlinePanelResizing || undefined}
                 data-workspace-panel-animate={rightPanelVisibilityAnimating || undefined}
+                data-workspace-maximized={
+                  (rightPanelMaximized && workspacePanelVisible && !mobileViewport) || undefined
+                }
                 // A session's chat floats as one pane; the panes view floats its own cards.
                 data-main-view={mainColumnView}
                 className={cn(

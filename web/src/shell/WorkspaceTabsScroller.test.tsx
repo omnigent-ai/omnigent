@@ -163,7 +163,7 @@ describe("WorkspaceTabsScroller compact mode", () => {
     );
 
     const box = screen.getByText("selected").getBoundingClientRect();
-    expect(document.querySelector("[data-compact]")).not.toBeNull();
+    expect(document.querySelector("[data-compact]")).toHaveClass("no-drag", "w-max");
     expect(box.left).toBeGreaterThanOrEqual(0);
     expect(box.right).toBeLessThanOrEqual(100);
   });

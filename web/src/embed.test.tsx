@@ -28,6 +28,11 @@ vi.mock("./App", () => ({
           <div className="workspace-tab-strip" />
         </aside>
         <button type="button">Header action</button>
+        <div data-workspace-maximized="true">
+          <header className="chat-header">
+            <button type="button">Covered header action</button>
+          </header>
+        </div>
         <output aria-label="App theme">
           {theme}:{resolved}
         </output>
@@ -124,6 +129,8 @@ describe("macOS Electron embed", () => {
     const controlsSelector = selectorFor(":is(");
     expect(controlsSelector).not.toContain(":has(");
     expect(getByRole("button", { name: "Header action" }).matches(controlsSelector)).toBe(expected);
+    const covered = getByRole("button", { name: "Covered header action" });
+    expect(covered.matches(controlsSelector)).toBe(false);
     render(createPortal(<div role="menu">Menu</div>, getEmbedRoot()!));
     expect(getByRole("menu").matches(controlsSelector)).toBe(expected);
 

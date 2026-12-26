@@ -14,6 +14,7 @@ from tests.browser_ui.files.test_file_line_navigation import (
 from tests.browser_ui.files.test_file_line_navigation import (
     seeded_session as seeded_session_fixture,
 )
+from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT
 
 seeded_session = seeded_session_fixture
 
@@ -163,3 +164,122 @@ def test_workspace_tab_overflow(page: Page, seeded_session: BrowserSession, widt
     first_close = f"Close {paths[0].split('/')[-1]}"
     expect(viewport.get_by_role("button", name=first_close, exact=True)).to_be_in_viewport()
     assert viewport.evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+# Electron applies app-region rects in document order, so the last one covering a point wins.
+_APP_REGION_AT_POINT_SCRIPT = """
+([x, y]) => [...document.querySelectorAll("*")]
+  .filter((element) => {
+    const rect = element.getBoundingClientRect();
+    return rect.width && rect.height && x >= rect.left && x < rect.right
+      && y >= rect.top && y < rect.bottom;
+  })
+  .map((element) => getComputedStyle(element).getPropertyValue("-webkit-app-region"))
+  .filter((region) => region === "drag" || region === "no-drag")
+  .at(-1) ?? null
+"""
+
+_TAB_BAR_REGIONS_SCRIPT = """
+(toolbar) => {
+  const regions = [...document.querySelectorAll("*")].flatMap((element) => {
+    const rect = element.getBoundingClientRect();
+    const region = getComputedStyle(element).getPropertyValue("-webkit-app-region");
+    return rect.width && rect.height && (region === "drag" || region === "no-drag")
+      ? [{ element, rect, region }]
+      : [];
+  });
+  const at = (x, y) => {
+    const covering = regions
+      .filter(({ rect }) => x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom)
+      .at(-1);
+    const element = covering?.element;
+    const label = element?.getAttribute("aria-label") || element?.className.toString();
+    return { x, y, region: covering?.region ?? null, by: label ?? null };
+  };
+  const selector = 'button, [role="button"], [role="tab"]';
+  const controls = [...toolbar.querySelectorAll(selector)]
+    .map((control) => control.getBoundingClientRect())
+    .filter((rect) => rect.width)
+    .sort((a, b) => a.left - b.left);
+  const bar = toolbar.getBoundingClientRect();
+  const row = bar.top + bar.height / 2;
+  const empty = [];
+  let covered = controls[0].right;
+  for (const control of controls.slice(1)) {
+    for (let x = covered + 4; x < control.left - 4; x += 8) empty.push(at(x, row));
+    covered = Math.max(covered, control.right);
+  }
+  const centers = controls.map((rect) => rect.left + rect.width / 2);
+  const titleBar = [...document.querySelectorAll(selector)].flatMap((control) => {
+    const rect = control.getBoundingClientRect();
+    const [x, y] = [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    const shown = rect.width && rect.top < bar.bottom && !toolbar.contains(control);
+    const topmost = document.elementFromPoint(x, y)?.closest(selector) === control;
+    return shown && topmost ? [at(x, y)] : [];
+  });
+  return {
+    empty,
+    controls: centers.map((x) => at(x, row)),
+    above: centers.map((x) => at(x, bar.top + 4)),
+    titleBar,
+  };
+}
+"""
+
+
+def _assert_tab_bar_drags_beside_controls(toolbar: Locator) -> None:
+    regions = toolbar.evaluate(_TAB_BAR_REGIONS_SCRIPT)
+    assert len(regions["empty"]) > 10, regions
+    assert [point for point in regions["empty"] if point["region"] != "drag"] == []
+    assert [point for point in regions["controls"] if point["region"] != "no-drag"] == []
+    assert [point for point in regions["above"] if point["region"] != "drag"] == []
+    assert regions["titleBar"], regions
+    assert [point for point in regions["titleBar"] if point["region"] != "no-drag"] == []
+
+
+def test_maximized_mac_tab_bar_drags_the_window_beside_the_tabs(
+    page: Page, seeded_session: BrowserSession
+) -> None:
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    files = {"README.md": "# Example project", "docs/design.md": "# Design"}
+    toolbar = _open_file_tabs(page, seeded_session, files, 480)
+    expect(page.locator("html")).to_have_attribute("data-electron-mac", "true")
+    toolbar.get_by_role("button", name="Full screen", exact=True).click()
+    expect(toolbar.get_by_role("button", name="Exit full screen", exact=True)).to_be_visible()
+    viewport = toolbar.locator("[data-workspace-tabs-viewport]")
+    tabs = viewport.locator('[role="button"][aria-current]')
+    expect(tabs).to_have_count(len(files))
+
+    last_tab = tabs.last.bounding_box()
+    trailing = viewport.evaluate("el => el.nextElementSibling.getBoundingClientRect().toJSON()")
+    assert trailing["x"] - (last_tab["x"] + last_tab["width"]) > 100, (last_tab, trailing)
+    tab_row = last_tab["y"] + last_tab["height"] / 2
+    empty_point = [(last_tab["x"] + last_tab["width"] + trailing["x"]) / 2, tab_row]
+    first_tab = tabs.first.bounding_box()
+    tab_point = [first_tab["x"] + first_tab["width"] / 2, tab_row]
+
+    assert page.evaluate(_APP_REGION_AT_POINT_SCRIPT, tab_point) == "no-drag"
+    assert page.evaluate(_APP_REGION_AT_POINT_SCRIPT, [empty_point[0], 8]) == "drag"
+    assert page.evaluate(_APP_REGION_AT_POINT_SCRIPT, empty_point) == "drag", (
+        f"empty tab-bar space at {empty_point} does not drag the window"
+    )
+    _assert_tab_bar_drags_beside_controls(toolbar)
+
+    # The open conversations sidebar leaves the maximized rail's tab bar draggable too.
+    page.get_by_role("button", name="Open sidebar").first.click()
+    expect(page.locator(".app-shell[data-sidebar-open]")).to_have_count(1)
+    _assert_tab_bar_drags_beside_controls(toolbar)
+
+
+def test_maximized_mac_tabs_sidebar_drags_the_window_beside_the_tabs(
+    page: Page, seeded_session: BrowserSession
+) -> None:
+    seeded_session.features["workspace_sidebar_v2"] = True
+    page.add_init_script(MAC_SHELL_INIT_SCRIPT)
+    files = {"README.md": "# Example project", "docs/design.md": "# Design"}
+    toolbar = _open_file_tabs(page, seeded_session, files, 480)
+    rail = page.locator('aside[aria-label="Workspace"][data-workspace-design="tabs"]')
+    rail.get_by_role("button", name="Full screen", exact=True).click()
+    expect(rail).to_have_attribute("data-maximized", "true")
+    expect(toolbar.get_by_role("button", name="Exit full screen", exact=True)).to_be_visible()
+    _assert_tab_bar_drags_beside_controls(toolbar)
