@@ -1350,6 +1350,8 @@ the latest summary and the turns it kept. Past the import caps it keeps the last
 compaction onward and says so.
 Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
+From a script, `omnigent host attach <session-id> --workspace <dir> [--host <id>]`
+does the same on an online host.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. On a
 non-touch desktop with a sidebar narrower than 320px, hover opens actions in an

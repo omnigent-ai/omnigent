@@ -112,7 +112,9 @@ def open_daemon_client(
     client's headers at construction pins all of them to that replica, ahead
     of the first request regardless of the caller's call order. The builder
     (:func:`~omnigent.cli_auth.databricks_request_headers`) emits the header
-    only on a host-sharded mount, so an unsharded server is unaffected.
+    only on a host-sharded mount, so an unsharded server is unaffected. Once
+    the auth has had to re-send a request without the key (a host whose
+    tunnels connected unkeyed), every later request goes unkeyed as well.
 
     A rate-limited request is waited out and re-sent, as in the CLI's SDK client
     (:class:`~omnigent.sdk_rate_limit.RateLimitRetryTransport`): at least
@@ -141,10 +143,22 @@ def open_daemon_client(
     pinned = httpx.Headers(headers)
     pinned.update(databricks_request_headers(base_url, host_id=host_id))
 
+    # After an unkeyed wrong_replica resend, keep later requests unkeyed: the host's
+    # replica-local state (runner status, bindings) is only reachable there.
+    route_unkeyed = False
+
     async def pin_request(request: httpx.Request) -> None:
+        nonlocal route_unkeyed
+        if request.extensions.get(UNKEYED_REQUEST_EXTENSION):
+            route_unkeyed = True
+            return
+        if route_unkeyed:
+            request.headers.pop(OMNIGENT_SLICE_KEY_HEADER, None)
+            request.extensions[UNKEYED_REQUEST_EXTENSION] = True
+            return
         # Auth refresh may inject this machine's key; the selected host wins.
         key = client.headers.get(OMNIGENT_SLICE_KEY_HEADER)
-        if key is not None and not request.extensions.get(UNKEYED_REQUEST_EXTENSION):
+        if key is not None:
             request.headers[OMNIGENT_SLICE_KEY_HEADER] = key
 
     # A proxy cannot reach a loopback server, so local targets bypass it.
@@ -229,6 +243,7 @@ async def wait_for_runner_online(
     runner_id: str,
     *,
     timeout_s: float,
+    local_logs: bool = True,
 ) -> None:
     """
     Poll until a daemon-spawned runner has connected its tunnel.
@@ -248,6 +263,8 @@ async def wait_for_runner_online(
     :param runner_id: Runner id the host was asked to spawn, e.g.
         ``"runner_abc123"``.
     :param timeout_s: Max seconds to wait, e.g. ``60.0``.
+    :param local_logs: Whether the runner runs on this machine, so the timeout
+        names its log directory. ``False`` for another host.
     :returns: None once the runner is online.
     :raises click.ClickException: If the runner process died, or if it
         does not connect in time.
@@ -280,7 +297,10 @@ async def wait_for_runner_online(
     message = f"Runner {runner_id!r} did not connect within {timeout_s:.0f}s."
     if last_error is not None:
         message += f" Last connection error: {last_error!r}."
-    message += f" Check the runner logs under {display_log_path(process_log_dir('runner'))}/."
+    if local_logs:
+        message += f" Check the runner logs under {display_log_path(process_log_dir('runner'))}/."
+    else:
+        message += " Check the runner logs on that host."
     raise click.ClickException(message)
 
 

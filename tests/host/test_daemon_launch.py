@@ -297,6 +297,25 @@ async def test_wait_for_runner_online_fails_fast_on_exit_report(
     assert handler.requests_seen == 1
 
 
+@pytest.mark.parametrize(
+    ("local_logs", "advice"),
+    [(True, "Check the runner logs under "), (False, "Check the runner logs on that host.")],
+)
+async def test_wait_for_runner_online_deadline_names_where_the_logs_are(
+    fast_poll: None, local_logs: bool, advice: str
+) -> None:
+    """A runner on another host isn't sent to look in this machine's log directory."""
+    handler = _FlakyThenOnline(failures=0, body={"runner_id": "runner_abc123", "online": False})
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        with pytest.raises(click.ClickException) as excinfo:
+            await wait_for_runner_online(
+                client, "runner_abc123", timeout_s=0.05, local_logs=local_logs
+            )
+    assert advice in str(excinfo.value)
+
+
 async def test_wait_for_runner_online_keeps_polling_without_exit_report(
     fast_poll: None,
 ) -> None:
@@ -502,6 +521,43 @@ async def test_open_daemon_client_keeps_an_unkeyed_resend_unkeyed(
         assert (await client.get("/v1/hosts/host_1")).status_code == 200
 
     assert keys == ["host_1", None]
+
+
+async def test_open_daemon_client_stays_unkeyed_after_an_unkeyed_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner launched on the unkeyed replica is polled there, not on the host's key."""
+    from omnigent.chat import _DatabricksTokenAuth
+
+    monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "test-token")
+    mount = "https://ws.example.com/api/2.0/omnigent"
+    seen: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        seen.append((request.url.path.removeprefix("/api/2.0/omnigent"), key))
+        if key is not None:
+            # The host's tunnels are unkeyed, so the keyed replica knows nothing of it.
+            if request.url.path.endswith("/runners"):
+                return httpx.Response(400, json={"error": {"code": "wrong_replica"}})
+            return httpx.Response(200, json={"online": False})
+        if request.url.path.endswith("/runners"):
+            return httpx.Response(200, json={"runner_id": "runner_1", "status": "launching"})
+        return httpx.Response(200, json={"online": True})
+
+    auth = _DatabricksTokenAuth(server_url=mount)
+    async with open_daemon_client(mount, {}, "host_1", auth=auth) as client:
+        monkeypatch.setattr(client, "_transport", httpx.MockTransport(handler))
+        runner_id = await launch_or_reuse_daemon_runner(
+            client, host_id="host_1", session_id="conv_1", workspace="/w", fresh=True
+        )
+        await wait_for_runner_online(client, runner_id, timeout_s=1.0)
+
+    assert seen == [
+        ("/v1/hosts/host_1/runners", "host_1"),
+        ("/v1/hosts/host_1/runners", None),
+        ("/v1/runners/runner_1/status", None),
+    ]
 
 
 def test_daemon_poll_intervals_open_tight_then_hold_at_the_cadence() -> None:
