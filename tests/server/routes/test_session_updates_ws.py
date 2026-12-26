@@ -734,6 +734,27 @@ def test_rescan_follows_the_app_state_hook_on_an_open_stream(
         assert 0.07 in returned
 
 
+def test_a_rescan_slower_than_the_heartbeat_still_sends_heartbeats_on_time(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With a rescan interval longer than the heartbeat interval, an idle stream still
+    gets its heartbeats on time, and they come without a rescan: a title changed in
+    the meantime is not pushed."""
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", 0.05)
+    app.state.session_updates_rescan_interval_s = lambda: 60
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        conversation_store.update_conversation(s1, title="after")
+        deadline = time.monotonic() + 5
+        frames = [receive_json_before(ws, deadline) for _ in range(3)]
+    assert [frame["type"] for frame in frames] == ["heartbeat"] * 3
+
+
 def _failing_rescan_hook() -> float:
     raise RuntimeError("rescan hook failed")
 
@@ -763,9 +784,24 @@ def test_rescan_interval_is_the_hook_value_or_the_default(
         lambda: math.nan,
         lambda: math.inf,
         lambda: "soon",
+        lambda: "0.5",
+        lambda: b"0.5",
+        lambda: True,
+        lambda: 10**400,
         _failing_rescan_hook,
     ],
-    ids=["zero", "negative", "nan", "infinite", "not-a-number", "raises"],
+    ids=[
+        "zero",
+        "negative",
+        "nan",
+        "infinite",
+        "not-a-number",
+        "numeric-string",
+        "bytes",
+        "bool",
+        "too-large",
+        "raises",
+    ],
 )
 def test_rescan_interval_falls_back_to_the_default_on_a_broken_hook(
     monkeypatch: pytest.MonkeyPatch,
