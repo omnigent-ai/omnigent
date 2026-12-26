@@ -14,6 +14,7 @@ from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
+    from omnigent.db.db_models import SqlProjectTicketEvent
     from omnigent.entities import Conversation
     from omnigent.factory.notifications import DeliverTurn
     from omnigent.factory.ticket_store import PendingNotification, TicketEvent
@@ -78,7 +79,7 @@ def session_role(session: Conversation) -> str | None:
 
 
 def log_notice(
-    event: PendingNotification | TicketEvent,
+    event: PendingNotification | TicketEvent | SqlProjectTicketEvent,
     message: str,
     role_id: str | None = None,
     reason: Reason | None = None,

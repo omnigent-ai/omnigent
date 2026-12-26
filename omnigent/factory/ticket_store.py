@@ -621,9 +621,12 @@ def _update_notifications(
             # Optional notices must never prevent a route or its receipts from fitting.
             if not any(NOTICE_KEY in p.get(BATCH_PAYLOAD_KEY, {}) for p in payloads):
                 raise
-            for payload in payloads:
+            from omnigent.factory.notification_outcomes import log_notice
+
+            for (event, _), payload in zip(changes, payloads, strict=True):
                 metadata = payload.get(BATCH_PAYLOAD_KEY, {})
                 if NOTICE_KEY in metadata:
+                    log_notice(event, "Dropping delivery notices from oversized batch")
                     payload[BATCH_PAYLOAD_KEY] = {
                         key: value for key, value in metadata.items() if key != NOTICE_KEY
                     }
@@ -2647,7 +2650,7 @@ class SqlAlchemyProjectTicketStore:
                 else route
             )
 
-        return self._change_notification_route(event, reserve, notices=notices)
+        return self._change_notification_route(event, reserve, proposed=candidate, notices=notices)
 
     def defer_notification_capacity(
         self, event: _DeliveryT, deferrals: Mapping[str, tuple[int, int]]
@@ -2804,6 +2807,7 @@ class SqlAlchemyProjectTicketStore:
         change: Callable[[dict[str, Any], Session], dict[str, Any]],
         *,
         accepted_workers: Sequence[str] = (),
+        proposed: dict[str, Any] | None = None,
         notices: Sequence[tuple[str, str, str]] = (),
     ) -> TicketEvent | None:
         if current_workspace_id() != event.workspace_id:
@@ -2832,8 +2836,15 @@ class SqlAlchemyProjectTicketStore:
             metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
             route = metadata.get("immediate_route", {})
             updated = change(route, session)
-            if updated != route:
-                if notices and NOTICE_KEY not in metadata:
+            # A second planner may discover a miss after reservation but before handoff.
+            save_notices = bool(notices) and NOTICE_KEY not in metadata
+            if updated != route or (
+                save_notices
+                and row.notification_state == NOTIFICATION_PENDING
+                and proposed is not None
+                and route.get("current") == proposed
+            ):
+                if save_notices:
                     metadata = {**metadata, NOTICE_KEY: notices}
                 payload = {
                     **row.payload,
@@ -2898,7 +2909,7 @@ class SqlAlchemyProjectTicketStore:
                 if AGENT_MENTIONS_KEY in metadata:
                     return None
                 claims = dict.fromkeys(mention_ids, "spent")
-                if notices:
+                if notices and NOTICE_KEY not in metadata:
                     metadata = {**metadata, NOTICE_KEY: notices}
             payload = {
                 **row.payload,

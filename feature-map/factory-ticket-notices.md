@@ -36,9 +36,18 @@ A comment can produce up to three notices in mention order. A Reviewer
 blocked by the relay limit gets one of those slots even if the comment
 doesn't name the Reviewer. A same-hour duplicate still uses a slot.
 
-A pending retry or an uncertain delivery alone produces no notice. A miss
-known at claim time can appear when another server completes the delivery.
-Events that expire before they can be opened, legacy digest imports, and
-digests that expire or lose access produce no notice. Silence does not
-guarantee receipt. Two misses across a UTC hour boundary can produce two
-lines just seconds apart.
+A pending retry or an uncertain delivery alone produces no notice. Enable
+notices only after all replicas can restore a saved claim. An older replica
+can settle the event without posting its notices.
+
+Expiry posts only misses already saved at the claim. No expiry posts an
+"expired" line for the role the event waited on, because the deadline check
+runs before planning and `decision.role_id` is unset. A mentioned role with
+no session and no router never reaches a reserve, so its miss isn't saved
+and the event expires silently.
+
+Expired worker-handoff recovery, unopened expiry, legacy digest imports,
+digest expiry and digest access loss can bypass notices. A relay limit or
+expiry reached after the agent claim is lost if the primary stays pending.
+Silence does not guarantee receipt. Two misses across a UTC hour boundary
+can produce two lines just seconds apart.

@@ -1348,9 +1348,13 @@ class FactoryNotifications:
             try:
                 if isinstance(event, TicketEvent):
                     metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
-                    for role, reason, name in metadata.get(NOTICE_KEY, ()):
-                        decision.notices.setdefault(role, reason)
-                        decision.role_names.setdefault(role, name)
+                    for entry in metadata.get(NOTICE_KEY, ()):
+                        match entry:
+                            case [str() as role, str() as reason, str() as name] if (
+                                role and reason in _NOTICE_REASONS
+                            ):
+                                decision.notices.setdefault(role, reason)
+                                decision.role_names.setdefault(role, name)
                 if (
                     decision.notices
                     and self._undelivered_notices_enabled()
@@ -1384,12 +1388,12 @@ class FactoryNotifications:
         )
         # Each notice locks the ticket while other pushes wait for this one to finish.
         selected = dict(islice(eligible, AGENT_MENTION_LIMIT))
-        # A suppressed review request takes priority even without an explicit @Reviewer.
-        reviewer = decision.role_id
-        if decision.reason == "relay_limit" and reviewer and reviewer not in selected:
+        # Reserve a slot for the event's own skipped role.
+        skipped = decision.role_id
+        if decision.reason == "relay_limit" and skipped and skipped not in selected:
             if len(selected) == AGENT_MENTION_LIMIT:
                 selected.popitem()
-            selected[reviewer] = "relay_limit"
+            selected[skipped] = "relay_limit"
         for role_id, reason in selected.items():
             name = " ".join(decision.role_names.get(role_id, "").split()) or role_id
             event_id = reminder_id(

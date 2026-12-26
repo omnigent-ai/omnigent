@@ -9285,6 +9285,14 @@ async def test_missed_role_notice_reaches_router_once_per_hour(
     events = store.list_events(project.id, ticket).items
     assert [e.position for e in events] == list(range(len(events)))
     notices = [e for e in events if e.kind == "execution"]
+    if flags.enabled(Feature.FACTORY_DIGEST_WRITES):
+        # A waiting notice should cost only the usual scans until its digest is due.
+        for _ in range(2):
+            with recorded_statements(board.db_uri, own_work_only=True) as poll:
+                await worker.run_pass()
+            sql = [q.lstrip().upper() for q in poll]
+            _assert_mention_budget(board, sql, 7, 0)
+            assert not any(q.startswith("INSERT") for q in sql)
     if not inserts:
         assert not notices
         return
@@ -9366,6 +9374,178 @@ async def test_missed_role_notice_survives_deferred_delivery(
     ]
 
 
+def test_frozen_route_only_accepts_its_first_matching_snapshot(board: _Board) -> None:
+    """A competing reservation cannot attach misses to a different or completed route."""
+    store = board.factory.tickets
+    project = board.project()
+    ticket = board.ticket(project)
+    author = board.session(project)
+    lead = board.lead(project)
+    qa = board.role(project, "QA", running=False)
+    docs = board.role(project, "Docs", running=False)
+    tier = {
+        "deliveries": [{"session": lead, "text": "Frozen turn", "worker": False}],
+        "automatic": None,
+        "relay": False,
+        "hold": False,
+    }
+    other = {**tier, "deliveries": [{"session": author, "text": "Other", "worker": True}]}
+    missed = [(qa.id, "no_taker", qa.name)]
+    later = [(docs.id, "no_taker", docs.name)]
+
+    def reserve(
+        event: TicketEvent,
+        proposed: dict[str, Any],
+        notices: list[tuple[str, str, str]],
+        writes: int,
+    ) -> TicketEvent:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            saved = store.reserve_notification_route(event, proposed, notices=notices)
+        assert saved is not None
+        sql = [q.lstrip().upper() for q in statements if not q.startswith("PRAGMA")]
+        _assert_mention_budget(board, sql, 1, writes)
+        if board.db_uri.startswith("sqlite"):
+            assert [q.split()[0] for q in sql] == ["BEGIN", "SELECT"] + ["UPDATE"] * writes
+            assert sql[0] == "BEGIN IMMEDIATE"
+            assert "PROJECT_TICKET_EVENTS" in sql[1]
+            if writes:
+                assert "PAYLOAD" in sql[2]
+        return saved
+
+    def freeze() -> TicketEvent:
+        [change] = _written(lambda: board.comment(project, ticket, "@QA @Docs", by=author))
+        return reserve(change.events[0], tier, [], 1)
+
+    frozen = freeze()
+    assert reserve(frozen, tier, [], 0).payload == frozen.payload
+    assert reserve(frozen, other, missed, 0).payload == frozen.payload
+    reserve(frozen, tier, missed, 1)
+    saved = reserve(frozen, tier, later, 0)
+    assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.NOTICE_KEY] == [
+        list(missed[0])
+    ]
+    claimed = store.save_agent_mentions(frozen, [], enabled=lambda: True, notices=later)
+    assert claimed
+    metadata = claimed.payload[ticket_store.BATCH_PAYLOAD_KEY]
+    assert metadata[ticket_store.NOTICE_KEY] == [list(missed[0])]
+    assert metadata["immediate_route"] == {"current": tier}
+
+    frozen = freeze()
+    assert store.set_notification_state(frozen, NOTIFICATION_ROUTER_PENDING)
+    advanced = store.notification_event(frozen)
+    assert advanced and advanced.notification_state == NOTIFICATION_ROUTER_PENDING
+    assert reserve(advanced, tier, missed, 0).payload == frozen.payload
+
+
+@pytest.mark.asyncio
+async def test_damaged_notice_entry_leaves_other_misses_deliverable(board: _Board) -> None:
+    """A malformed entry in a saved claim cannot suppress a later valid role."""
+    project = board.project()
+    ticket = board.ticket(project)
+    author = board.session(project)
+    qa = board.role(project, "QA", running=False)
+    [change] = _written(lambda: board.comment(project, ticket, "@QA check this", by=author))
+    damaged: Any = [["incomplete"], [qa.id, "no_taker", qa.name]]
+    saved = board.factory.tickets.save_agent_mentions(
+        change.events[0], [], enabled=lambda: True, notices=damaged
+    )
+    assert saved
+    await FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    ).run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to QA: no available session"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_second_push_saves_a_miss_on_the_same_frozen_route(board: _Board) -> None:
+    """A role discovered between reservation and handoff still needs a notice after retry."""
+    project = board.project()
+    lead = board.lead(project)
+    ticket = board.ticket(project)
+    changes = _written(lambda: board.comment(project, ticket, "@Lead @QA please investigate."))
+    event = changes[0].events[0]
+    notifier = partial(
+        FactoryNotifications,
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    read, resume = threading.Event(), threading.Event()
+
+    def before_planning() -> bool:
+        read.set()
+        return resume.wait(budget(10))
+
+    async def second_push() -> list[str]:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await notifier(batch_writes_enabled=before_planning).after_write(changes)
+        return statements
+
+    def interrupt_handoff(_connection, _cursor, statement, *_args):
+        if (
+            statement.startswith("UPDATE")
+            and "project_ticket_events" in statement
+            and "payload" not in statement
+        ):
+            raise OperationalError("UPDATE", {}, Exception("interrupted handoff"))
+
+    engine = get_or_create_engine(board.db_uri)
+    second = asyncio.create_task(second_push())
+    try:
+        assert await asyncio.to_thread(read.wait, budget(10))
+        sa.event.listen(engine, "before_cursor_execute", interrupt_handoff)
+        try:
+            await notifier().after_write(changes)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", interrupt_handoff)
+        frozen = board.factory.tickets.notification_event(event)
+        assert frozen and frozen.notification_state == NOTIFICATION_PENDING
+        metadata = frozen.payload[ticket_store.BATCH_PAYLOAD_KEY]
+        assert ticket_store.NOTICE_KEY not in metadata
+        board.role(project, "QA", running=False)
+        board.sent.deferred.add(lead)
+    finally:
+        resume.set()
+        statements = await second
+
+    held = board.factory.tickets.notification_event(event)
+    assert held and held.notification_state == NOTIFICATION_ROUTER_PENDING
+    assert (
+        held.payload[ticket_store.BATCH_PAYLOAD_KEY]["immediate_route"]
+        == metadata["immediate_route"]
+    )
+    assert not board.states(project, ticket, "execution")
+    board.sent.deferred.clear()
+    with recorded_statements(board.db_uri, own_work_only=True) as retry:
+        await notifier().run_pass()
+    with recorded_statements(board.db_uri, own_work_only=True) as replay:
+        await notifier().after_write(changes)
+    assert board.sent.attempts == [lead, lead]
+    assert board.sent.to() == [lead]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to QA: no available session"
+    ]
+    for queries, reads, updates, inserts in (
+        (statements, 14, 2, 0),
+        (retry, 20, 3, 1),
+        (replay, 3, 0, 0),
+    ):
+        sql = [q.lstrip().upper() for q in queries]
+        _assert_mention_budget(board, sql, reads, updates)
+        assert sum(q.startswith("INSERT") for q in sql) == inserts
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("in_review", "reads", "updates"),
@@ -9405,7 +9585,7 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         await worker.run_pass()
         board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
         await worker.run_pass()
-        text += " @Lead pushed 4f9c2ab."
+        text += " @Lead @Reviewer pushed 4f9c2ab."
     changes = _written(lambda: board.comment(project, ticket, text, by=author))
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await worker.after_write(changes)
