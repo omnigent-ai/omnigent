@@ -1,0 +1,1 @@
+../../../WebHost/BrowserTargets.swift
