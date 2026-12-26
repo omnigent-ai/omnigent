@@ -384,6 +384,12 @@ _LIST_ITEMS_MAX_RAW_ROWS_PER_CALL = 10_000
 _CHILD_IDS_UNION_PARENTS = 20
 _CHILD_IDS_MAX_ROWS_PER_STATEMENT = 500
 
+# Bounds for ``touch_runner_liveness`` behind ``bounded_store_reads``:
+# each UNION ALL read batch probes at most 20 runners * 200 rows = 4,000 rows (<= 10,001)
+# and 20 * 5 = 100 binds on SQLite/Cloudflare D1 (<= 100 D1 bind limit).
+_RUNNER_LIVENESS_UNION_RUNNERS = 20
+_RUNNER_LIVENESS_PAGE_SIZE = 200
+
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
 _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
@@ -2093,6 +2099,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
         )
         # Immediate session: used for read-modify-write operations that must be
         # atomic. On SQLite, ``BEGIN IMMEDIATE`` acquires the write lock before
@@ -8691,6 +8702,93 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not runner_ids:
             return
+        if bounded_store_reads_enabled():
+            workspace_id = current_workspace_id()
+            unique_runners = list(dict.fromkeys(runner_ids))
+            dialect = self._engine.dialect
+            dialect_name = dialect.name
+            is_sqlite_family = (
+                isinstance(dialect, SQLiteDialect) or dialect_name == "cloudflare_d1"
+            )
+            page_size = _RUNNER_LIVENESS_PAGE_SIZE
+            union_runners = _RUNNER_LIVENESS_UNION_RUNNERS
+            # Release any ambient shared_read_scope() checkout before paging reads and
+            # short write transactions so pool_size=1, max_overflow=0 never deadlocks.
+            release_shared_read_session(self._engine)
+            for start in range(0, len(unique_runners), union_runners):
+                batch_runners = unique_runners[start : start + union_runners]
+                branches = [
+                    select(
+                        SqlConversationMetadata.id,
+                        literal(branch_idx).label("branch_idx"),
+                    )
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.runner_id == runner_id,
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .limit(page_size)
+                    for branch_idx, runner_id in enumerate(batch_runners)
+                ]
+                with self._unshared_session("touch_runner_liveness") as session:
+                    if len(branches) == 1:
+                        batch_rows = list(session.execute(branches[0]).all())
+                    elif is_sqlite_family:
+                        batch_rows = list(
+                            session.execute(
+                                union_all(*(select(branch.subquery()) for branch in branches))
+                            ).all()
+                        )
+                    else:
+                        batch_rows = list(session.execute(union_all(*branches)).all())
+                by_branch: dict[int, list[str]] = {}
+                for conv_id, branch_idx in batch_rows:
+                    by_branch.setdefault(int(branch_idx), []).append(conv_id)
+                first_page_ids = sorted({conv_id for conv_id, _ in batch_rows})
+                if first_page_ids:
+                    self._stamp_runner_liveness(workspace_id, batch_runners, first_page_ids, now)
+                for branch_idx, runner_id in enumerate(batch_runners):
+                    branch_ids = by_branch.get(branch_idx)
+                    if not branch_ids or len(branch_ids) < page_size:
+                        continue
+                    # Branch-local ORDER BY selects page membership, not compound arrival order.
+                    branch_ids.sort()
+                    after_id = branch_ids[-1]
+                    while True:
+                        with self._unshared_session("touch_runner_liveness") as session:
+                            tail = list(
+                                session.scalars(
+                                    select(SqlConversationMetadata.id)
+                                    .with_hint(
+                                        SqlConversationMetadata,
+                                        "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                                        dialect_name="mysql",
+                                    )
+                                    .where(
+                                        SqlConversationMetadata.workspace_id == workspace_id,
+                                        SqlConversationMetadata.runner_id == runner_id,
+                                        keyset_after(
+                                            dialect_name,
+                                            (SqlConversationMetadata.id,),
+                                            (after_id,),
+                                        ),
+                                    )
+                                    .order_by(SqlConversationMetadata.id)
+                                    .limit(page_size)
+                                ).all()
+                            )
+                        if tail:
+                            self._stamp_runner_liveness(workspace_id, [runner_id], tail, now)
+                        if len(tail) < page_size:
+                            break
+                        after_id = tail[-1]
+            return
+
         from sqlalchemy import update
 
         def write(session: Session) -> None:
@@ -8704,6 +8802,63 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
+
+    def _stamp_runner_liveness(
+        self,
+        workspace_id: int,
+        runner_ids: list[str],
+        conversation_ids: Sequence[str],
+        now: int,
+    ) -> None:
+        """Stamp ``runner_last_seen`` in bounded sorted-PK transactions."""
+        sorted_ids = sorted(set(conversation_ids))
+        if not sorted_ids:
+            return
+        max_ids = (
+            max(1, _D1_MAX_BOUND_PARAMETERS - 2 - len(runner_ids))
+            if self._engine.dialect.name == "cloudflare_d1"
+            else _RUNNER_LIVENESS_PAGE_SIZE
+        )
+        for start in range(0, len(sorted_ids), max_ids):
+            id_chunk = sorted_ids[start : start + max_ids]
+
+            def write(session: Session, chunk: list[str] = id_chunk) -> None:
+                # Lock target PKs in ascending order before updating to prevent deadlocks
+                # across concurrent multi-row writes; skip UPDATE if all rows were rebound.
+                locked_ids = list(
+                    session.scalars(
+                        select(SqlConversationMetadata.id)
+                        .with_hint(
+                            SqlConversationMetadata,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.id.in_(chunk),
+                            SqlConversationMetadata.runner_id.in_(runner_ids),
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .with_for_update()
+                    ).all()
+                )
+                if not locked_ids:
+                    return
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.id.in_(locked_ids),
+                        SqlConversationMetadata.runner_id.in_(runner_ids),
+                    )
+                    .values(runner_last_seen=now)
+                    .with_hint(
+                        "FORCE INDEX (PRIMARY)",
+                        dialect_name="mysql",
+                    )
+                )
+
+            run_write_transaction(self._session_immediate, "touch_runner_liveness", write)
 
     def clear_runner_liveness(self, runner_id: str, not_after: int | None = None) -> None:
         """
