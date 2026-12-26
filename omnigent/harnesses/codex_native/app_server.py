@@ -121,7 +121,10 @@ from omnigent.inner.databricks_executor import (
 )
 from omnigent.models.codex_model_vocabulary import codex_spawn_model
 from omnigent.native import native_bridge_common, policy_allow_cache
-from omnigent.native.unprompted_tools import UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.native.unprompted_tools import (
+    FRAMEWORK_APPROVED_OMNIGENT_TOOLS,
+    UNPROMPTED_OMNIGENT_TOOLS,
+)
 from omnigent.process_logging import (
     DATA_DIR_ENV_VAR,
     harness_stderr_capture_enabled,
@@ -340,12 +343,7 @@ def _format_codex_version(version: tuple[int, int, int] | None) -> str:
 
 #: Pre-approve self-compaction and the unprompted Omnigent tools. Automation creates and
 # updates still pass through Omnigent's server-side approval policies.
-_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = (
-    "sys_session_compact",
-    "sys_scheduled_task_create",
-    "sys_scheduled_task_update",
-    *UNPROMPTED_OMNIGENT_TOOLS,
-)
+_FRAMEWORK_APPROVED_TOOLS: tuple[str, ...] = FRAMEWORK_APPROVED_OMNIGENT_TOOLS
 
 #: Additionally pre-approved for an auto-harness Smart Routing session, whose
 #: spawns the router may move onto the counterpart harness family: these four

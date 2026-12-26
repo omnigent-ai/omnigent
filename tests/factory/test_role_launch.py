@@ -49,7 +49,12 @@ def test_role_creation_refuses_approval_skipping_modes(harness: str, mode: str) 
 @pytest.mark.parametrize("mode", [None, "default", "normal"])
 @pytest.mark.parametrize(
     ("harness", "expected_mode"),
-    [("codex-native", "approve-for-me"), ("claude-native", "default"), ("pi-native", "ask")],
+    [
+        ("codex-native", "approve-for-me"),
+        ("claude-native", "default"),
+        ("pi-native", "ask"),
+        ("antigravity-native", "request-review"),
+    ],
 )
 def test_role_defaults_keep_approval_review(
     harness: str, mode: str | None, expected_mode: str
@@ -66,9 +71,14 @@ def test_explicit_codex_role_modes_survive_relaunch(mode: str) -> None:
     assert role_relaunch_args("codex-native", ROLE, expected) == expected
 
 
-# Pi's default is covered with the others that keep approval review.
+# Pi's and Antigravity's defaults are covered with the others that keep approval review.
 @pytest.mark.parametrize(
-    "harness", [agent.harness for agent in NATIVE_CODING_AGENTS if agent.harness != "pi-native"]
+    "harness",
+    [
+        agent.harness
+        for agent in NATIVE_CODING_AGENTS
+        if agent.harness not in {"pi-native", "antigravity-native"}
+    ],
 )
 def test_native_default_is_explicit_or_refused(harness: str) -> None:
     if harness in {"claude-native", "codex-native"}:
@@ -91,6 +101,10 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
         ("cursor-native", "ask"),
         ("devin-native", "smart"),
         ("pi-native", "ask"),
+        ("antigravity-native", "request-review"),
+        ("antigravity-native", "plan"),
+        ("antigravity-native", "accept-edits"),
+        ("antigravity-native", "auto"),
     ],
 )
 def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:

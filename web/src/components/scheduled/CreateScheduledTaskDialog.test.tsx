@@ -7191,6 +7191,38 @@ describe("automation harness settings", () => {
     expect(mutateAsync.mock.calls[0][0].permissionMode).toBe(mode);
   });
 
+  it("saves Antigravity's Ask every time as Request review", async () => {
+    mockHarness("antigravity-native");
+    render(
+      <CapabilitiesProvider
+        info={{ ...REFUSES_APPROVAL_SKIPPING, antigravity_request_review_mode: true }}
+      >
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
+      </CapabilitiesProvider>,
+    );
+    await choose("permission", "Ask every time");
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("request-review");
+  });
+
+  it("keeps Antigravity's automation at Default on a server that rejects request-review", async () => {
+    mockHarness("antigravity-native");
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.keyDown(screen.getByTestId("task-permission-trigger"), { key: "Enter" });
+    expect(await screen.findByRole("option", { name: "Skip permissions" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Ask every time" })).not.toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // Default leaves the mode out, as for every harness before request-review.
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBeUndefined();
+  });
+
   it.each([
     ["codex-native", "Approve for me", ["Full Access", "Bypass approvals & sandbox"]],
     ["genie", "Approve for me", ["Full Access"]],

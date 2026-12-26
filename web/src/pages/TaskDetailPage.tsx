@@ -101,7 +101,7 @@ import { useHosts } from "@/hooks/useHosts";
 import { useProjects } from "@/hooks/useConversations";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
 import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
-import { canonicalNativeHarness, nativePermissionOptions } from "@/lib/nativeHarnessModes";
+import { canonicalNativeHarness, scheduledPermissionOptions } from "@/lib/nativeHarnessModes";
 import { formatStatusEffortLabel, formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { formatSessionCostUsd } from "@/lib/formatCost";
 import { DEFAULT_RUN_HISTORY_DAYS } from "@/lib/runHistory";
@@ -420,7 +420,7 @@ function TaskDetailContent({
   const shownPrompt =
     triggerConfig?.instructions ??
     (instructionsOnly ? legacyParts.userPrompt : stripTriggerHeader(task.prompt));
-  const permissionOption = nativePermissionOptions(harness).find(
+  const permissionOption = scheduledPermissionOptions(harness).find(
     (option) => option.value === task.permissionMode,
   );
   // Outside Claude, the default permission choice leaves the CLI configuration unchanged.

@@ -481,6 +481,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.AGENT_STARTUP_ADDITIVE,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        factory_role_mode="request-review",
     ),
     "goose-native": _C(
         _IM.NATIVE_TUI,

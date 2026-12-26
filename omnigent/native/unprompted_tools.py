@@ -67,6 +67,16 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
 )
 """The Omnigent tools native sessions run without a default prompt."""
 
+#: All a native session runs without its own prompt: self-compaction, deferred to the
+#: turn's end; automation changes, so no native prompt stands in front of Omnigent's own
+#: review; and the unprompted tools above.
+FRAMEWORK_APPROVED_OMNIGENT_TOOLS: tuple[str, ...] = (
+    "sys_session_compact",
+    "sys_scheduled_task_create",
+    "sys_scheduled_task_update",
+    *UNPROMPTED_OMNIGENT_TOOLS,
+)
+
 #: Claude Code runs these without a default prompt only through its memory hook, which
 #: checks the name is the session's own memory tool. Codex already reads them unprompted,
 #: as the relay marks the session's own reads read-only, and asks before a write.

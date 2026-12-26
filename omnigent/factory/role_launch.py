@@ -31,6 +31,8 @@ ROLE_PERMISSION_MODE_LABEL_KEY = "omnigent.role_permission_mode"
 ROLE_PERMISSION_MODE_LABELS = {
     "claude-native": "omnigent.claude_native.permission_mode",
     "codex-native": "omnigent.codex_native.approval_mode",
+    # agy reports no live mode, so only a role's init writes this one.
+    "antigravity-native": "omnigent.antigravity_native.permission_mode",
 }
 
 # User pass-through flags need an explicit policy before roles can accept them.
@@ -40,6 +42,7 @@ _DEFAULT_MODES = {
     "claude-native": "default",
     "codex-native": "approve-for-me",
     "pi-native": "ask",
+    "antigravity-native": "request-review",
 }
 
 
@@ -168,6 +171,7 @@ def role_observed_permission_args(
     ordered_modes = {
         "claude-native": ("plan", "default", "acceptEdits", "auto"),
         "codex-native": ("read-only", "ask-for-approval", "approve-for-me"),
+        "antigravity-native": ("plan", "request-review", "accept-edits", "auto"),
     }[harness]
     stored_mode = next(
         name for name in ordered_modes if PERMISSION_LAUNCH_ARGS[harness][name] == stored

@@ -691,6 +691,8 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
         ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
         ("claude-native", "read-only", "default", "plan"),
         ("codex-native", "plan", "ask-for-approval", "read-only"),
+        ("antigravity-native", "auto", "auto", "request-review"),
+        ("antigravity-native", "accept-edits", "accept-edits", "plan"),
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])

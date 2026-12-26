@@ -19,6 +19,7 @@ import type { ProjectIdentity } from "@/lib/factoryApi";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { CLAUDE_NATIVE_PERMISSION_MODES } from "@/lib/claudePermissionMode";
 import {
+  AGY_NATIVE_ROLE_ONLY_MODES,
   AGY_NATIVE_SKIP_MODES,
   APPROVAL_SKIPPING_PERMISSION_MODES,
   CODEX_NATIVE_APPROVAL_MODES,
@@ -91,7 +92,11 @@ const OFFERED_MODES: Record<
     modes: DEVIN_NATIVE_PERMISSION_MODES,
     offer: ["accept-edits", "smart"],
   },
-  "antigravity-native": { modes: AGY_NATIVE_SKIP_MODES, offer: [] },
+  "antigravity-native": {
+    modes: [...AGY_NATIVE_SKIP_MODES, ...AGY_NATIVE_ROLE_ONLY_MODES],
+    offer: ["request-review", "plan", "accept-edits", "auto"],
+    declared: true,
+  },
   "pi-native": { modes: PI_NATIVE_PERMISSION_MODES, offer: ["ask"], declared: true },
 };
 
