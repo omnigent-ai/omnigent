@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useFileContent } from "@/hooks/useFileContent";
 import type * as fileContentModule from "@/hooks/useFileContent";
@@ -8,14 +8,23 @@ import type { Comment } from "@/hooks/useComments";
 import { CodeViewer, type CodeViewerProps } from "./CodeViewer";
 import { FileViewerContext } from "./FileViewerContext";
 import { ImageLightboxProvider } from "@/components/ImageLightbox";
-import { HTML_PREVIEW_SANDBOX, MAX_RICH_MARKDOWN_BYTES } from "./codeViewerHelpers";
+import {
+  HTML_PREVIEW_SANDBOX,
+  MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES,
+  MAX_RICH_MARKDOWN_BYTES,
+  isMarkdownTooLargeForRichView,
+} from "./codeViewerHelpers";
 import { BRIDGE_MSG } from "./htmlCommentBridge";
 import { connectHtmlPreviewBridge, requestedScrollRestore } from "@/test/htmlPreviewBridge";
 import { highlightCode } from "@/components/ai-elements/code-block";
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => {
+  const useCanEdit = vi.fn();
+  // A read-only viewer can't comment either; comment-only tests override this.
+  return { useCanEdit, useCanComment: vi.fn((id: string) => useCanEdit(id)) };
+});
 const slugRuns = vi.hoisted(() => ({ count: 0 }));
 vi.mock("rehype-slug", async (importOriginal) => {
   const actual = await importOriginal<typeof rehypeSlugModule>();
@@ -74,8 +83,8 @@ vi.mock("./PdfViewer", () => ({
 // (which has no WebGL); its presence in the DOM is the signal that a model file
 // was routed to the 3D preview instead of the binary-rejection placeholder.
 vi.mock("./ModelViewer", () => ({
-  ModelViewer: ({ path }: { path: string }) => (
-    <div data-testid="model-viewer-stub" data-path={path} />
+  ModelViewer: ({ path, conversationId }: { path: string; conversationId: string }) => (
+    <div data-testid="model-viewer-stub" data-path={path} data-conversation-id={conversationId} />
   ),
 }));
 
@@ -143,6 +152,7 @@ interface ViewerOptions {
   conversationId?: string;
   viewMode?: "editor" | "preview" | "source" | "diff";
   truncated?: boolean;
+  markdownOverCommentLimit?: boolean;
   markdownSourceFallback?: boolean;
   mediaActive?: boolean;
   position?: { line: number; endLine?: number };
@@ -152,6 +162,9 @@ interface ViewerOptions {
   searchOpen?: boolean;
   setSearchOpen?: (open: boolean) => void;
   ownsFindShortcut?: () => boolean;
+  tocOpen?: boolean;
+  /** Whether the session's agent opens attached workspace paths. */
+  attachToAgent?: boolean;
 }
 
 function renderViewer(
@@ -171,6 +184,7 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
   return (
     <CodeViewer
       markdownSourceFallback={opts.markdownSourceFallback ?? false}
+      markdownOverCommentLimit={opts.markdownOverCommentLimit}
       position={opts.position}
       conversationId={opts.conversationId ?? "conv_1"}
       path={path}
@@ -185,7 +199,9 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
       ownsFindShortcut={opts.ownsFindShortcut}
       searchInputRef={noopRef}
       viewMode={opts.viewMode ?? "source"}
+      tocOpen={opts.tocOpen}
       onRequestEditMode={opts.onRequestEditMode}
+      attachToAgent={opts.attachToAgent}
     />
   );
 }
@@ -251,6 +267,7 @@ function fireCopyEvent(): ReturnType<typeof vi.fn> {
 
 beforeEach(() => {
   vi.mocked(permissions.useCanEdit).mockReturnValue(true);
+  vi.mocked(permissions.useCanComment).mockImplementation((id) => permissions.useCanEdit(id));
 });
 
 afterEach(() => {
@@ -546,7 +563,7 @@ describe("CodeViewer markdown preview links", () => {
     // a session named after the file.
     const openFile = renderPreview("See [the plan](../notes/plan.md#steps).", "docs/guide.md");
 
-    const link = screen.getByText("the plan");
+    const link = screen.getByText("the plan").closest("a")!;
     expect(link.getAttribute("href")).toBeNull();
     fireEvent.click(link);
 
@@ -567,12 +584,12 @@ describe("CodeViewer markdown preview links", () => {
       ["cdn", "//cdn.example.com/docs"],
       ["mail", "mailto:docs@example.com"],
     ]) {
-      const link = screen.getByText(text);
+      const link = screen.getByText(text).closest("a")!;
       expect(link.getAttribute("href")).toBe(href);
       expect(link.getAttribute("target")).toBe("_blank");
       expect(link.getAttribute("rel")).toBe("noopener noreferrer");
     }
-    const anchor = screen.getByText("below");
+    const anchor = screen.getByText("below").closest("a")!;
     expect(anchor.getAttribute("href")).toBe("#usage");
     expect(anchor.getAttribute("target")).toBeNull();
     expect(openFile).not.toHaveBeenCalled();
@@ -602,44 +619,99 @@ describe("CodeViewer markdown preview links", () => {
   });
 });
 
-describe("CodeViewer markdown preview comment hint", () => {
-  // The rendered preview can't anchor text-selection comments, so it points the
-  // user at the editor instead of offering a second, fuzzier comment surface.
-  it("shows the switch-to-edit hint in markdown preview", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode: () => {} });
-    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
-  });
+describe("CodeViewer large markdown preview comment hint", () => {
+  // Large previews skip the source mapping that makes smaller previews
+  // commentable, so they point the user at the editor instead.
+  const large = { viewMode: "preview", markdownSourceFallback: true } as const;
 
-  it("switches to the editor when the hint is clicked", () => {
-    const onRequestEditMode = vi.fn();
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode });
-    fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
-    expect(onRequestEditMode).toHaveBeenCalledOnce();
+  it("shows the switch-to-edit hint", () => {
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
   });
 
   it("hides the hint for read-only viewers", () => {
     vi.mocked(permissions.useCanEdit).mockReturnValue(false);
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview", onRequestEditMode: () => {} });
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+  });
+
+  it("shows the hint to comment-only collaborators, who can comment but not edit", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeInTheDocument();
   });
 
   it("shows no hint when the editor isn't reachable (no callback)", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "preview" });
-    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
-  });
-
-  it("shows no hint in the editor surface", () => {
-    renderViewer("# doc", true, "notes.md", { viewMode: "editor", onRequestEditMode: () => {} });
+    renderViewer("# doc", true, "notes.md", large);
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
   });
 
   it("shows no hint for a truncated file (the editor can't comment on it either)", () => {
     renderViewer("# big", true, "notes.md", {
-      viewMode: "preview",
+      ...large,
       truncated: true,
       onRequestEditMode: () => {},
     });
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+  });
+});
+
+describe("CodeViewer selection actions", () => {
+  // jsdom has no layout, so Range rects are missing; the buttons position
+  // themselves from the selection's first client rect.
+  const rect = { left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10, x: 10, y: 10 };
+  const originalGetClientRects = Range.prototype.getClientRects;
+  const originalGetBoundingClientRect = Range.prototype.getBoundingClientRect;
+
+  beforeEach(() => {
+    Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
+    Range.prototype.getBoundingClientRect = () => rect as DOMRect;
+  });
+
+  afterEach(() => {
+    window.getSelection()?.removeAllRanges();
+    Range.prototype.getClientRects = originalGetClientRects;
+    Range.prototype.getBoundingClientRect = originalGetBoundingClientRect;
+  });
+
+  function selectFirstLine(container: HTMLElement) {
+    const line = container.querySelector<HTMLElement>('[data-line="1"]');
+    if (!line) throw new Error("line 1 not rendered");
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    fireEvent.mouseUp(line);
+  }
+
+  it("offers editors Attach to agent beside Add comment", () => {
+    const { container } = renderViewer("hello world", true, "notes.md", { attachToAgent: true });
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /attach to agent/i })).toBeInTheDocument();
+  });
+
+  it("lets a comment-only collaborator comment without attaching to the agent", () => {
+    // WHY: comment access must never become a path to message the agent.
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    const { container } = renderViewer("hello world", true, "notes.md", { attachToAgent: true });
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /attach to agent/i })).toBeNull();
+  });
+
+  it("drops an open Add comment button when comment access is revoked", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    const { container, rerender } = renderViewer("hello world");
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+
+    vi.mocked(permissions.useCanComment).mockReturnValue(false);
+    rerender(viewerElement("hello world", true, "notes.md", {}));
+    expect(screen.queryByRole("button", { name: /add comment/i })).toBeNull();
   });
 });
 
@@ -1243,6 +1315,26 @@ describe("CodeViewer 3D model routing", () => {
     expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
     expect(screen.queryByText(/binary file/i)).toBeNull();
   });
+
+  it("routes a .glb to the 3D model viewer", async () => {
+    renderModel("scene.glb", "base64", "application/octet-stream");
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByText(/binary file/i)).toBeNull();
+  });
+
+  it("routes a utf-8 .gltf to the 3D model viewer, not raw source", async () => {
+    renderModel("scene.gltf", "utf-8", "text/plain");
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("threads the conversation id to the model viewer", async () => {
+    renderModel("parts/widget.stl", "base64", "application/octet-stream");
+    expect(await screen.findByTestId("model-viewer-stub")).toHaveAttribute(
+      "data-conversation-id",
+      "conv_1",
+    );
+  });
 });
 
 describe("CodeViewer .ipynb routing", () => {
@@ -1407,6 +1499,53 @@ describe("CodeViewer data-file routing", () => {
   });
 });
 
+describe("CodeViewer Vega-Lite routing", () => {
+  const spec = JSON.stringify({
+    data: { values: [{ day: "Mon", visits: 4 }] },
+    mark: "bar",
+    encoding: {
+      x: { field: "day", type: "nominal" },
+      y: { field: "visits", type: "quantitative" },
+    },
+  });
+
+  it("draws the chart in preview mode and keeps JSON source as the escape hatch", async () => {
+    const { unmount } = renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+    const chart = await screen.findByTestId("vega-lite-chart");
+    await waitFor(() => expect(chart.querySelector("g.mark-rect path")).not.toBeNull());
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+    unmount();
+
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+
+  it("leaves Cmd+F to the browser in chart preview", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderViewer(spec, true, "charts/visits.vl.json", { viewMode: "preview" });
+
+    const event = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("asks for the source view instead of charting a truncated file", () => {
+    renderViewer(spec.slice(0, 20), true, "visits.vega-lite.json", {
+      viewMode: "preview",
+      truncated: true,
+    });
+    expect(screen.getByText(/too large to draw as a chart/)).toBeDefined();
+    expect(screen.queryByTestId("vega-lite-chart")).toBeNull();
+  });
+});
+
 describe("source line navigation", () => {
   it("centers and highlights the requested Markdown source line", () => {
     const scroll = vi.fn();
@@ -1467,8 +1606,40 @@ it.each([true, false])(
   },
 );
 
+describe("explicit Preview above the comment limit", () => {
+  const overLimit = "# Over limit\n\n" + "a".repeat(MAX_COMMENTABLE_PREVIEW_MARKDOWN_BYTES + 1);
+
+  it("keeps Preview chunked and offers the edit hint below the rich editor limit", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Over limit" })).toBeVisible();
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeDefined();
+    expect(document.querySelector("[data-md-chunk]")).not.toBeNull();
+  });
+
+  it("opens Source for medium Markdown in editable Monaco", async () => {
+    renderViewer(overLimit, true, "medium.md", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps the latched Source editor when saved content falls below the comment limit", async () => {
+    renderViewer("# Small", true, "medium.md", {
+      viewMode: "source",
+      markdownOverCommentLimit: true,
+    });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeVisible();
+  });
+
+  it("keeps a small Preview on full layout with no hint", async () => {
+    renderViewer("# Small", true, "small.md", { viewMode: "preview", onRequestEditMode: vi.fn() });
+    expect(await screen.findByRole("heading", { name: "Small" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+    expect(document.querySelector("[data-md-chunk]")).toBeNull();
+  });
+});
+
 describe("large Markdown source fallback", () => {
-  const large = "# Large heading\n\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1);
+  // A fenced body crosses the limit without a megabyte of inline Markdown parsing.
+  const large = "# Large heading\n\n~~~\n" + "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1) + "\n~~~";
 
   it("edits in Monaco from source mode", async () => {
     vi.mocked(highlightCode).mockClear();
@@ -1482,20 +1653,54 @@ describe("large Markdown source fallback", () => {
   it("renders the preview, whose edit hint opens source", async () => {
     vi.mocked(highlightCode).mockClear();
     const onRequestEditMode = vi.fn();
+    const markdownSourceFallback = isMarkdownTooLargeForRichView("markdown", large);
+    expect(markdownSourceFallback).toBe(true);
     renderViewer(large, true, "large.md", {
       viewMode: "preview",
-      markdownSourceFallback: true,
+      markdownSourceFallback,
       onRequestEditMode,
     });
     expect(await screen.findByRole("heading", { name: "Large heading" })).toBeVisible();
     expect(screen.queryByTestId("monaco-editor-stub")).not.toBeInTheDocument();
     expect(highlightCode).not.toHaveBeenCalled();
-    expect(document.querySelector(".markdown-preview")?.className).toContain(
-      "content-visibility:auto",
-    );
+    const preview = document.querySelector(".markdown-preview");
+    expect(preview?.textContent?.length).toBeGreaterThan(MAX_RICH_MARKDOWN_BYTES);
+    expect(preview?.className).toContain("content-visibility:auto");
     fireEvent.click(screen.getByRole("button", { name: /switch to edit mode/i }));
     expect(onRequestEditMode).toHaveBeenCalledOnce();
   });
+
+  it("chunks the preview's blocks and keeps every heading in the table of contents", async () => {
+    const blocks = Array.from({ length: 70 }, (_, i) => (i % 10 ? `para ${i}` : `## Part ${i}`));
+    renderViewer(blocks.join("\n\n"), true, "large.md", {
+      viewMode: "preview",
+      markdownSourceFallback: true,
+      tocOpen: true,
+    });
+    const nav = await screen.findByRole("navigation", { name: "Table of contents" });
+    expect(within(nav).getAllByRole("button", { name: /Part/ })).toHaveLength(7);
+    const root = document.querySelector(".markdown-preview");
+    expect([...(root?.children ?? [])].map((chunk) => chunk.children.length)).toEqual([32, 32, 6]);
+    expect(root?.querySelectorAll(":scope > :not([data-md-chunk])")).toHaveLength(0);
+  });
+});
+
+it("reuses a large document's rendered preview across remounts", async () => {
+  const big = (title: string) => `# ${title}\n\n${"word ".repeat(15_000)}`;
+  const parsesOnMount = async (content: string, opts: ViewerOptions = {}) => {
+    slugRuns.count = 0;
+    const view = renderViewer(content, true, "big.md", { viewMode: "preview", ...opts });
+    await screen.findByRole("heading");
+    view.unmount();
+    return slugRuns.count;
+  };
+  expect(await parsesOnMount(big("Cached"))).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Cached"))).toBe(0);
+  // Chunking is part of the key, so the deferred preview is not the cached plain one.
+  expect(await parsesOnMount(big("Cached"), { markdownSourceFallback: true })).toBeGreaterThan(0);
+  expect(await parsesOnMount(big("Other"))).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
+  expect(await parsesOnMount("# Small")).toBeGreaterThan(0);
 });
 
 it("does not re-parse the Markdown preview when only unrelated props change", async () => {
@@ -1511,6 +1716,7 @@ it("does not re-parse the Markdown preview when only unrelated props change", as
   expect(document.querySelector(".markdown-preview")?.className).not.toContain(
     "content-visibility",
   );
+  expect(document.querySelector("[data-md-chunk]")).toBeNull();
   view.rerender(viewerElement("# Changed", true, "notes.md", opts));
   expect(await screen.findByRole("heading", { name: "Changed" })).toBeVisible();
   expect(slugRuns.count).toBeGreaterThan(parsesAfterMount);

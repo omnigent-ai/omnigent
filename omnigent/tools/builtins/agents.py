@@ -65,7 +65,8 @@ class SysAgentGetTool(Tool):
             "EDIT on a session using it (READ is not enough for another "
             "user's session-scoped agent). "
             "Use sys_agent_download to fetch a bundle for inspection; "
-            "READ access returns a redacted bundle, while EDIT returns the full bundle."
+            "READ access returns a redacted bundle, while EDIT returns the full bundle "
+            "(redacted inside a turn started by a collaborator who is not an owner)."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -138,7 +139,8 @@ class SysAgentDownloadTool(Tool):
         return (
             "Download a session's agent bundle (.tar.gz) to local disk "
             "and return the path and redacted status. Requires READ access "
-            "and its session_id; EDIT returns the full bundle. "
+            "and its session_id; EDIT returns the full bundle, except in a turn started "
+            "by a collaborator who is not an owner. "
             "Path-only: extract the "
             "archive with sys_os_shell, then read config.yaml with "
             "sys_os_read. Optionally pass dest_filename to control the "

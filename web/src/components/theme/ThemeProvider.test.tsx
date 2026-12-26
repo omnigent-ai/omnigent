@@ -89,6 +89,22 @@ describe("ThemeProvider native theme sync", () => {
     expect(themeState.setThemeSource).toHaveBeenCalledWith("system");
   });
 
+  it("in an embed, tells the native shell the host's theme for System", () => {
+    const { rerender } = render(
+      <EmbeddedProvider isDarkMode>
+        <ThemeProvider embedded>content</ThemeProvider>
+      </EmbeddedProvider>,
+    );
+    expect(themeState.setThemeSource.mock.calls).toEqual([["dark"]]);
+
+    rerender(
+      <EmbeddedProvider isDarkMode={false}>
+        <ThemeProvider embedded>content</ThemeProvider>
+      </EmbeddedProvider>,
+    );
+    expect(themeState.setThemeSource).toHaveBeenLastCalledWith("light");
+  });
+
   it("updates the native shell when the user selects an explicit theme", () => {
     const { rerender } = render(<ThemeProvider>content</ThemeProvider>);
     themeState.setThemeSource.mockClear();

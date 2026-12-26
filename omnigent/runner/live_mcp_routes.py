@@ -1,9 +1,10 @@
-"""Runner routes that read and reconnect a running harness's own MCP connections."""
+"""Runner routes that read and control a running harness's own MCP connections."""
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable
+from typing import TYPE_CHECKING
 
 import httpx
 from fastapi import FastAPI, Request
@@ -12,6 +13,9 @@ from fastapi.responses import JSONResponse, Response
 from omnigent.runner.app_support import _client_safe_error_detail
 from omnigent.runner.native import _forward_harness_response
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+
+if TYPE_CHECKING:
+    from omnigent.runner.claude_native_mcp_controls import ClaudeNativeMcpControls
 
 _logger = logging.getLogger("omnigent.runner.app")
 
@@ -22,15 +26,22 @@ _LIVE_MCP_RECONNECT_TIMEOUT_S = 60.0
 
 
 def register_live_mcp_routes(
-    app: FastAPI, *, process_manager: HarnessProcessManager | None
+    app: FastAPI,
+    *,
+    process_manager: HarnessProcessManager | None,
+    claude_native: ClaudeNativeMcpControls | None = None,
 ) -> None:
-    """Register ``/v1/sessions/{session_id}/live-mcp-servers[/reconnect]`` on *app*.
+    """Register ``/v1/sessions/{session_id}/live-mcp-servers[/reconnect|/enabled]`` on *app*.
 
-    Both routes reach only a harness that is already running; they never start one.
+    Every route reaches only a harness that is already running; none starts one.
+    claude-native sessions are answered by *claude_native*, the rest by the
+    harness process. Only claude-native supports ``/enabled``.
     """
 
     @app.get("/v1/sessions/{session_id}/live-mcp-servers")
     async def get_live_mcp_servers(session_id: str) -> Response:
+        if claude_native is not None and claude_native.handles(session_id):
+            return await claude_native.status(session_id)
         client = await _running_harness_client(process_manager, session_id)
         if client is None:
             return JSONResponse({"running": False, "servers": []})
@@ -43,15 +54,12 @@ def register_live_mcp_routes(
 
     @app.post("/v1/sessions/{session_id}/live-mcp-servers/reconnect")
     async def reconnect_live_mcp_server(session_id: str, request: Request) -> Response:
-        try:
-            body = await request.json()
-        except ValueError:
-            body = None
-        name = body.get("name") if isinstance(body, dict) else None
+        body = await _json_body(request)
+        name = body.get("name")
         if not isinstance(name, str) or not name.strip():
-            return JSONResponse(
-                {"error": "invalid_request", "detail": "name is required"}, status_code=400
-            )
+            return _invalid_request("name is required")
+        if claude_native is not None and claude_native.handles(session_id):
+            return await claude_native.reconnect(session_id, name)
         client = await _running_harness_client(process_manager, session_id)
         if client is None:
             return JSONResponse({"error": "harness_not_running"}, status_code=409)
@@ -63,6 +71,32 @@ def register_live_mcp_routes(
             ),
             context="live MCP reconnect",
         )
+
+    @app.post("/v1/sessions/{session_id}/live-mcp-servers/enabled")
+    async def set_live_mcp_server_enabled(session_id: str, request: Request) -> Response:
+        body = await _json_body(request)
+        name = body.get("name")
+        enabled = body.get("enabled")
+        if not isinstance(name, str) or not name.strip() or not isinstance(enabled, bool):
+            return _invalid_request("name and enabled are required")
+        if claude_native is None or not claude_native.handles(session_id):
+            return JSONResponse(
+                {"error": "unsupported", "detail": "This harness cannot enable MCP servers."},
+                status_code=404,
+            )
+        return await claude_native.set_enabled(session_id, name, enabled=enabled)
+
+
+async def _json_body(request: Request) -> dict[str, object]:
+    try:
+        body = await request.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _invalid_request(detail: str) -> JSONResponse:
+    return JSONResponse({"error": "invalid_request", "detail": detail}, status_code=400)
 
 
 async def _running_harness_client(

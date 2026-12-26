@@ -18,6 +18,7 @@ import pytest
 from omnigent.harnesses.antigravity_native.credentials import databricks_token_source
 from omnigent.harnesses.antigravity_native.gateway import (
     GeminiDatabricksGateway,
+    agy_model_names,
     resolve_model,
     run,
     wrap_agy_gateway_launch,
@@ -60,6 +61,20 @@ def test_model_translation_keeps_version_and_role() -> None:
         resolve_model("gemini-2.5-pro", models)
     with pytest.raises(ValueError, match="unambiguous"):
         resolve_model("gemini-3.1-pro-preview", (*models, "databricks-gemini-3-1-pro"))
+
+
+def test_agy_model_names_use_google_ids_that_resolve_back() -> None:
+    models = (
+        "system.ai.gemini-3-1-pro",
+        "system.ai.gemini-3-8-flash",
+        "databricks-gemini-3-1-flash-lite",
+        "system.ai.gemini-3-pro-image",
+        "system.ai.google-model-1-5",
+    )
+    names = agy_model_names(models)
+    # agy runs its tool loop only for model ids it knows; image models are not chat models.
+    assert names == ["gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.1-flash-lite-preview"]
+    assert [resolve_model(name, models) for name in names] == list(models[:3])
 
 
 def test_wrapper_is_scoped_to_resolved_launch() -> None:
@@ -217,6 +232,7 @@ def test_selected_databricks_profile_owns_host_and_identity(
     cfg.write_text(
         f"[selected]\nhost = {host}\nauth_type = {auth_type}\n{credentials}"
         f"discovery_url = {host}/oidc/.well-known/oauth-authorization-server\n"
+        "workspace_id = 1234567890123456\n"
     )
     monkeypatch.setenv("DATABRICKS_HOST", "http://127.0.0.1:1")
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "wrong-profile")
@@ -230,6 +246,7 @@ def test_selected_databricks_profile_owns_host_and_identity(
     now = [0.0]
     source._clock = lambda: now[0]
     assert source.workspace_url == host
+    assert source.workspace_id == "1234567890123456"
     assert source.resolve() == (
         "selected-token" if auth_type == "pat" else "profile-oauth-token-0"
     )
@@ -276,7 +293,10 @@ def test_selected_cli_oauth_profile_reaches_cli_with_isolated_environment(
     monkeypatch.setenv("DATABRICKS_AUTH_TYPE", "pat")
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "wrong-profile")
     before = dict(os.environ)
-    assert databricks_token_source("selected").resolve() == "cli-profile-token"
+    source = databricks_token_source("selected")
+    assert source.resolve() == "cli-profile-token"
+    # A single-workspace profile carries no selector.
+    assert source.workspace_id is None
     assert dict(os.environ) == before
 
 
@@ -311,12 +331,27 @@ def test_selected_databricks_profile_never_falls_back(
 async def test_supervisor_closes_gateway_when_real_child_exits(monkeypatch, tmp_path) -> None:
     import omnigent.harnesses.antigravity_native.gateway as gateway_module
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=lambda: "token")
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example",
+        workspace_id="1234567890123456",
+        resolve=lambda: "token",
+    )
+    discovery_kwargs: dict = {}
     monkeypatch.setattr(gateway_module, "databricks_token_source", lambda _: source)
-    monkeypatch.setattr(gateway_module, "discover_databricks_gemini_models", lambda *a: ("model",))
+    monkeypatch.setattr(
+        gateway_module,
+        "discover_databricks_gemini_models",
+        lambda *args, **kwargs: (
+            discovery_kwargs.update(kwargs)
+            or ("system.ai.gemini-3-1-pro", "system.ai.gemini-3-8-flash")
+        ),
+    )
     monkeypatch.setenv("DATABRICKS_TOKEN", "private-ambient-token")
     monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "private-ambient-secret")
     monkeypatch.setenv("OMNIGENT_DATABRICKS_TOKEN", "private-ambient-omni-token")
+    # Inherited gateway settings would send agy elsewhere or leak headers.
+    monkeypatch.setenv("AGY_LLM_GATEWAY_PROXY_URL", "http://proxy.example:3128")
+    monkeypatch.setenv("AGY_LLM_GATEWAY_HEADERS", '{"x-private": "value"}')
     endpoint_file = tmp_path / "endpoint"
     child_code = """
 import os, sys, urllib.request, urllib.error
@@ -324,31 +359,49 @@ from pathlib import Path
 assert not any(key.startswith(('DATABRICKS_', 'OMNIGENT_DATABRICKS_')) for key in os.environ)
 url = os.environ['GOOGLE_GEMINI_BASE_URL']
 Path(sys.argv[1]).write_text(url)
-request = urllib.request.Request(url + '/unsupported', data=b'{}', headers={
-    'x-goog-api-key': os.environ['GEMINI_API_KEY'],
-})
-try:
-    urllib.request.urlopen(request, timeout=5)
-except urllib.error.HTTPError as exc:
-    assert exc.code == 404
-else:
-    raise AssertionError('gateway should reject this operation')
+key = os.environ['GEMINI_API_KEY']
+gateway_env = {
+    name: value for name, value in os.environ.items() if name.startswith('AGY_LLM_GATEWAY_')
+}
+assert gateway_env == {
+    'AGY_LLM_GATEWAY_URL': url,
+    'AGY_LLM_GATEWAY_API_KEY': key,
+    'AGY_LLM_GATEWAY_WIRE_PROTOCOL': 'genai',
+    'AGY_LLM_GATEWAY_MODELS': 'gemini-3.1-pro-preview,gemini-3.8-flash',
+}
+# Older agy sends x-goog-api-key; its Enterprise Gateway mode sends a Bearer key.
+for headers in ({'x-goog-api-key': key}, {'Authorization': 'Bearer ' + key}):
+    request = urllib.request.Request(url + '/unsupported', data=b'{}', headers=headers)
+    try:
+        urllib.request.urlopen(request, timeout=5)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 404
+    else:
+        raise AssertionError('gateway should reject this operation')
 sys.exit(7)
 """
     assert await run("test", [sys.executable, "-c", child_code, str(endpoint_file)]) == 7
+    assert discovery_kwargs == {"workspace_id": "1234567890123456"}
     async with httpx.AsyncClient(trust_env=False, timeout=1) as client:
         with pytest.raises(httpx.ConnectError):
             await client.get(endpoint_file.read_text())
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("upstream_status", [200, 401, 429])
-async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_status) -> None:
+@pytest.mark.parametrize(
+    ("upstream_status", "workspace_id"),
+    [(200, None), (200, "1234567890123456"), (401, None), (429, None)],
+)
+async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(
+    upstream_status, workspace_id
+) -> None:
     now = [0.0]
     tokens = iter(["first-token", "refreshed-token"])
     source = DatabricksProfileTokenProvider(
         "test",
-        config_factory=lambda _: SimpleNamespace(host="https://workspace.example"),
+        config_factory=lambda _: SimpleNamespace(
+            host="https://workspace.example", workspace_id=workspace_id
+        ),
         authenticate=lambda _: next(tokens),
         clock=lambda: now[0],
         refresh_interval=10,
@@ -404,17 +457,30 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=gateway.app), base_url="http://gateway"
         ) as client:
-            for tick in (0.0, 11.0):
+            for tick, auth in (
+                (0.0, {"x-goog-api-key": gateway.key}),
+                (11.0, {"Authorization": f"Bearer {gateway.key}"}),
+            ):
                 now[0] = tick
                 response = await client.post(
                     "/v1beta/models/gemini-3.1-pro-preview:streamGenerateContent?alt=sse&key=local-secret",
-                    headers={"x-goog-api-key": gateway.key},
+                    headers=auth,
                     content=payload,
                 )
                 assert response.status_code == upstream_status
                 assert response.content == stream
             for path, headers, status in [
                 ("/v1beta/models/gemini-3.1-pro-preview:generateContent", {}, 401),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    {"Authorization": "Bearer wrong-key"},
+                    401,
+                ),
+                (
+                    "/v1beta/models/gemini-3.1-pro-preview:generateContent",
+                    [(b"x-goog-api-key", b"\xff")],
+                    401,
+                ),
                 ("/v1beta/models/missing:generateContent", {"x-goog-api-key": gateway.key}, 404),
                 ("/api/2.0/token/create", {"x-goog-api-key": gateway.key}, 404),
             ]:
@@ -431,6 +497,11 @@ async def test_proxy_preserves_tool_payload_stream_and_refreshes_token(upstream_
             "system.ai.gemini-3-1-pro:streamGenerateContent?alt=sse"
         )
         assert "x-goog-api-key" not in request.headers
+        # The selector routes to the profile's workspace only when it has one.
+        if workspace_id is None:
+            assert "x-databricks-org-id" not in request.headers
+        else:
+            assert request.headers["x-databricks-org-id"] == workspace_id
         assert request.content == payload
 
 
@@ -484,10 +555,15 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
             raise ValueError("private-auth-marker")
         return "fake-token"
 
+    transport_calls: list[httpx.Request] = []
+
     def upstream_request(request):
+        transport_calls.append(request)
         raise httpx.ConnectError("private-transport-marker", request=request)
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=token)
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example", workspace_id=None, resolve=token
+    )
     async with httpx.AsyncClient(transport=httpx.MockTransport(upstream_request)) as upstream:
         gateway = GeminiDatabricksGateway(source, ("system.ai.gemini-3-1-pro",), upstream)
         async with httpx.AsyncClient(
@@ -503,6 +579,7 @@ async def test_gateway_failure_is_sanitized(failure, caplog):
     assert "databricks auth login" in caplog.text
     assert "private-" not in caplog.text + response.text
     assert not any(record.exc_info for record in caplog.records)
+    assert len(transport_calls) == (0 if failure == "token" else 1)
 
 
 @pytest.mark.parametrize("expected_error", [False, True])
@@ -528,14 +605,59 @@ def test_gateway_startup_failure_is_sanitized(monkeypatch, capsys, expected_erro
         assert "Run omni setup" in stderr
 
 
+@pytest.mark.parametrize(
+    ("status", "location", "hint", "wrap"),
+    [
+        (303, "/login?next_url=%2F", True, False),
+        (302, "/login", True, False),
+        (503, "", False, False),
+        (303, "https://[", False, False),
+        (303, "/login", True, True),
+    ],
+    ids=["login-redirect", "bare-login-redirect", "outage", "malformed-location", "wrapped-cause"],
+)
+def test_gateway_startup_failure_names_http_cause(
+    monkeypatch, capsys, status, location, hint, wrap
+):
+    from omnigent.harnesses.antigravity_native import gateway
+
+    def fail(*args, **kwargs):
+        request = httpx.Request(
+            "GET",
+            "https://unified.example.com/api/2.1/unity-catalog/model-services"
+            "?parent=private-query-marker",
+        )
+        response = httpx.Response(status, headers={"location": location}, request=request)
+        error = httpx.HTTPStatusError("private-status-marker", request=request, response=response)
+        if wrap:
+            raise RuntimeError("private-wrap-marker") from error
+        raise error
+
+    monkeypatch.setattr(gateway, "run", fail)
+    monkeypatch.setattr(sys, "argv", ["gateway", "--profile", "test", "--", "agy"])
+    with pytest.raises(SystemExit) as exit_info:
+        gateway.main()
+    assert exit_info.value.code == 1
+    stderr = capsys.readouterr().err
+    assert "Cannot start the Databricks Gemini gateway" in stderr
+    assert f"HTTP {status} for /api/2.1/unity-catalog/model-services" in stderr
+    # The host name, query, and exception messages stay out of the report.
+    assert "unified.example.com" not in stderr
+    assert "private-" not in stderr
+    assert ("workspace_id" in stderr) is hint
+    assert "Traceback" not in stderr
+
+
 def test_gateway_startup_without_models_does_not_launch_child(monkeypatch, capsys):
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.antigravity_native import gateway
 
-    source = SimpleNamespace(workspace_url="https://workspace.example", resolve=lambda: "token")
+    source = SimpleNamespace(
+        workspace_url="https://workspace.example", workspace_id=None, resolve=lambda: "token"
+    )
     monkeypatch.setattr(gateway, "databricks_token_source", lambda _: source)
-    monkeypatch.setattr(gateway, "discover_databricks_gemini_models", lambda *args: ())
+    monkeypatch.setattr(gateway, "discover_databricks_gemini_models", lambda *args, **kwargs: ())
     child = AsyncMock()
     monkeypatch.setattr(
         gateway,

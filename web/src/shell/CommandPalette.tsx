@@ -1,12 +1,14 @@
 // ⌘K palette: Sessions (recent, or title matches), In messages (content matches), Actions.
-// Sessions are searched server-side (one loaded page can't find older ones), so
-// cmdk filtering is off and the static actions are filtered here.
+// The shared search handles linked PRs and server text matches. Only actions filter here.
 
 import type React from "react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { readlineStepAsArrow } from "@/lib/listNavigationKeys";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { XIcon } from "lucide-react";
 import { useNavigate } from "@/lib/routing";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { closingDialogFocus } from "@/lib/automaticFocus";
+import { useDialogOpeningKey } from "@/lib/dialogOpenings";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
@@ -23,7 +25,11 @@ import {
 import { type ActionCommand, filterAppCommands, useAppCommands } from "./appCommands";
 import { PaletteSessionContext } from "./PaletteSessionContext";
 import { type FeaturePaletteRow, useFeaturePaletteCommands } from "./useFeaturePaletteCommands";
-import { type PaletteSession, usePaletteSessionSearch } from "./usePaletteSessionSearch";
+import {
+  type PaletteSession,
+  PULL_REQUEST_NOT_FOUND,
+  usePaletteSessionSearch,
+} from "./usePaletteSessionSearch";
 
 export interface CommandPaletteProps {
   sessionsOnly?: boolean;
@@ -37,6 +43,8 @@ export interface CommandPaletteProps {
   rightSidebarShortcutEnabled?: boolean;
   /** Switches ⌘K to searching sessions only, as its session chord opens it; QuickPick offers it. */
   onGoToSession?: () => void;
+  /** Hide a transient left sidebar (phone drawer or peek card) on jumping to Inbox or Automations. */
+  onDismissTransientSidebar?: () => void;
 }
 
 /** Split `text` on case-insensitive occurrences of `query`, bolding the matches
@@ -80,6 +88,9 @@ function groupByHeading(
   return [...groups];
 }
 
+/** The palette's dialog, which focus leaves for its opener as it closes. */
+const COMMAND_PALETTE_SELECTOR = "[data-command-palette]";
+
 /** Keys that move cmdk's selection; see `userMovedSelection`. */
 const SELECTION_KEYS = new Set(["ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"]);
 
@@ -90,10 +101,12 @@ export function CommandPalette({
   onToggleLeftSidebar,
   onToggleRightSidebar,
   rightSidebarShortcutEnabled = true,
+  onDismissTransientSidebar,
 }: CommandPaletteProps) {
   const navigate = useNavigate();
   const isMobile = useIsMobileViewport();
   const {
+    placeholder,
     query,
     setQuery,
     debouncedQuery,
@@ -104,6 +117,7 @@ export function CommandPalette({
     titleSearch,
     contentSearch,
     isFetching,
+    loadingSessions,
     loadError,
     loadMoreError,
     searchFetching,
@@ -111,6 +125,7 @@ export function CommandPalette({
     retryLoad,
     olderSessionsAvailable,
     searchOlderSessions,
+    pullRequestLookup,
     rememberSearchRow,
   } = usePaletteSessionSearch({ open, sessionsOnly });
 
@@ -120,6 +135,7 @@ export function CommandPalette({
     onToggleLeftSidebar,
     onToggleRightSidebar,
     rightSidebarShortcutEnabled,
+    onDismissTransientSidebar,
   });
 
   const filteredActions = useMemo(
@@ -127,6 +143,34 @@ export function CommandPalette({
     [actions, query, sessionsOnly],
   );
   const featureCommands = useFeaturePaletteCommands(open && !sessionsOnly);
+  // Opened from a shortcut, the palette has no trigger for Radix to return focus to.
+  const openerRef = useRef<HTMLElement | null>(null);
+  // Each opening mounts fresh content, so reopening during the exit animation focuses the
+  // search field again, even after a click on a row left focus on the list.
+  const openingKey = useDialogOpeningKey(open);
+  const contentRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    const active = document.activeElement;
+    // Reopened before the last close finished, whose content the remount took focus from:
+    // keep that opening's opener.
+    if ((active === null || active === document.body) && openerRef.current !== null) return;
+    openerRef.current =
+      active instanceof HTMLElement && !active.closest(COMMAND_PALETTE_SELECTOR) ? active : null;
+  }, [open]);
+  const returnFocus = (event: Event) => {
+    // Removed by a reopening during its exit: focus belongs to the new content.
+    if (event.currentTarget !== contentRef.current) {
+      event.preventDefault();
+      return;
+    }
+    const { movedOn, restore } = closingDialogFocus(openerRef.current, COMMAND_PALETTE_SELECTOR);
+    openerRef.current = null;
+    event.preventDefault();
+    // A command that moved focus as the palette closed keeps it; one that moves it later runs next.
+    if (!movedOn) restore?.focus();
+    featureCommands.onCloseAutoFocus();
+  };
   const filteredFeatureGroups = useMemo(
     () => groupByHeading(filterAppCommands(featureCommands.rows, query)),
     [featureCommands.rows, query],
@@ -154,9 +198,6 @@ export function CommandPalette({
   }, [firstItemValue, open, debouncedQuery]);
 
   const paletteLabel = sessionsOnly ? "Switch session" : "Command palette";
-  const placeholder = sessionsOnly
-    ? "Search sessions by name…"
-    : "Search sessions or run a command";
 
   const runAction = (action: ActionCommand): void => {
     close();
@@ -184,8 +225,7 @@ export function CommandPalette({
         </span>
         <PaletteSessionContext project={s.project} parent={s.parent} />
         {s.snippet && (
-          // Where the match was found in the chat body — the session is often
-          // unidentifiable from the title alone.
+          // A linked PR or a message excerpt explains a match outside the title.
           <span className="truncate text-left text-muted-foreground text-sm">
             <HighlightedText text={s.snippet} query={debouncedQuery} />
           </span>
@@ -252,7 +292,12 @@ export function CommandPalette({
             : undefined
         }
         showCloseButton={false}
-        onCloseAutoFocus={featureCommands.onCloseAutoFocus}
+        key={openingKey}
+        onOpenAutoFocus={(event) => {
+          contentRef.current = event.currentTarget as HTMLElement;
+        }}
+        onCloseAutoFocus={returnFocus}
+        data-command-palette=""
       >
         <DialogTitle className="sr-only">{paletteLabel}</DialogTitle>
         {/* shouldFilter=false: the server filters sessions and we filter actions
@@ -266,6 +311,8 @@ export function CommandPalette({
           value={selectedValue}
           onValueChange={setSelectedValue}
           onKeyDown={(event) => {
+            // Ctrl-N/Ctrl-P step as the arrows do, which vimBindings would also give Ctrl+J/K.
+            if (readlineStepAsArrow(event)) return;
             if (SELECTION_KEYS.has(event.key)) userMovedSelection.current = true;
           }}
         >
@@ -309,7 +356,7 @@ export function CommandPalette({
               }
             }}
           >
-            {(loadError || (sessionsOnly && isFetching)) && (
+            {(loadError || loadingSessions) && (
               <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
                 {loadError
                   ? loadMoreError
@@ -328,8 +375,14 @@ export function CommandPalette({
                 )}
               </p>
             )}
-            {!loadError && !(sessionsOnly && isFetching) && (
-              <CommandEmpty>{searchFetching ? "Searching…" : "No results found"}</CommandEmpty>
+            {!loadError && !loadingSessions && (
+              <CommandEmpty>
+                {pullRequestLookup
+                  ? PULL_REQUEST_NOT_FOUND
+                  : searchFetching
+                    ? "Searching…"
+                    : "No results found"}
+              </CommandEmpty>
             )}
             {sessions.length > 0 && (
               <CommandGroup heading="Sessions">
@@ -343,13 +396,13 @@ export function CommandPalette({
                 {renderShowMore("content", contentSearch, contentSessions)}
               </CommandGroup>
             )}
-            {sessionsOnly && sessions.length > visibleSessions.length && (
+            {sessions.length > visibleSessions.length && (
               <p role="status" className="px-3 py-2 text-xs text-muted-foreground">
                 Showing {visibleSessions.length} of {sessions.length} matches. Type more to narrow
                 your search.
               </p>
             )}
-            {sessionsOnly && olderSessionsAvailable && !loadError && (
+            {olderSessionsAvailable && !loadError && (
               <Button
                 variant="ghost"
                 className="w-full"

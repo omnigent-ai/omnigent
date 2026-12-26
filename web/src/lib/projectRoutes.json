@@ -1,0 +1,12 @@
+[
+  ["GET", "/v1/projects/{project_id}/factory"],
+  ["POST", "/v1/projects/{project_id}/tickets:delete-all"],
+  ["POST", "/v1/projects/{project_id}/tickets"],
+  ["POST", "/v1/projects/{project_id}/tickets/{ticket_id}/owner"],
+  ["PATCH", "/v1/projects/{project_id}/tickets/{ticket_id}"],
+  ["POST", "/v1/projects/{project_id}/tickets/{ticket_id}/comments"],
+  ["POST", "/v1/projects/{project_id}/tickets/{ticket_id}/sign-offs"],
+  ["PUT", "/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}"],
+  ["DELETE", "/v1/projects/{project_id}/tickets/{ticket_id}/sessions/{session_id}"],
+  ["POST", "/v1/projects/{project_id}/tickets/{ticket_id}/seen"]
+]

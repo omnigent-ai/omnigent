@@ -5,10 +5,12 @@ import { TerminalTabStatus } from "./TerminalTabStatus";
 import { type TerminalTabConnection, terminalTabSpins } from "./terminalTabConnection";
 import { useTerminalTabConnections } from "./useTerminalTabConnection";
 import { isPinnedTab } from "./pinnedTabs";
-import { reorderStripEntries, type StripReorderEntry } from "./stripReorder";
+import { reorderStripEntries, type StripReorderEntry, withUnshownInPlace } from "./stripReorder";
 import { pinnedTabsMaxWidth, TAB_GAP } from "./tabStripWidth";
 import { useTabStripWidth } from "./useTabStripWidth";
-import { publishRailControlsWidth } from "./railControlsWidth";
+import { useWorkspaceSpaceTabs } from "./useWorkspaceSpaceTabs";
+import { SpaceFullScreenSlot } from "@/spaces/ui/SpaceRailTabs";
+import { SpaceOpenSessionButton } from "@/spaces/ui/SpaceOpenSessionButton";
 import { settingsPagePlace, useWorkspaceTabSettings } from "./workspaceTabSettings";
 import { tabGroup as tabGroupDefinition, tabGroupOf, tabPullRequestUrl } from "./tabGroups";
 import {
@@ -36,12 +38,13 @@ import {
   ListChecksIcon,
   type LucideIcon,
   MaximizeIcon,
-  XIcon,
-  PanelRightCloseIcon,
+  PanelsTopLeftIcon,
   MessageSquareIcon,
   MinimizeIcon,
+  MonitorPlayIcon,
   SearchIcon,
   SquareTerminalIcon,
+  AppWindowIcon,
 } from "lucide-react";
 import {
   type CSSProperties,
@@ -50,6 +53,7 @@ import {
   type RefObject,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -59,27 +63,46 @@ import { toast } from "sonner";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
+import { showToast } from "@/components/ui/toast";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
+import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import { useChromeBrowserDrawing } from "@/components/ChromeBrowserPane/chromeBrowserDrawing";
+import {
+  CHROME_BROWSER_LABEL,
+  type ChromeRailTab,
+  deriveChromeRailTabs,
+  isHighlightedChromeRailTab,
+  useChromeBrowserTab,
+} from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { useInertRef } from "@/hooks/useInertRef";
+import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "../WorkspaceMaskPlaceholder";
 import { useSandboxResume } from "@/hooks/useSandboxResume";
 import { useNewBrowserHotkey } from "@/hooks/useNewBrowserHotkey";
 import type { SessionLiveness } from "@/hooks/useSessionLiveness";
 import { terminalDisplayLabel, terminalTabKey, useTerminals } from "@/hooks/useTerminals";
+import { isInFocusOwningLayer } from "@/lib/automaticFocus";
 import { AGENT_BROWSER_TAB_ID, browserViewId } from "@/lib/browserTabs";
 import { closeBrowserView, forgetBrowserTab, useBrowserPageLabels } from "@/hooks/useBrowserTabs";
-import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { canCommentLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import {
+  effectiveDefaultBrowser,
+  queueChromeBrowserLink,
+  registerChromeBrowserLinkHandler,
+} from "@/lib/chromeBrowserLinks";
+import { useDesktopCommand } from "@/lib/desktopCommands";
 import { getPullRequestStatus } from "@/lib/pullRequestStatus";
-import { shortcutAriaKeys, shortcutKeys } from "@/lib/shortcuts/registry";
+import { shortcutKeys } from "@/lib/shortcuts/registry";
 import { supportsSideChat } from "@/lib/sideChat";
 import { subagentSessionIdFromTab, subagentTabId } from "@/lib/subagentTabs";
 import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
-import { requestTextSearch, useFileFinderAvailable } from "@/store/fileFinder";
-import { isCommandAvailable } from "@/store/paletteCommands";
+import { requestTextSearch, useTextSearchAvailable } from "@/store/fileFinder";
+import { AVAILABLE, isCommandAvailable, unavailableBecause } from "@/store/paletteCommands";
+import { PaletteCommandScope } from "@/store/PaletteCommandScope";
 import { usePullRequestListCount } from "@/store/pullRequestListCounts";
 
 import { commandRegionProps } from "../commandContext";
@@ -111,10 +134,39 @@ import {
   type WorkspaceSidebarStripEntry,
   WorkspaceSidebarTabPanel,
 } from "../workspaceSidebar/WorkspaceSidebarFrame";
+import { HIDDEN_LAYER } from "../hiddenLayer";
 import { UNSUPPORTED_TAB_TITLE, UnsupportedTabContent } from "../workspaceSidebar/unsupportedTab";
 import { useWorkspaceSidebarTabActions } from "../workspaceSidebar/useWorkspaceSidebarTabActions";
-import { useCanStartSideChat } from "@/hooks/usePermissions";
+import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { usePanesSplitsAllowed } from "../panesViewGate";
+import {
+  type AppPaneTitle,
+  appPaneDropAt,
+  appPaneKey,
+  appPaneRoomRefusal,
+  appPaneTabIds,
+  dropTabAsPane,
+  openTabAsPane,
+  setAppPaneTabActions,
+  setAppPaneTitle,
+  setPendingAppPaneDrop,
+  useAppPaneHosts,
+  useHiddenAppPanes,
+} from "../appPanes";
+import { paneDividerDrag } from "../paneDividerDrag";
+import { usePaneSplit } from "../paneSplitStore";
+import { removeSplitPane } from "../splitTargetActions";
+import {
+  dropTerminalAsPane,
+  openTerminalAsPane,
+  type TerminalMoveScope,
+  terminalPaneDropAt,
+  terminalToPaneRefusal,
+} from "../terminalPaneMoves";
+import { mainSplitTarget } from "../terminalSplitTarget";
+import type { StripDragOut } from "../workspaceSidebar/stripDrag";
+import { terminalLayoutKeys } from "@/lib/terminalSplitLayout";
+import { MovableTabPanel } from "./MovableTabPanel";
 import {
   SidebarTerminalPanes,
   sidebarShellUnit,
@@ -129,22 +181,25 @@ import {
   type StripEntry,
   type TerminalGroup,
 } from "@/lib/terminalGroups";
-import { useFloatingPanesShown } from "../useFloatingPanes";
-import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "../WorkspaceRailResizeHandle";
-import { WorkspaceTabTooltip } from "../WorkspacePanel";
+import { useWideTabsSidebar } from "../useTabsSidebar";
+import { WorkspaceRailEdgeHandle } from "../WorkspaceRailResizeHandle";
+import { WorkspacePanelCloseButton, WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
+import type { NewTabSpace } from "./newTabEntries";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
+  knownPullRequestTitle,
   recentPullRequestRows,
   recentPullRequestUrl,
 } from "./recentPullRequestRow";
 import { useRecentPullRequestFacts } from "./useRecentPullRequestFacts";
 import { shellLabelList } from "./useTabsShellClose";
+import { commentSelectionLines } from "@/shell/commentSelectionHandoff";
 import { FileTypeIcon } from "@/shell/FileTypeIcon";
 import { WorkspaceHistoryChevrons } from "./WorkspaceHistoryChevrons";
 import { LOCAL_CHANGES_LABEL, type PlaceIcon, placeTitle, truncateMiddle } from "./placeTitle";
-import type { TabId } from "./workspacePlace";
+import type { TabId, WorkspacePlace } from "./workspacePlace";
 import { isUnknownTab, type WorkspaceTab, type WorkspaceTabRecord } from "./workspaceTab";
 import { isOnlyEmptyNewTab, LAST_NEW_TAB_REASON, type RecentPlace } from "./workspaceTabsStore";
 import {
@@ -157,11 +212,14 @@ import {
   workspaceTabsSession,
 } from "./workspaceTabsSessions";
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
 
 export interface WorkspaceTabsPanelProps {
+  browserActive?: boolean;
   conversationId: string;
   /** Keep the panel inside an independently scoped grid workspace. */
   contained?: boolean;
@@ -179,6 +237,12 @@ export interface WorkspaceTabsPanelProps {
   inert?: boolean;
   /** The rail is about to go inert, which its host defers; focus is kept out until it does. */
   inertPending?: boolean;
+  /**
+   * Hide the sidebar's contents behind a placeholder while a warm session switch
+   * is pending, so the outgoing session's tabs never show under the incoming
+   * session's header. Purely visual: the tree stays mounted.
+   */
+  masked?: boolean;
   open?: boolean;
   animateVisibility?: boolean;
   resizing?: boolean;
@@ -190,6 +254,10 @@ export interface WorkspaceTabsPanelProps {
   /** Whether the session offers workflows, so it has a Tasks tab. */
   showTasksTab?: boolean;
   showBrowserTab: boolean;
+  /** Whether the server offers a live view of a browser on the session's host. */
+  showChromeBrowser?: boolean;
+  /** Whether that offer is still loading; a saved Chrome browser tab waits for it. */
+  chromeBrowserPending?: boolean;
   onReveal?: () => void;
   changedCount: number;
   /** The session's changed files, which a file's own Diffs tab counts its place among. */
@@ -202,6 +270,11 @@ export interface WorkspaceTabsPanelProps {
    * are known, since until then its agent's own terminal can pass for a shell.
    */
   terminalKeys: readonly string[] | null;
+  /**
+   * The agent's pane, where the session's view can show tabs as panes beside the chat: a tab
+   * dragged out of the strip opens beside it. Absent or null where it can't.
+   */
+  appPaneAgentKey?: string | null;
   /** The shell the user just opened by hand, whose terminal may take focus. */
   autoFocusTerminalKey?: string | null;
   /** Select the shell's tab and reveal the sidebar; `focus: false` leaves the keyboard where it is. */
@@ -214,6 +287,12 @@ export interface WorkspaceTabsPanelProps {
   endShell: (key: string) => Promise<boolean>;
   maximized: boolean;
   onToggleMaximized: () => void;
+  /** Fills the window leaving the left sidebar as it is, for a space opened from the sidebar. */
+  onMaximizeKeepingSidebar?: () => void;
+  /** Whether the left sidebar is open, for a full screen space's bar, which covers its toggle. */
+  sidebarOpen?: boolean;
+  /** Opens the left sidebar from a full screen space's bar. */
+  onOpenSidebar?: (peek?: boolean) => void;
   /** Hides the sidebar, as the header's collapse button does. */
   onHide?: () => void;
   permissionLevel: number | null;
@@ -231,6 +310,20 @@ export interface WorkspaceTabsPanelProps {
 }
 
 const SPLIT_PIN_REASON = "A split can't be pinned.";
+const CHROME_PIN_REASON = "The Chrome browser can't be pinned.";
+const CHROME_DRAWING_REASON = "Close Draw to change Chrome tabs.";
+const CHROME_PLACE: WorkspacePlace = { kind: "chrome" };
+
+/** A record's strip entries: none, one, or the Chrome browser's own tabs. */
+type RecordStripEntries = WorkspaceSidebarStripEntry | WorkspaceSidebarStripEntry[] | null;
+
+/** A strip entry for one of the Chrome browser's own tabs, which its one record stands for. */
+interface ChromeEntry {
+  /** Never a record's ID. */
+  id: string;
+  recordId: TabId;
+  railTab: ChromeRailTab;
+}
 
 type ShellGroupEntry = Extract<StripEntry<TabId>, { kind: "group" }>;
 
@@ -259,6 +352,8 @@ const PLACE_ICONS: Record<PlaceIcon, LucideIcon> = {
   chat: MessageSquareIcon,
   search: SearchIcon,
   web: GlobeIcon,
+  chrome: MonitorPlayIcon,
+  space: PanelsTopLeftIcon,
 };
 
 /** What the strip shows for a tab: its label, tooltip, icon and badge. */
@@ -269,6 +364,7 @@ const NEW_TAB_BUTTON_ROOM = 28 + NEW_TAB_DIVIDER_ROOM;
 /** File names longer than this keep their start and extension around an ellipsis. */
 const MIDDLE_TRUNCATE_LENGTH = 32;
 const NO_HISTORY_COMMANDS: readonly WorkspaceHistoryCommand[] = [];
+const NO_SPACES: readonly NewTabSpace[] = [];
 
 /** A session's tab store and editor guards, live. */
 function useWorkspaceTabs(conversationId: string): {
@@ -292,6 +388,7 @@ function useWorkspaceTabs(conversationId: string): {
 
 function WorkspaceTabsPanelImpl({
   conversationId,
+  browserActive = true,
   contained = false,
   placement = "rail",
   keyboardTarget = !contained,
@@ -301,6 +398,7 @@ function WorkspaceTabsPanelImpl({
   width,
   inert,
   inertPending,
+  masked = false,
   open = true,
   animateVisibility = false,
   resizing = false,
@@ -311,6 +409,8 @@ function WorkspaceTabsPanelImpl({
   showGithubTab,
   showTasksTab = false,
   showBrowserTab,
+  showChromeBrowser = false,
+  chromeBrowserPending = false,
   onReveal,
   changedCount,
   changedFiles,
@@ -318,6 +418,7 @@ function WorkspaceTabsPanelImpl({
   agentCount,
   rootSessionId,
   terminalKeys,
+  appPaneAgentKey = null,
   autoFocusTerminalKey = null,
   openTerminalTab,
   confirmCloseShell,
@@ -325,6 +426,9 @@ function WorkspaceTabsPanelImpl({
   endShell,
   maximized,
   onToggleMaximized,
+  onMaximizeKeepingSidebar,
+  sidebarOpen = true,
+  onOpenSidebar,
   onHide,
   permissionLevel,
   filesPanelSort,
@@ -339,15 +443,48 @@ function WorkspaceTabsPanelImpl({
   onHistoryGo,
 }: WorkspaceTabsPanelProps) {
   const { session, tabs, selectedTabId } = useWorkspaceTabs(conversationId);
-  // The header keeps its toggle while this sidebar is too narrow to show its own Collapse.
-  const reportControlsWidth = useCallback(
-    (controlsWidth: number) => publishRailControlsWidth(conversationId, controlsWidth),
-    [conversationId],
-  );
-  useEffect(() => () => publishRailControlsWidth(conversationId, null), [conversationId]);
   const { store } = session;
   const knownTabs = tabs.filter((tab): tab is WorkspaceTab => !isUnknownTab(tab));
   const selectedTab = knownTabs.find((tab) => tab.id === selectedTabId);
+  // The session's host Chrome browser is one tab, saved like any. The strip shows it as the
+  // controller's own tabs, derived each render: the host owns which tabs there are.
+  const chrome = useChromeBrowserTab(conversationId);
+  // The server refuses everyone but the root's owner grant, admins included.
+  const sessionOwner = useIsSessionOwner(conversationId);
+  const chromeAllowed = showChromeBrowser && sessionOwner === true;
+  const chromeWaiting = chromeBrowserPending || (showChromeBrowser && sessionOwner === null);
+  const chromeDrawing = useChromeBrowserDrawing(conversationId);
+  const chromeRecord = knownTabs.find((tab) => tab.place.kind === "chrome");
+  // While access loads, its tab keeps its entries; once lost, it stays saved but shows nowhere.
+  const chromeHidden = chromeRecord !== undefined && !chromeAllowed && !chromeWaiting;
+  const chromeEntries: ChromeEntry[] = chromeRecord
+    ? deriveChromeRailTabs(chrome, chromeAllowed || chromeWaiting).map((railTab) => ({
+        id: `chrome:${chromeRecord.id}:${railTab.key}`,
+        recordId: chromeRecord.id,
+        railTab,
+      }))
+    : [];
+  const chromeEntryOf = (entryId: string) => chromeEntries.find((entry) => entry.id === entryId);
+  const shownChromeEntry =
+    chromeEntries.find((entry) => isHighlightedChromeRailTab(entry.railTab, chrome)) ??
+    chromeEntries[0];
+  // The spaces shown beside the session, as tabs; a full screen space shows alone.
+  const spaceTabs = useWorkspaceSpaceTabs({
+    conversationId,
+    store,
+    tabs: knownTabs,
+    selectedTabId,
+    pending,
+    readOnly: pending || !isEditorLevel(permissionLevel),
+    open,
+    routed: !contained,
+    canFullScreen: placement !== "drawer" && !contained,
+    maximized,
+    onToggleMaximized,
+    onMaximizeKeepingSidebar,
+    onReveal,
+  });
+  const [spaceToolbar, setSpaceToolbar] = useState<HTMLElement | null>(null);
   // The Pull requests list's own count; a tab showing one pull request has none.
   const pullRequestCount = usePullRequestListCount(conversationId);
   // A sidebar split's shells show as one strip entry, at its first member's place.
@@ -363,13 +500,53 @@ function WorkspaceTabsPanelImpl({
     const binding = knownTabs.find((tab) => tab.id === tabId)?.binding;
     return binding?.kind === "terminal" ? binding.key : null;
   };
+  // The agent's pane a tab opens beside, while this viewer may split the session's panes.
+  const paneAgentKey = shellSplitsAllowed ? appPaneAgentKey : null;
+  // Tabs shown as panes beside the chat: they leave the strip, and render in their panes.
+  const appPaneHosts = useAppPaneHosts(conversationId);
+  const hiddenAppPanes = useHiddenAppPanes(conversationId);
+  // The session's main split, whose panes may be shells and tabs moved out of the sidebar.
+  const mainSplit = usePaneSplit(conversationId);
+  const splitKeys = mainSplit ? terminalLayoutKeys(mainSplit.layout) : [];
+  // Where tabs can show as panes, a shell shown as a pane of the session's split keeps its tab,
+  // out of the strip, as an app pane's does. Elsewhere its tab stays, pointing at the split.
+  // A saved split no view shows leaves its shells in the strip.
+  const isShellInMainSplit = (tabId: TabId): boolean => {
+    if (paneAgentKey === null) return false;
+    const shellKey = shellKeyOfTab(tabId);
+    return shellKey !== null && splitKeys.includes(shellKey) && shellMainKeys.includes(shellKey);
+  };
+  // A tab shown as a pane, an app's or a shell's, keeps its record but leaves every sidebar
+  // surface: the strip, All tabs, ⌘K's tab rows and commands, and the selection.
+  const isShownAsPane = (tabId: TabId): boolean =>
+    appPaneHosts.has(tabId) || isShellInMainSplit(tabId);
+  // Hidden the same way: a pane's tab, or the Chrome browser's tab while access is lost.
+  const isHiddenHere = (tabId: TabId): boolean =>
+    isShownAsPane(tabId) || (chromeHidden && tabId === chromeRecord?.id);
+  const sidebarTabs = tabs.filter((tab) => !isHiddenHere(tab.id));
+  // The store's placeholder rules leave out the same tabs the strip does.
+  const shownAsPane = useRef(isHiddenHere);
+  shownAsPane.current = isHiddenHere;
+  useEffect(() => store.setShownElsewhere((tabId) => shownAsPane.current(tabId)), [store]);
+  // Reopened without access, the Chrome browser's tab would come back hidden; while access
+  // loads it comes back and opens once access is known.
+  useEffect(
+    () =>
+      store.setShowsClosed(
+        (binding) => binding.kind !== "chrome" || chromeAllowed || chromeWaiting,
+      ),
+    [store, chromeAllowed, chromeWaiting],
+  );
+  const sidebarSelectedTabId =
+    selectedTabId !== null && !isHiddenHere(selectedTabId) ? selectedTabId : null;
+  const sidebarSelectedTab = sidebarSelectedTabId === null ? undefined : selectedTab;
   const stripEntries: StripEntry<TabId>[] = shellSplitsAllowed
     ? projectStrip(
-        tabs.map((tab) => tab.id),
+        sidebarTabs.map((tab) => tab.id),
         shellKeyOfTab,
         shellGroups,
       )
-    : tabs.map((tab) => ({ kind: "tab", id: tab.id }));
+    : sidebarTabs.map((tab) => ({ kind: "tab", id: tab.id }));
   const groupEntryOf = new Map<TabId, ShellGroupEntry>();
   for (const entry of stripEntries) {
     if (entry.kind === "group")
@@ -379,16 +556,25 @@ function WorkspaceTabsPanelImpl({
   const representativeOf = (entry: ShellGroupEntry) =>
     entry.memberIds.find((tabId) => shellKeyOfTab(tabId) === entry.group.split.focusedKey) ??
     entry.memberIds[0];
-  const selectedGroup = selectedTabId === null ? undefined : groupEntryOf.get(selectedTabId);
+  const selectedGroup =
+    sidebarSelectedTabId === null ? undefined : groupEntryOf.get(sidebarSelectedTabId);
+  // Width and Next/Previous tab count each of the Chrome browser's host tabs as an entry; Move
+  // and Close other tabs count its one tab, through `tabOfEntry`.
+  const stripEntryIds = stripEntries.flatMap((entry) => {
+    if (entry.kind === "group") return [representativeOf(entry)];
+    return entry.id === chromeRecord?.id
+      ? chromeEntries.map((chromeEntry) => chromeEntry.id)
+      : [entry.id];
+  });
   // Every strip entry but a pinned one shares one width, and a split shows as one entry.
   // Pinned tabs keep their icon's width and stay put while they all fit their share of the
   // strip; past it, they scroll.
-  const pinnedCount = tabs.filter(isPinnedTab).length;
+  const pinnedCount = sidebarTabs.filter(isPinnedTab).length;
   const pinnedNaturalWidth = pinnedCount === 0 ? 0 : pinnedCount * (PINNED_TAB_WIDTH + TAB_GAP) + 1;
   const pinsStayPutIn = (areaWidth: number) =>
     pinnedNaturalWidth <= pinnedTabsMaxWidth(areaWidth, NEW_TAB_BUTTON_ROOM);
   const stripWidth = useTabStripWidth(
-    stripEntries.length - pinnedCount,
+    stripEntryIds.length - pinnedCount,
     (areaWidth) => NEW_TAB_BUTTON_ROOM + (pinsStayPutIn(areaWidth) ? pinnedNaturalWidth : 0),
   );
   // A split's shells are never pinned: a shell that joins a split leaves the pinned tabs.
@@ -400,16 +586,38 @@ function WorkspaceTabsPanelImpl({
     if (pinnedInSplitsSignature) store.setPinned(pinnedInSplitsSignature.split(" "), false);
   }, [store, pinnedInSplitsSignature]);
   // The strip's entries as a drag sees them, keyed as the strip renders them.
+  // The strip's new order, with tabs it doesn't show, such as ones shown as panes, in place.
+  const reorderShown = (shownOrder: readonly TabId[]) => {
+    const order = withUnshownInPlace(
+      store.tabs().map((tab) => tab.id),
+      shownOrder,
+    );
+    if (order) store.reorder(order);
+  };
   const reorderEntries: StripReorderEntry<TabId>[] = stripEntries.map((entry) =>
     entry.kind === "group"
       ? { key: `group:${entry.group.id}`, tabIds: entry.memberIds }
       : { key: entry.id, tabIds: [entry.id] },
   );
-  const stripValue = selectedGroup ? representativeOf(selectedGroup) : (selectedTabId ?? "");
+  // The strip entry shown selected: a split's, the Chrome tab on screen, or the selected tab's.
+  const stripValueOf = (): string => {
+    if (selectedGroup) return representativeOf(selectedGroup);
+    if (sidebarSelectedTabId !== null && sidebarSelectedTabId === chromeRecord?.id) {
+      return shownChromeEntry?.id ?? "";
+    }
+    return sidebarSelectedTabId ?? "";
+  };
+  const stripValue = stripValueOf();
+  // Draw holds the Chrome tab on screen: the others can't be shown, closed or stepped to.
+  const heldChromeEntry = (entryId: string) =>
+    chromeDrawing && entryId !== stripValue && chromeEntryOf(entryId) !== undefined;
+  const listedChromeEntries = chromeEntries.filter((entry) => !heldChromeEntry(entry.id));
   // The rail goes inert a frame late (WorkspaceTabsHost); focus stays out meanwhile.
-  const railInertRef = useInertRef<HTMLElement>(inert ?? false, undefined, {
+  const railRef = useRef<HTMLElement | null>(null);
+  const railInertRef = useInertRef<HTMLElement>(inert ?? false, railRef, {
     pending: inertPending ?? !open,
   });
+  const maskPlaceholderRef = useMaskFocusPark(masked, railRef);
 
   const terminalsKnown = terminalKeys !== null;
   const terminalSignature = terminalKeys?.join("\n") ?? "";
@@ -434,6 +642,27 @@ function WorkspaceTabsPanelImpl({
     ),
   });
   const retryTerminals = tabConnections.tryAgain;
+  // A shell tab opens as a pane as the same running shell; read as each asks.
+  const terminalMoveScope = useRef<TerminalMoveScope>({
+    agentKey: null,
+    splitsAllowed: false,
+    isLive: () => false,
+  });
+  terminalMoveScope.current = {
+    agentKey: paneAgentKey,
+    splitsAllowed: paneAgentKey !== null,
+    // Running now, as the runner lists it: an exited shell stays listed, ended, for its screen.
+    isLive: (key) =>
+      terminals.some((terminal) => terminal.running && terminalTabKey(terminal) === key),
+  };
+  /** The tab a strip entry drags: a split's focused shell's, which is the shell that moves. */
+  const tabOfStripEntry = (entryKey: string): TabId | null => {
+    const group = stripEntries.find(
+      (entry) => entry.kind === "group" && `group:${entry.group.id}` === entryKey,
+    );
+    if (group?.kind === "group") return representativeOf(group);
+    return entryKey.startsWith("group:") ? null : entryKey;
+  };
   const resumeSession = () => void tabConnections.resumeSession();
   // Shell tabs that have shown their terminal, by tab and shell, so a failed list refresh
   // keeps them mounted. Recorded after commit and pruned to the tabs still open.
@@ -469,8 +698,8 @@ function WorkspaceTabsPanelImpl({
   // One host shows the selected tab's shell, or its split; the most recently shown other shell
   // tabs keep their terminals mounted there, hidden, so switching back doesn't reconnect them.
   const selectedShellKey =
-    selectedTab?.binding?.kind === "terminal" && shellShows(selectedTab)
-      ? selectedTab.binding.key
+    sidebarSelectedTab?.binding?.kind === "terminal" && shellShows(sidebarSelectedTab)
+      ? sidebarSelectedTab.binding.key
       : null;
   const shownShellKeys = [
     ...new Set(
@@ -578,6 +807,10 @@ function WorkspaceTabsPanelImpl({
   const openPullRequestUrls = [
     ...new Set(knownTabs.flatMap((tab) => tabPullRequestUrl(tab) ?? [])),
   ];
+  // A PR tab is named by its title only where the new page shows. An empty session asks for no
+  // route while the flag is off.
+  const newPullRequestPage =
+    usePullRequestNewPage(usePullRequestsV2() ? conversationId : "") === true;
   const pullRequestFacts = useRecentPullRequestFacts(conversationId, [
     ...new Set([...recentPullRequestUrls, ...openPullRequestUrls]),
   ]);
@@ -598,7 +831,13 @@ function WorkspaceTabsPanelImpl({
   const filePaths = knownTabs.flatMap((tab) =>
     tab.place.kind === "files" && tab.place.path !== undefined ? [tab.place.path] : [],
   );
+  const chromeTitleOf = (railTab: ChromeRailTab | undefined): TabTitle => {
+    const label = railTab?.label ?? CHROME_BROWSER_LABEL;
+    return { label, tooltip: label, icon: PLACE_ICONS.chrome, connecting: false };
+  };
   const titleOf = (tab: WorkspaceTab): TabTitle => {
+    // The Chrome browser's tab goes by the host tab it shows.
+    if (tab.place.kind === "chrome") return chromeTitleOf(shownChromeEntry?.railTab);
     const { place, binding } = tab;
     const page =
       binding?.kind === "browser-view" ? browserPages.pageFor(binding.viewKey) : undefined;
@@ -608,7 +847,16 @@ function WorkspaceTabsPanelImpl({
       agentName: place.kind === "agent" ? agentLabels[subagentTabId(place.id)] : undefined,
       // Side chats are numbered in strip order, as the classic strip numbers them.
       chatTitle: place.kind === "chat" ? `Side chat ${chatTabs.indexOf(tab) + 1}` : undefined,
+      spaceName: spaceTabs.nameOf(place),
       page: page ? { url: page.url, title: page.title } : undefined,
+      // The classic pull request page keeps its tabs' numbered names.
+      pullRequest:
+        place.kind === "pull" && newPullRequestPage
+          ? {
+              number: pullRequestFacts.details.get(place.url)?.number,
+              title: knownPullRequestTitle(place.url, pullRequestFacts),
+            }
+          : undefined,
       // An attached shell shows its terminal, so its icon follows that, not the list.
       connecting:
         binding?.kind === "terminal" &&
@@ -646,23 +894,17 @@ function WorkspaceTabsPanelImpl({
     };
   };
 
-  /** A recent place as the new-tab page lists it: the open tab's own title, or the place's. */
+  /** A recent (closed) place as the new-tab page lists it, titled from the place. */
   const recentOf = (recent: RecentPlace): NewTabRecent => {
-    const openTab = recent.openTabId === undefined ? undefined : store.findTab(recent.openTabId);
-    const title = openTab
-      ? titleOf(openTab)
-      : (() => {
-          const placed = placeTitle(recent.place, {
-            otherFilePaths: filePaths,
-            agentName:
-              recent.place.kind === "agent"
-                ? agentLabels[subagentTabId(recent.place.id)]
-                : undefined,
-            chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
-            connecting: false,
-          });
-          return { ...placed, icon: PLACE_ICONS[placed.icon] };
-        })();
+    const placed = placeTitle(recent.place, {
+      otherFilePaths: filePaths,
+      agentName:
+        recent.place.kind === "agent" ? agentLabels[subagentTabId(recent.place.id)] : undefined,
+      chatTitle: recent.place.kind === "chat" ? "Side chat" : undefined,
+      spaceName: spaceTabs.nameOf(recent.place),
+      connecting: false,
+    });
+    const title = { ...placed, icon: PLACE_ICONS[placed.icon] };
     const path =
       recent.place.kind === "files" && recent.place.path !== undefined
         ? recent.place.path
@@ -697,13 +939,97 @@ function WorkspaceTabsPanelImpl({
       .then(reportRefusal);
     onReveal?.();
   };
+  // The session whose Chrome browser takes the cursor in its address bar once, if its tab is new.
+  const [chromeAddressFocus, setChromeAddressFocus] = useState<string | null>(null);
+  const clearChromeAddressFocus = useCallback(() => setChromeAddressFocus(null), []);
+  // Leaving it before its page showed drops the ask.
+  const chromeShown = chromeAllowed && chrome.open && sidebarSelectedTab?.place.kind === "chrome";
+  useEffect(() => {
+    if (!chromeShown) setChromeAddressFocus(null);
+  }, [chromeShown]);
+  /**
+   * Show the Chrome browser in its tab, adding the tab if there's none, as the classic rail does.
+   * `newTab` also asks the host for a tab once the browser is open; `keepOpen` keeps it open
+   * through a last-tab close the host hasn't carried out. False when it can't show.
+   */
+  const showChrome = ({
+    newTab = false,
+    keepOpen = false,
+    fromNewTab,
+  }: { newTab?: boolean; keepOpen?: boolean; fromNewTab?: TabId } = {}) => {
+    if (!chromeAllowed || (newTab && chromeDrawing)) return false;
+    if (!chromeRecord && fromNewTab === undefined) {
+      const planned = store.planOpen({ place: CHROME_PLACE }, { opener: "user" });
+      if (!planned.ok) {
+        toast.error(planned.reason);
+        return false;
+      }
+    }
+    if (newTab && chrome.open) {
+      chrome.openTab();
+    } else {
+      // The pane focuses a new tab it opens itself; this one is the host's, if it's new.
+      if (newTab) setChromeAddressFocus(conversationId);
+      chrome.setOpen(true, { cancelClosingLast: keepOpen });
+    }
+    if (fromNewTab !== undefined) store.fillNewTab(fromNewTab, CHROME_PLACE);
+    else if (chromeRecord) store.select(chromeRecord.id);
+    else void store.open({ place: CHROME_PLACE }, { opener: "user" });
+    onReveal?.();
+    return true;
+  };
+  // With Chrome browser as the default browser, links opened in this session land in it.
+  const showChromeRef = useRef(showChrome);
+  showChromeRef.current = showChrome;
+  const takesChromeLinks = chromeAllowed && !pending && !contained;
+  useEffect(() => {
+    if (!takesChromeLinks) return;
+    return registerChromeBrowserLinkHandler(conversationId, (url) => {
+      // A link opens a page there, so its last tab closing mustn't close it meanwhile.
+      if (!showChromeRef.current({ keepOpen: url !== null })) return false;
+      if (url !== null) queueChromeBrowserLink(conversationId, url);
+      return true;
+    });
+  }, [conversationId, takesChromeLinks]);
+  // A Chrome record that just appeared (Reopen) opens the browser; one whose browser closed goes.
+  const chromeSeen = useRef<{ store: typeof store; recordId: TabId | undefined } | null>(null);
+  useLayoutEffect(() => {
+    const seen = chromeSeen.current;
+    if (pending || !chromeAllowed) {
+      // The record there before access is known, so one reopened meanwhile still opens.
+      if (seen?.store !== store) chromeSeen.current = { store, recordId: chromeRecord?.id };
+      return;
+    }
+    chromeSeen.current = { store, recordId: chromeRecord?.id };
+    if (!chromeRecord || chrome.open) return;
+    if (seen?.store === store && seen.recordId !== chromeRecord.id) chrome.setOpen(true);
+    else store.discard(chromeRecord.id);
+  });
+  /** Show a Chrome tab: its record in the store, and the tab on the host. */
+  const selectChromeEntry = (entry: ChromeEntry) => {
+    if (heldChromeEntry(entry.id)) return;
+    if (entry.railTab.kind === "tab") chrome.select(entry.railTab.id);
+    else if (entry.railTab.kind === "opening") chrome.selectOpening(entry.railTab.openingKey);
+    store.select(entry.recordId);
+    onReveal?.();
+  };
   const inDrawer = placement === "drawer";
-  // Where the panes float now: the flag on and 48rem or wider. The drawer keeps its classic strip.
-  // A grid cell keeps its own layout, as the floating styles leave it.
-  const floatingPanes = useFloatingPanesShown() && !inDrawer && !contained;
+  // The wide strip's controls apply 48rem and wider. The drawer and a grid cell keep the classic strip.
+  const wideStrip = useWideTabsSidebar() && !inDrawer && !contained;
   // Hotkeys and ⌘K rows act only while this panel is the keyboard target.
   const commandsActive = !pending && keyboardTarget;
   useNewBrowserHotkey(() => addBrowser(), showBrowserTab && commandsActive);
+  // The desktop's New Browser Tab opens the default browser's kind, or Chrome where it's the only one.
+  useDesktopCommand(
+    "new-browser-tab",
+    commandsActive && chromeAllowed
+      ? () => {
+          if (!showBrowserTab || effectiveDefaultBrowser() === "chrome")
+            showChrome({ newTab: true });
+          else addBrowser();
+        }
+      : null,
+  );
   const shellLauncher = useShellLauncher(conversationId, {
     liveness,
     canEdit: isEditorLevel(permissionLevel),
@@ -723,7 +1049,6 @@ function WorkspaceTabsPanelImpl({
   // A side chat the server created, or "Ask in side chat", announces itself here.
   const sideChatToOpen = useChatStore((state) => state.sideChatToOpen);
   const clearSideChatToOpen = useChatStore((state) => state.clearSideChatToOpen);
-  const awaitingDrafts = useRef<string[]>([]);
   useEffect(() => {
     if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
     const { childId } = sideChatToOpen;
@@ -733,7 +1058,7 @@ function WorkspaceTabsPanelImpl({
     } else if (childId.startsWith("pending:")) {
       void store.open({ place: { kind: "chat" } }, { opener: "user", draftKey: childId });
     } else {
-      const awaiting = awaitingDrafts.current.shift();
+      const awaiting = useChatStore.getState().takeAwaitingSideChatDraft(conversationId);
       const draft =
         awaiting === undefined
           ? undefined
@@ -757,7 +1082,7 @@ function WorkspaceTabsPanelImpl({
   }, [sideChatToOpen, conversationId, store, onReveal, clearSideChatToOpen]);
 
   // The New tab's "Search text" opens the same finder as ⌘K and its shortcut, where offered.
-  const textSearchAvailable = useFileFinderAvailable(conversationId);
+  const textSearchAvailable = useTextSearchAvailable(conversationId);
   const contentRef = useRef<HTMLDivElement>(null);
 
   // ── Closing ──────────────────────────────────────────────────────────────
@@ -765,11 +1090,20 @@ function WorkspaceTabsPanelImpl({
   /** Why `tab` can't close: the only empty New tab stays, and a shell needs edit access. */
   const closeRefusalFor = (tab: WorkspaceTabRecord | undefined): string | undefined => {
     if (!tab) return undefined;
-    if (isOnlyEmptyNewTab(tabs, tab.id)) return LAST_NEW_TAB_REASON;
+    if (chromeDrawing && !isUnknownTab(tab) && tab.place.kind === "chrome") {
+      return CHROME_DRAWING_REASON;
+    }
+    // Counted among the tabs the sidebar shows: one shown as a pane doesn't make room to close it.
+    if (isOnlyEmptyNewTab(sidebarTabs, tab.id)) return LAST_NEW_TAB_REASON;
     if (!isUnknownTab(tab) && tab.binding?.kind === "terminal" && !canCloseShells) {
       return TAB_NOT_CLOSABLE_REASON;
     }
     return undefined;
+  };
+  // Closing the Chrome browser's tab hides the browser; its tabs stay open on the host.
+  const hideChrome = async () => {
+    chrome.setOpen(false);
+    return true;
   };
   /**
    * A browser view goes after its tab, without holding the strip; a failure only says so.
@@ -777,6 +1111,16 @@ function WorkspaceTabsPanelImpl({
    */
   const releaseFor = (tab: WorkspaceTab) => {
     const binding = tab.binding;
+    if (binding?.kind === "chat" && binding.id === undefined) {
+      // A draft stops waiting for its native fork, so a fork that never comes can't take a
+      // later draft's.
+      const { draftKey } = binding;
+      return async () => {
+        useChatStore.getState().dropAwaitingSideChatDraft(draftKey);
+        return true;
+      };
+    }
+    if (binding?.kind === "chrome") return hideChrome;
     if (binding?.kind !== "browser-view") return undefined;
     return async () => {
       const closed = await closeBrowserView(conversationId, binding.viewKey);
@@ -844,6 +1188,35 @@ function WorkspaceTabsPanelImpl({
     onReveal?.();
     return closing;
   };
+  /** Close a Chrome tab on the host, as the classic rail does; the single one is the whole browser. */
+  const closeChromeEntry = (entry: ChromeEntry, source?: "pointer"): Promise<{ ok: boolean }> => {
+    if (chromeDrawing) return Promise.resolve({ ok: false });
+    if (entry.railTab.kind === "single")
+      return store.close(entry.recordId, { release: hideChrome });
+    if (source === "pointer") stripWidth.closedByPointer();
+    else stripWidth.closedByKeyboard();
+    if (entry.railTab.kind === "opening") chrome.cancelOpening(entry.railTab.openingKey);
+    else chrome.close(entry.railTab.id, { whileShown: sidebarSelectedTabId === entry.recordId });
+    return Promise.resolve({ ok: true });
+  };
+  // Moving the sidebar's last tab out as a pane leaves a New tab behind, so the sidebar is never
+  // blank: the tab stays a pane, and the sidebar shows where to open the next thing.
+  const sidebarEmptied = !pending && tabs.length > 0 && sidebarTabs.length === 0;
+  const fillingEmptySidebar = useRef(false);
+  useEffect(() => {
+    if (!sidebarEmptied) {
+      fillingEmptySidebar.current = false;
+      return;
+    }
+    if (fillingEmptySidebar.current) return;
+    fillingEmptySidebar.current = true;
+    // Opened as the last close leaves one: it doesn't take the keyboard from the new pane.
+    void store.open(
+      { place: { kind: "new" } },
+      { opener: "restore", disposition: "new", position: "end" },
+    );
+  }, [store, sidebarEmptied]);
+
   const newTab = () => {
     // "+" and its chord add the new tab at the far end, past every open tab.
     void openWorkspaceNewTab(conversationId);
@@ -852,26 +1225,75 @@ function WorkspaceTabsPanelImpl({
 
   // The strip's tab list, which the chevron and ⌘K's "Search tabs…" open.
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
-  const stripEntryIds = stripEntries.map((entry) =>
-    entry.kind === "group" ? representativeOf(entry) : entry.id,
+  // Why a strip tab can't open as a pane beside the chat now; asked as its menu or ⌘K opens.
+  const paneRefusalFor = (tabId: TabId): string | undefined => {
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      return terminalToPaneRefusal(conversationId, shellKey, terminalMoveScope.current);
+    }
+    return (
+      appPaneRefusal(tabs.find((tab) => tab.id === tabId)) ??
+      appPaneRoomRefusal(conversationId, tabId, { agentKey: paneAgentKey })
+    );
+  };
+  const openAsPane = (tabId: TabId) => {
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      const refusal = openTerminalAsPane(conversationId, shellKey, terminalMoveScope.current);
+      if (refusal) showToast(refusal);
+      return;
+    }
+    const refusal = paneRefusalFor(tabId);
+    if (refusal) showToast(refusal);
+    else if (!openTabAsPane(conversationId, tabId, { agentKey: paneAgentKey })) {
+      showToast("Open the session's terminal first, then try again.");
+    }
+  };
+  // The web pages the sidebar shows itself, not those shown as panes.
+  const sidebarBrowserViewIds = new Set(
+    knownTabs.flatMap((tab) =>
+      tab.binding?.kind === "browser-view" && !isShownAsPane(tab.id)
+        ? [browserViewId(conversationId, tab.binding.viewKey)]
+        : [],
+    ),
   );
+  // The Workspace settings' pinned pages and first page, as far as this session can show them.
+  const tabSettings = useWorkspaceTabSettings();
   const actions = useWorkspaceSidebarTabActions({
     store,
     scopeId: commandsActive ? conversationId : null,
     stripWidth,
     sidebarOpen: open,
-    entryIds: stripEntryIds,
+    entryIds: stripEntryIds.filter((entryId) => !heldChromeEntry(entryId)),
     selectedEntryId: stripValue === "" ? null : stripValue,
     // A split is one tab, which its own menu calls "Close split".
-    selectedLabel: selectedGroup ? "split" : selectedTab ? titleOf(selectedTab).label : undefined,
+    selectedLabel: selectedGroup
+      ? "split"
+      : sidebarSelectedTab
+        ? titleOf(sidebarSelectedTab).label
+        : undefined,
+    isHidden: isHiddenHere,
     closeRefusalFor: (tabId) => closeRefusalFor(tabs.find((tab) => tab.id === tabId)),
-    canClose: (tab) => tab.binding?.kind !== "terminal" || canCloseShells,
+    canClose: (tab) =>
+      (tab.binding?.kind !== "terminal" || canCloseShells) &&
+      (tab.binding?.kind !== "chrome" || !chromeDrawing),
+    // The Chrome browser's entries are one tab, which Move and Close other tabs act on.
+    tabOfEntry: (entryId) => chromeEntryOf(entryId)?.recordId ?? entryId,
     closeStepsFor,
     releaseFor,
     // A split closes as one, asking once for its shells.
     closeEntry: (tabId, source) => {
       const group = groupEntryOf.get(tabId);
-      return group ? closeShellGroup(group, source) : null;
+      if (group) return closeShellGroup(group, source);
+      // A Chrome entry closes its host tab; Close tab on the Chrome record closes the host tab on screen.
+      const chromeEntry =
+        chromeEntryOf(tabId) ?? (tabId === chromeRecord?.id ? shownChromeEntry : undefined);
+      return chromeEntry ? closeChromeEntry(chromeEntry, source) : null;
+    },
+    selectEntry: (entryId) => {
+      const chromeEntry = chromeEntryOf(entryId);
+      if (chromeEntry) selectChromeEntry(chromeEntry);
+      return chromeEntry !== undefined;
     },
     // A split moves as one entry, and a tab moves past a split whole, never between its tabs.
     // A split's members may sit anywhere in the tab order, so with one shown every move goes
@@ -882,13 +1304,30 @@ function WorkspaceTabsPanelImpl({
       if (from === -1) return false;
       const over = reorderEntries[from + delta];
       const order = over && reorderStripEntries(reorderEntries, reorderEntries[from].key, over.key);
-      if (order) store.reorder(order);
+      if (order) reorderShown(order);
       return true;
     },
-    offers: { newTab, searchTabs: () => setTabSearchOpen(true) },
-    pinning: {
-      refusalFor: (tabId) => (groupEntryOf.has(tabId) ? SPLIT_PIN_REASON : undefined),
+    offers: {
+      newTab,
+      searchTabs: () => setTabSearchOpen(true),
+      // Offered where the session's view can show a tab beside the chat.
+      ...(paneAgentKey !== null
+        ? { openAsPane: { open: openAsPane, refusalFor: paneRefusalFor } }
+        : {}),
     },
+    pinning: {
+      refusalFor: (tabId) => {
+        if (groupEntryOf.has(tabId)) return SPLIT_PIN_REASON;
+        if (tabId === chromeRecord?.id) return CHROME_PIN_REASON;
+        return undefined;
+      },
+    },
+    settingsPins: { pinned: tabSettings.pinned },
+    // The desktop app's ⌘W closes the tab while the sidebar, or a web page it shows, has focus.
+    ownsDesktopClose: (event) =>
+      event.browserViewId !== null
+        ? sidebarBrowserViewIds.has(event.browserViewId)
+        : railRef.current?.contains(document.activeElement) === true,
     tabGroups: {
       groupOf: tabGroupOf,
       merged: (tab) => {
@@ -913,8 +1352,6 @@ function WorkspaceTabsPanelImpl({
       tab,
       label: tab === "changes" ? LOCAL_CHANGES_LABEL : WORKSPACE_PANEL_TABS[tab].label,
     }));
-  // The Workspace settings' pinned pages and first page, as far as this session can show them.
-  const tabSettings = useWorkspaceTabSettings();
   const openablePages = openablePanels.map((panel) => panel.tab).join(",");
   // A tab closing makes room for a pinned page that didn't fit; an unchanged apply does nothing.
   const tabCount = tabs.length;
@@ -926,18 +1363,32 @@ function WorkspaceTabsPanelImpl({
   const facts: WorkspaceCommandFacts = {
     openablePanels,
     browser: showBrowserTab,
+    ...(chromeAllowed
+      ? { chromeBrowser: chromeDrawing ? unavailableBecause(CHROME_DRAWING_REASON) : AVAILABLE }
+      : {}),
     sideChat: sideChatAvailable,
     shells: shellLauncher.shells,
-    openPanels: tabs.map((tab) => {
+    openPanels: sidebarTabs.flatMap((tab) => {
+      if (tab.id === chromeRecord?.id) {
+        return listedChromeEntries.map((entry) => ({
+          key: entry.id,
+          label: entry.railTab.label,
+          active: entry.id === stripValue,
+          closing: false,
+          closable: !chromeDrawing,
+        }));
+      }
       const known = isUnknownTab(tab) ? null : tab;
       const title = known ? titleOf(known) : { label: "Unsupported tab", tooltip: "" };
-      return {
-        key: tab.id,
-        label: title.label,
-        active: tab.id === selectedTabId,
-        closing: false,
-        closable: closeRefusalFor(tab) === undefined,
-      };
+      return [
+        {
+          key: tab.id,
+          label: title.label,
+          active: tab.id === sidebarSelectedTabId,
+          closing: false,
+          closable: closeRefusalFor(tab) === undefined,
+        },
+      ];
     }),
     // A grid cell leaves the new-shell chord to the routed session; its browser chord is its own.
     boundChords: { shell: !contained, browser: commandsActive },
@@ -950,8 +1401,19 @@ function WorkspaceTabsPanelImpl({
   const tabActionCommands = actions.commands;
   const reopenCommand = tabActionCommandFor(tabActionCommands, "reopen");
   const unsavedTabIds = session.dirtyTabIds();
-  const tabSearchEntries: TabSearchEntry[] = tabs.flatMap((tab) => {
+  const tabSearchEntries: TabSearchEntry[] = sidebarTabs.flatMap((tab) => {
     if (isUnknownTab(tab)) return [];
+    if (tab.id === chromeRecord?.id) {
+      return listedChromeEntries.map((entry) => ({
+        tabId: entry.id,
+        label: entry.railTab.label,
+        tooltip: entry.railTab.label,
+        icon: PLACE_ICONS.chrome,
+        selected: entry.id === stripValue,
+        group: tabGroupOf(tab),
+        closable: !chromeDrawing,
+      }));
+    }
     const title = titleOf(tab);
     const pullRequestUrl = tabPullRequestUrl(tab);
     const pullRequestRow =
@@ -963,7 +1425,7 @@ function WorkspaceTabsPanelImpl({
         tooltip: title.tooltip,
         icon: title.icon,
         ...(title.filePath !== undefined ? { filePath: title.filePath } : {}),
-        selected: tab.id === selectedTabId,
+        selected: tab.id === sidebarSelectedTabId,
         group: tabGroupOf(tab),
         ...(pullRequestUrl !== undefined
           ? {
@@ -986,9 +1448,12 @@ function WorkspaceTabsPanelImpl({
       },
     ];
   });
+  // A Chrome entry closes its host tab, as its × does.
+  const closeListedTab = (tabId: TabId) =>
+    chromeEntryOf(tabId) ? actions.closeVisibleTab(tabId) : closeTab(tabId);
   // Each heading's buttons run the group's ⌘K commands, named and offered as those are.
   const tabSearchClosing: TabSearchClosing = {
-    closeTab: (tabId) => closeTab(tabId),
+    closeTab: closeListedTab,
     groupActions: (group) => {
       const { closeMerged, closeAll } = tabGroupDefinition(group);
       return [closeMerged, closeAll].flatMap((action) => {
@@ -1029,6 +1494,9 @@ function WorkspaceTabsPanelImpl({
         }
         addBrowser();
         return;
+      case "chrome-browser":
+        showChrome({ newTab: true, fromNewTab });
+        return;
       case "side-chat":
         if (fromNewTab) {
           store.fillNewTab(fromNewTab, { kind: "chat" });
@@ -1041,12 +1509,15 @@ function WorkspaceTabsPanelImpl({
         session.setPendingShellTab(fromNewTab ?? null);
         shellLauncher.launch(command.shell, { remember: !command.isDefault });
         return;
-      case "show":
-        store.select(command.panelKey);
+      case "show": {
+        const chromeEntry = chromeEntryOf(command.panelKey);
+        if (chromeEntry) selectChromeEntry(chromeEntry);
+        else store.select(command.panelKey);
         onReveal?.();
         return;
+      }
       case "close":
-        closeTab(command.panelKey);
+        closeListedTab(command.panelKey);
         return;
       case "full-screen":
         onToggleMaximized();
@@ -1079,8 +1550,142 @@ function WorkspaceTabsPanelImpl({
   }, [selectedTab, visitedPages]);
   const dirtyTabIds = session.dirtyTabIds();
   const mountedTabs = knownTabs.filter(
-    (tab) => tab.id === selectedTabId || visitedPages.has(tab.id) || dirtyTabIds.has(tab.id),
+    (tab) =>
+      tab.id === selectedTabId ||
+      visitedPages.has(tab.id) ||
+      dirtyTabIds.has(tab.id) ||
+      appPaneHosts.has(tab.id),
   );
+  // The sidebar's own place for tab content; a tab shown as a pane moves to its pane's host.
+  const [railSlot, setRailSlot] = useState<HTMLElement | null>(null);
+
+  // A tab that became a pane, or the Chrome browser's tab once access is lost, leaves the
+  // strip, so the strip shows another tab.
+  const selectedChromeHidden = chromeHidden && selectedTabId === chromeRecord?.id;
+  const selectedInPane =
+    selectedTabId !== null &&
+    (isShellInMainSplit(selectedTabId) ||
+      (appPaneHosts.has(selectedTabId) && splitKeys.includes(appPaneKey(selectedTabId))) ||
+      selectedChromeHidden);
+  const firstStripEntry = stripEntryIds[0];
+  const nextStripTabId =
+    firstStripEntry === undefined
+      ? null
+      : (chromeEntryOf(firstStripEntry)?.recordId ?? firstStripEntry);
+  useEffect(() => {
+    if (!selectedInPane || nextStripTabId === null) return;
+    // The hidden Chrome tab gives its visit to the one shown instead, so Forward keeps its steps.
+    if (selectedChromeHidden && selectedTabId !== null) {
+      store.selectAmong(nextStripTabId, [selectedTabId, nextStripTabId]);
+    } else store.select(nextStripTabId);
+  }, [selectedInPane, selectedChromeHidden, selectedTabId, nextStripTabId, store]);
+  // Each pane's row names its tab as the strip would. A pane for a tab this window doesn't have,
+  // such as one another window opened, says so; its Close removes it.
+  useEffect(() => {
+    for (const tabId of appPaneHosts.keys()) {
+      const tab = knownTabs.find((candidate) => candidate.id === tabId);
+      if (!tab) continue;
+      const { label, tooltip, icon, filePath } = titleOf(tab);
+      setAppPaneTitle(conversationId, tabId, {
+        label,
+        tooltip,
+        icon,
+        filePath,
+      });
+    }
+    for (const tabId of appPaneTabIds(splitKeys)) {
+      if (tabs.some((tab) => tab.id === tabId)) continue;
+      setAppPaneTitle(conversationId, tabId, ELSEWHERE_PANE_TITLE);
+    }
+  });
+  // A tab closed here while it's a pane takes its pane with it. Only a tab this window has held
+  // can close here: the split is shared with the session's other windows, whose tabs this one
+  // doesn't have, so a pane for a tab it never had stays.
+  const knownTabIds = new Set(tabs.map((tab) => tab.id));
+  const heldTabIds = useRef(new Map<string, Set<TabId>>());
+  const held = heldTabIds.current.get(conversationId);
+  const closedAppPanes = appPaneTabIds(splitKeys)
+    .filter((tabId) => !knownTabIds.has(tabId) && held?.has(tabId))
+    .join("\n");
+  useEffect(() => {
+    if (pending) return;
+    const ids = heldTabIds.current.get(conversationId) ?? new Set<TabId>();
+    for (const tab of tabs) ids.add(tab.id);
+    heldTabIds.current.set(conversationId, ids);
+  });
+  useEffect(() => {
+    if (pending || !closedAppPanes) return;
+    for (const tabId of closedAppPanes.split("\n")) {
+      removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+    }
+  }, [pending, closedAppPanes, conversationId]);
+  // A strip tab dragged out over the session's panes opens there as a pane, on the side it meets.
+  // Frames stop taking the pointer meanwhile, as for a divider, so the drag reaches the panes.
+  const framesPaused = useRef<(() => void) | null>(null);
+  // A maximized sidebar covers the panes, so a tab dragged over it stays in the sidebar.
+  const dragOutOffered = paneAgentKey !== null && !maximized;
+  // A drag over the panes whose strip can no longer drop there, as when the agent's pane goes
+  // or the session switches, lets the frames take the pointer again and drops its preview.
+  useEffect(() => {
+    if (!dragOutOffered) return;
+    return () => {
+      if (!framesPaused.current) return;
+      framesPaused.current();
+      framesPaused.current = null;
+      setPendingAppPaneDrop(conversationId, null);
+    };
+  }, [conversationId, dragOutOffered]);
+  const paneDropAt = (tabId: TabId | null, point: { x: number; y: number }) => {
+    if (tabId === null) return null;
+    const shellKey = shellKeyOfTab(tabId);
+    if (shellKey !== null) {
+      return terminalPaneDropAt(conversationId, shellKey, point, terminalMoveScope.current);
+    }
+    return appPaneRefusal(tabs.find((tab) => tab.id === tabId)) === undefined
+      ? appPaneDropAt(conversationId, point, paneAgentKey)
+      : null;
+  };
+  const tabDragOut: StripDragOut = {
+    over: (entryKey, point) => {
+      if (point && !framesPaused.current) framesPaused.current = paneDividerDrag.begin();
+      if (!point) {
+        framesPaused.current?.();
+        framesPaused.current = null;
+      }
+      setPendingAppPaneDrop(
+        conversationId,
+        point ? paneDropAt(tabOfStripEntry(entryKey), point) : null,
+      );
+    },
+    drop: (entryKey, point) => {
+      const tabId = tabOfStripEntry(entryKey);
+      // Measured again at the drop: the panes may have changed since the preview.
+      const drop = paneDropAt(tabId, point);
+      if (tabId === null || drop === null) return false;
+      const shellKey = shellKeyOfTab(tabId);
+      return shellKey !== null
+        ? dropTerminalAsPane(conversationId, shellKey, drop, terminalMoveScope.current)
+        : dropTabAsPane(conversationId, tabId, drop, paneAgentKey);
+    },
+  };
+  // A pane's Close and Move to sidebar act on its tab as the strip would.
+  const paneTabActions = useRef({ closeTab, onReveal });
+  paneTabActions.current = { closeTab, onReveal };
+  useEffect(() => {
+    setAppPaneTabActions(conversationId, {
+      // A pane whose tab this window doesn't have closes on its own.
+      close: (tabId) => {
+        if (store.findTab(tabId)) paneTabActions.current.closeTab(tabId);
+        else removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+      },
+      moveToSidebar: (tabId) => {
+        removeSplitPane(mainSplitTarget(conversationId), appPaneKey(tabId));
+        store.select(tabId);
+        paneTabActions.current.onReveal?.();
+      },
+    });
+    return () => setAppPaneTabActions(conversationId, null);
+  }, [conversationId, store]);
 
   // One stable registrar per tab, so an editor registers its guard once per dirty spell.
   const leaveGuardRegistrars = useRef(new Map<TabId, (guard: LeaveGuard) => () => void>());
@@ -1096,8 +1701,36 @@ function WorkspaceTabsPanelImpl({
     leaveGuardRegistrars.current.clear();
   }, [session]);
 
-  const renderTabContent = (tab: WorkspaceTab, selected: boolean): ReactNode => {
-    const active = selected && open && !inert;
+  // One tab takes the panel's keyboard commands, though panes keep others on screen: a tab shown
+  // as a pane once focus moves into its pane, else the sidebar's selected tab.
+  const [focusedPaneTabId, setFocusedPaneTabId] = useState<TabId | null>(null);
+  useEffect(() => {
+    // A pane that went forgets its focus, so the tab shown there again takes no keys until focused.
+    setFocusedPaneTabId((current) =>
+      current !== null && !appPaneHosts.has(current) ? null : current,
+    );
+    if (appPaneHosts.size === 0) return;
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      let owner: TabId | null = null;
+      for (const [tabId, host] of appPaneHosts) {
+        if (target && host.contains(target)) owner = tabId;
+      }
+      // ⌘K or a menu opening over the page lists the owner's commands, so it keeps them.
+      if (owner === null && target && isInFocusOwningLayer(target)) return;
+      setFocusedPaneTabId(owner);
+    };
+    document.addEventListener("focusin", onFocusIn);
+    return () => document.removeEventListener("focusin", onFocusIn);
+  }, [appPaneHosts]);
+  const keyboardTabId =
+    focusedPaneTabId !== null && appPaneHosts.has(focusedPaneTabId)
+      ? focusedPaneTabId
+      : sidebarSelectedTabId;
+
+  const renderTabContent = (tab: WorkspaceTab, selected: boolean, inPane = false): ReactNode => {
+    // A pane beside the chat is on screen whether or not the sidebar is, unless it's hidden.
+    const active = inPane ? !hiddenAppPanes.has(tab.id) : selected && open && !inert;
     const { place } = tab;
     switch (place.kind) {
       case "new":
@@ -1105,19 +1738,29 @@ function WorkspaceTabsPanelImpl({
           <NewTabPage
             place={place}
             onPlaceChange={(next) => void store.navigate(tab.id, next, { replace: true })}
-            commands={openCommands}
+            // The Chrome browser shows only in the sidebar.
+            commands={
+              inPane
+                ? openCommands.filter((command) => command.kind !== "chrome-browser")
+                : openCommands
+            }
             textSearch={textSearchAvailable}
             onTextSearch={() => requestTextSearch(conversationId)}
+            // A space shows only in the sidebar, so a New tab page in a pane offers none.
+            spaces={inPane ? NO_SPACES : spaceTabs.newTabSpaces}
             onOpenPlace={(next) => {
               store.fillNewTab(tab.id, next);
             }}
             onRunCommand={(command) => runCommand(command, tab.id)}
-            recents={store.recentPlaces(tab.id).map(recentOf)}
+            recents={store
+              .recentPlaces(tab.id)
+              .filter((recent) => !inPane || recent.place.kind !== "space")
+              .map(recentOf)}
             onOpenRecent={(identity) => {
               const result = store.openRecent(tab.id, identity);
               if (!result.ok) toast.error(result.reason);
             }}
-            onDismiss={tabs.length > 1 ? () => closeTab(tab.id) : undefined}
+            onDismiss={sidebarTabs.length > 1 ? () => closeTab(tab.id) : undefined}
             sandbox={sandboxStatus}
             notice={
               <SandboxResumeNotice
@@ -1148,31 +1791,54 @@ function WorkspaceTabsPanelImpl({
         if ((place.kind === "pulls" || place.kind === "pull") && !showGithubTab) {
           return <Unavailable text="This session has no pull requests to show." />;
         }
+        // Each view registers its ⌘K rows in a scope of its own, so two of a kind, a pane's
+        // and the sidebar's, neither replace nor withdraw each other's; only the owner offers them.
+        const ownsKeyboard = commandsActive && tab.id === keyboardTabId;
         const view = (
-          <WorkspacePlaceView
-            conversationId={conversationId}
-            place={place}
-            filesTab={tab.role === "files"}
-            active={active}
-            keyboardTarget={commandsActive}
-            onNavigate={(next, navigateOptions) =>
-              void store.navigate(tab.id, next, navigateOptions).then(reportRefusal)
-            }
-            onOpen={(link, openOptions) => {
-              void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
-              onReveal?.();
-            }}
-            files={{
-              sort: filesPanelSort,
-              onSortChange,
-              showHidden: filesPanelShowHidden,
-              onShowHiddenChange,
-              permissionLevel,
-            }}
-            position={session.fileRequest(tab.id)?.position}
-            landing={store.landing(tab.id)}
-            registerLeaveGuard={leaveGuardRegistrar(tab.id)}
-          />
+          <PaletteCommandScope enabled={ownsKeyboard}>
+            <WorkspacePlaceView
+              conversationId={conversationId}
+              tabId={tab.id}
+              place={place}
+              filesTab={tab.role === "files"}
+              active={active}
+              keyboardTarget={ownsKeyboard}
+              onNavigate={(next, navigateOptions) =>
+                store.navigate(tab.id, next, navigateOptions).then((result) => {
+                  reportRefusal(result);
+                  return result.ok;
+                })
+              }
+              onOpen={(link, openOptions) => {
+                void openWorkspaceLink(conversationId, link, openOptions).then(reportRefusal);
+                onReveal?.();
+              }}
+              onCommentOnFile={
+                canCommentLevel(permissionLevel)
+                  ? (request) => {
+                      void openWorkspaceLink(
+                        conversationId,
+                        { place: { kind: "files", path: request.path } },
+                        { opener: "user" },
+                        { commentSelection: request, position: commentSelectionLines(request) },
+                      ).then(reportRefusal);
+                      onReveal?.();
+                    }
+                  : undefined
+              }
+              files={{
+                sort: filesPanelSort,
+                onSortChange,
+                showHidden: filesPanelShowHidden,
+                onShowHiddenChange,
+                permissionLevel,
+              }}
+              position={session.fileRequest(tab.id)?.position}
+              commentSelection={session.fileRequest(tab.id)?.commentSelection}
+              landing={store.landing(tab.id)}
+              registerLeaveGuard={leaveGuardRegistrar(tab.id)}
+            />
+          </PaletteCommandScope>
         );
         return place.kind === "pulls" || place.kind === "pull" ? (
           <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
@@ -1238,6 +1904,26 @@ function WorkspaceTabsPanelImpl({
           />
         );
       }
+      case "chrome":
+        // Mounted only while shown, as its stream runs while it is.
+        if (!chromeAllowed || !chrome.open) return null;
+        return (
+          <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
+            <ChromeBrowserPane
+              key={conversationId}
+              conversationId={conversationId}
+              readOnly={!isOwnerLevel(permissionLevel)}
+              active={active}
+              className="min-h-0 flex-1"
+              pickedTabId={chrome.pickedTabId}
+              onTabsChange={chrome.applyReport}
+              onNewTabsDropped={chrome.dropOpening}
+              onNewTabSent={chrome.markNewTabSent}
+              focusAddress={chromeAddressFocus === conversationId}
+              onFocused={clearChromeAddressFocus}
+            />
+          </RenderErrorBoundary>
+        );
       case "web": {
         if (!showBrowserTab || tab.binding?.kind !== "browser-view") {
           return <Unavailable text="Web pages open in the desktop app." />;
@@ -1248,7 +1934,7 @@ function WorkspaceTabsPanelImpl({
             key={viewKey}
             conversationId={browserViewId(conversationId, viewKey)}
             agentBrowser={viewKey === AGENT_BROWSER_TAB_ID}
-            active={active}
+            active={active && browserActive}
             className="min-h-0 flex-1"
           />
         );
@@ -1269,7 +1955,6 @@ function WorkspaceTabsPanelImpl({
                 parentAgentId,
                 draftKey: binding.draftKey,
                 text,
-                awaitingDrafts,
                 onCreated: (createdId) => {
                   store.completeDraftChat(tab.id, createdId);
                 },
@@ -1278,6 +1963,9 @@ function WorkspaceTabsPanelImpl({
           />
         );
       }
+      case "space":
+        // A space runs once: in the sidebar, never as a pane too.
+        return inPane ? null : spaceTabs.render(tab, selected, active, spaceToolbar);
       case "agent":
         return (
           <SubagentTabPane
@@ -1289,11 +1977,11 @@ function WorkspaceTabsPanelImpl({
     }
   };
 
-  // All tabs: before the tabs in the classic strip; with floating panes the strip starts with the
-  // tabs, and the list opens from beside Full screen.
+  // All tabs: before the tabs in the classic strip; in the wide strip it starts with the tabs, and
+  // the list opens from beside Full screen.
   const tabSearch = !pending && tabs.length > 0 && (
     <WorkspaceTabSearch
-      trailing={floatingPanes}
+      trailing={wideStrip}
       open={tabSearchOpen}
       onOpenChange={setTabSearchOpen}
       entries={tabSearchEntries}
@@ -1317,14 +2005,38 @@ function WorkspaceTabsPanelImpl({
   );
 
   const selectedUnknown = tabs.find((tab) => tab.id === selectedTabId && isUnknownTab(tab));
-  // Floating panes leave a gutter beside the rail; dragging it resizes the rail too.
-  const gutterHandle = floatingPanes && !maximized;
+  // The Chrome browser's tab, as the host's own tabs; its menu acts on the tab as a whole but Close.
+  const chromeStripEntries = (tabId: TabId, index: number): WorkspaceSidebarStripEntry[] =>
+    chromeEntries.map((entry) => {
+      const title = chromeTitleOf(entry.railTab);
+      return {
+        key: entry.id,
+        tab: (
+          <StripTab
+            tabId={entry.id}
+            index={index}
+            title={title}
+            selected={entry.id === stripValue}
+            closable={!chromeDrawing}
+            onClose={(source) => actions.closeVisibleTab(entry.id, source)}
+            width={stripWidth.width}
+            onKeyDown={(event) => actions.handleTabKeyDown(event, tabId, entry.id)}
+            menu={
+              <StripTabMenu
+                items={actions.menuItemsFor(tabId, title.label, !chromeDrawing, entry.id)}
+              />
+            }
+          />
+        ),
+      };
+    });
 
-  const rail = (
+  return (
     <aside
       aria-label="Workspace"
       {...commandRegionProps("workspace")}
       ref={railInertRef}
+      tabIndex={-1}
       aria-hidden={!open}
       data-workspace-design="tabs"
       data-collapsed={width === 0 || undefined}
@@ -1355,46 +2067,60 @@ function WorkspaceTabsPanelImpl({
     >
       <div
         data-workspace-panel-inner
-        className="relative flex h-full min-h-0 shrink-0 flex-col"
+        className={cn(
+          "relative flex h-full min-h-0 shrink-0 flex-col",
+          // Skips rendering the subtree without discarding it, so a warm switch
+          // never shows the outgoing session's contents but pays no full recalc.
+          masked && "[content-visibility:hidden]",
+        )}
         style={{ width: maximized || inDrawer ? "100%" : `calc(${width}px - 1px)` }}
       >
         {!maximized && !inDrawer && (
-          <WorkspaceRailEdgeHandle
-            handleProps={handleProps}
-            pending={pending}
-            bare={gutterHandle}
-          />
+          <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />
         )}
         <WorkspaceSidebarFrame
           stripWidth={stripWidth}
           tabListRef={tabListRef}
-          onControlsWidth={reportControlsWidth}
           leading={
-            // ‹ › and the tab list sit together, without the strip's gap.
-            <div className="flex shrink-0 items-center">
-              {!pending && onHistoryGo && (
-                <WorkspaceHistoryChevrons commands={historyCommands} onGo={onHistoryGo} />
-              )}
-              {!floatingPanes && tabSearch}
-            </div>
+            // A full screen space fills the bar with its own controls.
+            spaceTabs.fullScreen ? null : (
+              // ‹ › and the tab list sit together, without the strip's gap.
+              <div className="flex shrink-0 items-center">
+                {!pending && onHistoryGo && (
+                  <WorkspaceHistoryChevrons commands={historyCommands} onGo={onHistoryGo} />
+                )}
+                {!wideStrip && tabSearch}
+              </div>
+            )
           }
           tabs={
-            pending
+            pending || spaceTabs.fullScreen
               ? null
               : {
                   value: stripValue,
-                  onValueChange: (tabId) => {
-                    store.select(tabId);
+                  onValueChange: (entryId) => {
+                    const chromeEntry = chromeEntryOf(entryId);
+                    if (chromeEntry) selectChromeEntry(chromeEntry);
+                    else store.select(entryId);
                   },
                   componentId: "chat.right_rail.workspace_tabs",
                   scope: conversationId,
                   onReorder: (activeKey, overKey) => {
-                    const order = reorderStripEntries(reorderEntries, activeKey, overKey);
-                    if (order) store.reorder(order);
+                    // The Chrome browser's tabs move together, in the host's order.
+                    const keyOf = (key: string) => chromeEntryOf(key)?.recordId ?? key;
+                    const order = reorderStripEntries(
+                      reorderEntries,
+                      keyOf(activeKey),
+                      keyOf(overKey),
+                    );
+                    if (order) reorderShown(order);
                   },
+                  ...(dragOutOffered ? { dragOut: tabDragOut } : {}),
                   pinsStayPut: pinsStayPutIn(stripWidth.areaWidth),
                   entries: tabs
-                    .map((tab, index): WorkspaceSidebarStripEntry | null => {
+                    .map((tab, index): RecordStripEntries => {
+                      if (isHiddenHere(tab.id)) return null;
+                      if (tab.id === chromeRecord?.id) return chromeStripEntries(tab.id, index);
                       const selected = tab.id === selectedTabId;
                       const groupEntry = groupEntryOf.get(tab.id);
                       if (groupEntry) {
@@ -1431,6 +2157,10 @@ function WorkspaceTabsPanelImpl({
                                       onSelect: () =>
                                         actions.closeVisibleTab(representative, undefined, true),
                                     },
+                                    // Its focused shell opens as a pane; the others stay here.
+                                    ...actions
+                                      .menuItemsFor(representative, focusedLabel, canCloseShells)
+                                      .filter((item) => item.id === "open-as-pane"),
                                   ]}
                                 />
                               }
@@ -1484,27 +2214,48 @@ function WorkspaceTabsPanelImpl({
                         ),
                       };
                     })
+                    .flat()
                     .filter((entry) => entry !== null),
                 }
           }
-          placeholder={<span className="px-1 text-ui text-muted-foreground">Workspace</span>}
+          placeholder={
+            spaceTabs.fullScreen && !pending ? (
+              <SpaceFullScreenSlot
+                onToolbar={setSpaceToolbar}
+                sidebarOpen={sidebarOpen}
+                onOpenSidebar={onOpenSidebar}
+              />
+            ) : (
+              <span className="px-1 text-ui text-muted-foreground">Workspace</span>
+            )
+          }
           afterTabs={
             // Below 160px "+" would run under Full screen, so it gives way; ⌘K and its chord still open a tab.
-            !pending && (
+            !pending &&
+            !spaceTabs.fullScreen && (
               <div className="contents @max-[160px]/rail:hidden">
-                <NewTabButton onClick={newTab} divider={!floatingPanes} />
+                <NewTabButton onClick={newTab} divider={!wideStrip} />
               </div>
             )
           }
           trailing={
             <>
-              {floatingPanes && tabSearch ? (
+              {/* Leaving a full screen space shows its session, so the button shows the
+                session's harness, with its composer controls in a popover. */}
+              {spaceTabs.fullScreen && (
+                <SpaceOpenSessionButton
+                  sessionId={conversationId}
+                  onOpenSession={onToggleMaximized}
+                  className="text-muted-foreground hover:text-foreground"
+                />
+              )}
+              {!spaceTabs.fullScreen && wideStrip && tabSearch ? (
                 <>
                   <StripDivider />
                   {tabSearch}
                 </>
               ) : null}
-              {!inDrawer && (
+              {!inDrawer && !spaceTabs.fullScreen && (
                 <WorkspaceTabTooltip
                   label={fullScreenCommand?.menuLabel ?? "Full screen"}
                   shortcut={shortcutKeys("workspace.toggleFullScreen")}
@@ -1527,32 +2278,9 @@ function WorkspaceTabsPanelImpl({
                   </Button>
                 </WorkspaceTabTooltip>
               )}
-              {onHide && (
-                <WorkspaceTabTooltip
-                  label="Collapse right panel"
-                  shortcut={shortcutKeys("sidebar.right")}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    aria-label="Collapse right panel"
-                    aria-keyshortcuts={shortcutAriaKeys("sidebar.right")}
-                    onClick={onHide}
-                    size="icon-xs"
-                    // A narrow strip leaves room to "+" while the header's toggle beside it also closes
-                    // the sidebar. Floating panes hide that toggle, so this one stays.
-                    className={cn(
-                      "flex size-6 text-muted-foreground hover:text-foreground",
-                      !floatingPanes && "@max-[240px]/rail:hidden",
-                    )}
-                  >
-                    {floatingPanes ? (
-                      <PanelRightCloseIcon className="size-4" />
-                    ) : (
-                      <XIcon className="size-4" />
-                    )}
-                  </Button>
-                </WorkspaceTabTooltip>
+              {onHide && !spaceTabs.fullScreen && (
+                // A narrow strip leaves its room to "+"; the header's toggle still closes the panel.
+                <WorkspacePanelCloseButton onClose={onHide} className="@max-[240px]/rail:hidden" />
               )}
             </>
           }
@@ -1574,20 +2302,25 @@ function WorkspaceTabsPanelImpl({
             </div>
           ) : (
             <>
+              <div ref={setRailSlot} data-workspace-tab-slot="" className="contents" />
               {mountedTabs.map((tab) => {
-                const selected = tab.id === selectedTabId;
+                const paneHost = appPaneHosts.get(tab.id);
+                const selected = paneHost !== undefined || tab.id === selectedTabId;
                 return (
-                  <WorkspaceSidebarTabPanel key={tab.id} tabId={tab.id} selected={selected}>
-                    {renderTabContent(tab, selected)}
-                  </WorkspaceSidebarTabPanel>
+                  <MovableTabPanel key={tab.id} target={paneHost ?? railSlot}>
+                    <WorkspaceSidebarTabPanel tabId={tab.id} selected={selected}>
+                      {renderTabContent(tab, selected, paneHost !== undefined)}
+                    </WorkspaceSidebarTabPanel>
+                  </MovableTabPanel>
                 );
               })}
               {shownShellKeys.length > 0 && (
                 <div
                   data-workspace-terminal-host=""
                   className={cn(
-                    "absolute inset-0 flex min-h-0 flex-col bg-card",
-                    selectedShellKey === null && "invisible",
+                    "absolute inset-0 flex min-h-0 flex-col",
+                    "bg-card",
+                    selectedShellKey === null && HIDDEN_LAYER,
                   )}
                 >
                   <SidebarTerminalPanes
@@ -1608,20 +2341,8 @@ function WorkspaceTabsPanelImpl({
           )}
         </WorkspaceSidebarFrame>
       </div>
+      {masked && <WorkspaceMaskPlaceholder ref={maskPlaceholderRef} />}
     </aside>
-  );
-  return (
-    <>
-      {rail}
-      {gutterHandle && (
-        <WorkspaceRailGutterHandle
-          onMouseDown={handleProps.onMouseDown}
-          pending={pending}
-          railWidth={width}
-          shown={open}
-        />
-      )}
-    </>
   );
 }
 
@@ -1661,6 +2382,21 @@ function Unavailable({ text }: { text: string }) {
       {text}
     </div>
   );
+}
+
+/** A pane's title for a tab this window doesn't have. */
+const ELSEWHERE_PANE_TITLE: AppPaneTitle = {
+  label: "This tab is in another window",
+  tooltip: "Its tab is open in another window of this session. Close this pane to remove it here.",
+  icon: AppWindowIcon,
+};
+
+/** Why `tab`, other than a shell's, can't show as a pane beside the chat; absent when it can. */
+function appPaneRefusal(tab: WorkspaceTabRecord | undefined): string | undefined {
+  if (!tab || isUnknownTab(tab)) return "This tab can't show as a pane.";
+  if (tab.place.kind === "space") return "A space shows in the sidebar.";
+  if (tab.place.kind === "chrome") return "The Chrome browser shows in the sidebar.";
+  return undefined;
 }
 
 export const WorkspaceTabsPanel = memo(WorkspaceTabsPanelImpl);

@@ -1,3 +1,5 @@
+import { RateLimitBanner } from "@/components/RateLimitBanner";
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -17,11 +19,13 @@ import { SessionUpdatesProvider } from "./hooks/SessionUpdatesProvider";
 import { getBasePath, withBasePath } from "./lib/basePath";
 import { resolveServerInfo, type ServerInfo } from "./lib/capabilities";
 import { CapabilitiesProvider } from "./lib/CapabilitiesContext";
+import { followPullRequestMetadataGate } from "./lib/pullRequestMetadata/lifecycle";
 import { ExtensionProvider } from "./extensions/ExtensionProvider";
-import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
+import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/bootCapabilities";
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
@@ -34,7 +38,9 @@ import {
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
+import { applyFullWidthChat, readFullWidthChat } from "./lib/fullWidthChatPreferences";
 import { initChatStore } from "./store/chatStore";
+import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
@@ -91,6 +97,8 @@ applyMacElectronShellAttribute();
 // Keep the desktop layout in the desktop app, whatever its window width.
 applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
+// Engines without highlight inheritance get the per-element ::selection/::highlight() rules.
+markMissingHighlightInheritance(document.documentElement);
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
 // shell; assert the iOS shell's legacy bottom pill hidden before the router
@@ -118,6 +126,9 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+applyFullWidthChat(readFullWidthChat());
+// The floating panel is a second window on this origin; it follows a palette changed in another.
+followThemePaletteChanges();
 
 // Probe /v1/info BEFORE the first render so the route table knows
 // whether to mount accounts routes. The probe is unauthed and the
@@ -134,18 +145,12 @@ const bootIdentityGate = withBootTimeout<string | null>(bootIdentity, null);
 
 function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   const [info, setInfo] = useState<ServerInfo | "loading">(initialInfo);
-  useEffect(() => {
-    let alive = true;
-    void bootServerInfo.settled.then((resolved) => {
-      if (alive) setInfo(resolved);
-    });
-    return () => {
-      alive = false;
-    };
-  }, []);
+  // A throttled boot read renders on the fallback until a retry answers.
+  useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
+  // While the pull request metadata catalog is off, its database is deleted.
+  useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
-    if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
@@ -162,6 +167,8 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
       <QueryClientProvider client={queryClient}>
         <ExtensionProvider>
           <ThemeProvider>
+            <ServerRestartBanner />
+            <RateLimitBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>

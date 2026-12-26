@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as host from "@/lib/host";
 import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
-import { getShareableSessionLink } from "./shareLink";
+import { getShareableAppLink, getShareableSessionLink } from "./shareLink";
 
 vi.mock("@/lib/host", async (importOriginal) => ({
   ...(await importOriginal<typeof host>()),
@@ -112,4 +112,58 @@ describe("getShareableSessionLink", () => {
       "https://host.example.com/embed#/ml/omnigent-embed/c/conv_1?o=42",
     );
   });
+});
+
+describe("getShareableAppLink", () => {
+  // Copied links must be absolute for every transform shape, with or without query parameters.
+  it.each([
+    ["no transform", false, undefined, "ORIGIN/ml/omnigent-embed/projects/web"],
+    ["no transform", true, undefined, "ORIGIN/ml/omnigent-embed/projects/web?ticket=t-1"],
+    [
+      "absolute",
+      false,
+      (path: string) => `https://host.example.com/embed${path}?o=42`,
+      "https://host.example.com/embed/ml/omnigent-embed/projects/web?o=42",
+    ],
+    [
+      "absolute",
+      true,
+      (path: string) => `https://host.example.com/embed${path}?o=42`,
+      "https://host.example.com/embed/ml/omnigent-embed/projects/web?o=42&ticket=t-1",
+    ],
+    [
+      "absolute hash",
+      false,
+      (path: string) => `https://host.example.com/app?o=42#${path}`,
+      "https://host.example.com/app?o=42#/ml/omnigent-embed/projects/web",
+    ],
+    [
+      "absolute hash",
+      true,
+      (path: string) => `https://host.example.com/app?o=42#${path}`,
+      "https://host.example.com/app?o=42#/ml/omnigent-embed/projects/web?ticket=t-1",
+    ],
+    [
+      "relative",
+      false,
+      (path: string) => `/embed${path}?host=1`,
+      "ORIGIN/embed/ml/omnigent-embed/projects/web?host=1",
+    ],
+    [
+      "relative",
+      true,
+      (path: string) => `/embed${path}?host=1`,
+      "ORIGIN/embed/ml/omnigent-embed/projects/web?host=1&ticket=t-1",
+    ],
+  ] as const)(
+    "returns an absolute link for a %s transform (params: %s)",
+    (_kind, withParams, transform, expected) => {
+      vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(transform);
+      const params = withParams ? new URLSearchParams({ ticket: "t-1" }) : undefined;
+
+      expect(getShareableAppLink("/projects/web", embedded, params)).toBe(
+        expected.replace("ORIGIN", window.location.origin),
+      );
+    },
+  );
 });

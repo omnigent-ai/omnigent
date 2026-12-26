@@ -1,7 +1,7 @@
-// A workspace page whose toolbar spans its full width, with an optional sidebar
-// (a file tree) below the toolbar and beside the content. Showing or hiding the
-// sidebar never moves or narrows the toolbar. A narrow page opens the sidebar
-// as a popover under its toggle instead, as the Changes review does.
+// A workspace page whose toolbar spans its full width, with an optional sidebar (a file
+// tree) below the toolbar at the content's right, so showing or hiding it moves neither the
+// toolbar nor the content's left edge. A narrow page opens the sidebar as a popover under
+// its toggle instead, as the Changes review does.
 
 import { ListTreeIcon } from "lucide-react";
 import { useCallback, useRef, useState, type ReactNode } from "react";
@@ -27,7 +27,7 @@ import { cn } from "@/lib/utils";
 export const WORKSPACE_SIDEBAR_LAYOUT = {
   page: "col-span-full row-span-full grid min-h-0 min-w-0 grid-cols-subgrid grid-rows-subgrid overflow-hidden",
   toolbar: "col-span-full row-start-1",
-  content: "col-start-2 row-start-2 min-w-0",
+  content: "col-start-1 row-start-2 min-w-0",
 } as const;
 
 /** Marks a control inside a sidebar that handles Escape itself, so the popover stays open. */
@@ -42,6 +42,8 @@ export interface WorkspaceSidebarState {
   wide: boolean;
   /** A narrow page with nothing beside the sidebar shows it across the page instead of a popover. */
   fills: boolean;
+  /** Nothing beside the sidebar, so it always shows and has no toggle. */
+  alwaysShown: boolean;
   /** Whether the sidebar is on screen, docked or as a popover. */
   shown: boolean;
   toggle: () => void;
@@ -62,23 +64,27 @@ export type WorkspaceSidebarResize = RememberedPaneWidth;
 
 /**
  * A page's sidebar visibility; the docked choice is remembered per device under
- * ``storageKey``. With ``fillWhenNarrow`` (nothing to show beside it), a narrow
- * page shows the sidebar across its width rather than as a popover.
+ * ``storageKey``, docked until chosen otherwise unless ``hiddenByDefault``. With ``alwaysShown`` (nothing to show beside it), the sidebar can't be
+ * hidden: it docks on a wide page and fills a narrow one rather than opening as a popover.
  */
 export function useWorkspaceSidebar(
   storageKey: string,
-  { fillWhenNarrow = false }: { fillWhenNarrow?: boolean } = {},
+  {
+    alwaysShown = false,
+    hiddenByDefault = false,
+  }: { alwaysShown?: boolean; hiddenByDefault?: boolean } = {},
 ): WorkspaceSidebarState {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const width = useElementWidth(element);
   // An unmeasured page (first paint, tests) counts as wide.
   const measuredWide = width === null || width === 0 || width >= WIDE_REVIEW_MIN_WIDTH;
-  const fills = !measuredWide && fillWhenNarrow;
+  const fills = !measuredWide && alwaysShown;
   // A filled page docks its sidebar, so it shows and toggles as a wide one does.
   const wide = measuredWide || fills;
-  const [docked, setDocked] = useState(() => readSidebarVisible(storageKey, true));
+  const [docked, setDocked] = useState(() => readSidebarVisible(storageKey, !hiddenByDefault));
   const [popoverOpen, setPopoverOpen] = useState(false);
   const toggle = useCallback(() => {
+    if (alwaysShown) return;
     if (!wide) {
       setPopoverOpen((open) => !open);
       return;
@@ -87,20 +93,22 @@ export function useWorkspaceSidebar(
       writeSidebarVisible(storageKey, !open);
       return !open;
     });
-  }, [storageKey, wide]);
+  }, [alwaysShown, storageKey, wide]);
   const show = useCallback(() => {
+    if (alwaysShown) return;
     if (!wide) {
       setPopoverOpen(true);
       return;
     }
     writeSidebarVisible(storageKey, true);
     setDocked(true);
-  }, [storageKey, wide]);
+  }, [alwaysShown, storageKey, wide]);
   const dismissPopover = useCallback(() => setPopoverOpen(false), []);
   return {
     wide,
     fills,
-    shown: wide ? docked : popoverOpen,
+    alwaysShown,
+    shown: alwaysShown || (wide ? docked : popoverOpen),
     toggle,
     show,
     dismissPopover,
@@ -149,29 +157,33 @@ export function WorkspaceSidebarLayout({
       <div
         ref={state?.setElement}
         data-testid={testId}
-        className="@container/workspace-page grid min-h-0 flex-1 grid-cols-[auto_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)]"
+        className="@container/workspace-page grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_auto] grid-rows-[auto_minmax(0,1fr)]"
       >
         {children}
-        {/* After the page, so it paints over the page's empty first column. */}
+        {/* After the page, so it paints over the page's empty last column. */}
         {docked && (
           <div
             className={cn(
               "row-start-2 flex min-h-0 flex-col",
-              state.fills ? "col-span-full" : "relative col-start-1 border-r border-border",
+              state.fills ? "col-span-full" : "relative col-start-2 border-l border-border",
               !state.fills && !resize && "w-[min(16rem,40cqw)]",
             )}
             style={!state.fills && resize ? { width: resize.width } : undefined}
           >
             {sidebar}
             {!state.fills && resize && (
-              <PaneResizeHandle resize={resize} testId="workspace-sidebar-resize-handle" />
+              <PaneResizeHandle
+                resize={resize}
+                side="left"
+                testId="workspace-sidebar-resize-handle"
+              />
             )}
           </div>
         )}
       </div>
       {state && !state.wide && sidebar && (
         <PopoverContent
-          align="start"
+          align="end"
           collisionPadding={8}
           className="flex h-96 w-72 flex-col overflow-hidden p-0"
           aria-label={sidebarLabel}

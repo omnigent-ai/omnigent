@@ -39,6 +39,7 @@ from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStor
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -125,7 +126,8 @@ class _ProviderLauncher(_Launcher):
             raise self._recording.selection_error
         if context.user_id not in self._recording.allowed_users:
             raise SandboxProfileAccessDenied("private membership was revoked")
-        if profile != self._recording.provider_profile:
+        # Saved references carry identity only, not discovery metadata like harnesses.
+        if profile != self._recording.provider_profile.model_copy(update={"harnesses": None}):
             raise SandboxProfileChanged("private profile configuration changed")
         self._owner = context.user_id
         self._profile = copy.deepcopy(_PROVIDER_CONFIG)
@@ -285,6 +287,7 @@ async def env(
         agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
         comment_store=SqlAlchemyCommentStore(db_uri),
         host_store=hosts,
+        project_store=SqlAlchemyProjectStore(db_uri),
         sandbox_config=config,
         auth_provider=(UnifiedAuthProvider(source="header", local_single_user=False)),
     )

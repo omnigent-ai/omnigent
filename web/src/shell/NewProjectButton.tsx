@@ -1,8 +1,9 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ChevronRightIcon,
   FolderIcon,
   FolderOpenIcon,
+  FolderPlusIcon,
   GitBranchIcon,
   PlusIcon,
   SmilePlusIcon,
@@ -29,8 +30,23 @@ import {
 } from "@/components/ui/select";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmojiPicker } from "@/components/ProjectIconPicker";
-import { useCreateProject, useProjects } from "@/hooks/useConversations";
-import { useCloneHostRepository, useCreateHostDirectory } from "@/hooks/useHostFilesystem";
+import { useProjects } from "@/hooks/useConversations";
+import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
+import { useFactoryRoleModes } from "@/lib/agentLabels";
+import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
+import {
+  type FactoryProjectPlacement,
+  FactoryProjectSettingsError,
+  FactoryRuntimeConfigError,
+  FactorySetupError,
+  useCreateFactoryProject,
+} from "@/hooks/useCreateFactoryProject";
+import {
+  checkHostDirectory,
+  useCloneHostRepository,
+  useCreateHostDirectory,
+} from "@/hooks/useHostFilesystem";
 import type { Host } from "@/hooks/useHosts";
 import { isFeatureEnabled, sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -40,12 +56,34 @@ import {
   sandboxHostChoiceProvider,
 } from "@/lib/hostPreferences";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import {
+  factoryRuntimeConfigErrorMessage,
+  type FactoryRuntimeConfigIssue,
+} from "@/lib/factoryRuntimeConfig";
+import { FactoryOptInControl } from "@/projectHome/FactoryOptInField";
+import type { Project } from "@/lib/projectsApi";
+import { createProjectFolder, PROJECT_FOLDER_PARENT, projectFolderSlug } from "@/lib/projectFolder";
+import {
+  readLastProjectWorkspace,
+  writeLastProjectWorkspace,
+} from "@/lib/projectWorkspacePreferences";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { deriveRepoName, sandboxRepoProblem } from "@/lib/sandboxRepositories";
+import {
+  deriveRepoName,
+  isSandboxRepoInCatalog,
+  sandboxRepoProblem,
+} from "@/lib/sandboxRepositories";
 import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
+import { ProjectAgentFields } from "./ProjectAgentFields";
+import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
+import { identityPermissionModes } from "@/projectHome/FactoryIdentitySettings";
+import { friendlyDirectoryError, friendlyProjectError } from "./projectCreationErrors";
+import { homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
 import { joinPath } from "./WorkspacePicker";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
+import type { PaletteCommand } from "@/store/paletteCommands";
+
+import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPaletteCommands";
 
 interface WorkspaceSelection {
   hostId: string;
@@ -90,56 +128,6 @@ function isSinglePathComponent(name: string): boolean {
   );
 }
 
-function friendlyDirectoryError(error: unknown): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  if (message.includes("already exists")) {
-    return "That folder already exists. Choose a different folder.";
-  }
-  if (message.includes("permission denied") || message.includes("not your host")) {
-    return "You can’t create folders there. Reconnect your host or choose another location.";
-  }
-  if (
-    message.includes("host not found") ||
-    message.includes("host is offline") ||
-    message.includes("host unavailable") ||
-    message.includes("disconnected")
-  ) {
-    return "The host is offline. Reconnect it and try again.";
-  }
-  if (message.includes("timeout") || message.includes("timed out")) {
-    return "The host didn’t respond. Check its connection and try again.";
-  }
-  if (
-    message.includes("not a directory") ||
-    message.includes("parent is a file") ||
-    message.includes("path must")
-  ) {
-    return "That folder can’t be created. Uncheck the box to choose another location.";
-  }
-  return "The folder couldn’t be created. Check the host and try again.";
-}
-
-function friendlyProjectError(error: unknown): string {
-  const message = error instanceof Error ? error.message.toLowerCase() : "";
-  if (message.includes("already exists")) {
-    return "A project with this name already exists. Use a different name.";
-  }
-  if (message.includes("too long")) {
-    return "The project name is too long. Use a shorter name.";
-  }
-  if (message.includes("unauthorized") || message.includes("sign in")) {
-    return "Your session expired. Sign in and try again.";
-  }
-  if (
-    message.includes("failed to fetch") ||
-    message.includes("network") ||
-    message.includes("connection")
-  ) {
-    return "The project couldn’t be created. Check your connection and try again.";
-  }
-  return "The project couldn’t be created. Try again.";
-}
-
 function friendlyCloneError(error: unknown): string {
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("update this host")) {
@@ -173,6 +161,14 @@ function friendlyCloneError(error: unknown): string {
   return "The repository couldn’t be cloned. Check the details and try again.";
 }
 
+const NO_COMMANDS: PaletteCommand[] = [];
+
+export interface CreatedProject {
+  id: string;
+  factory: boolean;
+  leadSessionId?: string;
+}
+
 /**
  * "New project" control in the Projects group header. Opens a dialog that
  * creates an EMPTY first-class project (`POST /v1/projects`) — the capability
@@ -183,17 +179,24 @@ function friendlyCloneError(error: unknown): string {
  * "Run on" target: a connected host (a folder, or a repository cloned onto it
  * before the project is saved) or a sandbox provider (the repository is saved
  * and cloned when a session starts).
+ *
+ * Memoized: the Projects header re-renders on every row update (a background
+ * turn edge), which never changes this button.
  */
-export function NewProjectButton({
+export const NewProjectButton = memo(function NewProjectButton({
   onCreated,
   hostId,
   hosts,
   hostsLoading,
+  inPalette = false,
 }: {
-  onCreated: (name: string) => void;
+  /** Called with the project's name, and its id and whether Factory runs it. */
+  onCreated: (name: string, created: CreatedProject) => void;
   hostId: string | null;
   hosts: Host[];
   hostsLoading: boolean;
+  /** Offer New project… in the QuickPick ⌘K palette; one mounted button does. */
+  inPalette?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [name, setName] = useState("");
@@ -205,14 +208,21 @@ export function NewProjectButton({
   const runOnPicked = useRef(false);
   const [sourceMode, setSourceMode] = useState<ProjectSource>("folder");
   const [workspace, setWorkspace] = useState<WorkspaceSelection | null>(null);
+  const rememberedWorkspaces = useRef(new Map<string, Promise<string | null>>());
+  const workspaceEdit = useRef(0);
+  // The remembered folder set automatically, so turning Factory off can take it back.
+  const preselectedWorkspace = useRef<WorkspaceSelection | null>(null);
+  const [workingDirectoryOpen, setWorkingDirectoryOpen] = useState(false);
   const [createdWorkspace, setCreatedWorkspace] = useState<
     | (WorkspaceSelection & {
         projectName: string;
+        defaultFolder: boolean;
       })
     | null
   >(null);
   const [workspacePickerOpen, setWorkspacePickerOpen] = useState(false);
-  const [createWorkspaceFolder, setCreateWorkspaceFolder] = useState(false);
+  // null until the user ticks or clears the box; a Factory project then starts with it ticked.
+  const [createWorkspaceFolderChoice, setCreateWorkspaceFolder] = useState<boolean | null>(null);
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
   const [pendingRepoUrl, setPendingRepoUrl] = useState("");
   const [pendingRepoBranch, setPendingRepoBranch] = useState("");
@@ -224,11 +234,49 @@ export function NewProjectButton({
   const [checkout, setCheckout] = useState<{ key: string; path: string } | null>(null);
   const [repositorySubmitting, setRepositorySubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
+  const [factoryEnabledChoice, setFactoryEnabledChoice] = useState<boolean | null>(null);
+  const [factoryProject, setFactoryProject] = useState<Project | null>(null);
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const [model, setModel] = useState(NO_RUN_ON_TARGET);
+  const [effort, setEffort] = useState(NO_RUN_ON_TARGET);
+  const [permissionMode, setPermissionMode] = useState(NO_RUN_ON_TARGET);
+  const agentPickerOpen = useRef(false);
+  const agentPickerClosedAt = useRef(0);
   const submissionGeneration = useRef(0);
   // Safari confirms an IME candidate with an Enter that isn't flagged as
   // composing, so track composition like the chat composer does.
   const isComposingRef = useRef(false);
   const serverInfo = useServerInfo();
+  const factoryAvailable = isFeatureEnabled(serverInfo, "factory");
+  const factoryEnabled = factoryEnabledChoice ?? factoryAvailable;
+  const choosingFactoryAgent = open && factoryAvailable && factoryEnabled;
+  const availableAgents = useAvailableAgents({
+    enabled: choosingFactoryAgent,
+    pinnedAgentIds: agentId ? [agentId] : [],
+  });
+  const roleModes = useFactoryRoleModes(choosingFactoryAgent && agentId !== null);
+  const selectedAgent = availableAgents.data?.find((agent) => agent.id === agentId);
+  const nativeAgent = nativeCodingAgentForAvailableAgent(selectedAgent);
+  const harness = nativeAgent?.harness ?? selectedAgent?.harness ?? null;
+  const supportsProjectModes =
+    factoryAvailable &&
+    factoryEnabled &&
+    serverInfo !== "loading" &&
+    serverInfo.factory_project_permission_modes === true;
+  const permissionModes = supportsProjectModes ? identityPermissionModes(harness, roleModes) : [];
+  const savedPermissionMode = permissionModes.find(({ value }) => value === permissionMode)?.value;
+  const roleModesLoading = choosingFactoryAgent && agentId !== null && roleModes === undefined;
+  const projectLeadIssue =
+    choosingFactoryAgent && agentId
+      ? homeProjectLeadIssue({
+          harness,
+          agentName: selectedAgent?.display_name ?? "this agent",
+          permissionMode: savedPermissionMode,
+          modesSaved: supportsProjectModes,
+          roleModes,
+        })
+      : null;
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const sandboxProviders =
@@ -236,29 +284,77 @@ export function NewProjectButton({
       ? sandboxProviderOptions(serverInfo)
       : [];
   const { data: projects = [] } = useProjects();
-  const createProject = useCreateProject();
+  const createFactoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
   const cloneRepository = useCloneHostRepository();
   const isPending =
-    createProject.isPending || createDirectory.isPending || cloneRepository.isPending;
+    createFactoryProject.createPending ||
+    createDirectory.isPending ||
+    cloneRepository.isPending ||
+    createFactoryProject.factoryPending;
+  const configurationDisabled =
+    repositorySubmitting ||
+    factoryProject !== null ||
+    (factoryAvailable && factoryEnabled && createFactoryProject.createPending);
 
   const onlineHosts = hosts.filter((host) => host.status === "online" && !host.sandbox_provider);
   const sandboxProvider = runOn === null ? undefined : sandboxHostChoiceProvider(runOn);
   const runsOnSandbox = sandboxProvider !== undefined;
   const hostTarget = runOn !== null && !runsOnSandbox ? runOn : null;
   const hostName = hosts.find((host) => host.host_id === hostTarget)?.name ?? "the host";
+  const modelChoices = useAgentModelChoices(
+    choosingFactoryAgent ? (selectedAgent ?? null) : null,
+    hostTarget ?? onlineHosts[0]?.host_id ?? null,
+    { poll: false },
+  );
+  const shownEffort = modelChoices.shownEffort(
+    effort === NO_RUN_ON_TARGET ? null : effort,
+    model === NO_RUN_ON_TARGET ? null : model,
+  );
   // Folder UI applies to host targets (and the legacy folder-only dialog).
   const folderMode = !runsOnSandbox && (!repositoryCreation || sourceMode === "folder");
+  const workingDirectoryRequired =
+    factoryAvailable && factoryEnabled && folderMode && hostTarget !== null;
   const repositoryMode = repositoryCreation && (runsOnSandbox || sourceMode === "repository");
+  const effectiveProvider =
+    sandboxProvider ?? (serverInfo !== "loading" ? serverInfo.sandbox_provider : null);
+  const repositoryCatalog =
+    serverInfo !== "loading" && effectiveProvider
+      ? (serverInfo.sandbox_provider_capabilities?.[effectiveProvider]?.repo_catalog ?? [])
+      : [];
+  const catalogMode =
+    factoryAvailable && factoryEnabled && runsOnSandbox && repositoryCatalog.length > 0;
   const selectedRepository = repositories[0];
-  const repoUrl = repositoryMode ? (selectedRepository?.url ?? pendingRepoUrl).trim() : "";
-  const repoBranch = repositoryMode
-    ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+  const draftRepositoryUrl = (selectedRepository?.url ?? pendingRepoUrl).trim();
+  const catalogRepository = repositoryCatalog.find((repo) =>
+    isSandboxRepoInCatalog(draftRepositoryUrl, [repo]),
+  );
+  const unsupportedRepository = catalogMode && draftRepositoryUrl !== "" && !catalogRepository;
+  const repoUrl = repositoryMode
+    ? (catalogMode
+        ? (catalogRepository?.url ?? "")
+        : (selectedRepository?.url ?? pendingRepoUrl)
+      ).trim()
     : "";
+  const repoBranch =
+    repositoryMode && !catalogMode
+      ? (selectedRepository ? selectedRepository.branch : pendingRepoBranch).trim()
+      : "";
   const repoName = repoUrl === "" ? null : deriveRepoName(repoUrl);
   const destinationDefault = repoName ? joinPath(cloneParent, repoName) : "";
   const destinationShown = destinationOverride ?? destinationDefault;
   const folderCreationDisabled = isPending || (!hostsLoading && hostTarget === null);
+  // A folder the user already picked wins over the Factory default.
+  const createWorkspaceFolder =
+    createWorkspaceFolderChoice ?? (workingDirectoryRequired && workspace === null);
+  // A Factory project's folder goes under one parent, with -2, -3, … added when the name is taken.
+  const nameFolderPath = workingDirectoryRequired
+    ? `${PROJECT_FOLDER_PARENT}/${projectFolderSlug(name)}`
+    : joinPath("~", name.trim() || "Project name");
+
+  useEffect(() => {
+    if (open && workingDirectoryRequired) setWorkingDirectoryOpen(true);
+  }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
     if (open && runOn === null && hostId !== null) {
@@ -266,14 +362,116 @@ export function NewProjectButton({
     }
   }, [runOn, hostId, open]);
 
+  useEffect(() => {
+    // Only replaces the Factory project-named default; plain projects stay folder-free.
+    if (!open || !workingDirectoryRequired || hostTarget === null) return;
+    let checked = rememberedWorkspaces.current.get(hostTarget);
+    if (!checked) {
+      const path = readLastProjectWorkspace(hostTarget);
+      checked = path
+        ? checkHostDirectory(hostTarget, path).then((error) => (error === null ? path : null))
+        : Promise.resolve(null);
+      rememberedWorkspaces.current.set(hostTarget, checked);
+    }
+    let current = true;
+    const edit = workspaceEdit.current;
+    void checked.then((path) => {
+      if (!current || path === null || edit !== workspaceEdit.current) return;
+      // Built outside the updater: StrictMode may run an updater twice.
+      const preselected = { hostId: hostTarget, path };
+      preselectedWorkspace.current = preselected;
+      setWorkspace((selected) => selected ?? preselected);
+      setWorkingDirectoryOpen(true);
+    });
+    return () => {
+      current = false;
+    };
+  }, [open, workingDirectoryRequired, hostTarget]);
+
+  useEffect(() => {
+    // A plain project saves no folder unless the user picks one.
+    if (workingDirectoryRequired || preselectedWorkspace.current === null) return;
+    const preselected = preselectedWorkspace.current;
+    preselectedWorkspace.current = null;
+    setWorkspace((selected) => (selected === preselected ? null : selected));
+    setWorkingDirectoryOpen(false);
+  }, [workingDirectoryRequired]);
+
+  useEffect(
+    () => () => {
+      submissionGeneration.current += 1;
+    },
+    [],
+  );
+  const finishCreation = (project: Project, factory = false, leadSessionId?: string) => {
+    submissionGeneration.current += 1;
+    setOpen(false);
+    setName("");
+    setIcon(undefined);
+    setRunOn(null);
+    runOnPicked.current = false;
+    setSourceMode("folder");
+    setWorkspace(null);
+    setWorkingDirectoryOpen(false);
+    setCreatedWorkspace(null);
+    setWorkspacePickerOpen(false);
+    setCreateWorkspaceFolder(null);
+    setRepositories([]);
+    setPendingRepoUrl("");
+    setPendingRepoBranch("");
+    setDestinationOverride(null);
+    setParentPickerOpen(false);
+    setCheckout(null);
+    setRepositorySubmitting(false);
+    setSubmitError(null);
+    setRuntimeIssue(null);
+    onCreated(project.name, { id: project.id, factory, leadSessionId });
+    setFactoryProject(null);
+    setFactoryEnabledChoice(null);
+  };
+
+  // The project exists, so the dialog stays open to retry its Factory setup.
+  const showFactorySetupError = (error: FactorySetupError) => {
+    const runtimeGuidance = factoryRuntimeConfigErrorMessage(error.cause);
+    const detail = runtimeGuidance ? ` ${runtimeGuidance}` : "";
+    setSubmitError(
+      `${error.message}${detail} Retry, or close this dialog and edit the created project's settings.`,
+    );
+    setRepositorySubmitting(false);
+  };
+
+  const retryFactorySetup = async (project: Project) => {
+    const submission = submissionGeneration.current;
+    setSubmitError(null);
+    try {
+      const created = await createFactoryProject.enableFactory(project, {
+        isCurrent: () => submission === submissionGeneration.current,
+      });
+      if (created) finishCreation(created.project, created.factory, created.leadSessionId);
+    } catch (error) {
+      if (error instanceof FactorySetupError) showFactorySetupError(error);
+    }
+  };
+
   const submit = async () => {
+    if (createFactoryProject.factoryInFlight() || isPending || repositorySubmitting) return;
+    if (factoryProject) {
+      if (factoryAvailable) await retryFactorySetup(factoryProject);
+      return;
+    }
+    if (roleModesLoading) return;
+    if (projectLeadIssue) {
+      setSubmitError(projectLeadIssue);
+      return;
+    }
     const trimmed = name.trim();
-    if (trimmed === "" || isPending || repositorySubmitting) return;
+    if (trimmed === "") return;
+    workspaceEdit.current += 1;
     const submission = ++submissionGeneration.current;
     setSubmitError(null);
 
-    // Label-only legacy projects (no id) can be promoted to a project of the same name.
-    if (projects.some((project) => project.id !== null && project.name === trimmed)) {
+    // Existing project names must be unique before repository setup starts.
+    if (projects.some((project) => project.name === trimmed)) {
       setSubmitError("A project with this name already exists. Use a different name.");
       return;
     }
@@ -282,6 +480,19 @@ export function NewProjectButton({
     const destination = (destinationOverride ?? destinationDefault).trim();
     const locking = repositoryMode && url !== "";
     if (repositoryMode) {
+      if (unsupportedRepository) {
+        setSubmitError(
+          `${sandboxOptionLabel(effectiveProvider)} can't open this repository. Pick one above, or choose your own laptop or devbox.`,
+        );
+        return;
+      }
+      if (!catalogMode && selectedRepository && pendingRepoUrl.trim() !== "") {
+        setSubmitError(
+          sandboxRepoProblem(pendingRepoUrl, "")?.message ??
+            "Add or clear the repository URL before creating the project.",
+        );
+        return;
+      }
       // Also catches a branch typed without a URL.
       const problem = sandboxRepoProblem(url, branch);
       if (problem) {
@@ -307,8 +518,11 @@ export function NewProjectButton({
     }
 
     let selectedWorkspace = folderMode ? workspace : null;
+    // Captured now: a folder filled in from memory isn't a new pick to remember.
+    const workspacePicked =
+      selectedWorkspace !== null && selectedWorkspace !== preselectedWorkspace.current;
     if (folderMode && createWorkspaceFolder) {
-      if (!isSinglePathComponent(trimmed)) {
+      if (!workingDirectoryRequired && !isSinglePathComponent(trimmed)) {
         setSubmitError("Use a project name without slashes or dot segments to create a folder.");
         return;
       }
@@ -316,17 +530,29 @@ export function NewProjectButton({
         setSubmitError("Connect a host before creating a working directory.");
         return;
       }
-      if (createdWorkspace?.hostId === hostTarget && createdWorkspace.projectName === trimmed) {
+      if (
+        createdWorkspace?.hostId === hostTarget &&
+        createdWorkspace.projectName === trimmed &&
+        createdWorkspace.defaultFolder === workingDirectoryRequired
+      ) {
         selectedWorkspace = createdWorkspace;
       } else {
         try {
-          const path = await createDirectory.mutateAsync({
-            hostId: hostTarget,
-            path: joinPath("~", trimmed),
-          });
+          // A retry after a taken name must not reach a host the user has since left.
+          const create = (folder: string) =>
+            submission === submissionGeneration.current
+              ? createDirectory.mutateAsync({ hostId: hostTarget, path: folder })
+              : Promise.reject(new Error("The project submission was replaced."));
+          const path = workingDirectoryRequired
+            ? await createProjectFolder(trimmed, create)
+            : await create(joinPath("~", trimmed));
           if (submission !== submissionGeneration.current) return;
           selectedWorkspace = { hostId: hostTarget, path };
-          setCreatedWorkspace({ ...selectedWorkspace, projectName: trimmed });
+          setCreatedWorkspace({
+            ...selectedWorkspace,
+            projectName: trimmed,
+            defaultFolder: workingDirectoryRequired,
+          });
         } catch (error) {
           if (submission !== submissionGeneration.current) return;
           setSubmitError(friendlyDirectoryError(error));
@@ -361,7 +587,7 @@ export function NewProjectButton({
       }
     }
 
-    const config: ProjectConfig = {};
+    const config: FactoryProjectPlacement = {};
     if (icon) config.icon = icon;
     if (runsOnSandbox) {
       config.host_id = SANDBOX_HOST_CHOICE;
@@ -373,63 +599,105 @@ export function NewProjectButton({
       } else if (selectedWorkspace) {
         config.host_id = selectedWorkspace.hostId;
         config.workspace = selectedWorkspace.path;
-      } else if (runOnPicked.current || repositoryMode) {
+      } else if (runOnPicked.current || repositoryMode || (factoryAvailable && factoryEnabled)) {
         config.host_id = hostTarget;
       }
     }
     if (locking) config.repository = branch ? { url, branch } : { url };
-
-    createProject.mutate(
-      { name: trimmed, config: Object.keys(config).length > 0 ? config : undefined },
-      {
-        onSuccess: (project) => {
-          if (submission !== submissionGeneration.current) return;
-          submissionGeneration.current += 1;
-          setOpen(false);
-          setName("");
-          setIcon(undefined);
-          setRunOn(null);
-          runOnPicked.current = false;
-          setSourceMode("folder");
-          setWorkspace(null);
-          setCreatedWorkspace(null);
-          setWorkspacePickerOpen(false);
-          setCreateWorkspaceFolder(false);
-          setRepositories([]);
-          setPendingRepoUrl("");
-          setPendingRepoBranch("");
-          setDestinationOverride(null);
-          setParentPickerOpen(false);
-          setCheckout(null);
-          setRepositorySubmitting(false);
-          setSubmitError(null);
-          onCreated(project.name);
+    setRuntimeIssue(null);
+    const isCurrent = () => submission === submissionGeneration.current;
+    try {
+      const created = await createFactoryProject.create(
+        {
+          name: trimmed,
+          config,
+          factory: factoryEnabled,
+          roleModes,
+          ...(factoryAvailable && factoryEnabled && agentId
+            ? {
+                launch: {
+                  agentId,
+                  harness,
+                  model:
+                    modelChoices.harnessTakesModel && model !== NO_RUN_ON_TARGET
+                      ? model
+                      : undefined,
+                  effort:
+                    shownEffort.options !== null ? (shownEffort.value ?? undefined) : undefined,
+                  permissionMode: savedPermissionMode,
+                },
+              }
+            : {}),
         },
-        onError: (error) => {
-          if (submission !== submissionGeneration.current) return;
-          setRepositorySubmitting(false);
-          if (checkoutPath !== null) {
-            setSubmitError(
-              `${friendlyProjectError(error)} The repository is already checked out at ${checkoutPath}.`,
-            );
-          }
+        {
+          isCurrent,
+          onCreated: (project, factory) => {
+            // Remember a Factory project's picked folder, not one made for its name.
+            if (
+              factory &&
+              workingDirectoryRequired &&
+              !createWorkspaceFolder &&
+              workspacePicked &&
+              selectedWorkspace &&
+              config.workspace
+            ) {
+              writeLastProjectWorkspace(selectedWorkspace.hostId, selectedWorkspace.path);
+            }
+            if (factory) setFactoryProject(project);
+          },
         },
-      },
-    );
+      );
+      if (created) finishCreation(created.project, created.factory, created.leadSessionId);
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof FactorySetupError) {
+        showFactorySetupError(error);
+        return;
+      }
+      setRepositorySubmitting(false);
+      if (error instanceof FactoryRuntimeConfigError) {
+        setRuntimeIssue(error.issue);
+      } else if (error instanceof FactoryProjectSettingsError) {
+        setSubmitError(error.message);
+      } else if (checkoutPath !== null) {
+        setSubmitError(
+          `${friendlyProjectError(error)} The repository is already checked out at ${checkoutPath}.`,
+        );
+      }
+    }
   };
 
-  // A fresh dialog each time it opens.
+  // Start fresh unless the open dialog still needs to finish its Factory setup.
   const openDialog = () => {
+    if (
+      open &&
+      (factoryProject !== null ||
+        createFactoryProject.factoryInFlight() ||
+        (factoryAvailable && factoryEnabled && isPending))
+    )
+      return;
     submissionGeneration.current += 1;
+    rememberedWorkspaces.current.clear();
+    preselectedWorkspace.current = null;
+    workspaceEdit.current += 1;
     setName("");
+    setFactoryEnabledChoice(null);
+    setFactoryProject(null);
+    setAgentId(null);
+    setModel(NO_RUN_ON_TARGET);
+    setEffort(NO_RUN_ON_TARGET);
+    setPermissionMode(NO_RUN_ON_TARGET);
+    agentPickerOpen.current = false;
+    agentPickerClosedAt.current = 0;
     setIcon(undefined);
     setRunOn(hostId);
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);
+    setWorkingDirectoryOpen(false);
     setCreatedWorkspace(null);
     setWorkspacePickerOpen(false);
-    setCreateWorkspaceFolder(false);
+    setCreateWorkspaceFolder(null);
     setRepositories([]);
     setPendingRepoUrl("");
     setPendingRepoBranch("");
@@ -439,15 +707,44 @@ export function NewProjectButton({
     setCheckout(null);
     setRepositorySubmitting(false);
     setSubmitError(null);
+    setRuntimeIssue(null);
     setOpen(true);
   };
+  const openDialogRef = useRef(openDialog);
+  openDialogRef.current = openDialog;
+  const paletteCommands = useMemo<PaletteCommand[]>(
+    () =>
+      inPalette
+        ? [
+            {
+              id: "project.new",
+              label: "New project…",
+              icon: FolderPlusIcon,
+              keywords: ["project", "folder", "create", "add"],
+              // The dialog takes focus once the palette has closed.
+              movesFocus: true,
+              run: () => openDialogRef.current(),
+            },
+          ]
+        : NO_COMMANDS,
+    [inPalette],
+  );
+  // Each button's own key: one that doesn't offer the command (Canvas) never withdraws another's.
+  const paletteSource = `new-project:${useId()}`;
+  useQuickPickPaletteCommands(paletteSource, "Project", paletteCommands);
 
   const dialog = (
     <Dialog
       open={open}
       onOpenChange={(next) => {
         // A clone or save in flight keeps the dialog open until it settles.
-        if (!next && repositorySubmitting) return;
+        if (
+          !next &&
+          (repositorySubmitting ||
+            createFactoryProject.factoryInFlight() ||
+            (factoryAvailable && factoryEnabled && isPending))
+        )
+          return;
         if (!next) {
           submissionGeneration.current += 1;
         }
@@ -461,6 +758,17 @@ export function NewProjectButton({
     >
       <DialogContent
         className="sm:max-w-lg"
+        onInteractOutside={(event) => {
+          if (
+            factoryAvailable &&
+            factoryEnabled &&
+            shouldGuardDialogDismiss(event.target, {
+              selectOpen: agentPickerOpen.current,
+              msSinceSelectClose: Date.now() - agentPickerClosedAt.current,
+            })
+          )
+            event.preventDefault();
+        }}
         onClick={(e) => e.stopPropagation()}
         // emoji-mart preventDefaults the pointer event, so Radix's own
         // outside-dismissal never fires for clicks elsewhere in the modal.
@@ -483,7 +791,7 @@ export function NewProjectButton({
             Create a project, then file sessions into it from a session's menu.
           </DialogDescription>
         </DialogHeader>
-        <fieldset disabled={repositorySubmitting} className="contents">
+        <fieldset disabled={configurationDisabled} className="contents">
           {/* One combined control: emoji tile (left) + name (right) share a
             single border, so it reads as a single input. */}
           <div className="flex items-stretch overflow-hidden rounded-lg border border-input">
@@ -561,7 +869,7 @@ export function NewProjectButton({
               <Select
                 value={runOn ?? NO_RUN_ON_TARGET}
                 // Radix opens on pointerdown without checking the fieldset's disabled state.
-                disabled={repositorySubmitting}
+                disabled={configurationDisabled}
                 onValueChange={(next) => {
                   runOnPicked.current = true;
                   if (next !== runOn) {
@@ -569,12 +877,13 @@ export function NewProjectButton({
                     submissionGeneration.current += 1;
                     setWorkspace(null);
                     setCreatedWorkspace(null);
-                    setCreateWorkspaceFolder(false);
+                    setCreateWorkspaceFolder(null);
                     setCloneParent("~");
                     setDestinationOverride(null);
                   }
                   setRunOn(next);
                   setSubmitError(null);
+                  setRuntimeIssue(null);
                 }}
               >
                 <SelectTrigger id="new-project-run-on" className="w-full data-[size=default]:h-10">
@@ -633,34 +942,67 @@ export function NewProjectButton({
           )}
           {repositoryMode && (
             <div className="flex flex-col gap-2" data-testid="new-project-repository">
-              <SandboxRepositoryPicker
-                selections={repositories}
-                onChange={(next) => {
-                  // The picker adds a URL with a blank branch; keep the branch typed for it.
-                  const typedBranch = pendingRepoBranch.trim();
-                  if (repositories.length === 0) {
-                    setRepositories(
-                      next.map((repo) =>
-                        repo.branch === "" && typedBranch !== ""
-                          ? { ...repo, branch: typedBranch }
-                          : repo,
-                      ),
-                    );
+              {catalogMode ? (
+                <Select
+                  value={repoUrl || draftRepositoryUrl || NO_RUN_ON_TARGET}
+                  disabled={configurationDisabled}
+                  onValueChange={(value) => {
+                    setRepositories(value === NO_RUN_ON_TARGET ? [] : [{ url: value, branch: "" }]);
+                    setPendingRepoUrl("");
                     setPendingRepoBranch("");
-                  } else {
-                    setRepositories(next);
-                  }
-                  setSubmitError(null);
-                }}
-                maxRepos={1}
-                pendingUrl={pendingRepoUrl}
-                onPendingUrlChange={(url) => {
-                  setPendingRepoUrl(url);
-                  setSubmitError(null);
-                }}
-                testIdPrefix="new-project-repo"
-              />
-              {repositories.length === 0 && (
+                    setSubmitError(null);
+                  }}
+                >
+                  <SelectTrigger
+                    aria-label="Repository"
+                    className="w-full data-[size=default]:h-10"
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value={NO_RUN_ON_TARGET}>Provider default</SelectItem>
+                    {unsupportedRepository && (
+                      <SelectItem value={draftRepositoryUrl} disabled>
+                        {draftRepositoryUrl}
+                      </SelectItem>
+                    )}
+                    {repositoryCatalog.map((repo) => (
+                      <SelectItem key={repo.url} value={repo.url}>
+                        {repo.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <SandboxRepositoryPicker
+                  selections={repositories}
+                  onChange={(next) => {
+                    // The picker adds a URL with a blank branch; keep the branch typed for it.
+                    const typedBranch = pendingRepoBranch.trim();
+                    if (repositories.length === 0) {
+                      setRepositories(
+                        next.map((repo) =>
+                          repo.branch === "" && typedBranch !== ""
+                            ? { ...repo, branch: typedBranch }
+                            : repo,
+                        ),
+                      );
+                      setPendingRepoBranch("");
+                    } else {
+                      setRepositories(next);
+                    }
+                    setSubmitError(null);
+                  }}
+                  maxRepos={1}
+                  pendingUrl={pendingRepoUrl}
+                  onPendingUrlChange={(url) => {
+                    setPendingRepoUrl(url);
+                    setSubmitError(null);
+                  }}
+                  testIdPrefix="new-project-repo"
+                />
+              )}
+              {!catalogMode && repositories.length === 0 && (
                 <input
                   aria-label="Branch"
                   placeholder="Default branch"
@@ -721,11 +1063,13 @@ export function NewProjectButton({
             </div>
           )}
           {folderMode && (
-            <Collapsible>
+            <Collapsible open={workingDirectoryOpen} onOpenChange={setWorkingDirectoryOpen}>
               <CollapsibleTrigger className="group flex w-full cursor-pointer items-center gap-1 rounded-sm text-left outline-none focus-visible:ring-3 focus-visible:ring-ring/50">
                 <span className="font-medium text-ui">
                   Working directory{" "}
-                  <span className="font-normal text-muted-foreground">(optional)</span>
+                  <span className="font-normal text-muted-foreground">
+                    ({workingDirectoryRequired ? "required" : "optional"})
+                  </span>
                 </span>
                 <ChevronRightIcon className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 ease-out group-data-[state=open]:rotate-90" />
               </CollapsibleTrigger>
@@ -740,8 +1084,10 @@ export function NewProjectButton({
                     id="new-project-create-workspace"
                     checked={createWorkspaceFolder}
                     onCheckedChange={(checked) => {
+                      workspaceEdit.current += 1;
                       setCreateWorkspaceFolder(checked === true);
                       setSubmitError(null);
+                      setRuntimeIssue(null);
                     }}
                     disabled={folderCreationDisabled}
                   />
@@ -752,9 +1098,7 @@ export function NewProjectButton({
                   type="button"
                   data-testid="new-project-workspace"
                   aria-label={`Working directory: ${
-                    createWorkspaceFolder
-                      ? joinPath("~", name.trim() || "Project name")
-                      : workspace?.path || "Not selected"
+                    createWorkspaceFolder ? nameFolderPath : workspace?.path || "Not selected"
                   }`}
                   onClick={() => setWorkspacePickerOpen(true)}
                   disabled={createWorkspaceFolder || hostTarget === null || isPending}
@@ -764,7 +1108,7 @@ export function NewProjectButton({
                     <FolderOpenIcon className="size-4 shrink-0 text-muted-foreground" />
                     <span className="truncate">
                       {createWorkspaceFolder
-                        ? joinPath("~", name.trim() || "Project name")
+                        ? nameFolderPath
                         : workspace?.path || (hostsLoading ? "Loading hosts…" : "Choose a folder…")}
                     </span>
                   </span>
@@ -777,7 +1121,10 @@ export function NewProjectButton({
                   initialPath={workspace?.path}
                   onConfirm={(path) => {
                     if (hostTarget !== null) {
+                      workspaceEdit.current += 1;
+                      preselectedWorkspace.current = null;
                       setWorkspace({ hostId: hostTarget, path });
+                      setRuntimeIssue(null);
                     }
                   }}
                   description="Choose a default working directory for sessions in this project."
@@ -785,9 +1132,59 @@ export function NewProjectButton({
               </CollapsibleContent>
             </Collapsible>
           )}
-          {(submitError || createProject.isError) && (
+          {factoryAvailable && (
+            <FactoryOptInControl
+              owner
+              checked={factoryEnabled}
+              disabled={isPending || configurationDisabled}
+              onCheckedChange={(enabled) => {
+                setFactoryEnabledChoice(enabled);
+                setRuntimeIssue(null);
+              }}
+              saveImmediately={false}
+            />
+          )}
+          {factoryAvailable && factoryEnabled && (
+            <ProjectAgentFields
+              testIdPrefix="new-project"
+              modelCatalogEmptyHint="No model catalog available — connect a host to choose from its models"
+              agentId={agentId}
+              setAgentId={setAgentId}
+              model={model}
+              setModel={setModel}
+              effort={effort}
+              setEffort={setEffort}
+              permissionMode={permissionMode}
+              setPermissionMode={setPermissionMode}
+              agents={availableAgents.data ?? []}
+              choices={modelChoices}
+              permissionHarness={harness}
+              supportsProjectModes={supportsProjectModes}
+              roleModes={roleModes}
+              loading={availableAgents.isPending || availableAgents.isPlaceholderData}
+              entriesFailed={availableAgents.isError}
+              host={hosts.find((host) => host.host_id === hostTarget)}
+              sandboxSelected={runsOnSandbox}
+              disabled={isPending || configurationDisabled}
+              onDropdownOpenChange={(next) => {
+                agentPickerOpen.current = next;
+                if (!next) agentPickerClosedAt.current = Date.now();
+              }}
+            />
+          )}
+          {roleModesLoading && (
+            <p role="status" className="text-ui text-muted-foreground">
+              Loading agent permissions…
+            </p>
+          )}
+          {runtimeIssue && (
             <p className="text-ui text-destructive" role="alert">
-              {submitError ?? friendlyProjectError(createProject.error)}
+              {runtimeIssue.message}
+            </p>
+          )}
+          {(submitError || createFactoryProject.createError !== null) && (
+            <p className="text-ui text-destructive" role="alert">
+              {submitError ?? friendlyProjectError(createFactoryProject.createError)}
             </p>
           )}
         </fieldset>
@@ -798,16 +1195,22 @@ export function NewProjectButton({
             onClick={() => setOpen(false)}
             disabled={isPending || repositorySubmitting}
           >
-            Cancel
+            {factoryProject ? "Close" : "Cancel"}
           </Button>
           <Button
             type="button"
             data-testid="new-project-confirm"
             loading={isPending}
-            disabled={name.trim() === "" || isPending || repositorySubmitting}
+            disabled={
+              (factoryProject === null && name.trim() === "") ||
+              isPending ||
+              repositorySubmitting ||
+              (factoryProject === null && roleModesLoading) ||
+              (factoryProject !== null && !factoryAvailable)
+            }
             onClick={() => void submit()}
           >
-            Create
+            {factoryProject ? "Retry Factory setup" : "Create"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -838,4 +1241,4 @@ export function NewProjectButton({
       {dialog}
     </>
   );
-}
+});

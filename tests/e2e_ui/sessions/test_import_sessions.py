@@ -85,7 +85,8 @@ def test_settings_import_panel_shows_compact_summary(
 
     expect(page.get_by_test_id("import-result")).to_contain_text("Imported 35", timeout=30_000)
     panel = page.get_by_test_id("import-sessions-panel")
-    expect(panel.get_by_role("list")).to_have_count(0)
+    result_rows = panel.get_by_test_id("import-result-sessions").get_by_role("listitem")
+    expect(result_rows).to_have_count(35)
     expect(panel.get_by_role("link", name="View sessions")).to_have_attribute("href", "/")
     assert captured["post"] == {"host_id": _HOST_ID, "source": "all", "limit": 50}
 

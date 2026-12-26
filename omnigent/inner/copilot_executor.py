@@ -47,6 +47,13 @@ the "Copilot Requests" permission, or an OAuth token from the GitHub CLI (``gh``
 ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN`` (the same precedence
 the bundled CLI uses). Classic ``ghp_`` tokens are not accepted by Copilot.
 
+With a :class:`CopilotGatewayConfig`, the session instead uses the SDK's
+bring-your-own-provider mode against the Databricks Unity Gateway: each model is
+sent to the gateway surface its family speaks, authenticated by a bearer token
+minted from the configured shell command and re-minted on its refresh interval.
+A :class:`CopilotProviderConfig` does the same for any Anthropic- or
+OpenAI-compatible endpoint (a LiteLLM proxy, OpenRouter, a local server).
+
 Requirements:
     The ``github-copilot-sdk`` package must be installed (it bundles the
     Copilot CLI binary it drives as a backing server). Installed via the
@@ -57,9 +64,13 @@ Requirements:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
+import re
+import signal
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,6 +125,166 @@ _AMBIENT_HOST = os.environ.get(COPILOT_HOST_ENV_VAR) or None
 # pass a generous finite bound: a wedged turn surfaces a timeout error instead
 # of hanging forever. The runner enforces its own per-turn timeout on top.
 _SEND_TIMEOUT_S = 3600.0
+
+
+# Bound on one run of the gateway's bearer-token command.
+_GATEWAY_AUTH_TIMEOUT_S = 60.0
+
+# Re-mint the gateway bearer at a turn boundary once it is this old, matching
+# the other gateway harnesses. The SDK cannot swap it mid-``send_and_wait``.
+_GATEWAY_AUTH_REFRESH_S = 900.0
+
+
+@dataclass(frozen=True)
+class CopilotGatewayConfig:
+    """Databricks Unity Gateway transport for a BYOK Copilot session.
+
+    :param host: Workspace origin, e.g. ``"https://workspace.example.com"``.
+    :param auth_command: Shell command that prints a bearer token.
+    :param refresh_interval_s: Seconds after which the bearer is re-minted.
+    """
+
+    host: str
+    auth_command: str
+    refresh_interval_s: float = _GATEWAY_AUTH_REFRESH_S
+
+    def base_url(self, surface: str) -> str:
+        """Return the gateway base URL for *surface* on this workspace."""
+        path = {
+            "anthropic": "ai-gateway/anthropic",
+            "openai": "ai-gateway/codex/v1",
+            "mlflow": "ai-gateway/mlflow/v1",
+        }[surface]
+        return f"{self.host.rstrip('/')}/{path}"
+
+
+@dataclass(frozen=True)
+class CopilotProviderConfig:
+    """An Anthropic- or OpenAI-compatible endpoint for a BYOK Copilot session.
+
+    :param type: SDK provider type, ``"anthropic"`` or ``"openai"``.
+    :param base_url: Endpoint URL, e.g. ``"https://llm.example.com/v1"``.
+    :param auth_command: Shell command that prints the bearer token.
+    :param wire_api: ``"completions"`` or ``"responses"`` for ``openai``;
+        ``None`` uses the SDK default.
+    :param refresh_interval_s: Seconds after which the bearer is re-minted.
+    """
+
+    type: str
+    base_url: str
+    auth_command: str
+    wire_api: str | None = None
+    refresh_interval_s: float = _GATEWAY_AUTH_REFRESH_S
+
+    def provider_config(self, bearer_token: str) -> dict[str, object]:
+        """Build the SDK ``ProviderConfig`` for this endpoint."""
+        provider: dict[str, object] = {"type": self.type, "base_url": self.base_url}
+        if self.type == "anthropic":
+            # Anthropic's own API reads ``x-api-key`` and gateways read the
+            # bearer, so send both, as Claude Code does for a key helper.
+            provider["api_key"] = bearer_token
+            provider["headers"] = {"Authorization": f"Bearer {bearer_token}"}
+        else:
+            provider["bearer_token"] = bearer_token
+        if self.wire_api:
+            provider["wire_api"] = self.wire_api
+        return provider
+
+
+def _gateway_wire_model(model: str) -> str:
+    """Return the gateway endpoint name for *model*, dropping a ``databricks/`` route prefix."""
+    # ``is_databricks_model_id`` accepts the route prefix in any case.
+    return re.sub(r"^databricks/", "", model, flags=re.IGNORECASE)
+
+
+def gateway_provider_config(
+    gateway: CopilotGatewayConfig, model: str, bearer_token: str
+) -> dict[str, object]:
+    """Build the SDK ``ProviderConfig`` that sends *model* to its gateway surface.
+
+    Claude models use the Anthropic Messages surface, GPT and Responses-only
+    families the Codex Responses surface, and every other model MLflow chat
+    completions.
+
+    :param gateway: The gateway transport.
+    :param model: Gateway model id, e.g. ``"databricks-claude-sonnet-4-6"``.
+    :param bearer_token: A freshly minted workspace bearer token.
+    :returns: A ``ProviderConfig`` mapping for ``create_session(provider=...)``.
+    """
+    from omnigent.databricks_ai_gateway import (
+        COPILOT_AGENT,
+        gateway_attribution_headers,
+        is_ug_route,
+    )
+    from omnigent.models.pi_model_compatibility import (
+        DatabricksPiSurface,
+        databricks_pi_surface_for_model,
+    )
+    from omnigent.telemetry.surface import harness_client_surface
+
+    surface = databricks_pi_surface_for_model(model)
+    provider: dict[str, object]
+    if surface is DatabricksPiSurface.ANTHROPIC:
+        provider = {"type": "anthropic", "base_url": gateway.base_url("anthropic")}
+    elif surface is DatabricksPiSurface.RESPONSES:
+        provider = {
+            "type": "openai",
+            "wire_api": "responses",
+            "base_url": gateway.base_url("openai"),
+        }
+    else:
+        provider = {
+            "type": "openai",
+            "wire_api": "completions",
+            "base_url": gateway.base_url("mlflow"),
+        }
+    provider["bearer_token"] = bearer_token
+    provider["headers"] = gateway_attribution_headers(
+        COPILOT_AGENT,
+        via_ug=is_ug_route(gateway.host),
+        client_surface=harness_client_surface(),
+    )
+    return provider
+
+
+_DATABRICKS_TOKEN_SOURCE = "the Databricks gateway"
+_DATABRICKS_TOKEN_FIX = "run `databricks auth login` for this workspace and retry"
+
+
+async def _mint_gateway_token(
+    command: str,
+    *,
+    source: str = _DATABRICKS_TOKEN_SOURCE,
+    fix: str = _DATABRICKS_TOKEN_FIX,
+) -> str:
+    """Run a bearer-token command; its output never reaches errors or logs.
+
+    :param command: Shell command that prints the token.
+    :param source: What the token is for, used in error messages.
+    :param fix: What the user should do when no token is printed.
+    """
+    process = await asyncio.create_subprocess_exec(
+        "sh",
+        "-c",
+        command,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), _GATEWAY_AUTH_TIMEOUT_S)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        # The helper's children may keep stdout open after its shell exits.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        await process.communicate()
+        if isinstance(exc, TimeoutError):
+            raise RuntimeError(f"{source} token command timed out") from None
+        raise
+    token = stdout.decode().strip()
+    if process.returncode != 0 or not token:
+        raise RuntimeError(f"{source} token command returned no token; {fix}")
+    return token
 
 
 def _resolve_model(model: str | None) -> str | None:
@@ -278,6 +449,8 @@ def _encode_tool_result(result: object) -> object:
 class _CopilotSession(Protocol):
     """SDK session methods used by the executor."""
 
+    session_id: str
+
     def on(self, callback: Callable[[object], None]) -> Callable[[], None]:
         pass
 
@@ -299,6 +472,12 @@ class _CopilotSessionState:
     reasoning_effort: str | None = None
     tools_fingerprint: str | None = None
     has_sent_prompt: bool = False
+    # Gateway sessions only: the create-session arguments a token refresh
+    # resumes with, and when the current bearer was minted (monotonic seconds).
+    session_options: dict[str, Any] = field(default_factory=dict)  # type: ignore[explicit-any]
+    token_minted_at: float | None = None
+    # The provider config the session was created or last resumed with.
+    provider_config: dict[str, object] | None = None
     # call_id -> tool name, populated on TOOL_EXECUTION_START so the matching
     # TOOL_EXECUTION_COMPLETE (which carries only the id) can name its tool.
     call_names: dict[str, str] = field(default_factory=dict)
@@ -318,6 +497,8 @@ class CopilotExecutor(Executor):
         bundle_dir: Path | None = None,
         agent_name: str | None = None,
         skills_filter: str | list[str] = "all",
+        gateway: CopilotGatewayConfig | None = None,
+        provider: CopilotProviderConfig | None = None,
     ) -> None:
         """Create a CopilotExecutor.
 
@@ -337,14 +518,28 @@ class CopilotExecutor(Executor):
         :param agent_name: Optional agent name (reserved for parity).
         :param skills_filter: Accepted for parity; copilot has no skill
             mechanism wired here.
+        :param gateway: Route the session through the Databricks Unity Gateway
+            instead of GitHub's backend; no GitHub token is used.
+        :param provider: Route the session through an Anthropic- or
+            OpenAI-compatible endpoint instead of GitHub's backend; no GitHub
+            token is used. Mutually exclusive with *gateway*.
+        :raises ValueError: If both *gateway* and *provider* are set.
         """
+        if gateway is not None and provider is not None:
+            raise ValueError("CopilotExecutor takes a gateway or a provider, not both")
         reject_unsupported_harness_sandbox(os_env, "Copilot")
         self._cwd = cwd or (os_env.cwd if os_env is not None else None)
         self._os_env_spec = os_env
         self._model_override = model
-        # Resolved before the token: a GHE user's token must come from that host.
-        self._github_host = github_host or _configured_github_host()
-        self._github_token = github_token or _ambient_github_token(self._github_host)
+        self._gateway = gateway
+        self._provider = provider
+        if gateway is not None or provider is not None:
+            self._github_host: str | None = None
+            self._github_token: str | None = None
+        else:
+            # Resolved before the token: a GHE user's token must come from that host.
+            self._github_host = github_host or _configured_github_host()
+            self._github_token = github_token or _ambient_github_token(self._github_host)
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
@@ -490,7 +685,10 @@ class CopilotExecutor(Executor):
             PermissionDecisionReject,
         )
 
-        name, args = _permission_policy_input(request)
+        try:
+            name, args = _permission_policy_input(request, cwd=self._cwd)
+        except _PermissionPolicyInputError as exc:
+            return PermissionDecisionReject(feedback=f"Denied by Omnigent policy: {exc}")
 
         # Stage 1 — hard policy deny: block immediately, no elicitation.
         evaluator = self._policy_evaluator
@@ -550,11 +748,28 @@ class CopilotExecutor(Executor):
             os.environ[COPILOT_HOST_ENV_VAR] = self._github_host
         else:
             os.environ.pop(COPILOT_HOST_ENV_VAR, None)
-        client = CopilotClient(
-            github_token=self._github_token,
-            working_directory=cwd,
-            log_level="error",
-        )
+        provider: dict[str, object] | None = None
+        if self._gateway is not None or self._provider is not None:
+            if model is None:
+                raise ValueError(
+                    "the Databricks gateway needs a model; set executor.model to a "
+                    "Databricks serving endpoint id (databricks-*)"
+                    if self._gateway is not None
+                    else "the Copilot model provider needs a model; set executor.model "
+                    "or the provider's models.default"
+                )
+            provider = await self._byok_provider_config(model)
+            state.provider_config = provider
+            state.token_minted_at = time.monotonic()
+            client = CopilotClient(
+                working_directory=cwd, log_level="error", use_logged_in_user=False
+            )
+        else:
+            client = CopilotClient(
+                github_token=self._github_token,
+                working_directory=cwd,
+                log_level="error",
+            )
         try:
             # ``start()`` is inside the try: it spawns the bundled Copilot CLI
             # subprocess *before* connecting/verifying, and the SDK's own error
@@ -569,20 +784,65 @@ class CopilotExecutor(Executor):
             system_message = (
                 {"mode": "append", "content": system_prompt} if system_prompt else None
             )
-            session = await client.create_session(
-                model=model,
-                streaming=True,
-                system_message=system_message,
-                tools=self._make_tools(tools) or None,
-                on_permission_request=self._on_permission_request,
-                working_directory=cwd,
-                reasoning_effort=reasoning_effort or None,
-            )
+            session_options: dict[str, Any] = {  # type: ignore[explicit-any]
+                "model": model,
+                "streaming": True,
+                "system_message": system_message,
+                "tools": self._make_tools(tools) or None,
+                "on_permission_request": self._on_permission_request,
+                "working_directory": cwd,
+                "reasoning_effort": reasoning_effort or None,
+            }
+            if provider is not None:
+                # ``provider`` matches the SDK's ``ProviderConfig`` TypedDict, which
+                # lives in the optional dependency.
+                gateway_client: Any = client  # type: ignore[explicit-any]
+                session = await gateway_client.create_session(**session_options, provider=provider)
+            else:
+                session = await client.create_session(**session_options)
         except BaseException:
             await _safe_stop(client)
             raise
         state.client = client
         state.session = session
+        state.session_options = session_options
+
+    async def _byok_provider_config(self, model: str) -> dict[str, object]:
+        """Mint a bearer and build the SDK ``ProviderConfig`` for *model*."""
+        if self._gateway is not None:
+            token = await _mint_gateway_token(self._gateway.auth_command)
+            return gateway_provider_config(self._gateway, model, token)
+        provider = self._provider
+        if provider is None:
+            raise RuntimeError("the Copilot session has no model provider")
+        token = await _mint_gateway_token(
+            provider.auth_command,
+            source="the Copilot model provider",
+            fix="check the provider's api_key or auth_command and retry",
+        )
+        return provider.provider_config(token)
+
+    async def _refresh_gateway_token(self, state: _CopilotSessionState, model: str) -> None:
+        """Re-mint an aged gateway or provider bearer and resume the session with it.
+
+        Resuming keeps the conversation the SDK session already holds; only the
+        provider credential changes. Runs before each turn, so a single turn
+        that outlives the bearer it started with fails and the next re-mints.
+        """
+        transport = self._gateway or self._provider
+        if transport is None or state.session is None or state.token_minted_at is None:
+            return
+        if time.monotonic() - state.token_minted_at < transport.refresh_interval_s:
+            return
+        client: Any = state.client  # type: ignore[explicit-any]
+        provider = await self._byok_provider_config(model)
+        if provider != state.provider_config:
+            # A static key re-mints to the same bearer and needs no resume.
+            state.session = await client.resume_session(
+                state.session.session_id, **state.session_options, provider=provider
+            )
+            state.provider_config = provider
+        state.token_minted_at = time.monotonic()
 
     async def run_turn(
         self,
@@ -592,7 +852,14 @@ class CopilotExecutor(Executor):
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
         session_key = self._session_key(messages)
-        model = _resolve_model((config.model if config else None) or self._model_override)
+        requested_model = (config.model if config else None) or self._model_override
+        if self._gateway is not None and requested_model:
+            model: str | None = _gateway_wire_model(requested_model)
+        elif self._provider is not None:
+            # The provider's own model id, not a Copilot catalog id.
+            model = requested_model
+        else:
+            model = _resolve_model(requested_model)
         reasoning_effort = _resolve_reasoning_effort(config)
         tools_fp = _tools_fingerprint(tools)
         state = self._session_states.setdefault(session_key, _CopilotSessionState())
@@ -618,6 +885,8 @@ class CopilotExecutor(Executor):
 
         try:
             await self._ensure_session(state, model, tools, system_prompt, reasoning_effort)
+            if model is not None:
+                await self._refresh_gateway_token(state, model)
         except Exception as exc:  # noqa: BLE001 — surfaced as ExecutorError (CancelledError propagates)
             await self.close_session(session_key)
             yield ExecutorError(message=f"Failed to start copilot-sdk session: {exc}")
@@ -929,21 +1198,82 @@ def _coerce_args(raw: Any) -> dict[str, Any]:  # type: ignore[explicit-any]
     return {}
 
 
-def _permission_policy_input(request: Any) -> tuple[str, dict[str, Any]]:  # type: ignore[explicit-any]
-    """Map a Copilot ``PermissionRequest`` variant to a (name, arguments) policy input.
+class _PermissionPolicyInputError(ValueError):
+    """Malformed native request that lacks a policy-relevant argument."""
+
+
+def _normalize_copilot_write_path(path: str, *, cwd: str | None) -> str:
+    """Return the write destination the path policies should evaluate.
+
+    A destination that resolves beneath the session cwd is returned relative to
+    it, so worktree-scoped policies see the same relative path for an absolute
+    and a relative spelling. Missing parent directories are allowed: the path is
+    resolved through its deepest existing ancestor. A destination that resolves
+    outside the cwd (including through a symlink or ``..``) is returned as its
+    resolved absolute path, leaving the decision to the configured policies and
+    approvals (``worktree_guard`` denies absolute paths). Malformed or
+    unresolvable input fails closed.
+    """
+    if not path.strip() or "\x00" in path or "\\" in path or path.startswith("~"):
+        raise _PermissionPolicyInputError("Copilot write path is invalid.")
+
+    try:
+        root = Path(cwd or os.getcwd()).resolve(strict=True)
+        if not root.is_dir():
+            raise ValueError("working directory is not a directory")
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        resolved_target = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _PermissionPolicyInputError("Copilot write path cannot be resolved.") from exc
+
+    if not resolved_target.is_relative_to(root):
+        return resolved_target.as_posix()
+    relative_path = resolved_target.relative_to(root)
+    if not relative_path.parts:
+        raise _PermissionPolicyInputError("Copilot write path must name a file.")
+    first_segment = relative_path.parts[0]
+    if (
+        len(first_segment) >= 2
+        and first_segment[0].isascii()
+        and first_segment[0].isalpha()
+        and first_segment[1] == ":"
+    ):
+        raise _PermissionPolicyInputError("Copilot write path is invalid.")
+    return relative_path.as_posix()
+
+
+def _permission_policy_input(
+    request: Any, *, cwd: str | None = None
+) -> tuple[str, dict[str, Any]]:  # type: ignore[explicit-any]
+    """Map a Copilot ``PermissionRequest`` to canonical policy arguments.
 
     The permission-request union is non-uniform: only the ``mcp`` / ``custom-tool``
     / ``hook`` variants carry ``tool_name``, while ``shell`` / ``read`` / ``write``
-    / ``url`` identify themselves by their ``kind`` discriminator. Fall back to
-    ``kind`` for the name, and pass the variant's ``to_dict()`` (camelCase wire
-    form, carrying all fields) as the policy ``arguments``.
+    / ``url`` identify themselves by their ``kind`` discriminator. Preserve the
+    variant's ``to_dict()`` fields and add policy keys for native shell and writes.
     """
-    name = getattr(request, "tool_name", None) or getattr(request, "kind", None) or "tool"
+    kind = getattr(request, "kind", None)
+    name = getattr(request, "tool_name", None) or kind or "tool"
     try:
-        args = request.to_dict()
-    except Exception:  # noqa: BLE001 — defensive: hand the policy a best-effort dict
-        args = {}
-    return str(name), args if isinstance(args, dict) else {}
+        raw_args = request.to_dict()
+    except Exception:  # noqa: BLE001 — malformed guarded requests fail closed below
+        raw_args = {}
+    args = raw_args if isinstance(raw_args, dict) else {}
+
+    if kind == "shell":
+        command = args.get("fullCommandText")
+        if not isinstance(command, str) or not command.strip():
+            raise _PermissionPolicyInputError("Copilot shell request is missing its command.")
+        args["command"] = command
+    elif kind == "write":
+        path = args.get("fileName")
+        if not isinstance(path, str) or not path.strip():
+            raise _PermissionPolicyInputError("Copilot write request is missing its path.")
+        args["path"] = _normalize_copilot_write_path(path, cwd=cwd)
+
+    return str(name), args
 
 
 def _event_data(event: Any) -> dict[str, Any]:  # type: ignore[explicit-any]

@@ -20,8 +20,12 @@ Examples:
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
+from urllib.parse import unquote
+
+from omnigent.inner.datamodel import EgressRuleEntry, GrpcEgressRuleSpec
 
 # Strict DNS hostname grammar: ASCII letters, digits, dot, hyphen.
 #
@@ -67,38 +71,126 @@ def is_dns_safe_host(host: str) -> bool:
     return bool(host) and _DNS_SAFE_HOST_RE.match(host) is not None
 
 
+_GRPC_SERVICE_PATTERN_RE = re.compile(r"\A[A-Za-z0-9_.*\-]+\Z")
+_GRPC_METHOD_PATTERN_RE = re.compile(r"\A[A-Za-z0-9_*]+\Z")
+_GRPC_REQUEST_SERVICE_RE = re.compile(r"\A[A-Za-z0-9_.\-]+\Z")
+_GRPC_REQUEST_METHOD_RE = re.compile(r"\A[A-Za-z0-9_]+\Z")
+
+
+def _parse_grpc_request_path(path: str) -> tuple[str, str] | None:
+    """Parse an inbound gRPC HTTP/2 ``:path`` strictly as ``/<service>/<method>``."""
+    if not path.startswith("/") or ".." in path:
+        return None
+    parts = path[1:].split("/")
+    if len(parts) != 2:
+        return None
+    service, rpc_method = parts
+    if (
+        not service
+        or not rpc_method
+        or _GRPC_REQUEST_SERVICE_RE.match(service) is None
+        or _GRPC_REQUEST_METHOD_RE.match(rpc_method) is None
+    ):
+        return None
+    return service, rpc_method
+
+
+def _parse_grpc_method_pattern(raw_pattern: str) -> tuple[str, str, str]:
+    """Validate one gRPC method pattern (``'*'`` or ``'Service/Method'``).
+
+    Returns ``(canonical_pattern, service_glob, method_glob)``.
+    """
+    pattern = raw_pattern.strip()
+    if not pattern:
+        raise ValueError("Empty gRPC method pattern")
+    if pattern == "*":
+        return "*", "*", "*"
+    if pattern.startswith("/"):
+        raise ValueError(
+            f"gRPC method pattern {raw_pattern!r} must use 'Service/Method' without a leading '/'"
+        )
+    if ".." in pattern:
+        raise ValueError(f"gRPC method pattern {raw_pattern!r} contains forbidden '..'")
+    parts = pattern.split("/")
+    if len(parts) != 2:
+        raise ValueError(
+            f"gRPC method pattern must be 'Service/Method' or '*', got: {raw_pattern!r}"
+        )
+    service_glob, method_glob = parts
+    if (
+        not service_glob
+        or not method_glob
+        or _GRPC_SERVICE_PATTERN_RE.match(service_glob) is None
+        or _GRPC_METHOD_PATTERN_RE.match(method_glob) is None
+    ):
+        raise ValueError(f"Invalid gRPC method pattern: {raw_pattern!r}")
+    return f"{service_glob}/{method_glob}", service_glob, method_glob
+
+
 @dataclass(frozen=True)
 class EgressRule:
-    """A single parsed egress rule.
+    """A single parsed HTTP or gRPC egress rule.
 
     :param methods: Allowed HTTP methods as upper-case strings, or
-        ``{"*"}`` for any method.
+        ``{"*"}`` for any method. Always ``{"POST"}`` for gRPC rules.
     :param host_pattern: Host match pattern, e.g. ``"api.github.com"``
         or ``"*.github.com"`` for wildcard subdomains.
     :param path_pattern: Path glob, e.g. ``"/repos/myorg/**"``.
+    :param port: Optional exact TCP port, e.g. ``444``. ``None`` matches
+        any port (preserves backwards compatibility with portless HTTP rules).
+    :param protocol: ``"http"`` (default) or ``"grpc"``. A ``"grpc"`` rule only
+        matches HTTP/2 ``POST`` requests with ``content-type: application/grpc*``
+        and strict ``/<service>/<method>`` paths.
+    :param grpc_service_pattern: Service glob for ``protocol == "grpc"``.
+    :param grpc_method_pattern: Method glob for ``protocol == "grpc"``.
     """
 
     methods: frozenset[str]
     host_pattern: str
     path_pattern: str
+    port: int | None = None
+    protocol: Literal["http", "grpc"] = "http"
+    grpc_service_pattern: str | None = None
+    grpc_method_pattern: str | None = None
 
-    def matches(self, method: str, host: str, path: str) -> bool:
-        """Return True if *method*, *host*, and *path* match this rule.
+    def matches(
+        self,
+        method: str,
+        host: str,
+        path: str,
+        port: int | None = None,
+        *,
+        is_grpc: bool = False,
+    ) -> bool:
+        """Return True if *method*, *host*, *path*, and optional *port* match this rule.
 
         :param method: HTTP method, e.g. ``"GET"``.
         :param host: Request hostname, e.g. ``"api.github.com"``.
         :param path: Request path, e.g. ``"/repos/myorg/repo"``.
+        :param port: Optional destination TCP port, e.g. ``444``.
+        :param is_grpc: ``True`` only for HTTP/2 requests carrying
+            ``content-type: application/grpc*``.
         :returns: Whether this rule allows the request.
         """
         if not self._method_matches(method):
             return False
         if not self._host_matches(host):
             return False
+        if not self._port_matches(port):
+            return False
+        if self.protocol == "grpc":
+            if not is_grpc:
+                return False
+            parsed = _parse_grpc_request_path(path)
+            if parsed is None:
+                return False
+            service, rpc_method = parsed
+            assert self.grpc_service_pattern is not None
+            assert self.grpc_method_pattern is not None
+            return _glob_match(self.grpc_service_pattern, service) and _glob_match(
+                self.grpc_method_pattern, rpc_method
+            )
         return self._path_matches(path)
-
-    def allows_all_requests_to(self, host: str) -> bool:
-        """Return whether this rule allows every method and path for *host*."""
-        return "*" in self.methods and self.path_pattern == "/**" and self._host_matches(host)
 
     def _method_matches(self, method: str) -> bool:
         if "*" in self.methods:
@@ -121,9 +213,22 @@ class EgressRule:
             return host.endswith(suffix) or host == pattern[2:]
         return host == pattern
 
+    def _port_matches(self, port: int | None) -> bool:
+        if self.port is None:
+            return True
+        return port == self.port
+
     def _path_matches(self, path: str) -> bool:
         if not path.startswith("/"):
             path = "/" + path
+        # Reject dot-segments before and after percent-decoding (including encoded
+        # separators like %2F / %5C) so upstream normalization cannot escape a prefix.
+        path_only = path.split("?", 1)[0].split("#", 1)[0]
+        decoded = unquote(path_only).replace("\\", "/")
+        for candidate in (path_only, decoded):
+            for segment in candidate.split("/"):
+                if segment.split(";", 1)[0] in (".", ".."):
+                    return False
         return _glob_match(self.path_pattern, path)
 
 
@@ -135,10 +240,11 @@ _VALID_METHODS = frozenset(
 def parse_rule(rule_str: str) -> EgressRule:
     """Parse a rule string into an :class:`EgressRule`.
 
-    :param rule_str: A rule like ``"GET api.github.com/repos/org/**"``.
+    :param rule_str: A rule like ``"GET api.github.com/repos/org/**"`` or
+        ``"POST cache.internal.example.com:444/pkg.Svc/**"``.
     :returns: The parsed :class:`EgressRule`.
     :raises ValueError: On invalid syntax (empty rule, bad methods,
-        missing host, etc.).
+        missing host, invalid port, etc.).
     """
     rule_str = rule_str.strip()
     if not rule_str:
@@ -162,11 +268,22 @@ def parse_rule(rule_str: str) -> EgressRule:
 
     slash_idx = url_part.find("/")
     if slash_idx == -1:
-        host_pattern = url_part
+        authority = url_part
         path_pattern = "/**"
     else:
-        host_pattern = url_part[:slash_idx]
+        authority = url_part[:slash_idx]
         path_pattern = url_part[slash_idx:]
+
+    port: int | None = None
+    if ":" in authority:
+        host_pattern, port_str = authority.split(":", 1)
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
+            raise ValueError(f"Invalid port {port_str!r} in rule: {rule_str!r}")
+        port = int(port_str)
+        if not 1 <= port <= 65535:
+            raise ValueError(f"Port {port} out of range (1-65535) in rule: {rule_str!r}")
+    else:
+        host_pattern = authority
 
     if not host_pattern:
         raise ValueError(f"Empty host in rule: {rule_str!r}")
@@ -178,41 +295,156 @@ def parse_rule(rule_str: str) -> EgressRule:
         methods=methods,
         host_pattern=host_pattern,
         path_pattern=path_pattern,
+        port=port,
     )
 
 
-def parse_rules(rule_strings: Sequence[str]) -> list[EgressRule]:
-    """Parse a list of rule strings.
+def parse_grpc_rule(
+    entry: GrpcEgressRuleSpec | Mapping[str, object],
+) -> tuple[GrpcEgressRuleSpec, list[EgressRule]]:
+    """Parse and validate a target-grouped gRPC egress rule entry.
 
-    :param rule_strings: Iterable of rule DSL strings.
+    Accepts ``{"grpc": "host[:port]", "methods": ["Service/Method", ...]}`` or
+    a :class:`~omnigent.inner.datamodel.GrpcEgressRuleSpec`. Port defaults to
+    ``443`` when omitted.
+
+    :param entry: Raw mapping or dataclass describing the gRPC allowlist entry.
+    :returns: ``(normalized_spec, expanded_rules)``.
+    :raises ValueError: On invalid fields, malformed host/port, empty methods,
+        or invalid ``Service/Method`` patterns.
+    """
+    if isinstance(entry, GrpcEgressRuleSpec):
+        raw_target: object = entry.grpc
+        raw_methods: object = entry.methods
+    elif isinstance(entry, Mapping):
+        unknown = set(entry) - {"grpc", "methods"}
+        if unknown:
+            raise ValueError(f"Unsupported key(s) {sorted(unknown)} in gRPC egress rule")
+        if "grpc" not in entry or "methods" not in entry:
+            raise ValueError("gRPC egress rule requires both 'grpc' and 'methods'")
+        raw_target = entry["grpc"]
+        raw_methods = entry["methods"]
+    else:
+        raise ValueError(f"gRPC egress rule must be a mapping, got {type(entry).__name__}")
+
+    if not isinstance(raw_target, str) or not raw_target.strip():
+        raise ValueError("gRPC egress rule 'grpc' target must be a non-empty host[:port] string")
+    target_str = raw_target.strip()
+    if "/" in target_str or "://" in target_str:
+        raise ValueError(
+            f"gRPC egress rule 'grpc' target must be 'host[:port]' without scheme or path: "
+            f"{raw_target!r}"
+        )
+    port = 443
+    if ":" in target_str:
+        host_pattern, port_str = target_str.split(":", 1)
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
+            raise ValueError(f"Invalid port {port_str!r} in gRPC egress rule: {raw_target!r}")
+        port = int(port_str)
+        if not 1 <= port <= 65535:
+            raise ValueError(
+                f"Port {port} out of range (1-65535) in gRPC egress rule: {raw_target!r}"
+            )
+    else:
+        host_pattern = target_str
+
+    host_pattern = host_pattern.lower()
+    host_valid = (
+        is_dns_safe_host(host_pattern[2:])
+        if host_pattern.startswith("*.")
+        else is_dns_safe_host(host_pattern)
+    )
+    if not host_valid:
+        raise ValueError(f"Invalid host {host_pattern!r} in gRPC egress rule: {raw_target!r}")
+
+    if not isinstance(raw_methods, (list, tuple)) or not raw_methods:
+        raise ValueError("gRPC egress rule 'methods' must be a non-empty list of strings")
+    canonical_methods: list[str] = []
+    expanded: list[EgressRule] = []
+    for raw_method in raw_methods:
+        if not isinstance(raw_method, str):
+            raise ValueError(
+                "gRPC egress rule 'methods' entries must be strings, "
+                f"got {type(raw_method).__name__}"
+            )
+        canonical, service_glob, method_glob = _parse_grpc_method_pattern(raw_method)
+        canonical_methods.append(canonical)
+        expanded.append(
+            EgressRule(
+                methods=frozenset({"POST"}),
+                host_pattern=host_pattern,
+                path_pattern=f"/{service_glob}/{method_glob}",
+                port=port,
+                protocol="grpc",
+                grpc_service_pattern=service_glob,
+                grpc_method_pattern=method_glob,
+            )
+        )
+
+    normalized_target = f"{host_pattern}:{port}"
+    return GrpcEgressRuleSpec(grpc=normalized_target, methods=tuple(canonical_methods)), expanded
+
+
+def parse_rules(
+    rule_entries: Sequence[EgressRuleEntry | Mapping[str, object]],
+) -> list[EgressRule]:
+    """Parse a list of HTTP rule strings and/or gRPC rule entries.
+
+    :param rule_entries: Sequence of HTTP rule DSL strings,
+        :class:`~omnigent.inner.datamodel.GrpcEgressRuleSpec` objects, or raw
+        ``{"grpc": ..., "methods": [...]}`` mappings.
     :returns: List of parsed :class:`EgressRule` objects.
     :raises ValueError: On first invalid rule.
     """
-    return [parse_rule(s) for s in rule_strings]
+    parsed: list[EgressRule] = []
+    for entry in rule_entries:
+        if isinstance(entry, str):
+            parsed.append(parse_rule(entry))
+        elif isinstance(entry, (GrpcEgressRuleSpec, Mapping)):
+            _, expanded = parse_grpc_rule(entry)
+            parsed.extend(expanded)
+        else:
+            raise ValueError(
+                f"Egress rule entries must be strings or gRPC rule mappings, "
+                f"got {type(entry).__name__}"
+            )
+    return parsed
 
 
-def check_request(rules: Sequence[EgressRule], method: str, host: str, path: str) -> bool:
+def check_request(
+    rules: Sequence[EgressRule],
+    method: str,
+    host: str,
+    path: str,
+    port: int | None = None,
+    *,
+    is_grpc: bool = False,
+) -> bool:
     """Return True if *any* rule allows the request (default deny).
 
     :param rules: Parsed egress rules.
     :param method: HTTP method, e.g. ``"GET"``.
     :param host: Request hostname.
     :param path: Request path.
+    :param port: Optional destination TCP port.
+    :param is_grpc: ``True`` only for HTTP/2 requests carrying
+        ``content-type: application/grpc*``.
     :returns: Whether the request is allowed.
     """
-    return any(r.matches(method, host, path) for r in rules)
+    return any(r.matches(method, host, path, port=port, is_grpc=is_grpc) for r in rules)
 
 
-def check_host(rules: Sequence[EgressRule], host: str) -> bool:
-    """Return True if *any* rule could match this host (ignoring method/path).
+def check_host(rules: Sequence[EgressRule], host: str, port: int | None = None) -> bool:
+    """Return True if *any* rule could match this host and port (ignoring method/path).
 
     Useful for fast-rejecting CONNECT before TLS handshake.
 
     :param rules: Parsed egress rules.
     :param host: Hostname to check.
-    :returns: Whether any rule matches this host.
+    :param port: Optional destination TCP port.
+    :returns: Whether any rule matches this host (and port).
     """
-    return any(r._host_matches(host) for r in rules)
+    return any(r._host_matches(host) and r._port_matches(port) for r in rules)
 
 
 # ------------------------------------------------------------------

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import (
@@ -16,16 +17,44 @@ from fastapi import (
 )
 from fastapi.responses import Response
 
-from omnigent.automations_availability import AUTOMATIONS_HEADER, USER_INBOX_HEADER
+from omnigent.automations_availability import (
+    ACCEPTED_TOOL_GROUPS_HEADER,
+    AUTOMATIONS_HEADER,
+    NEGOTIATED_TOOL_GROUPS,
+    SPACES_HEADER,
+    USER_INBOX_HEADER,
+)
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
+from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
-from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
-from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.mcp_selection import (
+    FACTORY_MCP_SELECTION,
+    MCP_SELECTION_HEADER,
+    MCP_SELECTION_PREFIX,
+    selected_mcp_spec,
+)
+from omnigent.memory_availability import (
+    MEMORY_HEADER,
+    MEMORY_OPT_OUT_HEADER,
+    MEMORY_PREFERENCE_HEADER,
+    MEMORY_SEARCH_HEADER,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
+from omnigent.runner.identity import (
+    AGENT_DOWNLOAD_TOOL_HEADER,
+    OMNIGENT_INTERNAL_WS_ORIGIN,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+)
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.runtime.policies.builder import pi_ask_path_required_policies
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -42,10 +71,20 @@ from omnigent.server.auth import (
     AuthProvider,
     local_single_user_enabled,
 )
-from omnigent.server.bundles import bundle_location, redacted_agent_bundle, validate_agent_bundle
+from omnigent.server.bundles import (
+    bundle_location,
+    bundle_without_tool_groups,
+    redacted_agent_bundle,
+    validate_agent_bundle,
+)
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.permissions import check_session_access
+from omnigent.server.mcp_validation import validate_tool_call
+from omnigent.server.permissions import (
+    check_session_access,
+    session_memory_owner_id,
+    session_owner_id,
+)
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -55,6 +94,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes._auth_helpers import (
     require_agent_owner as _require_agent_owner,
 )
@@ -93,7 +133,92 @@ from omnigent.server.schemas import (
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
+from omnigent.stores.conversation_store import BoundedSessionOwner
 from omnigent.stores.permission_store import PermissionStore
+
+# User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
+_SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
+
+
+def _tool_download_reads_verbatim(
+    executing_id: str,
+    user_id: str | None,
+    session_id: str,
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+    target: Conversation,
+) -> bool:
+    """
+    Return whether a sys_agent_download may read the bundle verbatim.
+
+    The conversation named by the header must be reachable by the caller,
+    so the header cannot borrow another session's actor. The actor who started
+    that conversation's turn must be the caller or an owner of the requested
+    session. Turns without a recorded actor are the owner's own. An unknown
+    conversation is redacted.
+
+    :param executing_id: Conversation whose turn runs the download, from the header.
+    :param user_id: Authenticated caller.
+    :param session_id: Session whose bundle is requested.
+    :param permission_store: Permission store for access checks.
+    :param conversation_store: Conversation store for access checks.
+    :param target: The requested session's conversation.
+    :returns: ``True`` to serve the bundle unredacted.
+    """
+    if executing_id == session_id:
+        executing: Conversation | None = target
+    else:
+        try:
+            executing = conversation_store.get_conversation(executing_id) if executing_id else None
+        except Exception:
+            executing = None
+    if executing is None or not check_session_access(
+        user_id,
+        executing.id,
+        LEVEL_READ,
+        permission_store,
+        conversation_store,
+        conversation=executing,
+    ):
+        _logger.info(
+            "Redacting sys_agent_download of %s: its conversation %r is unknown or unreachable",
+            session_id,
+            executing_id,
+        )
+        return False
+    turn_actor = (executing.labels or {}).get(_TURN_ACTOR_LABEL)
+    if not isinstance(turn_actor, str) or not turn_actor or turn_actor == user_id:
+        return True
+    if check_session_access(
+        turn_actor,
+        session_id,
+        LEVEL_OWNER,
+        permission_store,
+        conversation_store,
+        conversation=target,
+    ):
+        return True
+    _logger.info(
+        "Redacting sys_agent_download of %s: the turn in %s was started by a non-owner",
+        session_id,
+        executing.id,
+    )
+    return False
+
+
+async def _factory_tools_on(
+    request: Request, conv: Conversation, session_owner: Callable[[], Awaitable[str | None]]
+) -> bool:
+    """Whether to serve Factory tools to *conv*. Without registered tools it runs nothing."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.has_tool_providers():
+        return False
+    try:
+        owner = await session_owner()
+        return await asyncio.to_thread(factory.session_active, conv, owner)
+    except Exception:
+        _logger.warning("Factory gate check failed for session %s", conv.id, exc_info=True)
+        return False
 
 
 def register_agent_routes(
@@ -109,6 +234,10 @@ def register_agent_routes(
     host_registry: HostRegistry | None = None,
 ) -> None:
     """Register the agent sub-resource routes on router."""
+    # ``AgentCache.replace`` swaps an agent's extracted directory and asks its
+    # callers to coordinate. It runs in a worker thread, so keep replacements
+    # one at a time, as they were on the event loop.
+    replace_lock = asyncio.Lock()
 
     @router.get("/sessions/{session_id}/agent")
     async def get_session_agent(
@@ -134,7 +263,7 @@ def register_agent_routes(
         )
         conv = access.conversation
         if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise OmnigentError(
                     f"Session not found: {session_id!r}",
@@ -163,13 +292,17 @@ def register_agent_routes(
             and host_registry is not None
             and native_coding_agent_for_agent_name(agent.name) is not None
         ):
-            normalized = host_interactive_shells_for_request(
+            # A host on another replica is detected from the host store, a DB read.
+            normalized = await asyncio.to_thread(
+                host_interactive_shells_for_request,
                 conv.host_id,
                 host_registry=host_registry,
                 runner_router=runner_router or get_server_runner_router(),
             )
             terminals_override = normalized or None
-        result = _to_agent_object(
+        # On a cache miss the spec load reads the bundle from the artifact store.
+        result = await asyncio.to_thread(
+            _to_agent_object,
             agent,
             agent_cache,
             terminals_override=terminals_override,
@@ -217,6 +350,46 @@ def register_agent_routes(
         :raises OmnigentError: If the session, agent, or bundle is
             not found.
         """
+
+        def _read_for_user(user_id: str | None) -> tuple[Conversation, bool, Agent | None]:
+            # One worker hop and one pool checkout: the access check, the edit
+            # check that decides redaction, the session row and its agent.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation
+                # The bundle can carry its author's credentials, so only EDIT
+                # callers get it verbatim; READ views elsewhere mask them too.
+                redacted = permission_store is not None and not check_session_access(
+                    user_id,
+                    session_id,
+                    LEVEL_EDIT,
+                    permission_store,
+                    conversation_store,
+                    conversation=conv,
+                )
+                conv = conv or conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise OmnigentError(
+                        f"Session not found: {session_id!r}",
+                        code=ErrorCode.NOT_FOUND,
+                    )
+                # The runner authenticates as the session owner, so a collaborator's
+                # sys_agent_download must not get the owner's unredacted bundle.
+                executing_id = request.headers.get(AGENT_DOWNLOAD_TOOL_HEADER)
+                if not redacted and permission_store is not None and executing_id is not None:
+                    redacted = not _tool_download_reads_verbatim(
+                        executing_id,
+                        user_id,
+                        session_id,
+                        permission_store,
+                        conversation_store,
+                        conv,
+                    )
+                agent = agent_store.get(conv.agent_id) if conv.agent_id is not None else None
+                return conv, redacted, agent
+
         managed_token = request.headers.get(MANAGED_HOST_TOKEN_HEADER)
         redacted = False
         if managed_token:
@@ -228,39 +401,22 @@ def register_agent_routes(
                 managed = await asyncio.to_thread(
                     host_store.resolve_launch_token, conv.host_id, managed_token
                 )
-            if managed is None:
+            if conv is None or managed is None:
                 raise HTTPException(status_code=401, detail="unauthenticated host")
-        else:
-            user_id = _require_user(request, auth_provider)
-            access = await _require_access_and_level(
-                user_id, session_id, LEVEL_READ, permission_store, conversation_store
+            agent = (
+                await asyncio.to_thread(agent_store.get, conv.agent_id)
+                if conv.agent_id is not None
+                else None
             )
-            conv = access.conversation
-            # The bundle can carry its author's credentials, so only EDIT
-            # callers get it verbatim; READ views elsewhere mask them too.
-            if permission_store is not None:
-                redacted = not await asyncio.to_thread(
-                    check_session_access,
-                    user_id,
-                    session_id,
-                    LEVEL_EDIT,
-                    permission_store,
-                    conversation_store,
-                    conversation=conv,
-                )
-        if conv is None:
-            conv = conversation_store.get_conversation(session_id)
-            if conv is None:
-                raise OmnigentError(
-                    f"Session not found: {session_id!r}",
-                    code=ErrorCode.NOT_FOUND,
-                )
+        else:
+            conv, redacted, agent = await asyncio.to_thread(
+                _read_for_user, _require_user(request, auth_provider)
+            )
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        agent = await asyncio.to_thread(agent_store.get, conv.agent_id)
         if agent is None:
             raise OmnigentError(SESSION_AGENT_MISSING_MESSAGE, code=ErrorCode.NOT_FOUND)
         if artifact_store is None:
@@ -268,11 +424,22 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        bundle_bytes = artifact_store.get(agent.bundle_location)
+        bundle_bytes = await asyncio.to_thread(artifact_store.get, agent.bundle_location)
         if bundle_bytes is None:
             raise OmnigentError(
                 "Agent bundle not found in artifact store",
                 code=ErrorCode.INTERNAL_ERROR,
+            )
+        if role_requires_approval(conv.labels):
+            from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+
+            await asyncio.to_thread(
+                require_cached_agent_keeps_approval,
+                agent_cache,
+                agent,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
             )
         if redacted:
             bundle_bytes = await asyncio.to_thread(
@@ -281,15 +448,75 @@ def register_agent_routes(
                 bundle_bytes,
                 operator_authored=agent.operator_authored,
             )
+        # Strip unknown tool groups only for legacy spec readers (a runner loading the spec, or
+        # a host reading its skills); preserve original bundles for exports.
+        runner_spec_fetch = request.headers.get(MCP_SELECTION_HEADER) == "1"
+        host_skill_read = (
+            request.headers.get("Origin") == OMNIGENT_INTERNAL_WS_ORIGIN
+            and RUNNER_TUNNEL_TOKEN_HEADER not in request.headers
+            and not request.headers.get("User-Agent", "").startswith(_SELF_NAMED_CLIENTS)
+        )
+        accepted = {
+            group.strip()
+            for group in request.headers.get(ACCEPTED_TOOL_GROUPS_HEADER, "").split(",")
+        }
+        unknown_groups = NEGOTIATED_TOOL_GROUPS - accepted
+        if (runner_spec_fetch or host_skill_read) and unknown_groups:
+            bundle_bytes = await asyncio.to_thread(
+                bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
+            )
+        memory_available = getattr(request.app.state, "memory_available", None)
+        memory_on = memory_available is not None and memory_available()
+        memory_backend_on = memory_on
+        settings_store = getattr(request.app.state, "user_settings_store", None)
+        owner_lookup: list[str | None] = []
+        memory_owner_lookup: list[BoundedSessionOwner] = []
+
+        async def session_owner() -> str | None:
+            if not owner_lookup:
+                bounded_owner = None
+                if memory_on and settings_store is not None and permission_store is not None:
+                    if not memory_owner_lookup:
+                        try:
+                            memory_owner_lookup.append(
+                                await asyncio.to_thread(
+                                    session_memory_owner_id, conversation_store, conv
+                                )
+                            )
+                        except Exception:
+                            _logger.warning(
+                                "Bounded memory owner lookup failed for session %s",
+                                session_id,
+                                exc_info=True,
+                            )
+                            memory_owner_lookup.append(
+                                BoundedSessionOwner(user_id=None, complete=False)
+                            )
+                    if memory_owner_lookup:
+                        bounded_owner = memory_owner_lookup[0]
+                owner = (
+                    bounded_owner.user_id
+                    if bounded_owner is not None
+                    and bounded_owner.complete
+                    and bounded_owner.user_id is not None
+                    else await asyncio.to_thread(
+                        session_owner_id, conversation_store, permission_store, conv
+                    )
+                )
+                owner_lookup.append(owner)
+            return owner_lookup[0]
+
         selection_headers = {}
         if request.headers.get(MCP_SELECTION_HEADER) == "1":
-            selection_headers[MCP_SELECTION_HEADER] = json.dumps(
-                {
-                    key: value
-                    for key, value in conv.labels.items()
-                    if key.startswith(MCP_SELECTION_PREFIX)
-                }
-            )
+            # Only the server selects the Factory service, for a session whose gate is open.
+            selection = {
+                key: value
+                for key, value in conv.labels.items()
+                if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
+            }
+            if await _factory_tools_on(request, conv, session_owner):
+                selection[FACTORY_MCP_SELECTION] = "1"
+            selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)
         automations_available = getattr(request.app.state, "automations_available", None)
         if automations_available is not None:
             selection_headers[AUTOMATIONS_HEADER] = "1" if automations_available() else "0"
@@ -299,13 +526,7 @@ def register_agent_routes(
             # a failing check turns the Inbox tools off.
             try:
                 owner = (
-                    await asyncio.to_thread(
-                        conversation_store.get_session_owner,
-                        conv.root_conversation_id,
-                        owner_only=True,
-                    )
-                    if permission_store is not None
-                    else RESERVED_USER_LOCAL
+                    await session_owner() if permission_store is not None else RESERVED_USER_LOCAL
                 )
                 inbox_on = owner is not None and await asyncio.to_thread(inbox_enabled_for, owner)
             except Exception:
@@ -316,13 +537,53 @@ def register_agent_routes(
                 )
                 inbox_on = False
             selection_headers[USER_INBOX_HEADER] = "1" if inbox_on else "0"
-        memory_available = getattr(request.app.state, "memory_available", None)
-        selection_headers[MEMORY_HEADER] = (
-            "1" if memory_available is not None and memory_available() else "0"
+        spaces_available = getattr(request.app.state, "spaces_available", None)
+        selection_headers[SPACES_HEADER] = (
+            "1" if spaces_available is not None and spaces_available() else "0"
         )
+        memory_opted_out = False
+        preference_on = False
+        if memory_on and settings_store is not None:
+            try:
+                preference_on = True
+                if permission_store is not None:
+                    if not memory_owner_lookup:
+                        memory_owner_lookup.append(
+                            await asyncio.to_thread(
+                                session_memory_owner_id, conversation_store, conv
+                            )
+                        )
+                    bounded_owner = memory_owner_lookup[0]
+                    if not bounded_owner.complete or bounded_owner.user_id is None:
+                        memory_opted_out = True
+                    else:
+                        memory_opted_out = not await asyncio.to_thread(
+                            settings_store.get_managed_memory_enabled,
+                            user_id=bounded_owner.user_id,
+                        )
+                else:
+                    memory_opted_out = not await asyncio.to_thread(
+                        settings_store.get_managed_memory_enabled, user_id=None
+                    )
+            except Exception:
+                _logger.warning(
+                    "Memory preference check failed for session %s; disabling memory",
+                    session_id,
+                    exc_info=True,
+                )
+                # Do not fall back to native memory when the user's choice is unknown.
+                memory_opted_out = True
+            memory_on = not memory_opted_out
+        selection_headers[MEMORY_OPT_OUT_HEADER] = "1" if memory_opted_out else "0"
+        selection_headers[MEMORY_PREFERENCE_HEADER] = "1" if preference_on else "0"
+        selection_headers[MEMORY_HEADER] = "1" if memory_on else "0"
         memory_search_available = getattr(request.app.state, "memory_search_available", None)
         selection_headers[MEMORY_SEARCH_HEADER] = (
-            "1" if memory_search_available is not None and memory_search_available() else "0"
+            "1"
+            if memory_backend_on
+            and memory_search_available is not None
+            and memory_search_available()
+            else "0"
         )
         return Response(
             content=bundle_bytes,
@@ -380,7 +641,7 @@ def register_agent_routes(
         )
         conv = access.conversation
         if conv is None:
-            conv = conversation_store.get_conversation(session_id)
+            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise OmnigentError(
                     f"Session not found: {session_id!r}",
@@ -434,6 +695,7 @@ def register_agent_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
         if spec.name is None:
             raise OmnigentError("spec missing name", code=ErrorCode.INVALID_INPUT)
@@ -445,6 +707,16 @@ def register_agent_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
 
+        if role_requires_approval(conv.labels):
+            from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+            require_spec_keeps_approval(
+                spec,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
+            )
+
         from omnigent.runner.routing import routing_host_id
         from omnigent.server.runtime_compatibility import (
             registry_services,
@@ -452,10 +724,13 @@ def register_agent_routes(
             uses_tcp_egress,
         )
 
-        require_runtime_support(
+        routed_host_id = await asyncio.to_thread(routing_host_id, conv, conversation_store)
+        # The wrong-replica check reads the host store; keep it off the event loop.
+        await asyncio.to_thread(
+            require_runtime_support,
             registry_services(selected_mcp_spec(spec, conv.labels)),
             tcp_egress_required=uses_tcp_egress(spec),
-            host_id=await asyncio.to_thread(routing_host_id, conv, conversation_store),
+            host_id=routed_host_id,
             runner_id=conv.runner_id,
             host_registry=getattr(request.app.state, "host_registry", None),
             tunnel_registry=getattr(request.app.state, "tunnel_registry", None),
@@ -465,7 +740,8 @@ def register_agent_routes(
 
         # Idempotency: same bundle content = no-op
         if new_loc == agent.bundle_location:
-            return _to_agent_object(
+            return await asyncio.to_thread(
+                _to_agent_object,
                 agent,
                 agent_cache,
                 mcp_servers_editable=True,
@@ -478,7 +754,7 @@ def register_agent_routes(
                 "Artifact store not configured",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        artifact_store.put(new_loc, bundle_bytes)
+        await asyncio.to_thread(artifact_store.put, new_loc, bundle_bytes)
         if agent_store.supports_config_edit:
             updated = await asyncio.to_thread(
                 agent_store.update, agent.id, new_loc, user_id, description=spec.description
@@ -493,12 +769,21 @@ def register_agent_routes(
 
         if agent_cache is not None:
             # Only server agents may expand ${VAR} against the server env;
-            # user agents are tenant input.
-            agent_cache.replace(
-                agent.id, new_loc, bundle_bytes, expand_env=agent.operator_authored
-            )
+            # user agents are tenant input. The swap re-extracts the whole
+            # bundle and deletes the old one, so it runs off the loop; a
+            # cancelled request still waits for it, leaving the cache in step
+            # with the stored bundle.
+            async with replace_lock:
+                await to_thread_joined(
+                    agent_cache.replace,
+                    agent.id,
+                    new_loc,
+                    bundle_bytes,
+                    expand_env=agent.operator_authored,
+                )
 
-        return _to_agent_object(
+        return await asyncio.to_thread(
+            _to_agent_object,
             updated,
             agent_cache,
             mcp_servers_editable=True,
@@ -511,46 +796,15 @@ def register_agent_routes(
     # ``runner_router`` is injected; returns 503 otherwise so test
     # setups that don't wire a runner skip the endpoint cleanly.
 
-    @router.post(
-        "/sessions/{session_id}/mcp",
-        # Internal MCP proxy — hidden from the public API reference.
-        include_in_schema=False,
-        response_model=None,  # Returns a raw Response with application/json
-        # CSRF hardening: the MCP Streamable HTTP contract already mandates
-        # an application/json request body; enforce it so a cross-site
-        # text/plain request can't drive JSON-RPC against this proxy.
-        dependencies=[Depends(require_json_content_type)],
-    )
-    async def mcp_proxy(
-        session_id: str,
-        request: Request,
-    ) -> Response:
+    async def _proxy_mcp(session_id: str, request: Request, *, pi_ask: bool) -> Response:
         """
-        MCP Streamable HTTP proxy endpoint.
+        Answer one MCP JSON-RPC request for *session_id*, as :func:`mcp_proxy` documents.
 
-        Implements the MCP JSON-RPC 2.0 protocol over HTTP.  The AP
-        server owns policy enforcement (TOOL_CALL / TOOL_RESULT); the
-        runner owns execution via ``POST /v1/sessions/{id}/mcp/execute``
-        (reached through the WS tunnel the runner opened at startup).
-        This split ensures:
-
-        - Policy runs on the Omnigent server where the ConversationStore and
-          label state live.
-        - Stdio MCP subprocesses spawn on the runner's machine with the
-          correct ``cwd``, environment, and installed tooling.
-
-        Supported methods:
-
-        - ``initialize`` — capability negotiation.
-        - ``tools/list`` — list all tools; delegated to runner execute.
-        - ``tools/call`` — policy eval on AP, execution on runner.
-
-        :param session_id: Session whose agent's MCP servers to proxy,
-            e.g. ``"conv_abc123"``.
-        :param request: The incoming FastAPI request. Body must be a
-            JSON-RPC 2.0 object.
+        :param session_id: Session whose agent's MCP servers to proxy, e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request.
+        :param pi_ask: Whether this is Pi's ask-only path, which runs only
+            :data:`PI_NATIVE_ASK_ONLY_PATH_TOOLS`, and only once the engine holds their guards.
         :returns: A ``application/json`` JSON-RPC 2.0 response.
-        :raises HTTPException: 503 when no ``runner_router`` is configured.
         """
         if runner_router is None:
             raise HTTPException(
@@ -559,8 +813,14 @@ def register_agent_routes(
             )
 
         user_id = _require_user(request, auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
         await _require_access(
-            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            ancestry=ancestry,
         )
 
         # Parse JSON-RPC body. Return a parse-error response (not HTTP
@@ -576,6 +836,16 @@ def register_agent_routes(
         rpc_id: int | str | None = body.get("id")
         method: str = body.get("method") or ""
         params: dict[str, Any] = body.get("params") or {}
+        if pi_ask:
+            if method != "tools/call":
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
+            if not isinstance(params, dict):
+                return _mcp_error_response(rpc_id, -32602, "Expected object params")
+            invalid = validate_tool_call(params, rpc_id)
+            if invalid is not None:
+                return invalid
+            if params["name"] not in PI_NATIVE_ASK_ONLY_PATH_TOOLS:
+                return _mcp_error_response(rpc_id, -32601, "Pi's ask mode doesn't ask here")
 
         _logger.debug(
             "MCP proxy: session=%r method=%r rpc_id=%r",
@@ -632,6 +902,7 @@ def register_agent_routes(
         if method == "tools/call":
             from omnigent.server.mcp_identity import mcp_policy_actor
             from omnigent.tools.builtins.journal import JOURNAL_TOOLS
+            from omnigent.tools.builtins.spaces import SPACE_TOOL_NAMES
 
             tool_name = params.get("name")
             if (
@@ -642,6 +913,12 @@ def register_agent_routes(
                 )
             ):
                 return _mcp_error_response(rpc_id, -32601, "Workflows are disabled on this server")
+            if isinstance(tool_name, str) and tool_name in SPACE_TOOL_NAMES:
+                spaces_available = getattr(request.app.state, "spaces_available", None)
+                if spaces_available is None or not spaces_available():
+                    return _mcp_error_response(
+                        rpc_id, -32601, "Spaces are disabled on this server"
+                    )
 
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
@@ -655,6 +932,69 @@ def register_agent_routes(
                 actor=actor,
                 credential_user=user_id,
                 request=request,
+                ancestry=ancestry,
+                authorized_caller=user_id,
+                required_policies=pi_ask_path_required_policies(params["name"]) if pi_ask else (),
             )
 
         return _mcp_error_response(rpc_id, -32601, f"Method not found: {method!r}")
+
+    @router.post(
+        "/sessions/{session_id}/mcp",
+        # Internal MCP proxy — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,  # Returns a raw Response with application/json
+        # CSRF hardening: the MCP Streamable HTTP contract already mandates
+        # an application/json request body; enforce it so a cross-site
+        # text/plain request can't drive JSON-RPC against this proxy.
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mcp_proxy(
+        session_id: str,
+        request: Request,
+    ) -> Response:
+        """
+        MCP Streamable HTTP proxy endpoint.
+
+        Implements the MCP JSON-RPC 2.0 protocol over HTTP.  The AP
+        server owns policy enforcement (TOOL_CALL / TOOL_RESULT); the
+        runner owns execution via ``POST /v1/sessions/{id}/mcp/execute``
+        (reached through the WS tunnel the runner opened at startup).
+        This split ensures:
+
+        - Policy runs on the Omnigent server where the ConversationStore and
+          label state live.
+        - Stdio MCP subprocesses spawn on the runner's machine with the
+          correct ``cwd``, environment, and installed tooling.
+
+        Supported methods:
+
+        - ``initialize`` — capability negotiation.
+        - ``tools/list`` — list all tools; delegated to runner execute.
+        - ``tools/call`` — policy eval on AP, execution on runner.
+
+        :param session_id: Session whose agent's MCP servers to proxy,
+            e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request. Body must be a
+            JSON-RPC 2.0 object.
+        :returns: A ``application/json`` JSON-RPC 2.0 response.
+        :raises HTTPException: 503 when no ``runner_router`` is configured.
+        """
+        return await _proxy_mcp(session_id, request, pi_ask=False)
+
+    # Pi's ask mode calls the bridged tools it asks before here; an older server 404s.
+    @router.post(
+        f"/sessions/{{session_id}}/mcp{PI_ASK_MCP_PATH_SUFFIX}",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def mcp_pi_ask_proxy(session_id: str, request: Request) -> Response:
+        """
+        Run a Pi ``ask`` session's bridged tool, refusing it unless the guard was checked.
+
+        :param session_id: The Pi session, e.g. ``"conv_abc123"``.
+        :param request: The incoming FastAPI request, a JSON-RPC ``tools/call``.
+        :returns: A ``application/json`` JSON-RPC 2.0 response.
+        """
+        return await _proxy_mcp(session_id, request, pi_ask=True)

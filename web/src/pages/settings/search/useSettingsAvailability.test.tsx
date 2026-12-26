@@ -16,13 +16,18 @@ afterEach(() => {
 });
 
 /** A desktop shell with the shortcut calls, answering whether it takes the panel's id. */
-function renderAvailability(flag: boolean, floatingComposerShortcut: boolean) {
+function renderAvailability(
+  flag: boolean,
+  floatingComposerShortcut: boolean,
+  getNotificationSettings?: () => Promise<unknown>,
+) {
   const getDesktopFeatures = vi.fn().mockResolvedValue({ floatingComposerShortcut });
   (window as unknown as Record<string, unknown>).omnigentDesktop = {
     kind: "electron",
     getGlobalShortcut: vi.fn(),
     setGlobalShortcut: vi.fn(),
     getDesktopFeatures,
+    getNotificationSettings,
   };
   const info: ServerInfo = {
     ...FALLBACK_SERVER_INFO,
@@ -33,6 +38,23 @@ function renderAvailability(flag: boolean, floatingComposerShortcut: boolean) {
   );
   return { getDesktopFeatures, ...renderHook(() => useSettingsAvailability(), { wrapper }) };
 }
+
+it("offers notification search results only after the shell returns settings", async () => {
+  const { result } = renderAvailability(false, false, async () => ({
+    mode: "always",
+    soundEnabled: false,
+    soundName: "Glass",
+    sounds: ["Glass"],
+  }));
+  expect(result.current.notificationSettings).toBe(false);
+  await waitFor(() => expect(result.current.notificationSettings).toBe(true));
+});
+
+it("leaves notification search results out when an older shell has no settings", async () => {
+  const { result } = renderAvailability(false, false);
+  await act(async () => {});
+  expect(result.current.notificationSettings).toBe(false);
+});
 
 const listsNewAgentRow = (availability: SettingsAvailability) =>
   FLOATING_COMPOSER_SHORTCUT_ENTRY.available?.(availability) === true;

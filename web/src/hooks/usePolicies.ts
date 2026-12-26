@@ -23,6 +23,8 @@ export interface PolicyRegistryEntry {
   name: string;
   description: string;
   params_schema: Record<string, unknown> | null;
+  /** How a new automation gets this policy by default; absent or null when it does not. */
+  automation_default?: { name: string; factory_params?: Record<string, unknown> } | null;
 }
 
 // ── Query helpers ────────────────────────────────────────────────────────────
@@ -60,12 +62,13 @@ export function usePolicies(sessionId: string | null | undefined) {
   });
 }
 
-/** Fetch the global policy registry (available handlers). */
-export function usePolicyRegistry() {
+/** Fetch the global policy registry (available handlers). Disabled when `enabled` is false. */
+export function usePolicyRegistry(enabled = true) {
   return useQuery({
     queryKey: ["policy-registry"],
     queryFn: fetchRegistry,
     staleTime: 60_000,
+    enabled,
   });
 }
 

@@ -10,38 +10,43 @@ import {
 } from "@testing-library/react";
 import { useSharedSessionDraft } from "@/grid/sharedSessionDraft";
 import { createPortal } from "react-dom";
-import { StrictMode } from "react";
+import { createRef, StrictMode } from "react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
 import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SESSION_MENTION_HINT } from "@/lib/composerMentions";
 import {
+  COMPOSER_SUGGESTION_TEXT_CLASS,
   SHELL_MENTION_REFUSAL,
   SHELL_OWNER_REFUSAL,
   SHELL_QUOTE_REFUSAL,
   SHELL_REVIEW_COMMENT_REFUSAL,
 } from "@/components/composer/composerHighlight";
+import { resetFactoryQuestionAnswers } from "@/lib/factoryQuestionAnswer";
 import type { Comment } from "@/hooks/useComments";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
+import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import type * as ChatStoreModule from "@/store/chatStore";
 import type * as AgentLabelsModule from "@/lib/agentLabels";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 import type * as UseWorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { gridCellComposerKey, useChatStore, type ChatState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import * as CodeMirrorModule from "@/components/composer/engine/codeMirrorComposerModule";
 import {
   codeMirrorComposerLoad,
@@ -54,6 +59,14 @@ import {
   resetDesignOutbox,
   useDesignOutbox,
 } from "@/components/BrowserPane/designTools/core/designOutbox";
+import { queueSpaceComposerQuote, resetSpaceComposerQuotes } from "@/lib/spaceComposerQuotes";
+import { FactoryHomeSpaceComposer } from "@/projectHome/FactoryHomeSpaceComposer";
+import {
+  openSpaceComposerDock,
+  resetSpaceComposerDock,
+  useSpaceComposerDock,
+} from "@/lib/spaceComposerDock";
+import { HostedSpaceComposerPopover } from "@/spaces/host/SpaceComposerPopover";
 import { SideChatPane } from "./SideChatPane";
 
 vi.mock("@/store/chatStore", async (importOriginal) => ({
@@ -78,7 +91,9 @@ const loadingSession = vi.hoisted(() => ({ id: null as string | null }));
 const failedSession = vi.hoisted(() => ({ id: null as string | null }));
 // A conversation id whose snapshot hasn't arrived: like the real hook, it reports no session yet.
 const unfetchedSession = vi.hoisted(() => ({ id: null as string | null }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (id?: string | null) => ({
     session:
       id && (id === failedSession.id || id === unfetchedSession.id)
@@ -89,6 +104,11 @@ vi.mock("@/hooks/useSession", () => ({
   }),
 }));
 vi.mock("@/hooks/useWorkingLabelTick", () => ({ useWorkingLabelTick: () => 0 }));
+// A project Home's Reply composer checks edit access through the sidebar's sessions.
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanEdit: () => true,
+}));
 const skillsFixture = vi.hoisted(() => ({
   current: {
     skills: [] as { name: string; description: string }[],
@@ -161,6 +181,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   // The declared set lets the in-process harness below run its slash menu beside "@".
   useFileMentionHarnesses: (enabled = true) => {
     mentionListing.catalogEnabled.push(enabled);
@@ -386,6 +408,44 @@ describe("side-chat working indicator", () => {
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
+  it.each([
+    ['"Loading session…"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)("shows %s while a full session's history loads", (_case, emptyStatus) => {
+    conversationRegistry.acquire(childId).setState({ loadingConversation: true });
+    renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+    expect(screen.getByRole("status")).toHaveTextContent(emptyStatus ?? "Loading session…");
+    if (emptyStatus) expect(screen.queryByText("Loading session…")).toBeNull();
+  });
+  it.each([
+    ['"No messages yet"', undefined],
+    ["the status of a send on its way", "Starting your project’s Lead…"],
+  ] as const)(
+    "titles a full session's empty transcript with %s until its first message shows",
+    (_case, emptyStatus) => {
+      const entry = conversationRegistry.acquire(childId);
+      entry.setState({ sessionStatus: "idle" });
+      renderPane(<SideChatPane childId={childId} fullSession emptyStatus={emptyStatus} />);
+      const title = emptyStatus ?? "No messages yet";
+      // A status is announced; the plain empty state isn't.
+      const announced = screen.getByText(title).closest('[role="status"]') !== null;
+      expect(announced).toBe(emptyStatus !== undefined);
+
+      act(() =>
+        entry.setState({
+          pendingUserMessages: [
+            {
+              tempId: "pend_brief",
+              content: [{ type: "input_text", text: "Triage escalations." }],
+            },
+          ],
+        }),
+      );
+      expect(screen.getByText("Triage escalations.")).toBeInTheDocument();
+      expect(screen.queryByText(title)).toBeNull();
+    },
+  );
+
   it("shows progress before a native child's first transcript bubble arrives", () => {
     renderPane(<SideChatPane childId={childId} />);
 
@@ -772,6 +832,93 @@ describe("side chat opened from a + button", () => {
   });
 });
 
+describe("typing after a click in a side chat", () => {
+  function typeKey(target: Element, character: string) {
+    target.dispatchEvent(
+      new KeyboardEvent("keydown", { key: character, bubbles: true, cancelable: true }),
+    );
+  }
+
+  it("moves typing in the side chat's transcript into its own composer", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    // A click on transcript text focuses the nearest focusable ancestor: the side chat itself.
+    act(() => pane.focus());
+    expect(pane).toHaveFocus();
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toHaveFocus();
+  });
+
+  it("leaves keys typed with focus on nothing, and in other fields, where they are", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(
+      <>
+        <textarea data-testid="main-composer" />
+        <SideChatPane childId={childId} />
+      </>,
+    );
+
+    act(() => typeKey(document.body, "h"));
+    expect(screen.getByTestId("side-chat-input")).not.toHaveFocus();
+
+    const main = screen.getByTestId("main-composer");
+    act(() => main.focus());
+    act(() => typeKey(main, "h"));
+    expect(main).toHaveFocus();
+  });
+
+  it("leaves a full session's transcript and keys as they were", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: "agent_side" });
+    renderPane(<SideChatPane childId={childId} fullSession />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    expect(pane).not.toHaveAttribute("tabindex");
+    expect(pane).not.toHaveClass("outline-none");
+    const input = screen.getByTestId("side-chat-input");
+    expect(input).toBeEnabled();
+    // Typed from a control in its transcript, a side chat's keys would move to its composer.
+    const control = document.createElement("button");
+    pane.firstElementChild!.append(control);
+    act(() => control.focus());
+
+    act(() => typeKey(control, "h"));
+
+    expect(control).toHaveFocus();
+    expect(input).not.toHaveFocus();
+  });
+
+  it("shows only a full session's composer, which reports each send", () => {
+    conversationRegistry.acquire(childId).setState({
+      boundAgentId: "agent_side",
+      sessionStatus: "idle",
+    });
+    seedSentMessage();
+    const onSent = vi.fn();
+    renderPane(<SideChatPane childId={childId} fullSession composerOnly onSent={onSent} />);
+    expect(screen.queryByText("Why did this build fail?")).toBeNull();
+    fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Follow up" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledWith("Follow up", "agent_side", undefined, {
+      pinnedConversationId: childId,
+    });
+    expect(onSent).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't move typing to an input that can't take text yet", () => {
+    conversationRegistry.acquire(childId).setState({ boundAgentId: null, sessionStatus: "idle" });
+    renderPane(<SideChatPane childId={childId} />);
+    const pane = document.querySelector<HTMLElement>("[data-side-chat-pane]")!;
+    act(() => pane.focus());
+
+    act(() => typeKey(pane, "h"));
+
+    expect(screen.getByTestId("side-chat-input")).toBeDisabled();
+    expect(pane).toHaveFocus();
+  });
+});
+
 describe("side-chat selection reply", () => {
   function selectText(element: HTMLElement) {
     const range = document.createRange();
@@ -818,7 +965,7 @@ describe("side-chat selection reply", () => {
     fireEvent.click(screen.getAllByRole("button", { name: "Remove quote" })[1]);
     const selectedText = "Ask a question here without affecting the main conversation.";
     selectText(screen.getByText(selectedText));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
     fireEvent.change(tail, { target: { value: "After the added quote" } });
     act(() => mic.current!.onVoiceDiscard!());
 
@@ -854,7 +1001,7 @@ describe("side-chat selection reply", () => {
     act(() => mic.current!.onTranscript("spoken addition"));
     expect(tail).toHaveValue("Tail answer spoken addition");
     selectText(screen.getByText("Ask a question here without affecting the main conversation."));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
     fireEvent.change(tail, { target: { value: "After the added quote" } });
     fireEvent.change(screen.getByRole("textbox", { name: "Reply text before quote 1" }), {
       target: { value: "Edited earlier answer" },
@@ -988,12 +1135,12 @@ describe("side-chat selection reply", () => {
       const pane = <SideChatPane childId={childId} fullSession={fullSession} />;
       const view = renderPane(pane);
       selectText(screen.getByText("First passage"));
-      fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
       fireEvent.change(screen.getByTestId("side-chat-input"), {
         target: { value: "First answer" },
       });
       selectText(screen.getByText("Second passage"));
-      fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+      fireEvent.click(screen.getByRole("button", { name: "Reply" }));
 
       const between = screen.getByRole("textbox", { name: "Reply text before quote 2" });
       expect(between).toHaveValue("First answer");
@@ -1124,6 +1271,40 @@ describe("side-chat selection reply", () => {
     expect(screen.queryByAltText("shot.png")).toBeNull();
   });
 
+  it("refuses attachments in a Codex side chat and keeps Send disabled without text", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    mockSession.labels = {
+      "omnigent.wrapper": "codex-native-ui-subagent",
+      "omnigent.codex_native.subagent_thread_id": "thread_side",
+    };
+    mockSession.snapshot = { kind: "sub_agent", parentSessionId: "conv_main" };
+    useChatStore.setState({
+      sideChatComposers: {
+        [childId]: { text: "", files: [new File(["x"], "stale.png", { type: "image/png" })] },
+      },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+    const input = screen.getByTestId("side-chat-input");
+    const file = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(input, {
+      clipboardData: { items: [{ kind: "file", type: file.type, getAsFile: () => file }] },
+    });
+    expect(toast.error).toHaveBeenCalledExactlyOnceWith(
+      "Codex side chats take text only. Attachments can't be sent.",
+    );
+    expect(useChatStore.getState().sideChatComposers[childId].files).toEqual([]);
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+    expect(screen.getByTestId("side-chat-send")).toBeDisabled();
+    fireEvent.change(input, { target: { value: "Just text" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Just text",
+      "agent_side",
+      undefined,
+      expect.anything(),
+    );
+  });
+
   it.each([false, true])("inserts pasted text as typed input (pending: %s)", (pending) => {
     if (!pending) conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
     renderPane(<SideChatPane childId={pending ? "pending:side" : childId} />);
@@ -1146,7 +1327,7 @@ describe("side-chat selection reply", () => {
     });
     renderPane(<SideChatPane childId={childId} />);
     selectText(screen.getByText("Ask a question here without affecting the main conversation."));
-    fireEvent.click(screen.getByRole("button", { name: "Reply ↵" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reply" }));
 
     expect(useChatStore.getState().sideChatComposers[childId]).toEqual({
       text: "",
@@ -1161,15 +1342,23 @@ describe("side-chat selection reply", () => {
       ],
     });
     expect(screen.getByTestId("side-chat-input")).toHaveFocus();
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     expect(useChatStore.getState().sideChatToOpen).toBeNull();
     expect(send).not.toHaveBeenCalled();
   });
 
   it("does not offer Reply in a read-only side chat", () => {
     renderPane(<SideChatPane childId={childId} readOnly />);
-    selectText(screen.getByText("This side chat has ended and can’t be continued."));
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    selectText(screen.getByText("This session is read-only."));
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("tells a viewer who can't send to an open side chat that the session is read-only", () => {
+    renderPane(<SideChatPane childId={childId} readOnly />);
+
+    expect(screen.getByText("This session is read-only.")).toBeInTheDocument();
+    expect(screen.queryByText("This side chat has ended and can’t be continued.")).toBeNull();
+    expect(screen.queryByTestId("side-chat-input")).toBeNull();
   });
 
   it("does not offer Reply while a side chat is starting", () => {
@@ -1178,7 +1367,7 @@ describe("side-chat selection reply", () => {
     });
     renderPane(<SideChatPane childId="pending:starting" />);
     selectText(screen.getByTestId("working-indicator"));
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
   });
 });
 
@@ -1295,6 +1484,34 @@ describe("side-chat interrupt", () => {
     expect(useChatStore.getState().sessionStatus).toBe("running");
   });
 
+  it("offers Send, not a dead Interrupt, while a generic side chat only waits on its workers", () => {
+    // A reload reads the turn as waiting from the snapshot; the worker it started still runs.
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "claude-sdk",
+      sessionStatus: "waiting",
+      status: "idle",
+      activeResponse: { responseId: "resp_side_done", state: "completed", error: null },
+    });
+    renderPane(<SideChatPane childId={childId} />);
+
+    expect(screen.getByTestId("working-indicator")).toHaveTextContent("Working…");
+    expect(screen.queryByRole("button", { name: "Interrupt side chat" })).toBeNull();
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "Stop the worker, please" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Stop the worker, please",
+      "agent_side",
+      undefined,
+      {
+        pinnedConversationId: childId,
+      },
+    );
+  });
+
   it("interrupts from Escape and keeps the draft", () => {
     renderPane(<SideChatPane childId={childId} />);
     const input = screen.getByTestId("side-chat-input");
@@ -1323,9 +1540,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenCalledTimes(1);
   });
 
-  it("steers a follow-up into the running side chat when Always steer is on", () => {
+  it.each([false, true])("steers mid-turn (full session: %s)", (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Steer this side answer" } });
     fireEvent.keyDown(input, { key: "Enter" });
@@ -1340,9 +1557,9 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
   });
 
-  it("queues a follow-up with Mod+Enter when Always steer is on, and sends it when the turn ends", async () => {
+  it.each([false, true])("queues with Mod+Enter (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(true);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "After this answer" } });
     fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
@@ -1381,21 +1598,27 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).toHaveBeenLastCalledWith(childId, "codex_turn_side");
   });
 
-  it("queues a follow-up while the side chat runs and sends it when the turn ends", async () => {
+  it.each([false, true])("queues, then drains (full session: %s)", async (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     expect(screen.queryByTestId("side-chat-send")).toBeNull();
     fireEvent.change(input, { target: { value: "Also check the tests" } });
     expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Send side question" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: fullSession ? "Send message" : "Send side question" }),
+    );
 
     expect(send).not.toHaveBeenCalled();
     expect(input).toHaveValue("");
     expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
       "Also check the tests",
     );
-    expect(screen.getByRole("button", { name: "Interrupt side chat" })).toBeEnabled();
+    expect(
+      screen.getByRole("button", {
+        name: fullSession ? "Interrupt session" : "Interrupt side chat",
+      }),
+    ).toBeEnabled();
     expect(useChatStore.getState().queuedMessages).toEqual([
       expect.objectContaining({ conversationId: childId, agentId: "agent_side" }),
     ]);
@@ -1411,29 +1634,38 @@ describe("side-chat interrupt", () => {
     expect(screen.queryByRole("list", { name: "Queued messages" })).toBeNull();
   });
 
-  it("drains a queued follow-up after its side-chat tab unmounts", async () => {
-    writeAlwaysSteer(false);
-    const view = renderPane(<SideChatPane childId={childId} />);
-    const input = screen.getByTestId("side-chat-input");
-    fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    view.unmount();
-    expect(send).not.toHaveBeenCalled();
+  it.each([
+    { fullSession: false, activeConversationId: "conv_main" },
+    { fullSession: false, activeConversationId: childId },
+    { fullSession: true, activeConversationId: "conv_main" },
+    { fullSession: true, activeConversationId: childId },
+  ])(
+    "drains after unmount (full session: $fullSession, active: $activeConversationId)",
+    async ({ fullSession, activeConversationId }) => {
+      useChatStore.setState({ conversationId: activeConversationId });
+      writeAlwaysSteer(false);
+      const view = renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
+      const input = screen.getByTestId("side-chat-input");
+      fireEvent.change(input, { target: { value: "Send after I switch tabs" } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      view.unmount();
+      expect(send).not.toHaveBeenCalled();
 
-    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
-    await waitFor(() => expect(send).toHaveBeenCalledOnce());
-    expect(send).toHaveBeenCalledWith(
-      "Send after I switch tabs",
-      "agent_side",
-      undefined,
-      expect.objectContaining({ pinnedConversationId: childId }),
-    );
-    expect(useChatStore.getState().queuedMessages).toEqual([]);
-  });
+      conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+      await waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(send).toHaveBeenCalledWith(
+        "Send after I switch tabs",
+        "agent_side",
+        undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      );
+      expect(useChatStore.getState().queuedMessages).toEqual([]);
+    },
+  );
 
-  it("edits, steers, and steers all queued follow-ups like the main composer", () => {
+  it.each([false, true])("edits and steers its queue (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     for (const text of ["first", "second", "third"]) {
       fireEvent.change(input, { target: { value: text } });
@@ -1458,7 +1690,7 @@ describe("side-chat interrupt", () => {
     expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
 
-  it("restores a queued follow-up's quote when it is edited", () => {
+  it.each([false, true])("restores a queued quote (full session: %s)", (fullSession) => {
     writeAlwaysSteer(false);
     useChatStore.setState({
       sideChatComposers: {
@@ -1469,7 +1701,7 @@ describe("side-chat interrupt", () => {
         },
       },
     });
-    renderPane(<SideChatPane childId={childId} />);
+    renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.queryByRole("textbox", { name: "Reply text before quote 1" })).toBeNull();
@@ -1516,18 +1748,17 @@ describe("side-chat interrupt", () => {
     expect(input).toHaveValue("/compact");
   });
 
-  it("keeps a running grid session's draft until its turn ends", () => {
+  it("keeps a full session's draft without interrupting on Escape", () => {
     renderPane(<SideChatPane childId={childId} fullSession />);
     const input = screen.getByTestId("side-chat-input");
     fireEvent.change(input, { target: { value: "Wait for this turn" } });
-    fireEvent.keyDown(input, { key: "Enter" });
     fireEvent.keyDown(input, { key: "Escape" });
 
     expect(send).not.toHaveBeenCalled();
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
     expect(input).toHaveValue("Wait for this turn");
-    expect(screen.queryByTestId("side-chat-send")).toBeNull();
-    expect(screen.getByRole("button", { name: "Interrupt session" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
+    expect(screen.queryByTestId("side-chat-interrupt")).toBeNull();
   });
 
   it.each([
@@ -2398,6 +2629,37 @@ describe("history a side chat copied from its parent", () => {
     expect(screen.getByText("Asked in the side chat")).toBeInTheDocument();
   });
 
+  it("keeps a copied hidden anchor before later side-chat turns", () => {
+    listSideChat();
+    const copied = userItem(`${childId.slice(0, 12)}copy`, "resp_copy", "Copied context");
+    const later = userItem("side_later", "resp_later", "Later side turn");
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "openai-agents",
+      loadingConversation: false,
+      blocks: itemsToBlocks([copied, later]),
+      loadedItemIds: [copied.id, later.id],
+      failedInputs: [
+        {
+          pendingId: "pending_first",
+          content: [{ type: "input_text", text: "Lost send" }],
+          precedingItemIds: [copied.id],
+          followingItemIds: [],
+        },
+      ],
+    });
+    renderPane(
+      <MemoryRouter>
+        <SideChatPane childId={childId} />
+      </MemoryRouter>,
+    );
+    expect(screen.queryByText("Copied context")).toBeNull();
+    const notice = screen.getByTestId("message-undelivered");
+    const laterText = screen.getByText("Later side turn");
+    expect(notice.compareDocumentPosition(laterText) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
+      0,
+    );
+  });
+
   it("waits for the session before choosing which history to hide", () => {
     loadingSession.id = childId;
     const entry = conversationRegistry.acquire(childId);
@@ -2592,6 +2854,43 @@ describe("side chat closed by the server", () => {
     await waitFor(() =>
       expect(invalidate).toHaveBeenCalledWith({ queryKey: ["session", childId] }),
     );
+  });
+});
+
+describe("side-chat context ring", () => {
+  const renderWithTooltips = (ui: ReactNode) => renderPane(<TooltipProvider>{ui}</TooltipProvider>);
+
+  it("hides the ring while the side chat matches the main chat's usage", () => {
+    useChatStore.setState({ contextWindow: 1000, tokensUsed: 400 });
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 402 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
+  });
+
+  it("shows the side chat's own usage once it differs from the main chat", () => {
+    useChatStore.setState({ contextWindow: 1000, tokensUsed: 400 });
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ contextWindow: 1000, tokensUsed: 400 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
+
+    act(() => entry.setState({ tokensUsed: 120 }));
+    expect(screen.getByLabelText("12% of context used")).toBeInTheDocument();
+  });
+
+  it("shows the ring when the main chat has no usage figures", () => {
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 250 });
+    renderWithTooltips(<SideChatPane childId={childId} />);
+
+    expect(screen.getByLabelText("25% of context used")).toBeInTheDocument();
+  });
+
+  it("leaves a sub-agent's full session without a ring", () => {
+    conversationRegistry.acquire(childId).setState({ contextWindow: 1000, tokensUsed: 250 });
+    renderWithTooltips(<SideChatPane childId={childId} fullSession />);
+
+    expect(screen.queryByTestId("composer-context-ring")).toBeNull();
   });
 });
 
@@ -3722,5 +4021,599 @@ describe("side-chat composer engine", () => {
     expect(screen.getByTestId("side-chat-input").tagName).toBe("TEXTAREA");
     expect(document.querySelector('[data-composer-engine="codemirror"]')).toBeNull();
     expect(codeMirrorComposerLoad().status).toBe("idle");
+  });
+});
+
+describe("Send to main chat", () => {
+  const answer = itemsToBlocks([
+    {
+      id: "answer",
+      response_id: "turn_answer",
+      type: "message",
+      role: "assistant",
+      status: "completed",
+      content: [{ type: "output_text", text: "Option B keeps the migration reversible." }],
+    },
+  ]);
+
+  function renderSideChat({ orchestration = true, answered = true, idle = true } = {}) {
+    mockSession.labels = { "omnigent.side_chat": "1" };
+    mockSession.snapshot = { sideChatParentId: "conv_main" };
+    conversationRegistry.acquire(childId).setState({
+      sessionStatus: idle ? "idle" : "running",
+      blocks: answered ? answer : [],
+    });
+    return renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { session_orchestration: orchestration } }}
+      >
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+  }
+
+  it("asks the side chat's agent to send a summary to the main session through the composer path", () => {
+    renderSideChat();
+    fireEvent.click(screen.getByTestId("side-chat-send-to-main"));
+    expect(send).toHaveBeenCalledExactlyOnceWith(
+      "Please write a short summary of this side chat and send it to the main chat " +
+        "(session conv_main) with sys_session_message.",
+      "agent_side",
+      undefined,
+      { pinnedConversationId: childId },
+    );
+  });
+
+  it.each([
+    ["session orchestration is off", { orchestration: false }],
+    ["the side chat has no answer yet", { answered: false }],
+    ["the side chat is mid-turn", { idle: false }],
+  ])("is hidden when %s", (_name, options) => {
+    renderSideChat(options);
+    expect(screen.queryByTestId("side-chat-send-to-main")).toBeNull();
+  });
+
+  it("is not offered on a full-session tab", () => {
+    renderSideChat();
+    cleanup();
+    renderPane(
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { session_orchestration: true } }}
+      >
+        <SideChatPane childId={childId} fullSession />
+      </CapabilitiesProvider>,
+    );
+    expect(screen.queryByTestId("side-chat-send-to-main")).toBeNull();
+  });
+});
+
+it.each([
+  ["nothing", ""],
+  ["a space", " "],
+])(
+  "keeps a failed send from a project Home's Reply composer when another Reply arrives meanwhile, after %s typed",
+  async (_typed, typedBefore) => {
+    onTestFinished(resetSpaceComposerQuotes);
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
+    useChatStore.setState({ send: initialStoreState.send });
+    let rejectPost: (error: Error) => void = () => {};
+    vi.spyOn(sessionsApi, "postEvent").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectPost = reject;
+        }),
+    );
+    renderPane(
+      <FactoryHomeSpaceComposer sessionId={childId} onSent={vi.fn()} onSubmission={vi.fn()} />,
+    );
+    const input = screen.getByTestId("side-chat-input");
+    fireEvent.change(input, { target: { value: "Ship it" } });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledOnce());
+    expect(input).toHaveValue("");
+
+    // A second Reply quotes the space while the first message is still going out.
+    if (typedBefore) fireEvent.change(input, { target: { value: typedBefore } });
+    act(() => queueSpaceComposerQuote(childId, "reply", "Churn fell", "session_panel"));
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+
+    await act(async () => rejectPost(new Error("Network down")));
+    // The failed text is back, with the newer quote after it.
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Reply text before quote 1" })).toHaveValue(
+        typedBefore ? `Ship it\n\n${typedBefore}` : "Ship it",
+      ),
+    );
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+    expect(entry.getState().failedSendDraft).toBeNull();
+    expect(entry.getState().restoredSendDraft).toMatchObject({ text: "Ship it" });
+
+    // The viewer adds a question after the quote; then the first message proves delivered.
+    fireEvent.change(screen.getByTestId("side-chat-input"), { target: { value: "Why?" } });
+    act(() =>
+      entry.setState({
+        restoredSendDraft: { ...entry.getState().restoredSendDraft!, delivered: true },
+      }),
+    );
+    // Its text leaves the draft; the quote, the question and what was typed before stay.
+    const draft = useChatStore.getState().sideChatComposers[childId];
+    expect(draft.quotes?.map((quote) => quote.before)).toEqual([typedBefore]);
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Churn fell");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("Why?");
+
+    const post = vi.mocked(sessionsApi.postEvent).mockReset().mockResolvedValue({ queued: true });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    const sent = JSON.stringify(post.mock.calls[0][1]);
+    expect(sent).toContain("Churn fell");
+    expect(sent).toContain("Why?");
+    expect(sent).not.toContain("Ship it");
+  },
+);
+
+it("reopens a project Home's Reply popover for its own failed upload, not the session panel's", async () => {
+  onTestFinished(resetSpaceComposerDock);
+  const entry = conversationRegistry.acquire(childId);
+  entry.setState({ sessionStatus: "idle", abortController: new AbortController() });
+  useChatStore.setState({ send: initialStoreState.send });
+  vi.spyOn(filesApi, "uploadFile").mockRejectedValue(new Error("Upload failed"));
+  vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+  const area = createRef<HTMLDivElement>();
+  renderPane(
+    <MemoryRouter>
+      <div ref={area}>
+        <HostedSpaceComposerPopover
+          spaceId="g1"
+          areaRef={area}
+          Composer={FactoryHomeSpaceComposer}
+        />
+      </div>
+      <section aria-label="Session panel">
+        <SideChatPane childId={childId} fullSession />
+      </section>
+    </MemoryRouter>,
+  );
+  const attach = (text: string) =>
+    act(() =>
+      useChatStore.getState().updateSideChatComposer(childId, (current) => ({
+        ...current,
+        text,
+        files: [new File(["notes"], "notes.txt", { type: "text/plain" })],
+      })),
+    );
+  const panel = within(screen.getByRole("region", { name: "Session panel" }));
+
+  // Reply opens the popover, and the viewer closes it without sending.
+  act(() => openSpaceComposerDock(childId, "g1", null));
+  fireEvent.click(screen.getByRole("button", { name: "Close, keeping the draft" }));
+  expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+  // A message sent from the session's own panel can't upload: that panel shows it, not Home.
+  attach("From the panel");
+  fireEvent.click(panel.getByTestId("side-chat-send"));
+  await waitFor(() => expect(entry.getState().failedUploads).toHaveLength(1));
+  expect(useSpaceComposerDock.getState().open).toBe(false);
+  expect(screen.queryByTestId("space-composer-popover")).toBeNull();
+
+  // One sent from the popover that can't upload opens it again.
+  act(() => openSpaceComposerDock(childId, "g1", null));
+  const popover = within(screen.getByTestId("space-composer-popover"));
+  attach("From Home");
+  fireEvent.click(popover.getByTestId("side-chat-send"));
+  await waitFor(() => expect(entry.getState().failedUploads).toHaveLength(2));
+  await waitFor(() => expect(screen.getByTestId("space-composer-popover")).toBeInTheDocument());
+  expect(within(screen.getByTestId("space-composer-popover")).getByRole("alert")).toHaveTextContent(
+    "Couldn’t send a message",
+  );
+});
+
+// The board's side panel shows the Lead's open question above its composer.
+describe("side-chat Factory question tray", () => {
+  const asks = (question: string) =>
+    `Next, scope.\n\n\`\`\`factory-question\nQuestion: ${question}\nSuggested answer: The billing service\n\`\`\``;
+  const message = (id: string, role: "user" | "assistant", text: string) => ({
+    id,
+    response_id: id,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+  const FIRST = message("r1", "assistant", asks("What should agents leave alone?"));
+  // The Lead asks the same again in a newer reply, after the owner's *answer*.
+  const askedAgain = (answer: string) =>
+    itemsToBlocks([
+      FIRST,
+      message("u1", "user", answer),
+      message("r2", "assistant", asks("What should agents leave alone?")),
+    ] as Parameters<typeof itemsToBlocks>[0]);
+  const tray = () => screen.queryByTestId("composer-factory-question-tray");
+  const composerCard = () => document.querySelector("[data-composer-card]");
+
+  function renderLead({
+    factory = true,
+    identity = "orchestrator",
+    grid = false,
+    fullSession = false,
+  } = {}) {
+    mockSession.labels = identity ? { "omnigent.project_identity_id": identity } : {};
+    const entry = conversationRegistry.acquire(childId);
+    entry.setState({
+      sessionStatus: "idle",
+      abortController: new AbortController(),
+      blocks: itemsToBlocks([FIRST] as Parameters<typeof itemsToBlocks>[0]),
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: factory }}>
+        {grid ? (
+          <SideChatPane childId={childId} fullSession gridComposer={{}} />
+        ) : (
+          <SideChatPane childId={childId} fullSession={fullSession} />
+        )}
+      </CapabilitiesProvider>,
+    );
+    return entry;
+  }
+
+  const input = () => screen.getByTestId("side-chat-input");
+  const suggestionNote = () => screen.queryByTestId("composer-factory-suggestion-note");
+  const useThis = () => screen.queryByTestId("factory-question-use-suggestion");
+  const stubs = () => screen.queryAllByTestId("pinned-card-stub").map((stub) => stub.textContent);
+  const QUESTION_STUB = "Question, shown above the message box";
+  const sentTexts = (post: { mock: { calls: unknown[][] } }) =>
+    post.mock.calls.map(
+      (call) => (call[1] as { data: { content: { text: string }[] } }).data.content[0]?.text,
+    );
+
+  afterEach(() => resetFactoryQuestionAnswers());
+
+  it("shows the question and outlines the composer until the owner sends the pre-filled answer", async () => {
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi.spyOn(sessionsApi, "postEvent").mockResolvedValue({ queued: true });
+    const entry = renderLead();
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(composerCard()).toHaveClass("ring-brand-accent");
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(input()).toBeEnabled();
+    expect(input()).not.toHaveAttribute("readonly");
+
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(entry.getState().pendingUserMessages).toHaveLength(1));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    expect(sentTexts(post)).toEqual(["The billing service"]);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+    expect(input()).toHaveValue("");
+
+    // Sending it wasn't a decline: the same question asked again is filled again.
+    act(() =>
+      entry.setState({ blocks: askedAgain("The billing service"), pendingUserMessages: [] }),
+    );
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+  });
+
+  it("drops the suggestion's mark once edited, and doesn't fill a cleared one again", () => {
+    const entry = renderLead();
+    fireEvent.change(input(), { target: { value: "The billing service and its jobs" } });
+    expect(suggestionNote()).toBeNull();
+    expect(composerCard()).not.toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(tray()).toBeVisible();
+
+    fireEvent.change(input(), { target: { value: "" } });
+    expect(input()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+
+    // Clearing declines only that question: asked again in a newer reply, it's filled again.
+    act(() => entry.setState({ blocks: askedAgain("Billing") }));
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+  });
+
+  it("takes back an unedited suggestion when a newer reply moves on", () => {
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("");
+  });
+
+  it("keeps its own pre-fill's mark when remounted, and still takes it back", () => {
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    cleanup();
+    renderLead();
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeVisible();
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("");
+  });
+
+  it("doesn't mark or take back the owner's own text that matches the suggestion", () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "The billing service" }));
+    const entry = renderLead();
+    expect(input()).toHaveValue("The billing service");
+    expect(suggestionNote()).toBeNull();
+    const answered = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", "Done.")];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(input()).toHaveValue("The billing service");
+  });
+
+  it("gives a failed custom answer back, not the suggestion, when the question reopens", async () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "Only billing" }));
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi
+      .spyOn(sessionsApi, "postEvent")
+      .mockRejectedValueOnce(new Error("Network down"));
+    renderLead({ fullSession: true });
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    await waitFor(() => expect(tray()).toBeVisible());
+    expect(input()).toHaveValue("Only billing");
+    expect(suggestionNote()).toBeNull();
+    cleanup();
+    renderLead({ fullSession: true });
+    expect(input()).toHaveValue("Only billing");
+    expect(suggestionNote()).toBeNull();
+  });
+
+  it("doesn't pre-fill a grid cell, whose composer is the session's draft", () => {
+    renderHook(() => useSharedSessionDraft(childId));
+    renderLead({ grid: true });
+    expect(tray()).toHaveTextContent("The Lead asked a question: What should agents leave alone?");
+    expect(useThis()).toBeVisible();
+    expect(input()).toHaveValue("");
+    expect(suggestionNote()).toBeNull();
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(tray()).toHaveTextContent("Suggested answer: The billing service");
+    expect(getSessionDraft(childId)).toBeUndefined();
+
+    // Remounted, the cell still restores no draft and fills nothing.
+    cleanup();
+    renderHook(() => useSharedSessionDraft(childId));
+    renderLead({ grid: true });
+    expect(input()).toHaveValue("");
+    expect(getSessionDraft(childId)).toBeUndefined();
+  });
+
+  it("leaves a draft alone, and Use this sends exactly the suggestion beside it, again after a failure", async () => {
+    useChatStore
+      .getState()
+      .updateSideChatComposer(childId, (current) => ({ ...current, text: "My own notes" }));
+    useChatStore.setState({ send: initialStoreState.send });
+    const post = vi
+      .spyOn(sessionsApi, "postEvent")
+      .mockRejectedValueOnce(new Error("Network down"))
+      .mockResolvedValue({ queued: true });
+    const entry = renderLead();
+    expect(input()).toHaveValue("My own notes");
+    expect(suggestionNote()).toBeNull();
+    // The tray carries the card's suggestion, so the reply keeps only a stub.
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(screen.queryByTestId("factory-question-card")).toBeNull();
+    expect(tray()).toContainElement(useThis());
+
+    // A failed send reopens the question, so "Use this" can send it again.
+    fireEvent.click(useThis()!);
+    await waitFor(() => expect(post).toHaveBeenCalledOnce());
+    await waitFor(() => expect(useThis()).toBeVisible());
+    expect(input()).toHaveValue("My own notes");
+    fireEvent.click(useThis()!);
+    await waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    expect(sentTexts(post)).toEqual(["The billing service", "The billing service"]);
+    expect(entry.getState().pendingUserMessages).toHaveLength(1);
+    expect(input()).toHaveValue("My own notes");
+    expect(useThis()).toBeNull();
+    expect(tray()).toBeNull();
+    // Answered, the question is back in its reply.
+    expect(stubs()).toEqual([]);
+    expect(screen.getByTestId("factory-question-card")).toBeVisible();
+  });
+
+  it("clears for a newer reply without a question, and shows a newer reply's question", () => {
+    const entry = renderLead();
+    const answered = [
+      FIRST,
+      message("u1", "user", "Billing"),
+      message("r2", "assistant", "Drafting."),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(answered as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toBeNull();
+    const next = [
+      ...answered,
+      message("u2", "user", "Go on"),
+      message("r3", "assistant", asks("Who reviews?")),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(next as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
+    // Only the open question's card gives way to the tray; an older one stays.
+    expect(screen.getAllByTestId("factory-question-card")).toHaveLength(1);
+    expect(stubs()).toEqual([QUESTION_STUB]);
+
+    // A newer reply with the very same text takes it from the older one.
+    const repeated = [
+      ...next,
+      message("u3", "user", "Not sure"),
+      message("r4", "assistant", asks("Who reviews?")),
+    ];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(repeated as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    const [, older] = screen.getAllByTestId("factory-question-card");
+    expect(stubs()).toEqual([QUESTION_STUB]);
+    expect(older!.compareDocumentPosition(screen.getByTestId("pinned-card-stub"))).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+  });
+
+  it("offers Use this on neither card when a reply holds the same question twice", () => {
+    const entry = renderLead();
+    const twice = message("r2", "assistant", `${asks("Who reviews?")}\n\n${asks("Who reviews?")}`);
+    const blocks = [FIRST, message("u1", "user", "Billing"), twice];
+    act(() =>
+      entry.setState({ blocks: itemsToBlocks(blocks as Parameters<typeof itemsToBlocks>[0]) }),
+    );
+    expect(tray()).toHaveTextContent("The Lead asked a question: Who reviews?");
+    expect(input()).toHaveValue("The billing service");
+    expect(screen.getAllByTestId("factory-question-card")).toHaveLength(3);
+    expect(stubs()).toEqual([]);
+    expect(useThis()).toBeNull();
+  });
+
+  it.each(["/compact", "!ls"])(
+    "pre-fills a command-shaped suggestion (%s), with no Use this to send it",
+    (suggestion) => {
+      const entry = renderLead();
+      const runs = `\`\`\`factory-question\nQuestion: What runs first?\nSuggested answer: ${suggestion}\n\`\`\``;
+      const blocks = [FIRST, message("u1", "user", "Billing"), message("r2", "assistant", runs)];
+      act(() =>
+        entry.setState({ blocks: itemsToBlocks(blocks as Parameters<typeof itemsToBlocks>[0]) }),
+      );
+      expect(tray()).toHaveTextContent("The Lead asked a question: What runs first?");
+      expect(input()).toHaveValue(suggestion);
+      expect(screen.getAllByTestId("factory-question-card")).toHaveLength(1);
+      expect(stubs()).toEqual([QUESTION_STUB]);
+      expect(useThis()).toBeNull();
+    },
+  );
+
+  it("shows no tray for a question only in the history a fork copied", () => {
+    mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
+    mockSession.snapshot = { sideChatParentId: "conv_main" };
+    const copied = { ...FIRST, id: `${childId.slice(0, 12)}r1` };
+    conversationRegistry.acquire(childId).setState({
+      sessionHarness: "openai-agents",
+      sessionStatus: "idle",
+      loadingConversation: false,
+      blocks: itemsToBlocks([copied] as Parameters<typeof itemsToBlocks>[0]),
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <SideChatPane childId={childId} />
+      </CapabilitiesProvider>,
+    );
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+
+  it.each([
+    ["Factory is off", { factory: false }],
+    ["the session isn't a Factory role", { identity: "" }],
+    ["the session is another role's", { identity: "a".repeat(32) }],
+  ])("shows no tray when %s", (_case, options) => {
+    renderLead(options);
+    expect(tray()).toBeNull();
+    expect(composerCard()).not.toHaveClass("ring-brand-accent");
+  });
+});
+
+describe("the Factory cards a role's newest reply pins", () => {
+  const project = "0123456789abcdef0123456789abcdef";
+  const proposal = "a".repeat(32);
+
+  it.each([
+    ["pins its waiting mandate proposal at the end", "pinning"],
+    ["pins nothing in a composer-only pane", "composer-only"],
+    ["leaves the proposal in its reply while a newer message sends", "sending"],
+  ] as const)("%s", async (_case, scenario) => {
+    mockSession.labels = { "omnigent.project_identity_id": "orchestrator" };
+    mockSession.snapshot = { projectId: project };
+    queryClient.setQueryData(["projects"], [{ id: project, name: "Payments" }]);
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const path = new URL(String(input), "http://localhost").pathname;
+        requests.push(path);
+        if (path === `/v1/projects/${project}/factory`)
+          return Response.json({
+            project_id: project,
+            enabled: true,
+            beta_available: true,
+            mandate: "",
+            stages: { stages: [{ id: "open", name: "Open" }] },
+            permission_level: LEVEL_MANAGE,
+          });
+        if (path === `/v1/projects/${project}/factory/mandate-proposals`)
+          return Response.json({
+            items: [{ id: proposal, text: "## Goals", source_session_id: childId, updated_at: 1 }],
+            next_cursor: null,
+          });
+        throw new Error(`Unexpected request: ${path}`);
+      }),
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+    conversationRegistry.acquire(childId).setState({
+      sessionStatus: "idle",
+      blocks: itemsToBlocks([
+        {
+          id: "ask",
+          response_id: "turn",
+          type: "message",
+          role: "user",
+          status: "completed",
+          content: [{ type: "input_text", text: "Draft my mandate" }],
+        },
+        {
+          id: "draft",
+          response_id: "turn",
+          type: "message",
+          role: "assistant",
+          status: "completed",
+          content: [
+            {
+              type: "output_text",
+              text: `Review it:\n\n\`\`\`factory-mandate-proposal\n{"id": "${proposal}"}\n\`\`\``,
+            },
+          ],
+        },
+      ]),
+      pendingUserMessages:
+        scenario === "sending"
+          ? [{ tempId: "pend_next", content: [{ type: "input_text", text: "Now the team" }] }]
+          : [],
+    });
+    renderPane(
+      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: true }}>
+        <MemoryRouter>
+          <SideChatPane childId={childId} fullSession composerOnly={scenario === "composer-only"} />
+        </MemoryRouter>
+      </CapabilitiesProvider>,
+    );
+    if (scenario === "sending") {
+      expect(await screen.findByText("· Waiting for review")).toBeInTheDocument();
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+      expect(screen.queryByTestId("pinned-card-stub")).toBeNull();
+      return;
+    }
+    if (scenario === "composer-only") {
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      expect(requests).not.toContain(`/v1/projects/${project}/factory/mandate-proposals`);
+      expect(screen.queryByTestId("pinned-factory-cards")).toBeNull();
+      return;
+    }
+    const tray = await screen.findByTestId("pinned-factory-cards");
+    expect(await within(tray).findByText("· Waiting for review")).toBeInTheDocument();
+    expect(screen.getByTestId("pinned-card-stub")).toHaveTextContent("Mandate proposal");
   });
 });

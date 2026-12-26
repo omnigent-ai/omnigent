@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -28,7 +29,7 @@ import type {
   ToolExecution,
   ToolResultBlock,
 } from "./blocks";
-import { isTerminalCommandInput, LIVE_ITEM_PREFIX } from "./blocks";
+import { isTerminalCommandInput, itemIdsShownBy, LIVE_ITEM_PREFIX } from "./blocks";
 import { isUserInputElicitation } from "./askUserQuestion";
 import {
   type RoutingDecisionExtras,
@@ -94,6 +95,7 @@ export type RenderItem =
       execution: ToolExecution;
       output: string | null;
       state: ToolState;
+      explicitlyCancelled?: boolean;
       startedAt: number | null;
       duration: number | undefined;
     }
@@ -145,6 +147,9 @@ export type RenderItem =
       attempt: number;
       maxAttempts: number;
       delaySeconds: number;
+      toolName?: string;
+      errorCode?: string;
+      errorMessage?: string;
     }
   | {
       kind: "elicitation";
@@ -164,9 +169,11 @@ export type RenderItem =
         content?: Record<string, unknown>;
         _meta?: Record<string, unknown>;
       } | null;
+      sendFailure?: ApprovalSendFailure | null;
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
@@ -183,6 +190,20 @@ export type RenderItem =
     };
 
 /** A bubble cluster. The page maps over these. */
+/** A rate-limited send still in the transcript, and what the user can do about it. */
+export interface RateLimitedSend {
+  /** When it goes again on its own; `null` once it's due, or once it waits for Retry. */
+  resendAt: number | null;
+  /** The limit refused this send itself, not only one sent before it. */
+  refused: boolean;
+  /** It ran out of automatic tries, or failed otherwise after one: it waits for Retry. */
+  waitsForRetry: boolean;
+  /** Its last try failed for a reason other than a rate limit. */
+  failed: boolean;
+  retry: () => void;
+  remove: () => void;
+}
+
 export type Bubble =
   | {
       kind: "user";
@@ -195,11 +216,15 @@ export type Bubble =
       stillSending?: boolean;
       /** Pending input the server accepted (its send request succeeded). */
       accepted?: boolean;
+      /** Accepted input the server saved, and will deliver once the agent is ready. */
+      waiting?: boolean;
       /** Saved startup message the server never delivered (the launch failed). */
       undelivered?: boolean;
       content: MessageContentBlock[];
       /** Shell input is literal command text, not Markdown or attachment markers. */
       shellCommand?: string;
+      /** What sent the message when no human typed it, e.g. `"loop"` for a /loop run. */
+      origin?: string;
       /** Human author email, when known. */
       createdBy?: string;
       /** Epoch seconds of this message, when known — server-stamped from
@@ -214,12 +239,16 @@ export type Bubble =
       stableKey?: string;
       /** Set when this send's upload failed before posting; its attachment offers Retry. */
       uploadFailure?: UploadFailure;
+      /** Set on a send a rate limit refused: it waits to go again, or for the user's Retry. */
+      rateLimited?: RateLimitedSend;
     }
   | {
       kind: "assistant";
       responseId: string;
       // Stable, sibling-unique identifier for React keying
       stableId: string;
+      /** Ids of the transcript items this bubble shows; `stableId` need not be one of them. */
+      itemIds?: string[];
       /** Response id of the streamed block that opened this bubble; it keys the bubble. */
       liveOpener?: string;
       lifecycle: ActiveResponse["state"];
@@ -414,11 +443,6 @@ export function buildBubbles(
   // already-streaming `activeResponse` covers the in-process harnesses without
   // it, so this is null unless the session is running.
   const liveTurnId = sessionRunning ? newestAssistantTurnId(blocks) : null;
-  // Resolved over the whole transcript before any reuse decision: a create-time
-  // chip and the turn chip that repeats it verbatim are one verdict however far
-  // apart they landed, and whether the pair is still visible decides whether the
-  // cached prefix may be reused at all.
-  const superseded = supersededRoutingChips(blocks);
   if (cache === undefined) {
     return markContinuedTurns(
       walkBubbles(
@@ -428,7 +452,7 @@ export function buildBubbles(
         0,
         [],
         new Map(),
-        superseded,
+        supersededRoutingChips(blocks),
         liveTurnId,
       ).bubbles,
       activeResponse,
@@ -445,16 +469,24 @@ export function buildBubbles(
     return cache.bubbles;
   }
 
-  // Try the incremental path: reuse every finalized bubble (all but the
-  // last) and rebuild only from where the last cached bubble started.
-  const reuse = reusablePrefix(
-    blocks,
-    activeResponse,
-    interruptedResponses,
-    cache,
-    superseded,
-    liveTurnId,
-  );
+  // Only a change to a routing decision or its position can supersede a chip.
+  // A live preview can be replaced, so check both sides of the changed suffix.
+  const previous = cache.blocks;
+  const unchanged = previous ? commonBlockPrefix(previous, blocks) : 0;
+  const prefixMatches = unchanged >= cache.lastBubbleStart;
+  const superseded =
+    previous &&
+    prefixMatches &&
+    previous.length <= blocks.length &&
+    !hasRoutingDecision(previous, unchanged) &&
+    !hasRoutingDecision(blocks, unchanged)
+      ? cache.supersededChips
+      : supersededRoutingChips(blocks);
+
+  // A history prepend, edit or shorter transcript can invalidate the entire prefix.
+  const reuse = prefixMatches
+    ? reusablePrefix(blocks, activeResponse, interruptedResponses, cache, superseded, liveTurnId)
+    : null;
   if (reuse !== null) {
     const subIndexSeed = new Map<string, number>();
     for (const b of reuse.prefix) {
@@ -665,17 +697,24 @@ function hasAssistantContinuation(bubbles: Bubble[], from: number): boolean {
   return false;
 }
 
+function commonBlockPrefix(previous: AnyBlock[], next: AnyBlock[]): number {
+  if (previous === next) return next.length;
+  const length = Math.min(previous.length, next.length);
+  let index = 0;
+  while (index < length && previous[index] === next[index]) index += 1;
+  return index;
+}
+
+function hasRoutingDecision(blocks: AnyBlock[], from: number): boolean {
+  for (let index = from; index < blocks.length; index += 1) {
+    if (blocks[index]!.type === "routing_decision") return true;
+  }
+  return false;
+}
+
 /**
- * Decide whether `cache` can be reused as an append-only prefix of
- * the current `(blocks, activeResponse)`, and if so return the
- * reusable bubble prefix plus the block index to resume walking from.
- *
- * Reuse is valid only when (1) every block before the last cached
- * bubble is reference-identical in the new array — so an in-place edit
- * or history prepend forces a full rebuild — and (2) none of the
- * reused bubbles' lifecycle depends on `activeResponse` (i.e. no reused
- * assistant bubble matches the active response id), since that bubble's
- * rendered state could otherwise change without its blocks changing.
+ * Given unchanged blocks before the last cached bubble, check whether
+ * later blocks or lifecycle changes affect any of those earlier bubbles.
  *
  * :param superseded: create-time chips the current transcript drops, compared
  *     against the set the cached walk used.
@@ -693,11 +732,6 @@ function reusablePrefix(
     return null;
   }
   const startBlock = cache.lastBubbleStart;
-  // The new array must be at least as long as the finalized prefix region.
-  // Checked BEFORE any indexing below: a stale cache whose start points past
-  // a now-shorter block array (session switch, history reload) must bail to a
-  // full rebuild, not read off the end (crashes chipPendingBeforeRegion).
-  if (blocks.length < startBlock) return null;
   // A chip separated from its message by skippable blocks (claude-native's
   // injected `/model` echo) sits BEFORE the re-walk region, because the echo
   // opened its own bubble in between. Rebuild in full so the arriving message
@@ -708,11 +742,6 @@ function reusablePrefix(
   // applied by re-walking it. One rebuild on the frame the verdict flips; after
   // it the sets agree again and reuse resumes.
   if (supersededPrefixChanged(superseded, cache.supersededChips, startBlock)) return null;
-  // The finalized prefix region must be byte-for-byte (reference-for-
-  // reference) unchanged.
-  for (let j = 0; j < startBlock; j += 1) {
-    if (blocks[j] !== cache.blocks[j]) return null;
-  }
   // A tool_result appended since the last walk whose call has no
   // tool_group in the rewalk region folds into a FINALIZED prefix
   // bubble's card — reuse would render that card without its output.
@@ -770,6 +799,7 @@ function supersededPrefixChanged(
   cached: ReadonlySet<number>,
   startBlock: number,
 ): boolean {
+  if (next === cached) return false;
   for (const j of next) if (j < startBlock && !cached.has(j)) return true;
   for (const j of cached) if (j < startBlock && !next.has(j)) return true;
   return false;
@@ -834,10 +864,16 @@ function walkBubbles(
   liveTurnId: string | null = null,
 ): { bubbles: Bubble[]; lastBubbleStart: number; lastBubbleCount: number } {
   const bubbles: Bubble[] = [...seedBubbles];
+  // Re-announcements refresh one spinner, which may already be in the reused prefix.
+  let compactionLoadingIndex = -1;
   // Streamed bubbles already in the reused prefix keep their numbers per opener.
   const liveIndexByOpener = new Map<string, number>();
-  for (const b of seedBubbles) {
-    if (b.kind === "assistant" && b.liveOpener !== undefined) {
+  for (let j = 0; j < seedBubbles.length; j += 1) {
+    const b = seedBubbles[j]!;
+    const kind = b.kind;
+    if (kind === "compaction_loading") {
+      compactionLoadingIndex = j;
+    } else if (kind === "assistant" && b.liveOpener !== undefined) {
       liveIndexByOpener.set(b.liveOpener, (liveIndexByOpener.get(b.liveOpener) ?? 0) + 1);
     }
   }
@@ -855,6 +891,7 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
+  const workBesideNotice = createNoticeWorkLookup(blocks);
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -886,7 +923,7 @@ function walkBubbles(
     // A sub-agent notice joins the assistant work beside it so it folds with
     // that work. With no work after it yet it stands alone, and the run is one
     // re-walk region so all of it can join the work that arrives next.
-    if (isSubagentActivityBlock(b) && workBesideNotice(blocks, i, 1) === undefined) {
+    if (isSubagentActivityBlock(b) && workBesideNotice(i, 1) === undefined) {
       lastBubbleStart = i;
       lastBubbleCount = 0;
       for (; i < blocks.length && isNoticeTransparent(blocks[i]!); i += 1) {
@@ -927,6 +964,7 @@ function walkBubbles(
         content:
           b.type === "user_message" ? b.content : [{ type: "input_text", text: `!${b.input}` }],
         ...(b.type === "terminal_command" ? { shellCommand: b.input } : {}),
+        ...(b.type === "user_message" && b.origin !== undefined ? { origin: b.origin } : {}),
         ...(b.ctx.createdBy !== undefined ? { createdBy: b.ctx.createdBy } : {}),
         // Server stamp on cold load, client stamp while live — display
         // only, so either clock is correct here.
@@ -953,16 +991,12 @@ function walkBubbles(
       // may already be on screen; refresh it in place — preferring the
       // server-reported start as the elapsed anchor — instead of stacking
       // another spinner that completion would then orphan.
-      let existing = -1;
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          existing = j;
-          break;
-        }
-      }
-      if (existing !== -1) {
-        const prev = bubbles[existing] as Extract<Bubble, { kind: "compaction_loading" }>;
-        bubbles[existing] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
+      if (compactionLoadingIndex !== -1) {
+        const prev = bubbles[compactionLoadingIndex] as Extract<
+          Bubble,
+          { kind: "compaction_loading" }
+        >;
+        bubbles[compactionLoadingIndex] = { ...prev, createdAtS: b.startedAtS ?? prev.createdAtS };
         lastBubbleStart = i;
         lastBubbleCount = 0;
         i += 1;
@@ -970,6 +1004,7 @@ function walkBubbles(
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
+      compactionLoadingIndex = bubbles.length;
       bubbles.push({
         kind: "compaction_loading",
         itemId: b.ctx.itemId ?? `compaction_loading_${i}`,
@@ -980,16 +1015,10 @@ function walkBubbles(
     }
 
     if (b.type === "compaction") {
-      // Remove EVERY loading spinner for this compaction so the user sees
-      // a single transition from spinner → checkmark. The spinner may not
-      // be the immediately preceding bubble when assistant blocks (text,
-      // tool calls) were streamed during compaction, and a long compaction
-      // that re-announced progress may have left more than one — an
-      // unremoved spinner would keep counting beside the marker forever.
-      for (let j = bubbles.length - 1; j >= 0; j--) {
-        if (bubbles[j]?.kind === "compaction_loading") {
-          bubbles.splice(j, 1);
-        }
+      // Work can land after the spinner; remove it without rescanning settled history.
+      if (compactionLoadingIndex !== -1) {
+        bubbles.splice(compactionLoadingIndex, 1);
+        compactionLoadingIndex = -1;
       }
       lastBubbleStart = i;
       lastBubbleCount = 1;
@@ -1081,7 +1110,7 @@ function walkBubbles(
         // that has shown never reopens to show the new response streaming.
         if (
           i > groupStart &&
-          (groupOpenedOnSentinel || noticeSeparatesResponses(blocks, groupStart, i))
+          (groupOpenedOnSentinel || noticeSeparatesResponses(workBesideNotice, groupStart, i))
         ) {
           break;
         }
@@ -1180,6 +1209,7 @@ function walkBubbles(
       kind: "assistant",
       responseId: groupResponseId,
       stableId,
+      itemIds: groupBlocks.flatMap(itemIdsShownBy),
       ...(liveOpener !== undefined ? { liveOpener } : {}),
       lifecycle,
       error,
@@ -1559,31 +1589,54 @@ function isNoticeTransparent(b: AnyBlock): boolean {
   );
 }
 
-/**
- * The nearest assistant work beside the notice at `index`, stepping `step` and
- * never below `floor`; `undefined` when a bubble boundary (or nothing) comes
- * first. `committedOnly` skips streaming blocks to find a server item.
- */
-function workBesideNotice(
-  blocks: AnyBlock[],
+type NoticeWorkLookup = (
   index: number,
   step: 1 | -1,
-  committedOnly = false,
-  floor = 0,
-): AnyBlock | undefined {
-  for (let k = index + step; k >= floor && k < blocks.length; k += step) {
-    const b = blocks[k]!;
-    if (isNoticeTransparent(b)) continue;
-    if (
-      !isAssistantSideBlock(b) ||
-      isStandaloneSentinelBlock(b) ||
-      isUserInputElicitationBlock(b)
-    ) {
-      return undefined;
+  committedOnly?: boolean,
+  floor?: number,
+) => AnyBlock | undefined;
+
+/** Neighboring notices share skipped spans; avoid rescanning an activity burst for every notice. */
+function createNoticeWorkLookup(blocks: AnyBlock[]): NoticeWorkLookup {
+  const nextWork = new Map<number, number>();
+  const previousWork = new Map<number, number>();
+  const nextCommittedWork = new Map<number, number>();
+  const previousCommittedWork = new Map<number, number>();
+  return (index, step, committedOnly = false, floor = 0) => {
+    const cache =
+      step === 1
+        ? committedOnly
+          ? nextCommittedWork
+          : nextWork
+        : committedOnly
+          ? previousCommittedWork
+          : previousWork;
+    const skipped: number[] = [];
+    let found = -1;
+    for (let k = index + step; k >= 0 && k < blocks.length; k += step) {
+      const cached = cache.get(k);
+      if (cached !== undefined) {
+        found = cached;
+        break;
+      }
+      skipped.push(k);
+      const b = blocks[k]!;
+      if (isNoticeTransparent(b)) continue;
+      if (
+        !isAssistantSideBlock(b) ||
+        isStandaloneSentinelBlock(b) ||
+        isUserInputElicitationBlock(b)
+      ) {
+        break;
+      }
+      if (!committedOnly || isCommittedBlock(b)) {
+        found = k;
+        break;
+      }
     }
-    if (!committedOnly || isCommittedBlock(b)) return b;
-  }
-  return undefined;
+    for (const skippedIndex of skipped) cache.set(skippedIndex, found);
+    return found >= floor ? blocks[found] : undefined;
+  };
 }
 
 /**
@@ -1599,9 +1652,13 @@ function isCommittedBlock(b: AnyBlock): boolean {
  * Whether the committed work on either side of the notice at `index` belongs to
  * different responses: one stopped, and the next started after the notice.
  */
-function noticeSeparatesResponses(blocks: AnyBlock[], groupStart: number, index: number): boolean {
-  const before = workBesideNotice(blocks, index, -1, true, groupStart);
-  const after = workBesideNotice(blocks, index, 1, true);
+function noticeSeparatesResponses(
+  workBesideNotice: NoticeWorkLookup,
+  groupStart: number,
+  index: number,
+): boolean {
+  const before = workBesideNotice(index, -1, true, groupStart);
+  const after = workBesideNotice(index, 1, true);
   return (
     before !== undefined && after !== undefined && before.ctx.responseId !== after.ctx.responseId
   );
@@ -1848,6 +1905,9 @@ function buildAssistantItems(
         attempt: b.attempt,
         maxAttempts: b.maxAttempts,
         delaySeconds: b.delaySeconds,
+        ...(b.toolName ? { toolName: b.toolName } : {}),
+        ...(b.errorCode ? { errorCode: b.errorCode } : {}),
+        ...(b.errorMessage ? { errorMessage: b.errorMessage } : {}),
       });
       i += 1;
       continue;
@@ -1868,9 +1928,11 @@ function buildAssistantItems(
         url: b.url,
         status: b.status,
         response: b.response,
+        ...(b.sendFailure ? { sendFailure: b.sendFailure } : {}),
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
         fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,
@@ -1995,12 +2057,17 @@ function toolItem(
   const output = result?.output ?? execution.output ?? null;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
-    result !== undefined && startedAt !== null && result.ctx.timestamp >= startedAt
+    result !== undefined &&
+    !result.cancelled &&
+    startedAt !== null &&
+    result.ctx.timestamp >= startedAt
       ? result.ctx.timestamp - startedAt
       : undefined;
 
   let state: ToolState;
-  if (output !== null) {
+  if (result?.cancelled === true) {
+    state = "cancelled";
+  } else if (output !== null) {
     state = "output-available";
   } else if (lifecycle === "failed") {
     state = "output-error";
@@ -2016,7 +2083,16 @@ function toolItem(
     state = "no-output";
   }
 
-  return { kind: "tool", itemId, execution, output, state, startedAt, duration };
+  return {
+    kind: "tool",
+    itemId,
+    execution,
+    output,
+    state,
+    startedAt,
+    duration,
+    ...(result?.cancelled === true ? { explicitlyCancelled: true } : {}),
+  };
 }
 
 /** Same keys, each value strictly equal. */
@@ -2068,13 +2144,19 @@ export function bubblesEqual(a: Bubble, b: Bubble): boolean {
       Boolean(a.awaitingAgent) !== Boolean(b.awaitingAgent) ||
       Boolean(a.stillSending) !== Boolean(b.stillSending) ||
       Boolean(a.accepted) !== Boolean(b.accepted) ||
+      Boolean(a.waiting) !== Boolean(b.waiting) ||
       Boolean(a.undelivered) !== Boolean(b.undelivered) ||
       a.createdBy !== b.createdBy ||
       a.createdAtS !== b.createdAtS ||
       a.stableKey !== b.stableKey ||
       a.uploadFailure?.fileId !== b.uploadFailure?.fileId ||
       a.uploadFailure?.message !== b.uploadFailure?.message ||
+      a.rateLimited?.resendAt !== b.rateLimited?.resendAt ||
+      a.rateLimited?.refused !== b.rateLimited?.refused ||
+      a.rateLimited?.waitsForRetry !== b.rateLimited?.waitsForRetry ||
+      a.rateLimited?.failed !== b.rateLimited?.failed ||
       a.shellCommand !== b.shellCommand ||
+      a.origin !== b.origin ||
       a.content.length !== b.content.length
     )
       return false;

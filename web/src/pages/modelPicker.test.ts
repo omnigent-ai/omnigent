@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
@@ -130,6 +131,51 @@ describe("Codex model-list helpers", () => {
       "xhigh",
       "max",
     ]);
+  });
+
+  it("matches a unique namesake across the system.ai boundary in either direction", () => {
+    const custom: NativeModelOption[] = [
+      {
+        id: "alias",
+        model: "main.default.gpt-6-2-sol",
+        supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+      },
+    ];
+    expect(findNativeModelOption(custom, "system.ai.gpt-6-2-sol")).toBe(custom[0]);
+    expect(codexEffortLevelsForModel(custom, "system.ai.gpt-6-2-sol")).toEqual(["high"]);
+    const system: NativeModelOption[] = [{ id: "system.ai.gpt-6-2-sol" }];
+    expect(findNativeModelOption(system, "main.default.gpt-6-2-sol")).toBe(system[0]);
+  });
+
+  it("rejects ambiguous or unrelated catalog namesakes", () => {
+    const options: NativeModelOption[] = [
+      { id: "main.default.gpt-6-2-sol", model: "main.default.gpt-6-2-sol" },
+      { id: "example.models.gpt-6-2-sol" },
+    ];
+    expect(findNativeModelOption(options.slice(0, 1), "system.ai.gpt-6-2-sol")).toBe(options[0]);
+    expect(findNativeModelOption(options, "system.ai.gpt-6-2-sol")).toBeNull();
+    expect(findNativeModelOption(options, "other.default.gpt-6-2-sol")).toBeNull();
+    // A single custom namesake must not match a custom pick either.
+    expect(findNativeModelOption(options.slice(0, 1), "other.default.gpt-6-2-sol")).toBeNull();
+    expect(findNativeModelOption(options, "gpt-6.2-sol")).toBeNull();
+    expect(findNativeModelOption(options, "system.ai.gpt-6-2-astra")).toBeNull();
+    expect(findNativeModelOption(options, "system.ai.GPT-6-2-SOL")).toBeNull();
+    expect(findNativeModelOption(options, "system.ai.gpt-6.2-sol")).toBeNull();
+    expect(findNativeModelOption(options, ".ai.gpt-6-2-sol")).toBeNull();
+    expect(findNativeModelOption(options, "other-gpt-6-2-sol")).toBeNull();
+  });
+
+  it("prefers exact and prefix aliases before qualified namesakes", () => {
+    const exact: NativeModelOption[] = [
+      { id: "system.ai.gpt-6-2-sol" },
+      { id: "main.default.gpt-6-2-sol" },
+    ];
+    expect(findNativeModelOption(exact, "main.default.gpt-6-2-sol")).toBe(exact[1]);
+    const alias: NativeModelOption[] = [
+      { id: "main.default.gpt-6-2-sol" },
+      { id: "databricks-gpt-6-2-sol" },
+    ];
+    expect(findNativeModelOption(alias, "system.ai.gpt-6-2-sol")).toBe(alias[1]);
   });
 
   it("does not throw when a native row carries a null model (cursor rows)", () => {

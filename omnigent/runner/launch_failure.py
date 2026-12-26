@@ -16,6 +16,7 @@ covers them all. A new harness quirk becomes one entry in
 from __future__ import annotations
 
 import re
+import signal as _signal_module
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -28,6 +29,7 @@ from omnigent.llms.errors import (
 )
 
 __all__ = [
+    "HOST_PROCESS_LIMIT",
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
     "classify_native_turn_error",
@@ -48,6 +50,8 @@ CODEX_COMPACTION_MODEL_FAILED = "codex_compaction_model_failed"
 CODEX_PROVIDER_AUTH_FAILED = "codex_provider_auth_failed"
 # A runner that connected and then exited, as opposed to one that never came up.
 RUNNER_PROCESS_CRASH = "runner_process_crash"
+# An agent CLI stopped because the host reached its process and thread limit.
+HOST_PROCESS_LIMIT_CODE = "host_process_limit"
 
 
 @dataclass(frozen=True)
@@ -61,12 +65,15 @@ class FailureDiagnosis:
     :param remediation: The concrete next step, e.g. a command to run or a
         config to change. ``None`` when there is no single clear fix.
     :param category: Fault attribution stamped on the failure's log row.
+    :param error_code: Turn error code naming this cause, e.g.
+        ``"host_process_limit"``. ``None`` keeps the caller's generic code.
     """
 
     title: str
     cause: str
     remediation: str | None = None
     category: ErrorCategory = ErrorCategory.CONFIG
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,11 +83,32 @@ class _Signal:
     :param command: Launched executable basename, lowercased (``""`` if unknown).
     :param exit_code: Inner process exit code, or ``None`` if unknown.
     :param output: Terminal's last captured output, lowercased (``""`` if none).
+    :param exit_signal: Signal name tmux reported for the dead pane, e.g.
+        ``"SIGABRT"``, or ``None`` when it exited with a status or is unknown.
+    :param process_start_refused: Whether the runner itself was recently refused
+        a new process on this host (``EAGAIN``), i.e. the host hit its process limit.
     """
 
     command: str
     exit_code: int | None
     output: str
+    exit_signal: str | None = None
+    process_start_refused: bool = False
+
+    def died_of(self, signal_name: str) -> bool:
+        """Whether the process died of *signal_name*, directly or via a shell's 128+N status.
+
+        :param signal_name: Signal name, e.g. ``"SIGKILL"``.
+        """
+        number = getattr(_signal_module, signal_name, None)
+        if self.exit_signal == signal_name:
+            return True
+        return number is not None and self.exit_code == 128 + int(number)
+
+    @property
+    def crashed(self) -> bool:
+        """Whether the exit was not a clean ``0``."""
+        return self.exit_code != 0
 
     def output_contains_any(self, needles: tuple[str, ...]) -> bool:
         return any(n in self.output for n in needles)
@@ -156,6 +184,35 @@ _BACKGROUND_SESSION_REFUSAL = re.compile(
     re.DOTALL,
 )
 
+
+# --- host ran out of processes ----------------------------------------------
+# Every program on the host shares its process and thread limit (``ulimit -u``,
+# a cgroup's ``pids.max``). At the limit, fork, posix_spawn and thread creation
+# fail with EAGAIN, and Claude Code aborts once it cannot start a thread.
+_PROCESS_LIMIT_MARKERS = (
+    "resource temporarily unavailable",
+    "eagain",
+    "can't start new thread",
+    "cannot fork",
+    "fork: retry",
+    # Node (the npm ``codex`` launcher) aborts when libuv cannot start a thread.
+    "== (uv_thread_create(",
+)
+
+HOST_PROCESS_LIMIT = FailureDiagnosis(
+    title="The host ran out of processes",
+    cause=(
+        "The agent CLI stopped because the host reached its limit on processes and threads, "
+        "so it could not start the commands, tools and threads it needs. Every session, "
+        "tool and background job on the host counts toward that limit."
+    ),
+    remediation=(
+        "Close sessions you no longer need or stop heavy background jobs on the host, "
+        "then send your message again to relaunch the agent."
+    ),
+    category=ErrorCategory.HOST,
+    error_code=HOST_PROCESS_LIMIT_CODE,
+)
 
 # Ordered most-specific first: the root case also reads like a permission /
 # auth problem, and a broken install like a missing binary, so they must win
@@ -264,6 +321,65 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
             ),
         ),
     ),
+    # Broad substrings that can appear in any pane, so they come after the specific
+    # launch, authentication and argument rules above.
+    _TerminalMatcher(
+        "host_process_limit",
+        lambda s: s.crashed and s.output_contains_any(_PROCESS_LIMIT_MARKERS),
+        HOST_PROCESS_LIMIT,
+    ),
+    # The pane text did not say why, but the runner was refused new processes on
+    # this host just before the exit. After the output-based rules: their text is
+    # specific to this terminal, while the refusal is host-wide.
+    _TerminalMatcher(
+        "host_process_limit_observed",
+        lambda s: s.crashed and s.process_start_refused,
+        HOST_PROCESS_LIMIT,
+    ),
+    _TerminalMatcher(
+        "killed",
+        lambda s: s.died_of("SIGKILL"),
+        FailureDiagnosis(
+            title="The agent CLI was killed",
+            cause=(
+                "Something outside Omnigent ended the agent CLI with SIGKILL. On Linux this is "
+                "most often the kernel's out-of-memory killer."
+            ),
+            remediation=(
+                "Check the host's memory (look for 'Out of memory' in `dmesg` or "
+                "`journalctl -k`), free memory or stop heavy jobs, then send your message "
+                "again to relaunch the agent."
+            ),
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
+    _TerminalMatcher(
+        "terminated",
+        lambda s: s.died_of("SIGTERM"),
+        FailureDiagnosis(
+            title="The agent CLI was stopped from outside Omnigent",
+            cause=(
+                "The agent CLI received SIGTERM, which Omnigent did not send: for example a "
+                "`kill` or `pkill` on the host, a process manager, or a tool that stops "
+                "matching processes."
+            ),
+            remediation="Send your message again to relaunch the agent.",
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
+    _TerminalMatcher(
+        "crashed",
+        lambda s: any(s.died_of(name) for name in ("SIGABRT", "SIGSEGV", "SIGBUS")),
+        FailureDiagnosis(
+            title="The agent CLI crashed",
+            cause="The agent CLI aborted with a fatal error (SIGABRT, SIGSEGV or SIGBUS).",
+            remediation=(
+                "Send your message again to relaunch the agent. If it keeps crashing, update "
+                "the agent CLI and check its logs on the host."
+            ),
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
 )
 
 
@@ -297,6 +413,8 @@ def classify_terminal_failure(
     command: str | None,
     exit_status: int | None,
     output: str | None,
+    exit_signal: str | None = None,
+    process_start_refused: bool = False,
 ) -> FailureDiagnosis | None:
     """Classify a required-terminal exit into a :class:`FailureDiagnosis`.
 
@@ -304,6 +422,10 @@ def classify_terminal_failure(
         basename is matched, case-insensitively.
     :param exit_status: The inner process's exit code, or ``None`` if unknown.
     :param output: The terminal's last captured output, or ``None``.
+    :param exit_signal: The signal tmux reported for the dead pane, e.g.
+        ``"SIGABRT"``, or ``None``.
+    :param process_start_refused: Whether the runner was recently refused a new
+        process on this host (see :func:`omnigent.inner.terminal.process_start_refused_recently`).
     :returns: A diagnosis when a matcher recognizes the failure, else ``None``
         (the caller falls back to the generic message).
     """
@@ -311,6 +433,8 @@ def classify_terminal_failure(
         command=(command or "").rsplit("/", 1)[-1].lower(),
         exit_code=exit_status,
         output=(output or "").lower(),
+        exit_signal=exit_signal,
+        process_start_refused=process_start_refused,
     )
     for matcher in _TERMINAL_EXIT_MATCHERS:
         if matcher.predicate(signal):
@@ -335,8 +459,23 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "rate limit is set to 0",
 )
 # Claude Code's retry row can cut that message to the pane width, e.g.
-# '403 Budget "example" (00000000-…', before any fragment above.
-_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
+# '403 Budget "example" (00000000-…', before any fragment above. A narrow pane
+# cuts it to its 10-column minimum, leaving only '403 Budge…' or '403 Budget …'.
+_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 (?:Budget "|Budge(?:t ?)?…)')
+# An endpoint configured with a zero request rate is disabled, not an account
+# authentication failure. Require Claude's API-error prefix and an HTTP 403.
+_MODEL_ENDPOINT_DISABLED = re.compile(
+    r"\A\s*(?:Please run /login\s*·\s*)?API Error:\s*403\b"
+    r"[\s\S]{0,200}?\bEndpoint\s+[\w.-]+\s+has a rate limit set to 0(?!\d|\.\d)",
+    re.IGNORECASE,
+)
+
+
+def is_model_endpoint_disabled_error(message: str) -> bool:
+    """Return whether a Claude API error names an endpoint configured at rate zero."""
+    return _MODEL_ENDPOINT_DISABLED.search(message) is not None
+
+
 # Match Claude Code's raw output limit, the bridge's guidance, or the forwarder's fallback.
 # Anchor CLI forms so assistant explanations quoting them stay generic.
 _OUTPUT_LIMIT_ERROR = re.compile(
@@ -375,7 +514,9 @@ _CONTENT_POLICY_REFUSAL = re.compile(
     r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    # A gateway-served OpenAI model's cybersecurity safeguard, relayed by Claude Code.
+    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\.)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.
@@ -395,9 +536,10 @@ _LABEL_LIMIT = 256
 def classify_native_turn_error(code: str, message: str) -> str:
     """Refine a native turn's generic code when its text identifies the cause.
 
-    Recognizes rate limits, transient upstream failures, unsupported CLI versions,
-    safeguard refusals, request-size caps and output-token limits. Specific error
-    codes retain precedence over matching text in an unrelated diagnosis.
+    Recognizes disabled model endpoints, rate limits, transient upstream failures,
+    unsupported CLI versions, safeguard refusals, request-size caps and output-token
+    limits. Specific error codes retain precedence over matching text in an unrelated
+    diagnosis.
 
     Also corrects ``codex_reauth_required`` for budget exhaustion and failed provider
     token commands, which ``codex login`` cannot renew.
@@ -420,6 +562,8 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "budget_exhausted"
     if code not in {"native_turn_error", "codex_turn_error"}:
         return code
+    if is_model_endpoint_disabled_error(message):
+        return "model_endpoint_disabled"
     if _CLIENT_UPDATE_REQUIRED.search(message):
         return "client_update_required"
     if _CONTENT_POLICY_REFUSAL.search(message):
@@ -461,6 +605,8 @@ def turn_error_display_message(code: str, message: str) -> str:
         and is_request_size_rejection(message)
     ):
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
+    if code == "model_endpoint_disabled":
+        return "The selected model endpoint is disabled because its configured rate limit is 0."
     return message
 
 
@@ -761,8 +907,36 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "agent_startup_pending": "The agent is still starting in the session terminal.",
     "databricks_sign_in_completed": "The Databricks sign-in completed and the agent is ready.",
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
+    HOST_PROCESS_LIMIT_CODE: (
+        "The agent stopped because the host ran out of processes, so this turn never ran."
+    ),
     "native_turn_error": "The agent ran into an error during this turn.",
+    "claude_prompt_pending": (
+        "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal."
+    ),
+    "claude_terminal_dialog_open": (
+        "Message not sent: a dialog in Claude Code's terminal is blocking its input box."
+    ),
+    "claude_input_box_occupied": (
+        "Message not sent: Claude Code's input box is in use in its terminal."
+    ),
+    "claude_composer_not_cleared": (
+        "Message not sent: Claude Code's input box held a draft that couldn't be cleared."
+    ),
+    "claude_message_not_accepted": (
+        "Claude Code didn't accept the message; it may still be in the input box."
+    ),
+    "claude_terminal_not_ready": (
+        "Message not sent: Claude Code's terminal didn't become ready in time."
+    ),
+    "claude_terminal_exited": ("Message not sent: Claude Code's terminal had already exited."),
+    "claude_terminal_not_advertised": (
+        "Message not sent: Claude Code's terminal wasn't ready to receive input."
+    ),
     "rate_limit_exceeded": "The model's rate limit was reached. You can retry this turn.",
+    "model_endpoint_disabled": (
+        "The selected model endpoint is disabled because its configured rate limit is 0."
+    ),
     "transient_upstream_error": (
         "The model service hit a temporary error mid-response; retrying usually "
         "continues the turn."

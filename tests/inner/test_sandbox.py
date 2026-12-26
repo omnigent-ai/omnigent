@@ -139,7 +139,9 @@ def test_exec_launcher_freezes_phoenix_proc_choice(
     monkeypatch.setenv(HOST_SANDBOX_BACKEND_ENV, "phoenix-kubernetes")
     monkeypatch.setattr(
         "omnigent.inner.sandbox._launcher_inline_source",
-        lambda _target, resolved, *, cwd=None: captured.append(resolved) or "pass",
+        lambda _target, resolved, *, cwd=None, target_environment_path=None: (
+            captured.append(resolved) or "pass"
+        ),
     )
 
     path = pathlib.Path(create_exec_launcher(sys.executable, policy))
@@ -901,3 +903,32 @@ def test_harness_sandbox_preparation_preserves_error_boundaries(
         assert raised.value.__cause__ is failure
         assert str(raised.value) == str(failure)
         assert str(failure) not in raised.value.client_message
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "name", "hidden"),
+    [
+        ({"type": "linux_bwrap"}, ".omnigent", True),
+        ({"type": "darwin_seatbelt", "cwd_allow_hidden": []}, ".venv", True),
+        ({"type": "darwin_seatbelt"}, ".venv", False),
+        ({"type": "linux_bwrap", "cwd_allow_hidden": [".omnigent"]}, ".omnigent", False),
+        ({"type": "linux_bwrap", "cwd_allow_hidden": ["*"]}, ".omnigent", False),
+        (
+            {"type": "linux_bwrap", "cwd_allow_hidden": ["*"], "mask_paths": ["k"]},
+            ".omnigent",
+            True,
+        ),
+        ({"type": "linux_bwrap"}, "uploads", False),
+        ({"type": "none"}, ".omnigent", False),
+    ],
+)
+def test_sandbox_hides_workspace_entry_follows_the_hidden_dir_allowlist(
+    sandbox: dict, name: str, hidden: bool
+) -> None:
+    """Masking backends hide dot-entries their allowlist omits; ``none`` hides nothing."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import sandbox_hides_workspace_entry
+
+    spec = OSEnvSpec(type="caller_process", sandbox=OSEnvSandboxSpec(**sandbox))
+
+    assert sandbox_hides_workspace_entry(spec, name) is hidden

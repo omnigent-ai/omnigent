@@ -19,6 +19,8 @@ import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
+from tests._helpers.polling import poll_until_async
+from tests.budgets import budget
 
 from ._support import _start_recording_server
 
@@ -637,9 +639,15 @@ async def test_relocated_unreadable_transcript_keeps_the_saved_cursor(tmp_path: 
         thread.join(timeout=5.0)
 
 
-async def _run_forwarder_until_idle(bridge_dir: Path, *, idle_count: int) -> list[dict[str, Any]]:
-    """Run the production forwarder loop until ``idle_count`` confirmed idle edges arrive."""
-    server, thread, base_url = _start_recording_server()
+async def _run_forwarder_until_idle(
+    bridge_dir: Path,
+    *,
+    idle_count: int,
+    checkpoint_byte_offset: int | None = None,
+    post_status: Callable[[dict[str, Any]], int] | None = None,
+) -> list[dict[str, Any]]:
+    """Wait for confirmed idle edges and an optional durable transcript checkpoint."""
+    server, thread, base_url = _start_recording_server(post_status)
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,
@@ -660,12 +668,17 @@ async def _run_forwarder_until_idle(bridge_dir: Path, *, idle_count: int) -> lis
             except queue.Empty:
                 return
 
+    def ready() -> bool:
+        drain()
+        if len(_idle_edges(posts)) < idle_count:
+            return False
+        if checkpoint_byte_offset is None:
+            return True
+        state = forwarder._read_forward_state(bridge_dir)
+        return state is not None and state.byte_offset == checkpoint_byte_offset
+
     try:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 10.0
-        while len(_idle_edges(posts)) < idle_count and loop.time() < deadline:
-            drain()
-            await asyncio.sleep(0.02)
+        await poll_until_async(ready, timeout_s=budget(10.0), interval_s=0.02)
         # Let any wrongly fired notice land before judging silence.
         await asyncio.sleep(0.3)
         drain()
@@ -747,9 +760,8 @@ def test_transcript_shape_treats_unsearchable_ancestor_and_unreadable_file_as_un
 def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Path) -> None:
     """A /clear whose transcript directory is missing still forwards the first turn once it lands.
 
-    The clear seeds the new conversation's zero-offset checkpoint even though the
-    directory does not exist yet; the reattached forwarder must not skip the turn
-    Claude writes after the directory reappears.
+    Reattach first records a zero-offset checkpoint for the missing transcript;
+    the first turn written after that checkpoint must not be skipped as old history.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -767,7 +779,32 @@ def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Pat
     )
 
     async def _writer() -> None:
-        await asyncio.sleep(0.3)
+        checkpoint: dict[str, Any] | None = None
+
+        def attached() -> bool:
+            nonlocal checkpoint
+            state = forwarder._read_forward_state(bridge_dir)
+            checkpoint = (
+                None
+                if state is None
+                else {
+                    "transcript_path": str(state.transcript_path),
+                    "byte_offset": state.byte_offset,
+                }
+            )
+            return (
+                state is not None
+                and state.transcript_path == transcript_path
+                and state.byte_offset == 0
+            )
+
+        try:
+            await poll_until_async(attached, timeout_s=budget(10.0), interval_s=0.02)
+        except AssertionError as exc:
+            raise AssertionError(
+                f"Checkpoint readiness timed out: expected {transcript_path} at offset 0; "
+                f"last observed checkpoint: {checkpoint!r}"
+            ) from exc
         slug.mkdir(parents=True)
         lines = [
             {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "first"}},
@@ -870,6 +907,42 @@ def test_unusable_transcript_reaches_the_stop_edge_without_crash_or_chat_item(
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
 
 
+def test_unusable_transcript_retries_a_failed_launch_model_report(tmp_path: Path) -> None:
+    """A launch model report that fails while the transcript is unusable is retried."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "claude-settings.json").write_text("{}", encoding="utf-8")
+    transcript = tmp_path / "projects" / "claude-session.jsonl"
+    transcript.mkdir(parents=True)
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript),
+            "model": "claude-haiku-4-5-20251001",
+        },
+    )
+    _record_turn(bridge_dir, transcript)
+    model_post_statuses = iter([503])
+
+    def post_status(body: dict[str, Any]) -> int:
+        if body.get("type") != "external_model_change":
+            return 202
+        return next(model_post_statuses, 202)
+
+    posts = asyncio.run(
+        _run_forwarder_until_idle(bridge_dir, idle_count=1, post_status=post_status)
+    )
+
+    assert [
+        post["body"]["data"]["model"]
+        for post in posts
+        if post["body"].get("type") == "external_model_change"
+    ] == ["claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.skipif(os.geteuid() == 0, reason="root reads unreadable files")
 async def test_unusable_transcript_keeps_the_saved_checkpoint(tmp_path: Path) -> None:
@@ -885,10 +958,12 @@ async def test_unusable_transcript_keeps_the_saved_checkpoint(tmp_path: Path) ->
         encoding="utf-8",
     )
     _write_state_path(bridge_dir, transcript)
-    await _run_forwarder_until_idle(bridge_dir, idle_count=0)
+    await _run_forwarder_until_idle(
+        bridge_dir, idle_count=0, checkpoint_byte_offset=transcript.stat().st_size
+    )
     state_file = bridge_dir / forwarder._FORWARDER_STATE_FILE
     before = json.loads(state_file.read_text())
-    assert before["byte_offset"] > 0
+    assert before["byte_offset"] == transcript.stat().st_size
 
     transcript.unlink()
     transcript.mkdir()

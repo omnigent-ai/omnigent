@@ -14,9 +14,54 @@ import { authenticatedFetch } from "./identity";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
+import {
+  omnigentEventTriggerFromWire,
+  type OmnigentEventTriggerConfig,
+} from "./omnigentEventTriggers";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
+
+/** The most retries an automation can have, and how many a new one starts with, as on the server. */
+export const MAX_SCHEDULED_TASK_RETRIES = 5;
+/** The most policies an automation can give the sessions its runs start. */
+export const MAX_SCHEDULED_TASK_POLICIES = 16;
+
+/** A policy an automation gives every session its runs start. */
+export interface ScheduledTaskPolicy {
+  /** The policy's name in the session, unique within the automation. */
+  name: string;
+  /** Dotted path of a handler in the policy registry. */
+  handler: string;
+  /** Arguments for a handler that is a factory; absent for one called as it is. */
+  factoryParams?: Record<string, unknown>;
+}
+
+interface ScheduledTaskPolicyWire {
+  name: string;
+  handler: string;
+  factory_params?: Record<string, unknown> | null;
+}
+
+function policyFromWire(wire: ScheduledTaskPolicyWire): ScheduledTaskPolicy {
+  return {
+    name: wire.name,
+    handler: wire.handler,
+    ...(wire.factory_params != null ? { factoryParams: wire.factory_params } : {}),
+  };
+}
+
+function policyToWire(policy: ScheduledTaskPolicy): ScheduledTaskPolicyWire {
+  return {
+    name: policy.name,
+    handler: policy.handler,
+    ...(policy.factoryParams !== undefined ? { factory_params: policy.factoryParams } : {}),
+  };
+}
+export const DEFAULT_SCHEDULED_TASK_RETRIES = 2;
+
+/** What a due run does while the previous run is still going. */
+export type ScheduledTaskOverlapMode = "allow" | "skip" | "queue";
 
 /** Lifecycle state of a scheduled task. `paused` tasks don't fire. */
 export type ScheduledTaskState = "active" | "paused";
@@ -38,12 +83,23 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
+export interface ScheduledTaskManagedBy {
+  kind: "slack_binding" | "connection_rule";
+  project_id: string;
+  connection_id: string;
+  provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
+  watcher: "current" | "retiring";
+  slack_channel_id: string | null;
+  run_blocked_reason: string | null;
+}
+
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
  * server preserves the JSON key `owner_user_id` for the owning user even though
  * the DB column is `user_id`; it's surfaced here as `ownerUserId`.
  */
 export interface ScheduledTask {
+  readonly managedBy?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -52,6 +108,8 @@ export interface ScheduledTask {
    * Null for a trigger automation when the server decides when it polls (automations v2).
    */
   rrule: string | null;
+  /** The Omnigent events that run the task instead of its schedule; `null` for other tasks. */
+  triggerConfig?: OmnigentEventTriggerConfig | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -69,8 +127,16 @@ export interface ScheduledTask {
   permissionMode: string | null;
   /** Per-run cost limit in USD; null/absent adds no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** Whether new run sessions, and sessions runs launch, notify the owner; false mutes them. */
+  notifications?: boolean;
+  /** Retries of a run whose startup failed before its prompt reached the agent; 0 never retries. */
+  maxRetries?: number;
+  /** What a due run does while the previous run is still going; absent means `"allow"`. */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every session the automation creates starts with. */
   mcpServices: string[];
+  /** Policies every session a run starts is given; absent on servers without them. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
   sessionMode: ScheduledTaskSessionMode;
   /** The session a `"continue"` task sends to; `null` until its first run creates one. */
@@ -142,6 +208,8 @@ export interface ScheduledTaskRun {
   finishedAt: number | null;
   /** Queryable failure classification, e.g. `no_online_host`; `null` on success. */
   errorCode: string | null;
+  /** 0 for an occurrence's first try, then 1, 2, ... for its automatic retries. */
+  retryAttempt?: number;
   /**
    * The server's description of the failure, e.g. a sandbox provider's recovery
    * steps, capped server-side; `null` when the run recorded none.
@@ -175,6 +243,7 @@ export const AUTOMATION_TEMPLATE_IDS = [
   "github",
   "linear",
   "pagerduty",
+  "google_calendar",
   "follow-up-monitor",
   "pr-sweep",
   "news-digest",
@@ -195,7 +264,10 @@ export interface CreateScheduledTaskInput {
   workflowId?: string | null;
   /** This run's specifics for `workflowId`. */
   workflowDetails?: string;
-  rrule: string;
+  /** Required unless `triggerConfig` runs the task on events, for which the server sets one. */
+  rrule?: string;
+  /** Runs the task on Omnigent events, on a server with the `session_triggers` feature on. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   agentId: string;
   timezone?: string;
   modelOverride?: string | null;
@@ -204,8 +276,19 @@ export interface CreateScheduledTaskInput {
   permissionMode?: string | null;
   /** Optional per-run cost limit in USD; omit for no automation-specific cap. */
   maxCostUsd?: number | null;
+  /** False mutes the sessions runs start for the owner; omit to keep notifications on. */
+  notifications?: boolean;
+  /**
+   * Retries of a failed startup. Leave out for a server without retries, which
+   * rejects the field; one with them then picks its own default.
+   */
+  maxRetries?: number;
+  /** Omit to start every run (`"allow"`). */
+  overlapMode?: ScheduledTaskOverlapMode;
   /** MCP services every run starts with; omit for none. */
   mcpServices?: string[];
+  /** Policies every session a run starts is given; omit for none. */
+  policies?: ScheduledTaskPolicy[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
   sessionMode?: ScheduledTaskSessionMode;
   /** Host directory (requires hostId), or a repository URL for a sandbox. */
@@ -239,6 +322,8 @@ export interface UpdateScheduledTaskInput {
   name?: string;
   prompt?: string;
   rrule?: string;
+  /** Replaces the task's event trigger; a task with one takes no `rrule`. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   /**
    * Rebind the task to a different agent, switching the harness its future
    * firings run. The server clears `modelOverride` / `reasoningEffort` /
@@ -252,8 +337,14 @@ export interface UpdateScheduledTaskInput {
   permissionMode?: string | null;
   /** Omit to preserve the cost limit; null removes it for future runs. */
   maxCostUsd?: number | null;
+  /** Applies to sessions started afterward; existing sessions keep their mute preference. */
+  notifications?: boolean;
+  maxRetries?: number;
+  overlapMode?: ScheduledTaskOverlapMode;
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
+  /** Replaces the policies; `[]` clears them. */
+  policies?: ScheduledTaskPolicy[];
   sessionMode?: ScheduledTaskSessionMode;
   /** `null` makes a `"continue"` task's next run start the session later runs continue. */
   sessionId?: string | null;
@@ -278,10 +369,13 @@ export interface UpdateScheduledTaskInput {
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
 interface ScheduledTaskWire {
+  managed_by?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
   rrule: string | null;
+  // Absent on servers that predate event triggers.
+  trigger_config?: Record<string, unknown> | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -291,7 +385,14 @@ interface ScheduledTaskWire {
   reasoning_effort: string | null;
   permission_mode: string | null;
   max_cost_usd?: number | null;
+  // Absent on servers that predate the automation notifications setting.
+  notifications?: boolean;
+  // Absent on servers that predate retries.
+  max_retries?: number;
+  overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
+  // Absent on servers that predate automation policies.
+  policies?: ScheduledTaskPolicyWire[];
   session_mode?: ScheduledTaskSessionMode;
   session_id?: string | null;
   workspace: string | null;
@@ -328,6 +429,8 @@ interface ScheduledTaskRunWire {
   fired_at: number | null;
   finished_at: number | null;
   error_code: string | null;
+  // Absent on servers that predate retries.
+  retry_attempt?: number;
   error_detail?: string | null;
   conversation_updated_at: number | null;
   conversation_status: string | null;
@@ -381,7 +484,9 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     name: wire.name,
     prompt: wire.prompt,
     rrule: wire.rrule,
+    triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
+    managedBy: wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
@@ -390,7 +495,11 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     reasoningEffort: wire.reasoning_effort,
     permissionMode: wire.permission_mode,
     maxCostUsd: wire.max_cost_usd ?? null,
+    notifications: wire.notifications !== false,
+    maxRetries: wire.max_retries ?? 0,
+    overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
+    policies: (wire.policies ?? []).map(policyFromWire),
     sessionMode: wire.session_mode ?? "new",
     sessionId: wire.session_id ?? null,
     workspace: wire.workspace,
@@ -424,6 +533,7 @@ function runFromWire(wire: ScheduledTaskRunWire): ScheduledTaskRun {
     firedAt: wire.fired_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    retryAttempt: wire.retry_attempt ?? 0,
     errorDetail: wire.error_detail ?? null,
     conversationUpdatedAt: wire.conversation_updated_at ?? null,
     conversationStatus: wire.conversation_status ?? null,
@@ -454,13 +564,17 @@ export const SHARED_SCHEDULED_TASKS_PAGE_SIZE = 50;
  * group, ordered by ID. Each task's `viewerRole` is `"viewer"`.
  *
  * @param after - The previous page's `nextCursor`, or `null` for the first page.
+ * @param signal - Cancels the page when its list refresh is abandoned.
  */
 export async function listSharedScheduledTasks(
   after: string | null,
+  signal?: AbortSignal,
+  projectId?: string,
 ): Promise<SharedScheduledTasksPage> {
   const params = new URLSearchParams({ limit: String(SHARED_SCHEDULED_TASKS_PAGE_SIZE) });
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`);
+  if (projectId !== undefined) params.set("project_id", projectId);
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/shared?${params}`, { signal });
   const body = await readJsonOrThrow<{
     scheduled_tasks?: ScheduledTaskWire[];
     next_cursor?: string | null;
@@ -482,6 +596,80 @@ export async function listScheduledTaskRuns(id: string): Promise<ScheduledTaskRu
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/runs`);
   const body = await readJsonOrThrow<{ runs: ScheduledTaskRunWire[] }>(res);
   return (body.runs ?? []).map(runFromWire);
+}
+
+/** The outcomes a task's run counts are split by, in the order its chart stacks them. */
+export const RUN_OUTCOMES = ["succeeded", "failed", "skipped", "inProgress"] as const;
+
+/** How a run ended; `inProgress` covers a run that is queued, starting or running. */
+export type ScheduledTaskRunOutcome = (typeof RUN_OUTCOMES)[number];
+
+/** How many of a task's runs were scheduled on one day, by outcome. */
+export type ScheduledTaskRunStatsDay = Record<ScheduledTaskRunOutcome, number> & {
+  /** The day as an ISO date, e.g. `2026-11-04`, in the stats' timezone. */
+  date: string;
+};
+
+/** A task's runs per day over a range of days ending today, oldest day first. */
+export interface ScheduledTaskRunStats {
+  /** The IANA timezone the days are in. */
+  timezone: string;
+  /** One entry per day in the range, including days without runs. */
+  days: ScheduledTaskRunStatsDay[];
+  /**
+   * The range holds more runs than the server counts in one read. `days` then
+   * starts at the oldest run counted, and that day is counted in part.
+   */
+  truncated: boolean;
+}
+
+interface ScheduledTaskRunStatsWire {
+  timezone: string;
+  days: {
+    date: string;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    in_progress: number;
+  }[];
+  truncated?: boolean;
+}
+
+/**
+ * Count a task's runs per day and outcome (404 unless owned or shared).
+ *
+ * @param days - How many calendar days to cover, today included.
+ * @param timezone - The IANA timezone whose calendar days to count in.
+ */
+export async function getScheduledTaskRunStats(
+  id: string,
+  { days, timezone }: { days: number; timezone: string },
+): Promise<ScheduledTaskRunStats> {
+  const params = new URLSearchParams({ days: String(days), timezone });
+  const res = await authenticatedFetch(
+    `/v1/scheduled-tasks/${encodeURIComponent(id)}/run-stats?${params}`,
+  );
+  const body = await readJsonOrThrow<ScheduledTaskRunStatsWire>(res);
+  return {
+    timezone: body.timezone,
+    days: (body.days ?? []).map((day) => ({
+      date: day.date,
+      succeeded: day.succeeded,
+      failed: day.failed,
+      skipped: day.skipped,
+      inProgress: day.in_progress,
+    })),
+    truncated: body.truncated === true,
+  };
+}
+
+/**
+ * Whether a failed {@link getScheduledTaskRunStats} means the server doesn't
+ * count runs: a server from before the route answers 404, and one whose store
+ * can't count them answers 501.
+ */
+export function isRunStatsUnsupported(error: unknown): boolean {
+  return error instanceof ScheduledTaskApiError && (error.status === 404 || error.status === 501);
 }
 
 /** The latest plan within a run: its steps and each step's newest status. */
@@ -605,9 +793,10 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.prompt !== undefined) body.prompt = input.prompt;
   if (input.workflowId) body.workflow_id = input.workflowId;
   if (input.workflowDetails) body.workflow_details = input.workflowDetails;
@@ -616,7 +805,16 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   if (input.reasoningEffort != null) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode != null) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd != null) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications === false) body.notifications = false;
+  // Sent whenever it is given, 0 included, so the server doesn't pick its own default.
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  // Only sent when not the default, so a server without the field still accepts the create.
+  if (input.overlapMode !== undefined && input.overlapMode !== "allow") {
+    body.overlap_mode = input.overlapMode;
+  }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
+  // Only sent when there are some, so a server without the field still accepts the create.
+  if (input.policies?.length) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.workspace != null) body.workspace = input.workspace;
@@ -629,6 +827,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   try {
     const res = await authenticatedFetch("/v1/scheduled-tasks", {
       method: "POST",
+      retryRateLimited: true,
       headers: {
         "Content-Type": "application/json",
         "x-omnigent-automation-source": "ui",
@@ -666,6 +865,27 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
+/** Read the stored Factory marker even if the editable template body has changed. */
+export function factoryWatcherTarget(
+  prompt: string | undefined,
+): { projectId: string; bindingId: string } | null {
+  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
+  if (!header) return null;
+  try {
+    const config = JSON.parse(header[1]);
+    const target = config?.factoryTarget;
+    return config?.source === "slack" &&
+      typeof target?.projectId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.projectId) &&
+      typeof target?.bindingId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.bindingId)
+      ? { projectId: target.projectId, bindingId: target.bindingId }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
@@ -678,14 +898,19 @@ export async function updateScheduledTask(
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.prompt !== undefined) body.prompt = input.prompt;
-  if (input.rrule !== undefined) body.rrule = input.rrule;
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.agentId !== undefined) body.agent_id = input.agentId;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride !== undefined) body.model_override = input.modelOverride;
   if (input.reasoningEffort !== undefined) body.reasoning_effort = input.reasoningEffort;
   if (input.permissionMode !== undefined) body.permission_mode = input.permissionMode;
   if (input.maxCostUsd !== undefined) body.max_cost_usd = input.maxCostUsd;
+  if (input.notifications !== undefined) body.notifications = input.notifications;
+  if (input.maxRetries !== undefined) body.max_retries = input.maxRetries;
+  if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
+  if (input.policies !== undefined) body.policies = input.policies.map(policyToWire);
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.sessionId !== undefined) body.session_id = input.sessionId;
@@ -698,6 +923,11 @@ export async function updateScheduledTask(
   if (input.projectId !== undefined) body.project_id = input.projectId;
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
+    // Pause and resume replace one state: they retry, and a newer one supersedes a refused one
+    // still retrying. An edit sets many fields with no one key, so it fails visibly, as before.
+    ...(Object.keys(body).length === 1 && "state" in body
+      ? { retryRateLimited: true, replaces: `scheduled-task:${id}:state` }
+      : {}),
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
@@ -745,6 +975,7 @@ export function cloneFailedMessage(err: unknown): string {
 export async function deleteScheduledTask(id: string): Promise<void> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "DELETE",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
 }
@@ -759,6 +990,7 @@ export async function deleteScheduledTask(id: string): Promise<void> {
 export async function runScheduledTaskNow(id: string): Promise<string | null> {
   const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}/run`, {
     method: "POST",
+    retryRateLimited: true,
   });
   if (!res.ok) throw await errorFromResponse(res);
   const body = (await res.json()) as { run_id?: string };

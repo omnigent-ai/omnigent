@@ -1,6 +1,6 @@
 """E2E: on a narrow page, the tabs sidebar's Files tree opens in its popover.
 
-With ``workspace_sidebar_v2`` on, ⇧⌘E (Ctrl+Shift+E elsewhere) and ⌘K's Show Files Tree
+With ``workspace_sidebar_v2`` on, ⇧⌘E (Ctrl+Shift+E elsewhere) and ⌘K's Show Files tree
 open the tree's popover beside a file, with the tree's header and no resize edge. The
 docked tree's commands and width rules are in the unit tests (``WorkspacePlaceView``,
 ``useRememberedPaneWidth``). Seeded via the filesystem PUT endpoint (no agent run).
@@ -54,5 +54,5 @@ def test_a_narrow_page_opens_the_tree_popover_from_the_chord(
 
     page.keyboard.press(_toggle_tree_chord(page))
     expect(popover).to_have_count(0)
-    run_palette(page, "Show Files Tree")
+    run_palette(page, "Show Files tree")
     expect(popover).to_be_visible()

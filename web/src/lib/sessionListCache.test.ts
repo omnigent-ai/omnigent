@@ -144,15 +144,24 @@ describe("mergeItemsIntoPages", () => {
       number: 7,
       state: "OPEN",
     };
-    const before = data([conv("a", { pull_request: pullRequest })]);
+    const before = data([
+      conv("a", { pull_request: pullRequest, additional_pull_request_numbers: [3] }),
+    ]);
     const same = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", pull_request: { ...pullRequest } }],
+      ["a", { id: "a", pull_request: { ...pullRequest }, additional_pull_request_numbers: [3] }],
     ]);
     const merged = new Map<string, SessionListWireItem>([
       ["a", { id: "a", pull_request: { ...pullRequest, state: "MERGED" } }],
     ]);
 
     expect(mergeItemsIntoPages(before, same, DEFAULT_FILTERS).data).toBe(before);
+    const unlinked = new Map<string, SessionListWireItem>([
+      ["a", { id: "a", additional_pull_request_numbers: undefined }],
+    ]);
+    expect(
+      mergeItemsIntoPages(before, unlinked, DEFAULT_FILTERS).data!.pages[0].data[0]
+        .additional_pull_request_numbers,
+    ).toBeUndefined();
     const { data: after } = mergeItemsIntoPages(before, merged, DEFAULT_FILTERS);
     expect(after!.pages[0].data[0].pull_request?.state).toBe("MERGED");
   });
@@ -300,6 +309,13 @@ describe("nullsToUndefined", () => {
     expect(result.title).toBe("kept");
   });
 
+  it("keeps a null host_online, which means not host-bound rather than unobserved", () => {
+    const result = nullsToUndefined({ id: "a", host_online: null, host_id: null });
+
+    expect(result.host_online).toBeNull();
+    expect(result.host_id).toBeUndefined();
+  });
+
   it("converts a null permission_level to undefined (sidebar god-mode guard)", () => {
     // Sidebar treats permission_level === null as full access. A streamed null
     // must become undefined so a stream frame can never flip a row to owner.
@@ -311,17 +327,42 @@ describe("nullsToUndefined", () => {
 });
 
 describe("mergeItemsIntoPages project-filtered membership", () => {
-  const alpha = filtersFromConversationQueryKey(["conversations", "", true, "Alpha"]);
+  const alpha = filtersFromConversationQueryKey(
+    ["conversations", "", true, "Alpha"],
+    [{ id: "Alpha", name: "Alpha" }],
+  );
   const unfiltered = filtersFromConversationQueryKey(["conversations", "", true]);
+
+  it("evicts a moved row without a cached project list", () => {
+    const before = data([conv("a", { project_id: "project-alpha" })]);
+    const filters = filtersFromConversationQueryKey(["conversations", "", true, "Alpha"]);
+    const { data: after, needsRefetch } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", project_id: "project-beta" }]]),
+      filters,
+    );
+    expect(after!.pages[0].data).toEqual([]);
+    expect(needsRefetch).toBe(true);
+  });
+
+  it("keeps an archived scope row when includeArchived is false", () => {
+    const before = data([conv("a", { archived: true })]);
+    const { data: after } = mergeItemsIntoPages(
+      before,
+      new Map([["a", { id: "a", title: "Updated" }]]),
+      { searchQuery: "", includeArchived: false, visibility: "archived" },
+    );
+    expect(after!.pages[0].data).toEqual([expect.objectContaining({ id: "a", title: "Updated" })]);
+  });
 
   it("evicts a row relabeled OUT of the selected project and flags a refetch", () => {
     const before = data([
-      conv("a", { archived: true, labels: { omni_project: "Alpha" } }),
-      conv("b", { archived: true, labels: { omni_project: "Alpha" } }),
+      conv("a", { archived: true, project_id: "Alpha", labels: {} }),
+      conv("b", { archived: true, project_id: "Alpha", labels: {} }),
     ]);
     // A push-delta moves `a` from Alpha to Beta (full row, new labels).
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Beta" } }],
+      ["a", { id: "a", archived: true, project_id: "Beta", labels: {} }],
     ]);
 
     const { data: after, needsRefetch } = mergeItemsIntoPages(before, items, alpha);
@@ -337,7 +378,7 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     // can place it. The unfiltered list itself still holds it correctly.
     const before = data([conv("a", { archived: true, labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after, needsRefetch, changes } = mergeItemsIntoPages(before, items, unfiltered);
@@ -345,19 +386,20 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     expect(after!.pages[0].data.map((c) => c.id)).toEqual(["a"]);
     expect(needsRefetch).toBe(false);
     expect(changes.get("a")?.fields).toEqual(new Set(["project"]));
-    expect(changes.get("a")?.row.labels).toEqual({ omni_project: "Alpha" });
+    expect(changes.get("a")?.row.project_id).toBe("Alpha");
   });
 
   it("patches labels no list filters on without a refetch or a membership change", () => {
     // A failing session gains, then loses, a server-written error label on
     // every turn; no list's membership or order reads it.
-    const before = data([conv("a", { labels: { omni_project: "Alpha" } })]);
+    const before = data([conv("a", { project_id: "Alpha", labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
       [
         "a",
         {
           id: "a",
-          labels: { omni_project: "Alpha", "omnigent.last_task_error_code": "rate_limited" },
+          project_id: "Alpha",
+          labels: { "omnigent.last_task_error_code": "rate_limited" },
         },
       ],
     ]);
@@ -403,10 +445,10 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
 
   it("keeps a row whose project still matches when a non-label field changes", () => {
     const before = data([
-      conv("a", { archived: true, status: "idle", labels: { omni_project: "Alpha" } }),
+      conv("a", { archived: true, status: "idle", project_id: "Alpha", labels: {} }),
     ]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, status: "running", labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, status: "running", project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after, needsRefetch } = mergeItemsIntoPages(before, items, alpha);
@@ -425,7 +467,7 @@ describe("mergeItemsIntoPages project-filtered membership", () => {
     const allProjects = filtersFromConversationQueryKey(["conversations", "", true, ""]);
     const before = data([conv("a", { archived: true, labels: {} })]);
     const items = new Map<string, SessionListWireItem>([
-      ["a", { id: "a", archived: true, labels: { omni_project: "Alpha" } }],
+      ["a", { id: "a", archived: true, project_id: "Alpha", labels: {} }],
     ]);
 
     const { data: after } = mergeItemsIntoPages(before, items, allProjects);
@@ -729,6 +771,45 @@ describe("insertNewRowsIntoPages", () => {
     );
     expect(mine.inserted).toHaveLength(0);
   });
+
+  it.each([
+    [
+      "between the rows of the first page",
+      35,
+      2,
+      [
+        ["p40", "new", "p30"],
+        ["p20", "p10"],
+      ],
+    ],
+    [
+      "nowhere when it sorts onto a later page",
+      15,
+      2,
+      [
+        ["p40", "p30"],
+        ["p20", "p10"],
+      ],
+    ],
+    ["last on the only page when nothing follows", 5, 1, [["p40", "p30", "new"]]],
+  ])("with a sort order, places a row %s", (_case, updatedAt, pageCount, expected) => {
+    const pages = [
+      [conv("p40", { updated_at: 40 }), conv("p30", { updated_at: 30 })],
+      [conv("p20", { updated_at: 20 }), conv("p10", { updated_at: 10 })],
+    ];
+    const before = data(...pages.slice(0, pageCount));
+    before.pages[0].has_more = pageCount > 1;
+    const { data: after, inserted } = insertNewRowsIntoPages(
+      before,
+      candidate("new", { updated_at: updatedAt }),
+      DEFAULT_FILTERS,
+      undefined,
+      undefined,
+      (a, b) => b.updated_at - a.updated_at,
+    );
+    expect(after!.pages.map((page) => page.data.map((c) => c.id))).toEqual(expected);
+    expect(inserted.map((c) => c.id)).toEqual(expected.flat().includes("new") ? ["new"] : []);
+  });
 });
 
 describe("settleOpenSessionRow", () => {
@@ -838,7 +919,14 @@ describe("insertCreatedRowIntoCaches", () => {
     qc.setQueryData(["conversations", "", true, "Alpha"], data([conv("old")]));
     qc.setQueryData(["conversations", "", false, null, "shared"], data([conv("theirs")]));
 
-    const row = conv("fork", { title: "Fork of old", labels: { omni_project: "Beta" } });
+    qc.setQueryData(
+      ["projects"],
+      [
+        { id: "Alpha", name: "Alpha" },
+        { id: "Beta", name: "Beta" },
+      ],
+    );
+    const row = conv("fork", { title: "Fork of old", project_id: "Beta", labels: {} });
     insertCreatedRowIntoCaches(qc, row);
 
     expect(ids(qc, ["conversations", "", false])).toEqual(["fork", "old"]);

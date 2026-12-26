@@ -97,8 +97,8 @@ def test_hovering_bottom_row_keeps_scroll_area_and_shows_tooltip(
     assert rest["scrollHeight"] > rest["clientHeight"], rest
 
     bottom_row.get_by_text(_HOVER_FILE, exact=True).hover()
-    tooltip = page.locator('div[style*="position: fixed"]', has_text=_HOVER_FILE)
-    expect(tooltip).to_have_count(1)
+    tooltip = page.locator('[data-slot="tooltip-content"]', has_text=_HOVER_FILE)
+    expect(tooltip).to_be_visible()
     hovered = section.evaluate(_SCROLL_METRICS_JS)
     tooltip_box = tooltip.bounding_box()
 

@@ -85,7 +85,7 @@ def _attach(page: Page, names: list[str]) -> None:
         [
             {
                 "name": name,
-                "mimeType": "video/webm" if name.endswith(".webm") else "text/plain",
+                "mimeType": "video/x-msvideo" if name.endswith(".avi") else "text/plain",
                 "buffer": b"geometry",
             }
             for name in names
@@ -210,7 +210,7 @@ def test_content_and_action_controls_follow_shared_inset_lines(
     if surface == "landing":
         chat.harness = "claude-native"
     _surface(page, chat, surface, DESKTOP)
-    _attach(page, ["alpha.txt", "clip.webm"])
+    _attach(page, ["alpha.txt", "clip.avi"])
     card = box(page.locator("[data-composer-card]"))
     input_box = box(_input(page, surface))
     chip = box(page.get_by_role("button", name="Remove alpha.txt").locator(".."))
@@ -476,6 +476,71 @@ def test_mention_tokens_overlay_the_textarea_text(
     mirror = box(page.get_by_test_id("composer-highlight-overlay"))
     for edge in ("y", "height"):
         assert mirror[edge] == pytest.approx(field[edge], abs=TOLERANCE)
+
+
+_QUOTED_PASSAGE = " ".join(
+    f"Passage sentence {index} runs long enough to truncate in the quote card."
+    for index in range(4)
+)
+# The card is whichever element paints the quote's left accent border.
+_REPLY_QUOTE_PARTS = """row => {
+    const rect = element => {
+        const {x, y, width, height} = element.getBoundingClientRect();
+        return {x, y, width, height};
+    };
+    const card = [row, ...row.querySelectorAll('*')].find(
+        element => parseFloat(getComputedStyle(element).borderLeftWidth) > 0);
+    return {
+        card: rect(card),
+        preview: rect(row.querySelector('blockquote span')),
+        remove: rect(row.querySelector('[aria-label="Remove quote"]')),
+    };
+}"""
+
+
+@pytest.mark.parametrize("engine", ["textarea", "codemirror"])
+def test_reply_quote_dismiss_sits_centered_inside_its_card(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    engine: str,
+) -> None:
+    chat = chat_session_contract
+    seed_items(
+        chat,
+        [
+            message_item("quote-assistant", "assistant", _QUOTED_PASSAGE, response_id="quote"),
+            message_item("quote-user", "user", "Share a passage", response_id="quote"),
+        ],
+    )
+    if engine == "codemirror":
+        chat.contract.json(
+            "/v1/info", {"single_user": True, "features": {"chat_composer_codemirror": True}}
+        )
+    open_live(page, chat, DESKTOP)
+    if engine == "codemirror":
+        expect(page.get_by_label("Message the agent")).to_have_class(
+            re.compile(r"\bcm-content\b"), timeout=30_000
+        )
+    passage = page.locator('[data-role="assistant"]').get_by_text(_QUOTED_PASSAGE, exact=True)
+    passage.evaluate(
+        """element => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            window.getSelection().removeAllRanges();
+            window.getSelection().addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+        }"""
+    )
+    page.get_by_role("button", name="Reply", exact=True).click()
+    quote = page.get_by_test_id("composer-reply-quote")
+    expect(quote).to_have_count(1)
+    expect(quote.get_by_role("button", name="Remove quote")).to_be_visible()
+    parts = quote.evaluate(_REPLY_QUOTE_PARTS)
+    card, remove = parts["card"], parts["remove"]
+    assert card["x"] <= remove["x"], parts
+    assert right_inset(card, remove) >= 0, parts
+    assert_same_vertical_center(card, remove)
+    assert_no_overlap(parts["preview"], remove)
 
 
 @pytest.mark.parametrize("surface", ["landing", "live"])
@@ -838,6 +903,33 @@ def test_chat_width_scales_while_prose_remains_readable(
         page.mouse.up()
         page.wait_for_function(
             "document.querySelector('.chat-conversation-content').clientWidth < 1024"
+        )
+        for marker in ("Responsive prose width marker.", "Responsive table width marker."):
+            paragraph = page.get_by_text(marker, exact=False)
+            assert box(paragraph)["width"] == pytest.approx(80 * widths["ch"], abs=TOLERANCE)
+
+        # Between 64rem and 67.5rem of pane the column's centered padding still
+        # starves its content box below 64rem, so prose must stay on 80ch —
+        # a pane-width query any narrower would widen prose here.
+        pane_box = box(page.locator('[class~="@container/chat"]'))
+        target_low, target_high = 1032, 1072
+        for _ in range(5):
+            pane_width = page.evaluate(
+                "document.querySelector('.chat-conversation-content').clientWidth"
+            )
+            if target_low <= pane_width <= target_high:
+                break
+            handle = box(workspace.get_by_label("Resize panel"))
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(pane_box["x"] + (target_low + target_high) / 2, y, steps=10)
+            page.mouse.up()
+            page.wait_for_timeout(150)
+        assert (
+            target_low
+            <= page.evaluate("document.querySelector('.chat-conversation-content').clientWidth")
+            <= target_high
         )
         for marker in ("Responsive prose width marker.", "Responsive table width marker."):
             paragraph = page.get_by_text(marker, exact=False)
@@ -1531,6 +1623,10 @@ def test_scrollbar_thumb_drags_by_touch(
     open_live(page, chat, {"width": 1200, "height": 1280})
     tag_scroller(page)
     expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
+    # The first drag over rows replaces their estimated heights with measured ones, which
+    # shrinks the scroll range under it. Warm them up so both drags travel the same range.
+    park_at_bottom(page)
+    drag_thumb_with_mouse(page, -200)
     bottom = park_at_bottom(page)
     drag_thumb_with_mouse(page, -200)
     mouse_delta = bottom["scrollTop"] - scroll_state(page)["scrollTop"]

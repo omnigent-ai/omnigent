@@ -342,10 +342,15 @@ An OAuth callback already exchanging its code can still save a connection after
 disconnect; cancellation of that in-flight exchange remains a prototype limit.
 
 KMS-backed connections must fit within 4096 bytes after JSON serialization and
-UTF-8 encoding, including both access and refresh tokens. Oversized credentials
-are rejected before encryption with an operator-facing message; use the existing
-Vault Transit backend for larger grants. OAuth connection failures return to the
-UI as sign-in errors, with the storage-limit diagnosis in the server log.
+UTF-8 encoding, including both access and refresh tokens, unless the
+`kms_envelope_writes` feature is on. While it is off (the default), oversized
+credentials are rejected before encryption with an operator-facing message.
+While it is on, they are envelope-encrypted with a KMS data key (see
+`CREDENTIAL_STORE.md`), which also needs the `kms:GenerateDataKey` permission;
+smaller ones keep the single `kms:Encrypt` call. See the
+[reader-first rollout](FEATURE_FLAGS.md#kms-envelope-writes).
+OAuth connection failures return to the UI as sign-in errors, with the
+storage-limit diagnosis in the server log.
 
 ## Gateway versus credential broker
 

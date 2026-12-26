@@ -68,6 +68,8 @@ export interface WorkspaceCommandFacts {
     availability?: CommandAvailability;
   }[];
   browser: boolean;
+  /** Offers the session's host Chrome browser, with whether it opens now; absent when it can't. */
+  chromeBrowser?: CommandAvailability;
   sideChat: boolean;
   /** `null` when the agent declares no terminals. */
   shells: ShellFacts | null;
@@ -80,7 +82,7 @@ export interface WorkspaceCommandFacts {
 
 export type WorkspaceCommand =
   | (WorkspaceCommandBase & { kind: "panel"; tab: DefaultWorkspaceTab })
-  | (WorkspaceCommandBase & { kind: "browser" | "side-chat" })
+  | (WorkspaceCommandBase & { kind: "browser" | "chrome-browser" | "side-chat" })
   | (WorkspaceCommandBase & {
       kind: "shell";
       shell: string;
@@ -107,10 +109,12 @@ export type WorkspaceTabAction =
   | "close-tab"
   | "reopen"
   | "close-others"
+  | "switch-app"
   | "move-left"
   | "move-right"
   | "toggle-pin"
   | "search-tabs"
+  | "open-as-pane"
   | WorkspaceTabGroupCloseAction;
 
 /** Closing a kind of tab at once, from the all-tabs list's headings and ⌘K. */
@@ -188,7 +192,7 @@ export function shellCommands(shells: ShellFacts, chordsBound: boolean): Workspa
   ];
 }
 
-/** Everything the "+" menu opens, in its order: panels, browser, side chat, shells. */
+/** Everything the "+" menu opens, in its order: panels, browser, Chrome browser, side chat, shells. */
 export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCommand[] {
   return [
     ...facts.openablePanels.map(({ tab, label, availability }): WorkspaceCommand => ({
@@ -210,6 +214,18 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
             keywords: ["workspace", "browser", "web", "preview"],
             shortcut: facts.boundChords.browser ? "browser.new" : undefined,
             availability: AVAILABLE,
+          } satisfies WorkspaceCommand,
+        ]
+      : []),
+    ...(facts.chromeBrowser
+      ? [
+          {
+            kind: "chrome-browser",
+            id: "chrome-browser",
+            label: "Open a new Chrome browser tab",
+            menuLabel: "Chrome browser",
+            keywords: ["workspace", "chrome", "browser", "web"],
+            availability: facts.chromeBrowser,
           } satisfies WorkspaceCommand,
         ]
       : []),
@@ -358,6 +374,8 @@ export function workspaceHistoryCommands(facts: WorkspaceHistoryFacts): Workspac
 export interface WorkspaceTabListFacts {
   /** A closed tab can be reopened. */
   canReopen: boolean;
+  /** Why Reopen can't bring a tab back, such as a full sidebar; absent for no closed tab. */
+  reopenRefusal?: string;
   /** The selected tab's position, and how many tabs there are. */
   selectedIndex: number;
   tabCount: number;
@@ -380,11 +398,17 @@ export interface WorkspaceTabListFacts {
    * absent offers none of them.
    */
   groupCloseCounts?: Readonly<Record<WorkspaceTabGroupCloseAction, number>>;
+  /** Why the selected tab can't show as a pane beside the chat; absent when it can. */
+  selectedPaneRefusal?: string;
+  /** Why the selected tab can't go back to the New tab page's apps; absent when it can. */
+  selectedSwitchAppRefusal?: string;
 }
 
 export const SIDEBAR_CLOSED_REASON = "The workspace sidebar is closed.";
 
 export const NO_CLOSED_TAB_REASON = "There's no closed workspace tab to reopen.";
+export const FULL_STRIP_REOPEN_REASON =
+  "The sidebar holds as many tabs as it can. Close a tab to reopen one.";
 export const NO_OTHER_TABS_REASON = "No other workspace tabs are open.";
 export const FIRST_TAB_REASON = "This is the first workspace tab.";
 export const LAST_TAB_REASON = "This is the last workspace tab.";
@@ -393,6 +417,15 @@ export const TAB_NOT_CLOSABLE_REASON = "You need edit access to close this shell
 export const NO_TABS_REASON = "No workspace tabs are open.";
 export const SEARCH_TABS_LABEL = "Search tabs…";
 export const PINNED_EDGE_REASON = "Pinned tabs stay before the other tabs.";
+export const MOVE_OUT_OF_SIDEBAR_LABEL = "Move out of sidebar";
+/** Swaps a tab for a New tab in its spot, from its menu; ⌘K names the tab it acts on. */
+export const SWITCH_APP_LABEL = "Switch app";
+export const SWITCH_APP_COMMAND_LABEL = `${SWITCH_APP_LABEL} in workspace tab`;
+export const PINNED_SWITCH_APP_REASON = "Pinned tabs keep their app. Unpin this tab to switch it.";
+export const UNSUPPORTED_SWITCH_APP_REASON =
+  "This tab needs a newer version of Omnigent, so this version can't switch its app.";
+export const FULL_STRIP_SWITCH_APP_REASON =
+  "The sidebar holds as many tabs as it can, so Reopen couldn't bring this tab back. Close a tab first.";
 
 /** Each group close: its ⌘K label, its heading's label, and why it can't run with none to close. */
 const GROUP_CLOSES: Record<
@@ -424,6 +457,13 @@ const GROUP_CLOSES: Record<
     none: "No page tabs can close.",
   },
 };
+
+/** An action on the selected tab: unavailable with no tab selected, or with why it can't run. */
+function selectedTabAvailability(selected: boolean, refusal?: string): CommandAvailability {
+  if (!selected) return unavailableBecause(NO_TAB_REASON);
+  if (refusal) return unavailableBecause(refusal);
+  return AVAILABLE;
+}
 
 /**
  * New tab, reopen, close others, move left or right, and search the open tabs, for "+"'s menu,
@@ -472,13 +512,7 @@ export function workspaceTabActionCommands(
       "Close workspace tab",
       facts.selectedLabel ? closeTabLabel(facts.selectedLabel) : "Close tab",
       ["close", "current", ...(facts.selectedLabel ? [facts.selectedLabel] : [])],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedCloseRefusal
-            ? unavailableBecause(facts.selectedCloseRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedCloseRefusal)),
       "workspace.closeTab",
     ),
     command(
@@ -487,7 +521,7 @@ export function workspaceTabActionCommands(
       "Reopen closed tab",
       ["reopen", "restore", "undo close"],
       // Reopening shows the sidebar, as after its last tab closed.
-      facts.canReopen ? AVAILABLE : unavailableBecause(NO_CLOSED_TAB_REASON),
+      facts.canReopen ? AVAILABLE : unavailableBecause(facts.reopenRefusal ?? NO_CLOSED_TAB_REASON),
       "workspace.reopenTab",
     ),
     command(
@@ -498,6 +532,14 @@ export function workspaceTabActionCommands(
       onScreen(
         selected && facts.tabCount > 1 ? AVAILABLE : unavailableBecause(NO_OTHER_TABS_REASON),
       ),
+    ),
+    // The tab closes as Close does, so Reopen closed tab brings it back; a New tab takes its spot.
+    command(
+      "switch-app",
+      SWITCH_APP_COMMAND_LABEL,
+      SWITCH_APP_LABEL,
+      ["switch", "app", "apps", "home", "new tab", "start"],
+      onScreen(selectedTabAvailability(selected, facts.selectedSwitchAppRefusal)),
     ),
     command(
       "move-left",
@@ -526,13 +568,7 @@ export function workspaceTabActionCommands(
       facts.selectedPinned ? "Unpin workspace tab" : "Pin workspace tab",
       facts.selectedPinned ? "Unpin tab" : "Pin tab",
       ["pin", "unpin", "keep", "icon"],
-      onScreen(
-        !selected
-          ? unavailableBecause(NO_TAB_REASON)
-          : facts.selectedPinRefusal
-            ? unavailableBecause(facts.selectedPinRefusal)
-            : AVAILABLE,
-      ),
+      onScreen(selectedTabAvailability(selected, facts.selectedPinRefusal)),
     ),
     // It opens from the strip's tab list, so it waits for the sidebar like the strip's actions.
     command(
@@ -553,6 +589,14 @@ export function workspaceTabActionCommands(
         onScreen(count > 0 ? AVAILABLE : unavailableBecause(close.none)),
       );
     }),
+    // Shown beside the chat and terminals, the tab leaves the sidebar until its pane closes.
+    command(
+      "open-as-pane",
+      "Move workspace tab out of sidebar",
+      MOVE_OUT_OF_SIDEBAR_LABEL,
+      ["move", "sidebar", "pane", "open as pane", "split", "beside", "side by side", "window"],
+      selectedTabAvailability(selected, facts.selectedPaneRefusal),
+    ),
   ];
 }
 

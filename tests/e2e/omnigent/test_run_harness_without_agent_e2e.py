@@ -183,8 +183,8 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     glibc.
 
     ``copilot`` is excluded for the same reason as ``cursor`` / ``antigravity``:
-    the GitHub Copilot SDK authenticates with a GitHub token and talks only to
-    GitHub's Copilot backend (no Databricks gateway path), so ``_build_copilot_spawn_env``
+    the GitHub Copilot SDK routes through GitHub's Copilot backend, the Databricks gateway
+    or a compatible provider with its own env vars, so ``_build_copilot_spawn_env``
     emits none of the shared ``HARNESS_<H>_GATEWAY`` / profile probe vars this
     matrix drives. Its live round-trip is covered by the gated
     ``tests/e2e/test_polly_copilot_e2e.py`` and the ``copilot-sdk-e2e-dev`` skill.
@@ -261,6 +261,11 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     this matrix to drive. Its coverage is the dedicated devin-native
     bridge/forwarder/executor unit tests plus the Devin picker e2e_ui suite.
 
+    ``genie`` (Databricks Genie Code CLI) is excluded because it wraps the
+    separately distributed ``genie`` binary, which CI does not install, and it
+    reads its workspace and model from its own onboarding, which CI cannot run.
+    Its coverage is ``tests/inner/test_genie_executor.py`` plus the genie
+    spawn-env, readiness, and background-title unit tests.
     Builtin ACP CLI harnesses (every row of ``ACP_CLI_HARNESSES``) are excluded
     for the same reason as ``goose``: each wraps an own-auth vendor CLI, so its
     spawn env carries no gateway/profile probe vars for this matrix to drive.
@@ -288,6 +293,7 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "hermes",
         "hermes-native",
         "devin-native",
+        "genie",
         *ACP_CLI_HARNESSES,
     }
     assert {probe.harness for probe in HARNESS_PROBES} == expected_live_harnesses

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,6 +119,11 @@ def stored_v2_credentials(db_path: Path | None = None) -> dict[str, dict[str, ob
     """
     path = db_path or opencode_db_path()
     if path is None or not path.is_file():
+        return {}
+    try:
+        # Lazy import: some Python builds lack ``_sqlite3``.
+        import sqlite3
+    except ImportError:
         return {}
     try:
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)

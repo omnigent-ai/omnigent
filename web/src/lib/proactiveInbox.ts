@@ -83,6 +83,8 @@ export const PROACTIVE_AGENT_SCOPE_COPY = {
   workspace: `Let ${PROACTIVE_AGENT_DISPLAY_NAME} post follow-ups, related information, and reminders to each user's Inbox. Users can turn it off for themselves.`,
 } as const;
 export const SUGGESTION_PAGE_SIZE = 50;
+/** React Query root shared by every suggestion-list variant for one viewer. */
+export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
@@ -95,6 +97,9 @@ export const DISMISS_REASONS: readonly {
   { resolution: "incorrect", label: "Incorrect" },
   { resolution: "not_now", label: "Not now" },
 ];
+
+/** What the plain Dismiss click records: the least committal dismissal. */
+export const DISMISS_WITHOUT_REASON: SuggestionUpdate = { resolution: "not_now" };
 
 export function suggestionFromWire(wire: SuggestionWire): Suggestion {
   return {
@@ -124,11 +129,12 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
 export async function listSuggestions(
   after: string | null,
   statuses: readonly SuggestionStatus[] = OPEN_SUGGESTION_STATUSES,
+  signal?: AbortSignal,
 ): Promise<SuggestionPage> {
   const params = new URLSearchParams({ limit: String(SUGGESTION_PAGE_SIZE) });
   for (const status of statuses) params.append("status", status);
   if (after !== null) params.set("after", after);
-  const res = await authenticatedFetch(`/v1/inbox/items?${params}`);
+  const res = await authenticatedFetch(`/v1/inbox/items?${params}`, { signal });
   if (!res.ok) throw await apiErrorFromResponse(res);
   const page = (await res.json()) as {
     data: SuggestionWire[];
@@ -183,6 +189,88 @@ export async function updateSuggestion(
     unreadCount: reply.unread_count,
     unreadCountCapped: reply.unread_count_capped === true,
   };
+}
+
+/** The server's reply to one mark-read (or batch dismiss) call. */
+export interface MarkReadBatchResult {
+  /** The open suggestions this call changed. */
+  markedIds: string[];
+  /** Pass to the next call; `null` once no item is left past this batch. */
+  nextCursor: string | null;
+  /**
+   * On a walk that starts at the newest (no `after`), the newest scanned
+   * row's key: the caller bounds its newer-items walk with it. `null`
+   * otherwise.
+   */
+  firstCursor: string | null;
+  unreadCount: number;
+  unreadCountCapped: boolean;
+}
+
+/**
+ * Mark one bounded batch of the viewer's unread suggestions read — or, with
+ * *dismiss*, close its open (unread or read) suggestions with the ``not_now``
+ * resolution, atomically open-only — for *agentId* only when set, starting
+ * after *after*. The write re-checks each item's status, so an item resolved
+ * concurrently keeps its resolution. Needs `inbox_mark_all_read` in the server
+ * info; *dismiss* needs `inbox_dismiss_all`.
+ */
+export async function markAllSuggestionsRead(
+  agentId: string | null,
+  after: string | null = null,
+  dismiss = false,
+  newerThan: string | null = null,
+): Promise<MarkReadBatchResult> {
+  const body: Record<string, unknown> = {};
+  if (agentId !== null) body.agent_id = agentId;
+  if (after !== null) body.after = after;
+  if (dismiss) {
+    body.dismiss = true;
+    if (newerThan !== null) body.newer_than = newerThan;
+  }
+  const res = await authenticatedFetch("/v1/inbox/items/mark-read", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  const reply = (await res.json()) as {
+    marked_ids: string[];
+    next_cursor: string | null;
+    first_cursor?: string | null;
+    unread_count: number;
+    unread_count_capped?: boolean;
+  };
+  return {
+    markedIds: reply.marked_ids,
+    nextCursor: reply.next_cursor,
+    firstCursor: reply.first_cursor ?? null,
+    unreadCount: reply.unread_count,
+    unreadCountCapped: reply.unread_count_capped === true,
+  };
+}
+
+/**
+ * Write a mark-read or dismiss batch into cached pages: with *dismiss*, the
+ * changed items leave the open lists; otherwise the unread ones turn read.
+ * Every page's total is set to the server's count after the batch.
+ */
+export function reconcileMarkAllRead(
+  pages: SuggestionPage[],
+  saved: MarkReadBatchResult,
+  dismiss = false,
+): SuggestionPage[] {
+  const marked = new Set(saved.markedIds);
+  return pages.map((page) => ({
+    ...page,
+    unreadCount: saved.unreadCount,
+    unreadCountCapped: saved.unreadCountCapped,
+    data: page.data.flatMap((item) => {
+      if (!marked.has(item.id)) return [item];
+      if (dismiss) return [];
+      return item.status === "unread" ? [{ ...item, status: "read" }] : [item];
+    }),
+  }));
 }
 
 /** The status an update moves an item to, matching the server's rules. */
@@ -319,7 +407,9 @@ export function suggestionKindLabel(kind: SuggestionKind): string {
 export function suggestionPreview(bodyMd: string, maxChars = 200): string {
   const line = bodyMd
     .split("\n")
-    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)\s*/, "").trim())
+    // Only strip a leading markdown marker when it's a real prefix (followed by
+    // whitespace or end of line), so content like "-5°C" / "3.5 h" stays intact.
+    .map((part) => part.replace(/^\s*(?:[#>*-]+|\d+\.)(?=\s|$)\s*/, "").trim())
     .find(Boolean);
   if (!line) return "";
   return line.length > maxChars ? `${line.slice(0, maxChars - 1)}…` : line;
