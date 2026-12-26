@@ -518,6 +518,7 @@ async def _receive_prompt_answer(
 
     def authorize():
         _check_deadline(deadline)
+        project = _require_project(factory, factory.project(body.project_id, refresh_gate=False))
         canonical, target, ancestry = _answer_target(factory, body.project_id, answer)
         client = _route(
             app,
@@ -527,7 +528,6 @@ async def _receive_prompt_answer(
             allow_remote=False,
             runtime_check=canonical.action == "accept",
         )
-        project = _require_project(factory, factory.project(body.project_id, refresh_gate=False))
         identities: dict[str, ProjectIdentity | None] = {}
         eligible = _role_ancestry(factory, project, target, ancestry, identities)
         sessions = factory.conversation_store
@@ -566,10 +566,20 @@ async def _receive_prompt_answer(
         citation = _evidence(factory, caller, canonical, eligible)
         if citation is not None:
             canonical = canonical.model_copy(update={"citation": citation})
-        return caller, canonical, target, eligible, client
+        parents: list[str] = []
+        current = target
+        while current.parent_conversation_id is not None:
+            parent = ancestry.get(current.parent_conversation_id)
+            if parent is None:
+                break
+            parents.append(parent.id)
+            current = parent
+        return caller, canonical, target, eligible, client, tuple(parents), ancestry
 
     # Timeout may abandon this read-only pass; only its awaited continuation can send.
-    caller, answer, target, eligible, client = await asyncio.to_thread(authorize)
+    caller, answer, target, eligible, client, parents, ancestry = await asyncio.to_thread(
+        authorize
+    )
 
     found = await to_thread_joined(
         pending_elicitations.lookup, answer.elicitation_id, conversation_id=target.id
@@ -699,6 +709,10 @@ async def _receive_prompt_answer(
             deadline_epoch=deadline,
             runner_client=client,
             conversation=target,
+            question_ancestor_ids=parents,
+            question_conversations={
+                key: conv for key, conv in ancestry.items() if conv is not None
+            },
             resolved_by=caller.user_id,
             on_accepted=accepted,
         )

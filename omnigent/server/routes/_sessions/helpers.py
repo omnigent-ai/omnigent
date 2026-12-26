@@ -2279,6 +2279,7 @@ def _publish_elicitation_request_to_ancestors(
     event: dict[str, Any],
     *,
     conversations: dict[str, Conversation] | None = None,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
@@ -2288,17 +2289,24 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
-    :param conversations: Receives the rows loaded while finding ancestors.
+    :param conversations: Receives loaded rows, or supplies their roots with *ancestor_ids*.
+    :param ancestor_ids: Reuse a validated parent-only chain instead of discovering it again.
     :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(
-        conv_store, session_id, roots=roots, conversations=conversations
-    )
+    if ancestor_ids is None:
+        ancestors = _ancestor_session_ids(
+            conv_store, session_id, roots=roots, conversations=conversations
+        )
+    else:
+        # Reuse parent links and root IDs already validated for this answer.
+        ancestors = list(ancestor_ids)
+        if conversations is not None:
+            roots = {key: conv.root_conversation_id for key, conv in conversations.items()}
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
-    if not ancestor_ids:
+    if not ancestors:
         return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
@@ -2310,11 +2318,11 @@ def _publish_elicitation_request_to_ancestors(
                 return []
             event = current[1]
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
-    return ancestor_ids
+    return ancestors
 
 
 def _publish_elicitation_resolved_to_ancestors(

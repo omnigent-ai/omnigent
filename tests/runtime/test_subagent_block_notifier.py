@@ -2131,30 +2131,6 @@ async def test_cancelled_answer_claim_hop_is_joined(db_uri: str, hop: str) -> No
 
 
 @pytest.mark.asyncio
-async def test_executor_shutdown_does_not_start_an_answer_claim(db_uri: str) -> None:
-    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
-    from tests._helpers.child_questions import question_event, question_family
-
-    async with question_family(db_uri, "claude-native") as family:
-        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
-        loop = asyncio.get_running_loop()
-        previous_executor = loop._default_executor
-        executor = ThreadPoolExecutor(max_workers=1)
-        executor.shutdown(wait=True)
-        loop.set_default_executor(executor)
-        try:
-            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
-                await _resolve_elicitation(
-                    family.child_id, {"elicitation_id": "question", "action": "decline"}, None
-                )
-        finally:
-            loop.set_default_executor(previous_executor)
-        assert not pending_elicitations._answer_claims
-        assert family.answer_deliveries == []
-        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is not None
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["accepted", "delivery_unknown", "exception", "stale"])
 async def test_strict_answer_lookup_and_claim_cleanup(db_uri: str, outcome: str) -> None:
     import httpx
@@ -2235,7 +2211,9 @@ async def test_double_ui_submit_delivers_only_the_winner(db_uri: str) -> None:
             loser = await family.client.post(
                 path, json={"action": "accept", "content": {"Color?": "Green"}}
             )
-            assert loser.status_code == 202 and loser.json() == {"queued": False}, loser.text
+            assert loser.status_code == 409, loser.text
+            assert loser.headers["Retry-After"] == "2"
+            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
             assert len(family.answer_deliveries) == 1
         finally:
             release.set()

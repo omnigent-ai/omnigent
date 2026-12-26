@@ -2560,6 +2560,25 @@ describe("continueFailedTurn", () => {
 });
 
 describe("approve", () => {
+  it("preserves an in-flight conflict while refusing unrelated conflicts", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ error: { code: "parent_answer_in_flight", retryable: true } }),
+        { status: 409 },
+      ),
+    );
+    expect(await approve("conv_abc", "elic_xyz", { action: "decline" })).toEqual({
+      queued: false,
+      alreadyAnswered: true,
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: "conflict", message: "Changed" } }), {
+        status: 409,
+      }),
+    );
+    await expect(approve("conv_abc", "elic_xyz", { action: "decline" })).rejects.toThrow();
+  });
+
   it("POSTs the MCP-shape result to the elicitation's resolve URL", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: false }));
 

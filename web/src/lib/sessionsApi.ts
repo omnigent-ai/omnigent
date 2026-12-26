@@ -2430,6 +2430,13 @@ export async function approve(
       body: JSON.stringify(result),
     },
   );
+  if (!res.ok) {
+    const error = await apiErrorFromResponse(res);
+    if (error.status === 409 && error.code === "parent_answer_in_flight") {
+      return { queued: false, alreadyAnswered: true };
+    }
+    throw error;
+  }
   return postEventResponseFromWire(
     await readJsonOrThrow<{ queued: boolean; item_id?: string; already_answered?: boolean }>(res),
   );

@@ -66,29 +66,37 @@ describe("ApprovePage states", () => {
     promptFetch.mockReturnValue(new Promise(() => {}));
   });
 
-  it("keeps a competing answer pending and reloads the request through the page", async () => {
-    let submitted = false;
-    promptFetch.mockImplementation(async (_input, init) => {
-      if (init?.method === "POST") {
-        submitted = true;
-        return jsonResponse({ queued: false, already_answered: true });
-      }
-      return jsonResponse({
-        status: "pending",
-        message: submitted ? "Still waiting for delivery" : "Approve this action?",
+  it.each([202, 409])(
+    "keeps a competing answer pending and reloads the request through the page (%s)",
+    async (status) => {
+      let submitted = false;
+      promptFetch.mockImplementation(async (_input, init) => {
+        if (init?.method === "POST") {
+          submitted = true;
+          return status === 409
+            ? jsonResponse(
+                { error: { code: "parent_answer_in_flight", retryable: true } },
+                { ok: false, status },
+              )
+            : jsonResponse({ queued: false, already_answered: true });
+        }
+        return jsonResponse({
+          status: "pending",
+          message: submitted ? "Still waiting for delivery" : "Approve this action?",
+        });
       });
-    });
-    renderPage();
-    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    expect(await screen.findByText("Still waiting for delivery")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Another answer to this prompt is being delivered. Reload if it's still pending.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.queryByText("Approved")).toBeNull();
-  });
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+      expect(await screen.findByText("Still waiting for delivery")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Another answer to this prompt is being delivered. Reload if it's still pending.",
+        ),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Approved")).toBeNull();
+    },
+  );
 
   it("shows a loading state while the elicitation fetch is in flight", () => {
     // WHY: the `loading` branch renders until the GET settles.

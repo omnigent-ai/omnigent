@@ -235,15 +235,22 @@ export function ApprovePage() {
             }),
           },
         );
-        const reply = res.ok ? await res.json() : null;
+        const reply = res.ok
+          ? await res.json()
+          : res.status === 409
+            ? await res.json().catch(() => null)
+            : null;
         if (submission.current === submitted) {
-          if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
-          else if (reply?.already_answered === true) {
+          if (
+            reply?.already_answered === true ||
+            (res.status === 409 && reply?.error?.code === "parent_answer_in_flight")
+          ) {
             submitted.pending = false;
             if (state.kind === "pending") setState({ kind: "pending", data: state.data });
             setAnswerInFlight(true);
             setRefreshAttempt((attempt) => attempt + 1);
-          } else
+          } else if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
+          else
             setState((current) =>
               current.kind === "submitted"
                 ? { kind: "submitted", action, sending: false }

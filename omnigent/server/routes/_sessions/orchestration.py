@@ -3326,6 +3326,8 @@ async def _resolve_native_delivery(
     conversation_store: ConversationStore | None,
     *,
     pending_event: dict[str, Any] | None = None,
+    ancestor_ids: tuple[str, ...] | None = None,
+    conversations: dict[str, Conversation] | None = None,
     on_accepted: Callable[[], None] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
@@ -3413,7 +3415,12 @@ async def _resolve_native_delivery(
         )
     if conversation_store is not None:
         publication = asyncio.to_thread(
-            _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
+            _publish_elicitation_request_to_ancestors,
+            conversation_store,
+            session_id,
+            waiting,
+            ancestor_ids=ancestor_ids,
+            conversations=conversations,
         )
         if on_accepted is None:
             await publication
@@ -3475,14 +3482,36 @@ async def _resolve_elicitation(
         claimed = await to_thread_joined(enter)
         if not claimed:
             if generation is None:
-                if await to_thread_joined(
-                    pending_elicitations.router_answer_in_flight, session_id, elicitation_id
-                ):
-                    return "in_flight"
                 if question_claim is not None:
                     return "in_flight"
                 # Only a UI caller competes with the parent's own handoff reservation.
                 require_no_parent_answer_in_flight(session_id, elicitation_id)
+                native = await to_thread_joined(
+                    pending_elicitations.lookup,
+                    elicitation_id,
+                    conversation_id=session_id,
+                )
+                params = native[1].get("params") if native is not None else None
+                delivery = params.get("native_delivery") if isinstance(params, dict) else None
+                previous = _harness_pre_resolved_elicitations.get(elicitation_id)
+                if (
+                    isinstance(delivery, dict)
+                    and delivery.get("state") == "sending"
+                    and previous is not None
+                    and previous.session_id == session_id
+                    and previous.result is not None
+                    and previous.question_claim is None
+                    and not previous.expired_on_runner_crash
+                    and previous.result.action == delivery.get("action")
+                ):
+                    # Native sending follows a committed tombstone; a retry is idempotent.
+                    return "stale"
+                # Projection clearing can precede delivery; the holder may still reject input.
+                raise OmnigentError(
+                    "Another answer is being delivered. Retry when that attempt finishes.",
+                    code=ErrorCode.PARENT_ANSWER_IN_FLIGHT,
+                    fields={"retryable": True},
+                )
             return (
                 "expired"
                 if await to_thread_joined(
@@ -3640,6 +3669,7 @@ async def _resolve_elicitation_impl(
     resolved_by: str | None = None,
     question_claim: str | None = None,
     question_ancestor_ids: tuple[str, ...] | None = None,
+    question_conversations: dict[str, Conversation] | None = None,
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
@@ -3782,6 +3812,8 @@ async def _resolve_elicitation_impl(
             data,
             conversation_store,
             pending_event=question_event,
+            ancestor_ids=question_ancestor_ids,
+            conversations=question_conversations,
             on_accepted=on_accepted,
         ):
             question_resolution_complete = True

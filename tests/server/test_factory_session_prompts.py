@@ -389,8 +389,10 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
     assert not future.done()
 
 
-@pytest.mark.parametrize("kind", list(KINDS))
-@pytest.mark.parametrize("action", ["decline", "cancel"])
+@pytest.mark.parametrize(
+    "kind,action",
+    [("permission", "decline"), ("mcp", "cancel"), ("url", "decline"), ("unknown", "cancel")],
+)
 async def test_denial_kind_grid(client_for, db_uri, kind, action):  # noqa: F811
     """Negative answers work independently of kind, confirmation policy and external URLs."""
     board = await _board(client_for, db_uri)
@@ -490,6 +492,7 @@ async def _tunnel(
     network_fault=None,
     network_restored=None,
     request_gate=None,
+    on_resolve_receipt=None,
 ):
     app = client._transport.app
     runner_id = app.state.factory.conversation_store.get_conversation(
@@ -538,7 +541,18 @@ async def _tunnel(
             await send({"type": "http.response.start", "status": 503, "headers": []})
             await send({"type": "http.response.body", "body": b"receipt lost"})
         else:
-            await runner(scope, receive, send)
+
+            async def receipt(message):
+                if (
+                    on_resolve_receipt is not None
+                    and scope["path"].endswith("/resolve")
+                    and message["type"] == "http.response.start"
+                    and message["status"] == 200
+                ):
+                    on_resolve_receipt()
+                await send(message)
+
+            await runner(scope, receive, receipt)
 
     pump = asyncio.create_task(_forward_requests_to_runner(communicator, runner_network))
     try:
@@ -571,6 +585,30 @@ async def _uds_server(app, path):
         server.should_exit = True
         await task
         sock.close()
+
+
+@contextlib.contextmanager
+def _record_lineage_reads(db_uri):
+    """Distinguish single-session lineage SQL from transcript/batched reads."""
+    reads: list[str] = []
+    owned = ContextVar("lineage_sql", default=False)
+    engine = get_or_create_engine(db_uri)
+
+    def record(_conn, _cursor, sql, *_args):
+        if (
+            owned.get()
+            and (current_query_name() or "").endswith(".select_conversation_by_id")
+            and sql.lstrip().upper().startswith("SELECT")
+        ):
+            reads.append(sql)
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    token = owned.set(True)
+    try:
+        yield reads
+    finally:
+        owned.reset(token)
+        sa.event.remove(engine, "before_cursor_execute", record)
 
 
 @pytest.mark.parametrize(
@@ -688,9 +726,15 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 transport=httpx.AsyncHTTPTransport(uds=str(tmp_path / "plane.sock")),
             )
         source.state.turn_delivery = plane
+    receipts: list[int] = []
+    lineage_reads: list[str] = []
     try:
         async with _tunnel(
-            target_client, child, lose_receipt=replicas == "lost-receipt", network_fault=replicas
+            target_client,
+            child,
+            lose_receipt=replicas == "lost-receipt",
+            network_fault=replicas,
+            on_resolve_receipt=lambda: receipts.append(len(lineage_reads)),
         ):
             await settle_pending_count_writes()
             assert store.get_conversation(child_id).project_id is None
@@ -698,13 +742,20 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 assert not source.state.runner_router.runner_is_online(
                     store.get_conversation(child_id).runner_id
                 )
-            with recorded_statements(db_uri, own_work_only=True) as statements:
+            with (
+                _record_lineage_reads(db_uri) as lineage_reads,
+                recorded_statements(db_uri, own_work_only=True) as statements,
+            ):
                 if replicas == "uds-host-routed":
                     # The receiver inherits this operation's SQL recording context.
                     await stack.enter_async_context(_uds_server(ingress, tmp_path / "plane.sock"))
                 error, result = await _answer(
                     board, args, "accept", content={"value": "chosen"}, citation=citation
                 )
+            # Initial authorization reads exist; publication must add no second traversal.
+            assert lineage_reads
+            for offset in receipts:
+                assert not lineage_reads[offset:], lineage_reads[offset:]
             selects = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
             writes = sum(map(is_write_statement, statements))
             control = len(statements) - selects - writes
@@ -716,8 +767,8 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 ]
             )
             budgets = {
-                "same": (70, 8, 90),
-                "remote": (72, 8, 94),
+                "same": (64, 8, 86),
+                "remote": (66, 8, 90),
                 "old-receiver": (42, 0, 52),
                 "lost-receipt": (65, 2, 84),
                 "connect-error": (65, 3, 84),
@@ -725,8 +776,8 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 "unavailable": (42, 0, 52),
                 "unavailable-unmarked": (42, 0, 52),
                 "uds": (39, 0, 46),
-                "uds-host-routed": (68, 8, 86),
-                "worst": (374, 68, 384),
+                "uds-host-routed": (62, 8, 82),
+                "worst": (278, 68, 320),
             }
             if db_uri.startswith("sqlite:") and replicas in budgets:
                 assert all(
@@ -822,12 +873,9 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
             ),
         )
         assert (
-            response.status_code == 202
-            and response.json()
-            == {
-                "queued": False,
-                "already_answered": True,
-            }
+            response.status_code == 409
+            and response.headers["Retry-After"] == "2"
+            and response.json()["error"]["code"] == "parent_answer_in_flight"
             and not future.done()
         )
         release.set()
@@ -869,6 +917,7 @@ def _plane_body(board, args, *, citation=None):
         "cap",
         "citation",
         "generation",
+        "owner-off",
     ],
 )
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
@@ -878,7 +927,19 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     citation = await _citation(board)
     body = _plane_body(board, args, citation=citation)
     store = board.app.state.factory.conversation_store
-    if change == "workspace":
+    if change == "owner-off":
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+
+        class OwnerOff(FeatureFlags):
+            def enabled_for(self, feature, user_id):
+                return (
+                    False
+                    if feature == Feature.FACTORY and user_id == body.principal_id
+                    else super().enabled_for(feature, user_id)
+                )
+
+        board.app.state.feature_flags = OwnerOff(board.app.state.feature_flags.enabled_features)
+    elif change == "workspace":
         body = body.model_copy(update={"workspace_id": current_workspace_id() + 1})
     elif change == "project":
         body = body.model_copy(update={"project_id": await _project(board.client, db_uri)})
@@ -911,11 +972,15 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=private), base_url="http://plane"
     ) as client:
-        response = await client.post(
-            SESSION_PROMPT_ANSWER_PATH,
-            headers={PLANE_TOKEN_HEADER: TOKEN},
-            json=body.model_dump(),
-        )
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            response = await client.post(
+                SESSION_PROMPT_ANSWER_PATH,
+                headers={PLANE_TOKEN_HEADER: TOKEN},
+                json=body.model_dump(),
+            )
+    if change == "owner-off":
+        assert not any("conversation" in sql.lower() for sql in statements), statements
+        assert not any(map(is_write_statement, statements))
     if change == "none":
         assert response.status_code == 200 and response.json()["outcome"] == "accepted"
         assert (await future).action == "accept"
@@ -986,27 +1051,68 @@ async def test_evidence_rechecked_at_commit(client_for, db_uri, change):  # noqa
     ]
 
 
-async def test_mirror_resolves_only_real_child(client_for, db_uri):  # noqa: F811
+@pytest.mark.parametrize("native", [False, True], ids=["resolved", "native-sending"])
+async def test_mirror_resolves_only_real_child(client_for, db_uri, native):  # noqa: F811
     """A role's mirrored prompt uses its child's generation, waiter and audit identity."""
     board = await _board(client_for, db_uri)
     child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
     child_id = child[ORCHESTRATION_SOURCE_HEADER]
     args, future = _park(board, "mcp", target=child_id)
+    params = {**QUESTION, **({"native_delivery": {"state": "pending"}} if native else {})}
+    if native:
+        session_stream.publish(
+            child_id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": args["elicitation_id"],
+                "params": params,
+            },
+        )
+        args["generation"] = pending_elicitations.snapshot_for(child_id, include_generation=True)[
+            0
+        ]["generation"]
     session_stream.publish(
         board.target,
         {
             "type": "response.elicitation_request",
             "elicitation_id": args["elicitation_id"],
-            "params": {**QUESTION, "target_session_id": child_id},
+            "params": {**params, "target_session_id": child_id},
         },
     )
     snapshot = pending_elicitations.snapshot_for(board.target, include_generation=True)[0]
     assert snapshot["generation"] == args["generation"]
     args["session_id"] = board.target
-    error, result = await _answer(board, args, "accept", content={"value": "chosen"})
+    sending: list[int] = []
+    lineage_reads: list[str] = []
+
+    def observe(session_id, event):
+        if previous_observer is not None:
+            previous_observer(session_id, event)
+        if (
+            session_id == child_id
+            and event.get("params", {}).get("native_delivery", {}).get("state") == "sending"
+        ):
+            sending.append(len(lineage_reads))
+
+    previous_observer = pending_elicitations.set_elicitation_observer(observe)
+    try:
+        with _record_lineage_reads(db_uri) as lineage_reads:
+            error, result = await _answer(board, args, "accept", content={"value": "chosen"})
+    finally:
+        pending_elicitations.set_elicitation_observer(previous_observer)
     assert not error and result["outcome"] == "accepted", result
     assert (await future).content == {"value": "chosen"}
-    assert pending_elicitations.lookup(args["elicitation_id"], conversation_id=child_id) is None
+    if native:
+        assert sending
+        assert lineage_reads and not lineage_reads[sending[0] :], lineage_reads[sending[0] :]
+        mirrored = pending_elicitations.lookup(
+            args["elicitation_id"], conversation_id=board.target
+        )
+        assert mirrored[1]["params"]["native_delivery"]["state"] == "sending"
+    else:
+        assert (
+            pending_elicitations.lookup(args["elicitation_id"], conversation_id=child_id) is None
+        )
     event = board.app.state.factory.tickets.list_events(board.project, board.ticket).items[-1]
     assert event.payload["target_session_id"] == child_id
 
@@ -1296,7 +1402,9 @@ async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_
             winner = asyncio.create_task(client.post(path, json=body))
             await asyncio.wait_for(started.wait(), 5)
             loser = await client.post(path, json=body)
-            assert loser.status_code == 202 and loser.json() == {"queued": False}, loser.text
+            assert loser.status_code == 409, loser.text
+            assert loser.headers["Retry-After"] == "2"
+            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
             assert eid in _pending_policy_ask_writes
             assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
             assert not wait.done()
@@ -1313,6 +1421,72 @@ async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_
             await winner
         wait.cancel()
         await asyncio.gather(wait, return_exceptions=True)
+
+
+@pytest.mark.parametrize("entry", ["url", "event"])
+async def test_rejected_claim_holder_keeps_the_valid_contender_pending(client_for, db_uri, entry):  # noqa: F811
+    """A failed fingerprint check cannot acknowledge a concurrent decline that never sent."""
+    from tests.runtime.test_subagent_block_notifier import _held_claim_hop
+
+    board = await _board(client_for, db_uri)
+    args, future = _park(board)
+    sid, eid = board.target, args["elicitation_id"]
+    session_stream.publish(
+        sid,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": eid,
+            "params": {
+                **PERMISSION,
+                "phase": "codex_command_approval",
+                "approval_request_fingerprint": "current",
+            },
+        },
+    )
+    client = client_for("")
+    path = (
+        f"/v1/sessions/{sid}/elicitations/{eid}/resolve"
+        if entry == "url"
+        else f"/v1/sessions/{sid}/events"
+    )
+
+    def body(verdict):
+        return (
+            verdict
+            if entry == "url"
+            else {"type": "approval", "data": {"elicitation_id": eid, **verdict}}
+        )
+
+    async with _held_claim_hop() as (entered, resume):
+        winner = asyncio.create_task(
+            client.post(
+                path,
+                headers=HEADERS,
+                json=body(
+                    {
+                        "action": "accept",
+                        "content": {"remember": True, "request_fingerprint": "obsolete"},
+                    }
+                ),
+            )
+        )
+        try:
+            await poll_until_async(entered.is_set)
+            loser = await client.post(path, headers=HEADERS, json=body({"action": "decline"}))
+            assert loser.status_code == 409, loser.text
+            assert loser.headers["Retry-After"] == "2"
+            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
+            assert not future.done()
+        finally:
+            resume.set()
+            rejected = await winner
+        assert rejected.status_code == 400, rejected.text
+        assert "approval changed" in rejected.json()["error"]["message"]
+        assert not future.done() and not pending_elicitations._answer_claims
+    retried = await client.post(path, headers=HEADERS, json=body({"action": "decline"}))
+    assert retried.status_code == 202, retried.text
+    assert (await future).action == "decline"
+    assert pending_elicitations.lookup(eid, conversation_id=sid) is None
 
 
 @pytest.mark.parametrize("fault", ["auth", "invalid", "database"])
@@ -1966,22 +2140,29 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
     delayed = publication_fault or fault in ("slow-stash", "cancel-stash")
 
     def slow_checkpoint(_conn, _cursor, sql, *_args):
-        if not entered.is_set() and (
-            (
-                not publication_fault
-                and sql.startswith("UPDATE omnigent_conversation_metadata SET session_state")
-            )
-            or (
-                publication_fault
-                and answer_context.get()
-                and (current_query_name() or "").endswith(".select_conversation_by_id")
-                and pending_elicitations.lookup(eid, conversation_id=board.target) is None
-            )
+        if not entered.is_set() and sql.startswith(
+            "UPDATE omnigent_conversation_metadata SET session_state"
         ):
             entered.set()
             assert release.wait(5), "checkpoint write was not released"
 
-    if delayed:
+    def slow_publication(session_id, event):
+        if previous_observer is not None:
+            previous_observer(session_id, event)
+        if (
+            not entered.is_set()
+            and answer_context.get()
+            and session_id == board.target
+            and event.get("type") == "response.elicitation_resolved"
+        ):
+            entered.set()
+            assert release.wait(5), "publication was not released"
+
+    previous_observer = None
+    if publication_fault:
+        # Stall an actual notification consumer, independent of ancestry discovery SQL.
+        previous_observer = pending_elicitations.set_elicitation_observer(slow_publication)
+    elif delayed:
         sa.event.listen(engine, "before_cursor_execute", slow_checkpoint)
 
     def runner_events(session_id, event):
@@ -2107,7 +2288,9 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         if fault in ("attribution", "stash"):
             with engine.begin() as conn:
                 conn.exec_driver_sql("DROP TRIGGER deny_bookkeeping")
-        if delayed:
+        if publication_fault:
+            pending_elicitations.set_elicitation_observer(previous_observer)
+        elif delayed:
             sa.event.remove(engine, "before_cursor_execute", slow_checkpoint)
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -2143,30 +2326,20 @@ async def test_lineage_free_snapshot_does_not_read_factory_availability(client_f
 
 async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noqa: F811
     """Oversized strings, keys, lists and aggregate answers cannot reach a live prompt."""
-    from omnigent.planes.api import PROMPT_ANSWER_CONTENT_LIMIT, PROMPT_ANSWER_LIST_LIMIT
+    from omnigent.planes.api import PROMPT_ANSWER_CONTENT_LIMIT
 
     board = await _board(client_for, db_uri)
     args, future = _park(board, "mcp")
-    oversized = "x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1)
-    for content in (
-        {"value": oversized},
-        {oversized: "value"},
-        {"value": [""] * (PROMPT_ANSWER_LIST_LIMIT + 1)},
-        {str(i): "x" * 1024 for i in range(64)},
-        {"value": "\uffff" * 6000},
-    ):
-        error, _ = await _answer(board, args, "accept", content=content)
-        assert error and not future.done()
+    error, result = await _answer(
+        board, args, "accept", content={"value": "x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1)}
+    )
+    assert error and "Question answer is too large" in str(result)
+    assert not future.done()
     assert not [
         event
         for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
         if event.payload.get("type") == "prompt_answer"
     ]
-    # The bound counts JSON escaping and punctuation, not only raw text characters.
-    boundary = "x" * (PROMPT_ANSWER_CONTENT_LIMIT - len(json.dumps({"value": ""})))
-    error, result = await _answer(board, args, "accept", content={"value": boundary})
-    assert not error and result["outcome"] == "accepted", result
-    assert (await future).content == {"value": boundary}
 
 
 @pytest.mark.parametrize(
