@@ -852,13 +852,71 @@ def test_resolve_current_user_id_none_on_transport_error(
     assert result is None
 
 
-@pytest.mark.parametrize(
+_LOCAL_SERVER_URL = "http://127.0.0.1:8123"
+_ROLE_WRAPPERS = pytest.mark.parametrize(
     ("wrapper", "run_native"),
     [
         ("claude-code-native-ui", "omnigent.harnesses.claude_native.main.run_claude_native"),
         ("codex-native-ui", "omnigent.harnesses.codex_native.main.run_codex_native"),
     ],
 )
+
+
+def _local_role_session(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    wrapper: str,
+    role_label: str,
+    daemon_status: int,
+) -> tuple[str, list[str | None], list[str]]:
+    """
+    Store a role session locally and stub the local daemon's server.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary persistent Omnigent directory.
+    :param wrapper: The session's wrapper label.
+    :param role_label: The label marking a role, or a role's descendant.
+    :param daemon_status: Status the daemon's server answers the session lookup with.
+    :returns: The session id, the servers ``_ensure_backend`` got, and the URLs fetched.
+    """
+    import omnigent.chat as chat_mod
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
+    created = store.create_session_with_agent(
+        agent_id="12c8c7631b209d1027416b4bf7604999",
+        agent_name=wrapper,
+        agent_bundle_location="12c8c7631b209d1027416b4bf7604999/bundle",
+        agent_description=None,
+        labels={"omnigent.wrapper": wrapper, role_label: "1"},
+    )
+    monkeypatch.setattr(chat_mod, "_omnigent_persistent_dir", lambda: tmp_path)
+    # No stored login is read; the stubbed server below answers without one.
+    monkeypatch.setattr(chat_mod, "_remote_headers", lambda **_kwargs: {})
+    ensured: list[str | None] = []
+    fetched: list[str] = []
+
+    def _ensure(server: str | None) -> str:
+        ensured.append(server)
+        return _LOCAL_SERVER_URL
+
+    def _get(url: str, **_kwargs: Any) -> httpx.Response:
+        fetched.append(url)
+        return httpx.Response(
+            daemon_status,
+            json={"labels": {"omnigent.wrapper": wrapper}},
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr("omnigent.cli._ensure_backend", _ensure)
+    monkeypatch.setattr(resume_dispatch.httpx, "get", _get)
+    return created.conversation.id, ensured, fetched
+
+
+@_ROLE_WRAPPERS
 @pytest.mark.parametrize(
     "role_label",
     ["omnigent.project_identity_id", "omnigent.role_approval_required"],
@@ -883,35 +941,52 @@ def test_dispatch_by_runtime_local_role_session_resumes_through_the_daemon(
     :param role_label: The label marking a role, or a role's descendant.
     :returns: None.
     """
-    import omnigent.chat as chat_mod
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        SqlAlchemyConversationStore,
+    session_id, ensured, fetched = _local_role_session(
+        monkeypatch, tmp_path, wrapper=wrapper, role_label=role_label, daemon_status=200
     )
-
-    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'chat.db'}")
-    created = store.create_session_with_agent(
-        agent_id="12c8c7631b209d1027416b4bf7604999",
-        agent_name=wrapper,
-        agent_bundle_location="12c8c7631b209d1027416b4bf7604999/bundle",
-        agent_description=None,
-        labels={"omnigent.wrapper": wrapper, role_label: "1"},
-    )
-    monkeypatch.setattr(chat_mod, "_omnigent_persistent_dir", lambda: tmp_path)
-    ensured: list[str | None] = []
-
-    def _ensure(server: str | None) -> str:
-        ensured.append(server)
-        return "http://127.0.0.1:8123"
-
-    monkeypatch.setattr("omnigent.cli._ensure_backend", _ensure)
     captured: dict[str, Any] = {}
     monkeypatch.setattr(run_native, lambda **kwargs: captured.update(kwargs))
 
-    resume_dispatch._dispatch_by_runtime(target=created.conversation.id, server=None)
+    resume_dispatch._dispatch_by_runtime(target=session_id, server=None)
 
     assert ensured == [None]
-    assert captured == {
-        "server": "http://127.0.0.1:8123",
-        "session_id": created.conversation.id,
-        "extra_args": (),
-    }
+    # The daemon's own server holds the session the local store found.
+    assert fetched == [f"{_LOCAL_SERVER_URL}/v1/sessions/{session_id}"]
+    assert captured == {"server": _LOCAL_SERVER_URL, "session_id": session_id, "extra_args": ()}
+
+
+@_ROLE_WRAPPERS
+def test_dispatch_by_runtime_local_role_session_refuses_a_daemon_on_another_database(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    wrapper: str,
+    run_native: str,
+) -> None:
+    """
+    A daemon whose server lacks the local session uses another database; say so.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Temporary persistent Omnigent directory.
+    :param wrapper: The session's wrapper label.
+    :param run_native: Dotted path of the wrapper's ``run_native`` entry point.
+    :returns: None.
+    """
+    session_id, ensured, _fetched = _local_role_session(
+        monkeypatch,
+        tmp_path,
+        wrapper=wrapper,
+        role_label="omnigent.project_identity_id",
+        daemon_status=404,
+    )
+
+    def _fail_if_called(**kwargs: Any) -> None:
+        raise AssertionError(f"resumed on a server without the session: {kwargs}")
+
+    monkeypatch.setattr(run_native, _fail_if_called)
+
+    with pytest.raises(click.ClickException) as excinfo:
+        resume_dispatch._dispatch_by_runtime(target=session_id, server=None)
+
+    assert ensured == [None]
+    assert str(tmp_path / "chat.db") in excinfo.value.message
+    assert "OMNIGENT_DATABASE_URI" in excinfo.value.message
