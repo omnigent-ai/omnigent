@@ -14,8 +14,7 @@ from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProjectTicketSession
-from omnigent.db.utils import _get_current_db_revision
-from tests.db.test_migration_beta_events_purge_index import _migrate
+from tests.db.test_migration_beta_events_purge_index import _current_revisions, _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
 
 _PREVIOUS = "46dcd45ae38a"
@@ -111,9 +110,9 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
         )
         with pytest.raises(OperationalError):
             _migrate(db_uri, engine, step, target)
-    assert _get_current_db_revision(engine) == start
+    assert start in _current_revisions(engine)
     _migrate(db_uri, engine, step, target)
-    assert _get_current_db_revision(engine) == target
+    assert target in _current_revisions(engine)
     assert sa.inspect(engine).has_index(docs.name, index_name) is upgrading
     if docs.name == "beta_factory_docs":
         assert sa.inspect(engine).has_index(docs.name, "ix_beta_factory_docs_expiry")

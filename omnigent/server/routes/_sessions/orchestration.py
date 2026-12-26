@@ -10754,7 +10754,7 @@ async def _forward_event_to_runner(
             session_id,
             extra={"session_id": session_id},
         )
-        _publish_status(session_id, "idle")
+        _publish_status(session_id, "idle", push_eligible=False)
         raise OmnigentError(
             "Runner is unreachable; message was persisted but could not be delivered. "
             "The runner may be restarting — retry or spawn a new session.",
@@ -11177,6 +11177,10 @@ async def _dispatch_session_event_to_runner_impl(
         require_child_question_wake(session_id, body.question_wake)
     if body.type == "message":
         disconnect_outcome.note_user_turn(conv.id)
+    if body.type == "message" and body.data.get("role") == "user":
+        from omnigent.server.mobile_push import observe_input
+
+        observe_input(session_id)
     if body.type == "message" and _codex_side_chat_thread_id(conv) is not None:
         # Codex /side follow-up: drive the child on its own Codex thread via the
         # parent's runner/bridge; do not persist AP-side (the forwarder mirrors
@@ -12334,7 +12338,7 @@ async def _relay_runner_stream(
             if decision == "intentional_stop":
                 # An expected drop must not erase a real failure reported during
                 # teardown: preserve its labels when the sticky status stays failed.
-                _publish_status(session_id, "idle")
+                _publish_status(session_id, "idle", push_eligible=False)
                 if _session_status_cache.get(session_id) != "failed":
                     await _persist_session_status_error_labels(
                         session_id,

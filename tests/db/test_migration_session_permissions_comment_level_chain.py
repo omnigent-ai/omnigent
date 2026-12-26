@@ -93,7 +93,8 @@ def test_each_deployed_revision_upgrades_to_one_head(engine: sa.Engine, deployed
     _migrate_on_one_connection(engine, _BEFORE_SAVED_INPUTS, downgrade=True)
     if deployed != _BEFORE_SAVED_INPUTS:
         _migrate_on_one_connection(engine, deployed)
-    assert _versions(engine) == {deployed}
+    # A fork's own migration branch may stay applied beside the chain under test.
+    assert deployed in _versions(engine)
     _insert(engine, _GRANTS)
 
     _migrate_on_one_connection(engine, "head")
@@ -109,7 +110,8 @@ def test_downgrade_to_the_saved_input_index_keeps_its_schema(engine: sa.Engine) 
     # Leaving the comment level demotes its grants to read; the earlier schema stays.
     reader = (0, "commenter@example.com", 1)
     _migrate_on_one_connection(engine, _SAVED_INPUTS, downgrade=True)
-    assert _versions(engine) == {_SAVED_INPUTS}
+    # A fork's own migration branch may stay applied beside the chain under test.
+    assert _SAVED_INPUTS in _versions(engine)
     assert _CONVERSATION_INDEX in _indexes(engine, _TABLE)
     assert _SAVED_INPUT_INDEX in _indexes(engine, "conversation_items")
     assert _grants(engine) == {*_GRANTS, reader}
