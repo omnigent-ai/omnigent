@@ -20,6 +20,7 @@ import contextlib
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -28,7 +29,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from omnigent.entities import Conversation, SessionPermission
+from omnigent.entities import Conversation, SessionPermission, session_resources
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -51,13 +52,16 @@ from omnigent.server.auth import (
     level_satisfies,
 )
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import terminal_attach
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from tests._helpers.polling import poll_until_async
 from tests._helpers.websocket import receive_json_before
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.runner.helpers import make_test_terminal_instance
+from tests.server.helpers import register_test_runner
 
 
 class _StubPermissionStore:
@@ -793,6 +797,99 @@ async def test_attach_terminal_await_launch_gives_up_on_a_runner_that_never_conn
 
     assert exc_info.value.code == 1013
     assert len(attempts) > 1
+
+
+async def test_await_launch_bounds_offline_host_reads(
+    runner_client_reset: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Count host-store probes through a whole launch without a wall-clock wait."""
+    elapsed = 0.0
+    probes: list[float] = []
+
+    class OfflineHosts:
+        def is_online(self, host_id: str) -> bool:
+            probes.append(elapsed)
+            return False
+
+    async def advance(delay: float) -> None:
+        nonlocal elapsed
+        assert 0 < delay <= 1.0
+        elapsed += delay
+
+    async def wait_offline(runner_id: str, *, timeout_s: float) -> None:
+        assert runner_id == "runner_starting"
+        await advance(timeout_s)
+
+    # Advance only the attach loop's clock, leaving the real event loop alone.
+    clock = SimpleNamespace(time=lambda: elapsed)
+    monkeypatch.setattr(
+        terminal_attach,
+        "asyncio",
+        SimpleNamespace(
+            get_running_loop=lambda: clock, sleep=advance, to_thread=asyncio.to_thread
+        ),
+    )
+    conversations = _StubConversationStore()
+    conversations.add("conv_ws", runner_id="runner_starting", host_id="host_ws")
+    tunnels = TunnelRegistry()
+    monkeypatch.setattr(tunnels, "wait_for_runner", wait_offline)
+    router = RunnerRouter(
+        registry=tunnels,
+        conversation_store=conversations,
+        host_registry=HostRegistry(),
+        host_store=OfflineHosts(),
+    )
+    set_runner_router(router)
+    with pytest.raises(RunnerUnavailableWSError):
+        await terminal_attach._wait_for_runner_ws(
+            make_tunnel_ws_factory(router, tunnels),
+            "/v1/sessions/conv_ws/resources/terminals/terminal_zsh/attach?await_launch=true",
+        )
+
+    assert probes[:2] == [0, 0.1]
+    assert len(probes) <= 23  # Includes the final check with maximum downward jitter.
+    assert probes[-1] == pytest.approx(session_resources.TERMINAL_LAUNCH_ATTACH_WAIT_S)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_await_launch_waits_for_the_bound_tunnel(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    """Wake on registration but attach only to the session's current runner."""
+    # Make the fallback longer than the test so only a registration can wake the attach.
+    monkeypatch.setattr(terminal_attach, "_RUNNER_WS_RETRY_S", budget(10))
+    monkeypatch.setattr(terminal_attach, "_RUNNER_WS_RETRY_MAX_S", budget(10))
+    conversations = _StubConversationStore()
+    conversations.add("conv_ws", runner_id="runner_starting")
+    tunnels = app.state.tunnel_registry = TunnelRegistry()
+    router = RunnerRouter(registry=tunnels, conversation_store=conversations)
+    set_runner_router(router)
+    waiting = asyncio.create_task(
+        terminal_attach._wait_for_runner_ws(
+            make_tunnel_ws_factory(router, tunnels),
+            "/v1/sessions/conv_ws/resources/terminals/terminal_zsh/attach?await_launch=true",
+        )
+    )
+    try:
+        await poll_until_async(
+            lambda: tunnels.connect_waiter_count("runner_starting") == 1, timeout_s=budget(2)
+        )
+        if cancel:
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        else:
+            conversations.add("conv_ws", runner_id="runner_new")
+            register_test_runner(app, "runner_new")
+            register_test_runner(app, "runner_starting")
+            async with await asyncio.wait_for(waiting, timeout=budget(2)):
+                current = tunnels.get("runner_new")
+                assert current is not None and current.ws_channels
+        assert tunnels.connect_waiter_count() == 0
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+        await router.aclose()
 
 
 async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> None:

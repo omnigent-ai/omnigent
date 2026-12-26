@@ -46,6 +46,7 @@ from websockets.exceptions import ConnectionClosed
 from websockets.frames import Close
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.routing import RunnerOfflineError, RunnerRouter
 from omnigent.runner.transports.ws_tunnel.frames import (
     WSCloseFrame,
     WSFrame,
@@ -55,7 +56,6 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 from omnigent.server.runtime_compatibility import RuntimeSupportError
 
 if TYPE_CHECKING:
-    from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.registry import (
         RunnerSession,
         TunnelRegistry,
@@ -87,6 +87,10 @@ class RunnerUnavailableWSError(RuntimeError):
     ``1013`` so the client re-dials with backoff instead of dead-ending on
     the generic ``4500``.
     """
+
+    def __init__(self, message: str = "", *, runner_id: str | None = None) -> None:
+        super().__init__(message)
+        self.runner_id = runner_id
 
 
 class RunnerRuntimeSupportWSError(RuntimeError):
@@ -188,7 +192,8 @@ def make_tunnel_ws_factory(
             if exc.code == ErrorCode.WRONG_REPLICA:
                 raise WrongReplicaWSError(str(exc)) from exc
             if exc.code == ErrorCode.RUNNER_UNAVAILABLE:
-                raise RunnerUnavailableWSError(str(exc)) from exc
+                runner_id = exc.runner_id if isinstance(exc, RunnerOfflineError) else None
+                raise RunnerUnavailableWSError(str(exc), runner_id=runner_id) from exc
             if (
                 isinstance(exc, RuntimeSupportError)
                 or exc.code == ErrorCode.RUNNER_CAPABILITY_MISMATCH
@@ -200,7 +205,8 @@ def make_tunnel_ws_factory(
         session = registry.get(routed.runner_id)
         if session is None:
             raise RunnerUnavailableWSError(
-                f"runner {routed.runner_id!r} is offline for conversation {conversation_id!r}"
+                f"runner {routed.runner_id!r} is offline for conversation {conversation_id!r}",
+                runner_id=routed.runner_id,
             )
         return _TunneledWSConn(
             registry=registry,
