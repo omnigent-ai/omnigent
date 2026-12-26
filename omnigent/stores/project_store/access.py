@@ -23,14 +23,14 @@ and nobody else a level. It can't share a project, so projects stay owner-only.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
@@ -142,11 +142,19 @@ class ProjectAccessProvider(Protocol):
         """
         ...
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """Return the session level each session's project gives *user_id*, leaving out the rest.
 
         Values come from :func:`session_level_via_project`, so they are READ or EDIT.
         Callers combine them with the session's own level using ``max``.
+        Optional *sessions* supplies already-loaded rows, with ``workspace``, for policy checks;
+        a supplied row without one counts as an unknown directory and isn't re-read.
         """
         ...
 
@@ -215,8 +223,14 @@ class DefaultProjectAccessProvider:
         # Nothing was ever granted, so there is nothing to remove.
         del project, user_id, actor
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
-        del user_id, session_ids
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        del user_id, session_ids, sessions
         return {}
 
     def on_project_created(self, project: Project) -> None:

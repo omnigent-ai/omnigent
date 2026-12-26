@@ -146,6 +146,7 @@ const REVIEW_TINTS: Record<PullRequestReviewStatus, string> = {
   changes_requested: "text-status-red",
   approved: "text-status-green",
   review_requested: "text-muted-foreground",
+  review_required: "text-muted-foreground",
 };
 
 /** One row's live state beyond what the list model needs: the PR and what the account may do. */
