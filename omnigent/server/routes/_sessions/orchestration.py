@@ -742,6 +742,19 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
+            # The first delivery of a web verdict earns its credit; retries earn none.
+            if (
+                tombstone.result is not None
+                and not tombstone.web_answer_credited
+                and tool_name is not None
+                and permission_gate_body_bytes is not None
+            ):
+                _record_web_answer_credit(
+                    session_id, tool_name, tool_input, permission_gate_body_bytes
+                )
+                _mark_pre_resolved_web_answer_credited(
+                    session_id, elicitation_id, tombstone.result
+                )
             return tombstone.result
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
@@ -800,6 +813,7 @@ async def _publish_and_wait_for_harness_elicitation(
                 _record_web_answer_credit(
                     session_id, tool_name, tool_input, permission_gate_body_bytes
                 )
+                _mark_pre_resolved_web_answer_credited(session_id, elicitation_id, verdict)
             return verdict
         settled = parked.resolved_elsewhere.is_set()
         if settled:
@@ -5778,6 +5792,25 @@ def _record_web_answer_credit(
         *([_WebAnswerCredit(None)] if uncertain else []),
         *digested[-_WEB_ANSWER_CREDITS_PER_TOOL:],
     ]
+
+
+def _mark_pre_resolved_web_answer_credited(
+    session_id: str, elicitation_id: str, verdict: ElicitationResult
+) -> None:
+    """
+    Flag a verdict's tombstone as credited, so its later retries record no second credit.
+
+    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
+    :param elicitation_id: Harness elicitation id, e.g. ``"elicit_claude_abc123"``.
+    :param verdict: The web verdict the credit was recorded for. Matched by identity,
+        so a tombstone written for a different verdict is left alone.
+    """
+    tombstone = _harness_pre_resolved_elicitations.get(elicitation_id)
+    if tombstone is None or tombstone.session_id != session_id or tombstone.result is not verdict:
+        return
+    _harness_pre_resolved_elicitations[elicitation_id] = replace(
+        tombstone, web_answer_credited=True
+    )
 
 
 def _web_answer_is_uncertain(session_id: str, tool_name: str) -> bool:
