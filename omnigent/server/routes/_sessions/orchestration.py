@@ -3317,6 +3317,7 @@ async def _resolve_native_delivery(
     conversation_store: ConversationStore | None,
     *,
     pending_event: dict[str, Any] | None = None,
+    on_accepted: Callable[[], None] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
     entry = (
@@ -3360,6 +3361,8 @@ async def _resolve_native_delivery(
         if _harness_elicitation_owners.get(elicitation_id) != session_id or future.done():
             return True
         future.set_result(result)
+        if on_accepted is not None:
+            on_accepted()
     fingerprint = _harness_elicitation_request_fingerprint(
         ElicitationRequestParams.model_validate(params)
     )
@@ -3370,6 +3373,8 @@ async def _resolve_native_delivery(
         result=result,
         request_fingerprint=fingerprint,
     )
+    if on_accepted is not None:
+        on_accepted()
     waiting = {
         **event,
         "params": {
@@ -3406,6 +3411,7 @@ async def _resolve_elicitation(
     before_send: Callable[[], str | None] | None = None,
     deadline_epoch: float | None = None,
     runner_client: httpx.AsyncClient | None = None,
+    on_accepted: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> str | None:
     """Share one answer claim between the UI, child questions and strict Factory answers."""
@@ -3424,7 +3430,12 @@ async def _resolve_elicitation(
             )
         if generation is None:
             return await _resolve_elicitation_impl(
-                session_id, data, runner_router, conversation_store, **kwargs
+                session_id,
+                data,
+                runner_router,
+                conversation_store,
+                on_accepted=on_accepted,
+                **kwargs,
             )
         future = _harness_elicitation_registry.get(elicitation_id)
         if future is not None and (
@@ -3467,6 +3478,9 @@ async def _resolve_elicitation(
                 pending_elicitations.begin_answer_attempt(session_id, elicitation_id, generation)
             if outcome != "accepted":
                 return outcome
+            # Delivery is committed before any projection or notification can suspend.
+            if on_accepted is not None:
+                on_accepted()
         elif before_send is not None and (refusal := before_send()) is not None:
             return refusal
         # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
@@ -3477,6 +3491,7 @@ async def _resolve_elicitation(
             runner_router,
             conversation_store,
             allow_pre_resolution=False,
+            on_accepted=on_accepted,
             **kwargs,
         )
         # A positive runner receipt survives a stale local projection/child-question claim.
@@ -3496,6 +3511,7 @@ async def _resolve_elicitation_impl(
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
     allow_pre_resolution: bool = True,
+    on_accepted: Callable[[], None] | None = None,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3622,7 +3638,12 @@ async def _resolve_elicitation_impl(
                         code=ErrorCode.INVALID_INPUT,
                     )
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
-            session_id, elicitation_id, data, conversation_store, pending_event=question_event
+            session_id,
+            elicitation_id,
+            data,
+            conversation_store,
+            pending_event=question_event,
+            on_accepted=on_accepted,
         ):
             question_resolution_complete = True
             return None
@@ -3658,6 +3679,8 @@ async def _resolve_elicitation_impl(
                     )
                 else:
                     harness_future.set_result(verdict_result)
+                    if on_accepted is not None:
+                        on_accepted()
                     verdict_delivered_to_hook = True
                     # The waiter may be a zombie: a proxy can sever the
                     # long-poll client-side while holding the backend
@@ -3774,6 +3797,8 @@ async def _resolve_elicitation_impl(
                     and retry_parked.request_fingerprint == written_tombstone.request_fingerprint
                 ):
                     retry_future.set_result(written_tombstone.result)
+                    if on_accepted is not None:
+                        on_accepted()
                     verdict_delivered_to_hook = True
                     harness_parked = retry_parked
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
