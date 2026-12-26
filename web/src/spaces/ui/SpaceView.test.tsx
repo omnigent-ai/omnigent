@@ -318,7 +318,7 @@ describe("a space beside a session", () => {
     renderView();
     const commentsButton = screen.getByRole("button", { name: "Comments" });
     fireEvent.click(commentsButton);
-    expect(screen.getByText("No open comments.")).toBeInTheDocument();
+    expect(await screen.findByText("No open comments.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
     expect(screen.queryByText("No open comments.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();

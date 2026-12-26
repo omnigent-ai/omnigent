@@ -29,7 +29,6 @@ import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
-import { initBrowserTelemetry } from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
   applyUiFontFamily,
@@ -48,7 +47,14 @@ import "./index.css";
 // Start tracing before any request fires so fetch/XHR are patched in time
 // and a trace begins in the browser. No-op unless a collector endpoint is
 // configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
-initBrowserTelemetry();
+if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
+  try {
+    const { initBrowserTelemetry } = await import("./lib/telemetry");
+    initBrowserTelemetry();
+  } catch (error) {
+    console.warn("Browser telemetry failed to load", error);
+  }
+}
 
 // Single client at module scope — shared across the whole app.
 //

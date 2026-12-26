@@ -16,7 +16,7 @@ import { mermaidOptionsForTheme } from "./MermaidError";
 import {
   CHAT_LINK_SAFETY,
   SECURE_STREAMDOWN_REHYPE_PLUGINS,
-  STREAMDOWN_PLUGINS,
+  useStreamdownPlugins,
 } from "./streamdown-security";
 
 interface ReasoningContextValue {
@@ -186,6 +186,7 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
   const { expandable, isStreaming } = useReasoning();
   const themeMode = useResolvedThemeMode();
   const normalizedChildren = useMemo(() => normalizeExplicitMathDelimiters(children), [children]);
+  const streamdownPlugins = useStreamdownPlugins(normalizedChildren);
   const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
 
   // Non-expandable section has no content to reveal — render nothing so
@@ -207,7 +208,7 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
         <Streamdown
           {...MERMAID_STREAMDOWN_PROPS}
           key={themeMode}
-          plugins={STREAMDOWN_PLUGINS}
+          plugins={streamdownPlugins}
           mermaid={mermaidOptions}
           // Let links open on a plain click (and cmd/ctrl-click in a new tab)
           // instead of Streamdown's default "Open external link?" modal.

@@ -4,11 +4,8 @@ import type { FileDiffMetadata } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { ChatCodeBlockPre, MessageResponse } from "@/components/ai-elements/message";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import {
-  reviewSuggestionDiff,
-  reviewSuggestionSource,
-  type ReviewThread,
-} from "@/lib/pullRequestReviewThreads";
+import type { ReviewThread } from "@/lib/pullRequestReviewThreads";
+import { reviewSuggestionDiff, reviewSuggestionSource } from "@/lib/pullRequestReviewSuggestions";
 import { LIGHTBOX_GALLERY_PROPS } from "@/lib/lightboxGallery";
 import { PULL_REQUEST_MARKDOWN_COMPONENTS } from "./PullRequestDetails";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";

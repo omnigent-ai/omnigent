@@ -3,12 +3,8 @@ import type { FileDiffMetadata } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { ChatCodeBlockPre, MessageResponse } from "@/components/ai-elements/message";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
-import {
-  PULL_REQUEST_DIFF_THEME,
-  reviewSuggestionDiff,
-  reviewSuggestionSource,
-  type ReviewThread,
-} from "@/lib/pullRequestReviewThreads";
+import { PULL_REQUEST_DIFF_THEME, type ReviewThread } from "@/lib/pullRequestReviewThreads";
+import { reviewSuggestionDiff, reviewSuggestionSource } from "@/lib/pullRequestReviewSuggestions";
 import {
   PULL_REQUEST_MARKDOWN_COMPONENTS,
   PULL_REQUEST_MARKDOWN_REMARK_PLUGINS,
