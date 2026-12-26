@@ -84,6 +84,64 @@ async def test_start_reuses_initialized_readiness_client_for_hook_trust(
         await server.close()
 
 
+@pytest.mark.parametrize(
+    ("version", "profile", "refresh_enabled"),
+    [
+        ((0, 163, 0), None, False),
+        ((0, 164, 0), None, True),
+        ((0, 178, 0), "work", True),
+        (None, None, False),
+    ],
+)
+async def test_session_launch_enables_codex_mcp_catalog_refresh_when_supported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: tuple[int, int, int] | None,
+    profile: str | None,
+    refresh_enabled: bool,
+) -> None:
+    """Supported app-servers launch with Codex's MCP catalog refresh enabled."""
+    source_home = tmp_path / "source"
+    source_home.mkdir()
+    if profile:
+        (source_home / f"{profile}.config.toml").write_text(
+            "[features]\nmcp_tool_list_changed = false\n"
+        )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    _set_codex_version(monkeypatch, version)
+    launched_overrides: list[list[str]] = []
+
+    async def spawn(server: CodexNativeAppServer, _listen: str) -> None:
+        launched_overrides.append(list(server.config_overrides))
+
+    async def ready(_server: CodexNativeAppServer) -> _FakeStartupClient:
+        return _FakeStartupClient()
+
+    monkeypatch.setattr(CodexNativeAppServer, "_spawn_app_server_process", spawn)
+    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", ready)
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
+    server = _test_app_server(tmp_path, tmp_path / "private", tmp_path / "bridge", workspace)
+    server.config_profile = profile
+    server.config_overrides = ["features.mcp_tool_list_changed=false"]
+    await server.start()
+    try:
+        refresh_overrides = [
+            override
+            for override in launched_overrides[0]
+            if override.startswith("features.mcp_tool_list_changed=")
+        ]
+        assert refresh_overrides == [
+            f"features.mcp_tool_list_changed={'true' if refresh_enabled else 'false'}"
+        ]
+        if profile:
+            profile_override = f"profiles.{profile}.features.mcp_tool_list_changed=true"
+            assert profile_override in launched_overrides[0]
+    finally:
+        await server.close()
+
+
 @dataclass
 class _RespawnHarness:
     """A start()-ready server whose spawn, readiness and teardown are mocked."""
@@ -1451,7 +1509,10 @@ async def test_start_pins_the_terminal_to_codex_effective_model_provider(
     with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
         await server.start()
     try:
-        assert server.config_overrides == expected_overrides
+        expected_launch_overrides = list(expected_overrides)
+        if version is not None and version >= (0, 164, 0):
+            expected_launch_overrides.insert(-1, "features.mcp_tool_list_changed=true")
+        assert server.config_overrides == expected_launch_overrides
         assert (
             startup_client.requests
             == [("config/read", {"includeLayers": False, "cwd": str(workspace)})] * reads
@@ -1638,6 +1699,7 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
         return _FakeStartupClient()
 
     harness = _respawn_harness(tmp_path, monkeypatch, ready)
+    _set_codex_version(monkeypatch, (0, 164, 0))
     (tmp_path / "source-codex-home/config.toml").write_text(
         '[mcp_servers.fixture]\ncommand="true"\n'
     )
@@ -1645,8 +1707,9 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
     try:
         await harness.server.start()
         assert attempts[0] == (
-            *attempts[1][:-1],
+            *attempts[1][:-2],
             "mcp_servers.fixture.enabled=false",
+            "features.mcp_tool_list_changed=true",
             "features.hooks=true",
         )
         assert len(harness.spawn_calls) == 2
