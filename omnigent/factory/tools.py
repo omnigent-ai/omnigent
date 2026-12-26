@@ -485,7 +485,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     }
 
     rules = project_work_rules(settings)
-    result["work_rules"] = rules.document()
+    result["work_rules"] = rules.api_document()
     if rules.error:
         result["work_rules_error"] = rules.error
     return result

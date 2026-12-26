@@ -408,7 +408,7 @@ function SettingSelect({
         <SelectTrigger aria-label={label} className="w-full">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent position="popper" side="bottom" align="start">
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
               {option.icon}

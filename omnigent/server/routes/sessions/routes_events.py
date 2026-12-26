@@ -119,6 +119,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AuthProvider,
     effective_admin,
+    level_satisfies,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -357,6 +358,7 @@ from omnigent.server.session_live_state import (
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
+    settle_pending_count_writes,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import (
@@ -1967,6 +1969,10 @@ def register_events_routes(
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         # Read once per request, off the loop, and shared by the checks below.
         message_agent = (
             await asyncio.to_thread(agent_store.get, conv.agent_id)
@@ -2200,7 +2206,7 @@ def register_events_routes(
                 if (
                     owner_checked
                     and conv.root_conversation_id == conv.id
-                    and (author_access.user_grant_level or 0) >= LEVEL_OWNER
+                    and level_satisfies(author_access.user_grant_level, LEVEL_OWNER)
                 ):
                     # The grant read was on the root itself.
                     author_foreign = False
@@ -2769,6 +2775,11 @@ def register_events_routes(
             # ``function_call`` as an unknown inbound event type).
             return {"verdict": "allow"}
 
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
+
         async def _wake_bound_runner_for_control(
             wake_conv: Any,
         ) -> tuple[Any, httpx.AsyncClient | None]:
@@ -3316,6 +3327,7 @@ def register_events_routes(
                 conversation_store,
                 resolved_by=created_by,
             )
+            await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
             await _apply_pending_policy_ask_writes(
@@ -5263,6 +5275,10 @@ def register_events_routes(
             else None
         )
         factory_live = None if runner_created_by else factory_project is not None
+        if body.question_wake is not None:
+            from omnigent.server.child_questions import require_child_question_wake
+
+            require_child_question_wake(session_id, body.question_wake)
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,
@@ -5640,7 +5656,7 @@ def register_events_routes(
             is_admin = await asyncio.to_thread(permission_store.is_admin, user_id)
             if not effective_admin(is_admin):
                 grant = await asyncio.to_thread(permission_store.get, user_id, session_id)
-                if grant is None or grant.level < LEVEL_OWNER:
+                if grant is None or grant.level != LEVEL_OWNER:
                     if grant is not None:
                         raise OmnigentError(
                             "Only the session owner can delete this session",

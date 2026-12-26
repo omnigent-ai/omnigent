@@ -32,8 +32,9 @@ from omnigent.entities import (
     ReasoningData,
     ResourceEventData,
 )
-from omnigent.errors import StaleCursorError
+from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
@@ -41,6 +42,7 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
@@ -4707,9 +4709,8 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     db_uri: str,
 ) -> None:
     """
-    Filtering by agent name resolves the agent ids in their own session before
-    the listing session opens. Holding both at once would take two pooled
-    connections per request and can exhaust the pool under concurrency.
+    Filtering by agent name must not hold two pooled connections at once,
+    which can exhaust the pool under concurrency.
 
     :param conversation_store: The conversation store fixture.
     :param agent_store: The agent store fixture.
@@ -4737,6 +4738,40 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     assert {c.id for c in page.data} == {conv.id}
     assert peak_checked_out, "the listing must check out a connection"
     assert max(peak_checked_out) == 1
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_list_conversations_pages_same_name_agents_in_workspace(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+
+    def create(name: str, agent_id: str) -> Conversation:
+        return store.create_session_with_agent(
+            agent_id=agent_id,
+            agent_name=name,
+            agent_bundle_location="bundle",
+            agent_description=None,
+        ).conversation
+
+    copies = [create("worker", uuid.uuid4().hex) for _ in range(2)]
+    other_id = uuid.uuid4().hex
+    create("other", other_id)
+    with workspace_scope(17):
+        create("worker", other_id)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        first = store.list_conversations(agent_name="worker", limit=1)
+    second = store.list_conversations(agent_name="worker", limit=1, after=first.last_id)
+    assert first.has_more and not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in copies}
+    assert not store.list_conversations(agent_name="missing").data
+
+    # A shared database should not send every same-named agent id to the client.
+    reads = [s for s in statements if re.search(r"\b(?:agents|conversations)\b", s)]
+    assert len(reads) == (1 if store._engine is store._conv_engine else 2), reads
 
 
 def test_list_conversations_agent_id_none_disables_filter(
@@ -6172,7 +6207,7 @@ def test_update_conversation_share_workspace_files_round_trips(
 ) -> None:
     """The share-workspace-files opt-in persists as a two-state flag.
 
-    ``True`` stores the share, ``False`` clears it back to the edit-only
+    ``True`` stores the share, ``False`` clears it back to the unshared
     default, and ``None`` (the default arg) leaves whatever was stored
     untouched — the same "None = unchanged" contract as the other
     per-session overrides. A fresh session starts unshared.
@@ -6198,7 +6233,7 @@ def test_update_conversation_share_workspace_files_round_trips(
     assert untouched is not None
     assert untouched.share_workspace_files is True
 
-    # False clears it back to edit-only.
+    # False clears it back to the default.
     cleared = conversation_store.update_conversation(conv_id, share_workspace_files=False)
     assert cleared is not None
     assert cleared.share_workspace_files is False
@@ -11143,6 +11178,28 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
     assert a.deduplicated is False
     assert b.deduplicated is True
     assert len(conversation_store.list_items(conv.id).data) == 1
+
+    # Differing duplicate statuses can make admission disagree with the inserted row.
+    features = resolve_feature_flags({"OMNIGENT_FEATURES": "saved_message_delivery"})
+    conversation_store.saved_message_delivery_enabled = lambda: features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
+    waiting = item.model_copy(
+        update={"response_id": PENDING_INPUT_RESPONSE_ID, "status": "in_progress"}
+    )
+    conversation_store.append(
+        conv.id,
+        [
+            waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    twin = waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+    with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+        conversation_store.append(conv.id, [twin, twin.model_copy(update={"status": "failed"})])
+    assert len(conversation_store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+    assert conversation_store.get_item(conv.id, twin.stable_id) is None
+    assert conversation_store.settle_pending_inputs(conv.id, cancel=True) == []
 
 
 def test_repeated_persisted_twin_batch_leaves_conversation_metadata_alone(
