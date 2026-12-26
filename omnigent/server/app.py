@@ -132,6 +132,7 @@ from omnigent.server.auth import (
     auth_mode,
     authentication_requires_identity,
     env_var_is_truthy,
+    local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
@@ -3236,7 +3237,7 @@ def create_app(
     # object is closed by the lifespan and held by the router closure.
     # ``ServerMcpPool.__init__`` is synchronous and safe to call outside
     # a running event loop.
-    _mcp_pool = ServerMcpPool()
+    _mcp_pool = ServerMcpPool(allow_oauth=auth_provider is None or local_single_user_enabled())
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
     install_server_activity_observer(activity_observer)
