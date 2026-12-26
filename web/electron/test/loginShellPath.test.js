@@ -1,12 +1,13 @@
 // Tests for src/loginShellPath.js — the login-shell PATH resolver that patches
 // process.env.PATH for GUI-launched Electron (see #1933). Run with `node --test`
 // (no extra deps). These exercise the REAL module: resolveLoginShellPath takes
-// execFileSync/os/env/platform as injectable deps, so we drive every outcome with
+// execFile/os/env/platform as injectable deps, so we drive every outcome with
 // mocks and never spawn a shell. A source-guard at the end pins the main.js wiring
 // so it can't silently regress to a bare PATH replace.
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const { readFileSync } = require("node:fs");
 const path = require("node:path");
 
@@ -74,14 +75,14 @@ describe("isLikelyLoginPath (fast-path skip)", () => {
 });
 
 describe("resolveLoginShellPath", () => {
-  it("resolves via an interactive+login shell using the passwd-DB shell", () => {
+  it("resolves via an interactive+login shell using the passwd-DB shell", async () => {
     const calls = [];
-    const execFileSync = (shell, args) => {
+    const execFile = (shell, args, _options, callback) => {
       calls.push({ shell, args });
-      return `${START}/opt/homebrew/bin:/usr/bin${END}`;
+      callback(null, `${START}/opt/homebrew/bin:/usr/bin${END}`);
     };
-    const result = resolveLoginShellPath({
-      execFileSync,
+    const result = await resolveLoginShellPath({
+      execFile,
       os: zshUser,
       env: { PATH: STRIPPED }, // $SHELL intentionally absent (GUI launch)
       platform: "darwin",
@@ -92,12 +93,12 @@ describe("resolveLoginShellPath", () => {
     assert.equal(calls[0].args[0], "-ilc");
   });
 
-  it("resolves when a stripped macOS GUI PATH includes /usr/local/bin", () => {
+  it("resolves when a stripped macOS GUI PATH includes /usr/local/bin", async () => {
     let calls = 0;
-    const result = resolveLoginShellPath({
-      execFileSync: () => {
+    const result = await resolveLoginShellPath({
+      execFile: (_shell, _args, _options, callback) => {
         calls += 1;
-        return `${START}/opt/homebrew/bin:/usr/bin${END}`;
+        callback(null, `${START}/opt/homebrew/bin:/usr/bin${END}`);
       },
       os: zshUser,
       env: { PATH: STRIPPED_WITH_USR_LOCAL },
@@ -107,14 +108,14 @@ describe("resolveLoginShellPath", () => {
     assert.equal(calls, 1);
   });
 
-  it("prefers $SHELL when the passwd DB has no shell", () => {
+  it("prefers $SHELL when the passwd DB has no shell", async () => {
     const calls = [];
-    const execFileSync = (shell) => {
+    const execFile = (shell, _args, _options, callback) => {
       calls.push(shell);
-      return `${START}/x${END}`;
+      callback(null, `${START}/x${END}`);
     };
-    resolveLoginShellPath({
-      execFileSync,
+    await resolveLoginShellPath({
+      execFile,
       os: { userInfo: () => ({}) },
       env: { PATH: STRIPPED, SHELL: "/usr/bin/fish" },
       platform: "darwin",
@@ -122,12 +123,11 @@ describe("resolveLoginShellPath", () => {
     assert.equal(calls[0], "/usr/bin/fish");
   });
 
-  it("returns null on win32 without spawning anything", () => {
+  it("returns null on win32 without spawning anything", async () => {
     let spawned = false;
-    const result = resolveLoginShellPath({
-      execFileSync: () => {
+    const result = await resolveLoginShellPath({
+      execFile: () => {
         spawned = true;
-        return "";
       },
       os: zshUser,
       env: { PATH: "C:\\Windows" },
@@ -137,12 +137,11 @@ describe("resolveLoginShellPath", () => {
     assert.equal(spawned, false);
   });
 
-  it("skips the spawn when PATH already looks complete (fast path)", () => {
+  it("skips the spawn when PATH already looks complete (fast path)", async () => {
     let spawned = false;
-    const result = resolveLoginShellPath({
-      execFileSync: () => {
+    const result = await resolveLoginShellPath({
+      execFile: () => {
         spawned = true;
-        return "";
       },
       os: zshUser,
       env: { PATH: "/opt/homebrew/bin:/usr/bin" },
@@ -152,14 +151,14 @@ describe("resolveLoginShellPath", () => {
     assert.equal(spawned, false);
   });
 
-  it("falls through to the next shell when the first fails, and returns null if all fail", () => {
+  it("falls through to the next shell when the first fails, and returns null if all fail", async () => {
     const tried = [];
-    const execFileSync = (shell) => {
+    const execFile = (shell, _args, _options, callback) => {
       tried.push(shell);
-      throw new Error(`cannot spawn ${shell}`);
+      callback(new Error(`cannot spawn ${shell}`), "");
     };
-    const result = resolveLoginShellPath({
-      execFileSync,
+    const result = await resolveLoginShellPath({
+      execFile,
       os: zshUser,
       env: { PATH: STRIPPED },
       platform: "darwin",
@@ -170,14 +169,27 @@ describe("resolveLoginShellPath", () => {
     assert.ok(tried.includes("/bin/bash"));
   });
 
-  it("recovers a delimited PATH from err.stdout on non-zero exit", () => {
-    const execFileSync = () => {
-      const err = new Error("shell exited 1");
-      err.stdout = `warning: something\n${START}/opt/homebrew/bin${END}`;
-      throw err;
+  it("recovers a delimited PATH from stdout on non-zero exit", async () => {
+    const execFile = (_shell, _args, _options, callback) => {
+      callback(new Error("shell exited 1"), `warning: something\n${START}/opt/homebrew/bin${END}`);
     };
-    const result = resolveLoginShellPath({
-      execFileSync,
+    const result = await resolveLoginShellPath({
+      execFile,
+      os: zshUser,
+      env: { PATH: STRIPPED },
+      platform: "darwin",
+    });
+    assert.equal(result, "/opt/homebrew/bin");
+  });
+
+  it("settles once the delimited PATH arrives while a background child holds stdout", async () => {
+    const stdout = new EventEmitter();
+    const execFile = () => {
+      setImmediate(() => stdout.emit("data", `${START}/opt/homebrew/bin${END}`));
+      return { stdout };
+    };
+    const result = await resolveLoginShellPath({
+      execFile,
       os: zshUser,
       env: { PATH: STRIPPED },
       platform: "darwin",
