@@ -140,6 +140,19 @@ describe("the team card", () => {
     expect(requests).toEqual([]);
   });
 
+  it("lists the Lead first when the block names a newer role before it", () => {
+    show(MANAGER, { roles: [BLOCK.roles[2]!, BLOCK.roles[0]!, BLOCK.roles[1]!] });
+    const rows = screen.getAllByTestId("factory-team-row");
+    expect(rows.map((row) => row.textContent)).toEqual([
+      expect.stringContaining("OttoCoordinates the project"),
+      expect.stringContaining("QA Engineer· No session yetTests the feature"),
+      expect.stringContaining("Frontend EngineerBuilds the interface"),
+    ]);
+    // Each harness badge stays on its own role's row.
+    const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
+    expect(badged).toEqual([true, false, true]);
+  });
+
   it("reads a badge's session without refreshing its runner state", async () => {
     vi.stubGlobal("fetch", async (input: string | Request) => {
       requests.push(typeof input === "string" ? input : input.url);
