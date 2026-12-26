@@ -1444,6 +1444,8 @@ class TerminalInstance:
     _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
     # Wall time of the last launch's tmux subprocess, for launch stage timings.
     tmux_exec_ms: int | None = field(default=None, init=False, repr=False)
+    # When :meth:`is_alive` probes began being refused a process (``EAGAIN``) in a row.
+    _liveness_refused_since: float | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -3300,6 +3302,15 @@ class TerminalInstance:
         if thread.is_alive():
             thread.join(timeout=_IDLE_WATCHER_JOIN_TIMEOUT_S)
 
+    def liveness_refused_seconds(self) -> float:
+        """How long :meth:`is_alive` probes have been refused a process in a row.
+
+        :returns: Seconds since the first of the consecutive ``EAGAIN`` refusals,
+            or ``0.0`` once a probe starts.
+        """
+        refused_since = self._liveness_refused_since
+        return 0.0 if refused_since is None else time.monotonic() - refused_since
+
     async def is_alive(self) -> bool:
         """Check the pane process, preserving running state on inconclusive probes.
 
@@ -3330,10 +3341,16 @@ class TerminalInstance:
                     self.session_key,
                     exc,
                 )
+                # Only an unbroken run of process-slot refusals counts; other errors restart it.
+                if exc.errno != errno.EAGAIN:
+                    self._liveness_refused_since = None
+                elif self._liveness_refused_since is None:
+                    self._liveness_refused_since = time.monotonic()
                 return self.running
             self.running = False
             return False
 
+        self._liveness_refused_since = None
         try:
             stdout, stderr = await _communicate_or_kill(proc)
             if proc.returncode != 0:

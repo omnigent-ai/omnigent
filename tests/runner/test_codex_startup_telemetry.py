@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -22,6 +24,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     write_bridge_startup_error,
 )
+from omnigent.inner import terminal as terminal_module
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.process_logging import RedactingLogFormatter
 from omnigent.runner.native import orchestration
@@ -371,6 +374,66 @@ async def test_classified_pre_thread_exit_records_specific_code(
     else:
         assert failure.title is None
         assert "error_code" not in record.attributes
+
+
+@pytest.mark.parametrize("refused_for_limit", [True, False])
+async def test_starting_pane_the_host_refuses_to_probe_fails_with_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    startup: _Startup,
+    refused_for_limit: bool,
+) -> None:
+    """A pane whose probes the host refuses long enough fails as the limit, not a wait."""
+    terminal = TerminalInstance(
+        name="codex",
+        session_key="main",
+        socket_path=startup.bridge_dir / "terminal.sock",
+        private_dir=startup.bridge_dir / "terminal",
+        running=True,
+    )
+    limit = orchestration._CODEX_STARTUP_LIVENESS_REFUSED_LIMIT_S
+    # The clock reads 0 at the first refused probe and moves this far past it from the next one.
+    later = limit if refused_for_limit else limit - 1
+    now = 0.0
+    refused_probes = 0
+
+    async def refuse_probe(*_args: object, **_kwargs: object) -> object:
+        nonlocal now, refused_probes
+        refused_probes += 1
+        if refused_probes > 1:
+            now = later
+        raise BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+
+    monkeypatch.setattr(terminal_module.asyncio, "create_subprocess_exec", refuse_probe)
+    # Replace the module's clock, not time.monotonic itself, so the event loop keeps real time.
+    monkeypatch.setattr(
+        terminal_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep),
+    )
+
+    async def thread_never_starts(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(forwarder, "wait_for_thread_started", thread_never_starts)
+    discovery = _discover(startup, terminal_instance=terminal, thread_start_timeout_seconds=120)
+    with caplog.at_level(logging.ERROR, logger="omnigent.runner.app"):
+        if not refused_for_limit:
+            with pytest.raises(TimeoutError):
+                await asyncio.wait_for(discovery, timeout=0.5)
+            assert read_bridge_startup_failure(startup.bridge_dir) is None
+            return
+        await asyncio.wait_for(discovery, timeout=1)
+
+    failure = read_bridge_startup_failure(startup.bridge_dir)
+    assert failure is not None
+    assert failure.code == "host_process_limit"
+    assert failure.title == "The host ran out of processes"
+    assert f"refused the runner new processes for {limit:.0f}s" in failure.message
+    [record] = _failure_records(caplog)
+    assert record.attributes["reason"] == "liveness_refused"
+    assert record.attributes["error_code"] == "host_process_limit"
 
 
 @pytest.mark.parametrize("capture", [None, "1"])

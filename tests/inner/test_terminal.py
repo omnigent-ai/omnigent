@@ -2198,6 +2198,59 @@ async def test_is_alive_preserves_running_state_when_probe_cannot_start(
 
 
 @pytest.mark.asyncio
+async def test_liveness_refusals_are_timed_until_a_probe_starts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Back-to-back EAGAIN refusals keep one start time; another error or a probe resets it."""
+    probe_error: OSError | None = BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+    now = 100.0
+
+    async def fake_create_subprocess_exec(*cmd: str, stdout: object, stderr: object) -> object:
+        del cmd, stdout, stderr
+        if probe_error is not None:
+            raise probe_error
+        return SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(b"0 \n", b"")))
+
+    monkeypatch.setattr(
+        terminal_mod.asyncio, "create_subprocess_exec", fake_create_subprocess_exec
+    )
+    # Replace the module's clock, not time.monotonic itself, so the event loop keeps real time.
+    monkeypatch.setattr(
+        terminal_mod,
+        "time",
+        SimpleNamespace(monotonic=lambda: now, time=time.time, sleep=time.sleep),
+    )
+    instance = TerminalInstance(
+        name="codex",
+        session_key="main",
+        socket_path=tmp_path / "tmux.sock",
+        private_dir=tmp_path,
+        running=True,
+    )
+
+    assert instance.liveness_refused_seconds() == 0.0
+    assert await instance.is_alive() is True
+    now = 110.0
+    assert await instance.is_alive() is True
+    now = 130.0
+    assert instance.liveness_refused_seconds() == 30.0
+
+    probe_error = OSError(errno.EMFILE, "too many open files")
+    assert await instance.is_alive() is True
+    assert instance.liveness_refused_seconds() == 0.0
+
+    probe_error = BlockingIOError(errno.EAGAIN, "resource temporarily unavailable")
+    assert await instance.is_alive() is True
+    now = 140.0
+    assert instance.liveness_refused_seconds() == 10.0
+
+    probe_error = None
+    assert await instance.is_alive() is True
+    assert instance.liveness_refused_seconds() == 0.0
+
+
+@pytest.mark.asyncio
 async def test_is_alive_false_when_probe_start_failure_is_permanent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
