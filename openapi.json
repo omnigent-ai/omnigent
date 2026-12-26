@@ -361,6 +361,17 @@
             "title": "Mcp Servers Editable",
             "type": "boolean"
           },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
           "name": {
             "title": "Name",
             "type": "string"
@@ -620,6 +631,18 @@
             "description": "Whether the MCP list can be edited through the session UI by the authenticated caller. This requires ownership of both the effective session and its session-scoped agent; built-in template and native agents are read-only.",
             "title": "Mcp Servers Editable",
             "type": "boolean"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Model pinned by `executor.model` for the new-session picker; `None` when unpinned or the bundle cannot be loaded.",
+            "title": "Model"
           },
           "name": {
             "description": "Human-readable agent name, e.g. `\"research-agent\"`.",
