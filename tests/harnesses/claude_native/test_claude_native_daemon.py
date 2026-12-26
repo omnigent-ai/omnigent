@@ -648,3 +648,29 @@ def test_run_with_remote_server_unreachable_server_raises_clean_error(
     assert "Could not reach the omnigent server at https://unreachable.example" in str(
         exc_info.value
     )
+
+
+async def test_ensure_claude_terminal_on_runner_sends_no_launch_command() -> None:
+    """
+    A resume asks the runner to start Claude, so a Factory role's launch args apply.
+
+    The server refuses a role's terminal create that carries a ``spec``, so this
+    body must stay the bare ensure request, as Codex's is.
+    """
+    posted: list[tuple[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        posted.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        await claude_native._ensure_claude_terminal_on_runner(client, "conv_role")
+
+    assert posted == [
+        (
+            "/v1/sessions/conv_role/resources/terminals",
+            {"terminal": "claude", "session_key": "main", "ensure_native_terminal": True},
+        )
+    ]
