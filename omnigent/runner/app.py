@@ -6216,6 +6216,7 @@ def create_runner_app(
             if not require_stop_confirmation:
                 _interrupted_sessions.add(conv_id)
             _invalidate_compaction_origin(conv_id)
+            handoff_at_request = _turn_handoff_state.get(conv_id)
             forward_status = await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
             if require_stop_confirmation:
                 # Whether the stopped generation still owns the turn, and if so whether
@@ -6247,10 +6248,20 @@ def create_runner_app(
                         },
                     )
                 if forward_status == 200:
-                    # An accepted Antigravity input still in runner setup has not reached
-                    # the executor the harness just confirmed idle. Fence that generation
-                    # before returning success; its pre-handoff guard will drop the message.
-                    if handed_off:
+                    # The harness confirmed idle and holds no unstarted input. An input it
+                    # had not received by then can still reach agy, including a newer turn's.
+                    if not _has_live_turn(conv_id):
+                        return Response(status_code=204)
+                    handoff = _turn_handoff_state.get(conv_id)
+                    if handoff is None:
+                        # Accepted by the harness: before this Stop, or while it was confirming?
+                        may_reach_agy = (
+                            handoff_at_request is not None
+                            or _turn_bind_epoch.get(conv_id, 0) != turn_epoch
+                        )
+                    else:
+                        may_reach_agy = handoff[1]
+                    if may_reach_agy:
                         return JSONResponse(
                             status_code=503,
                             content={
@@ -6258,7 +6269,8 @@ def create_runner_app(
                                 "detail": "The accepted message may be reaching agy's harness.",
                             },
                         )
-                    if handed_off is False:
+                    if handoff is not None:
+                        # Still in runner setup: the pre-handoff guard drops the message.
                         _interrupted_sessions.add(conv_id)
                     return Response(status_code=204)
                 if _turn_bind_epoch.get(conv_id, 0) != turn_epoch:
