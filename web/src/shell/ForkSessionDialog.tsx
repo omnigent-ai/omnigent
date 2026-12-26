@@ -57,7 +57,12 @@ import { partitionAgentsByKind } from "@/lib/agentGrouping";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import type { NativeModelOption, Session } from "@/lib/types";
-import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
+import {
+  isHostModelCheckPending,
+  useHosts,
+  useHostModelOptions,
+  type Host,
+} from "@/hooks/useHosts";
 import { cursorBaseModelId } from "@/lib/cursorModelIds";
 import {
   newSandboxModelOptions,
@@ -336,11 +341,15 @@ export function useForkRunConfig({
     showModel && selectedHostId !== null && modelCatalog === undefined,
   );
   const catalogOptions = modelCatalog?.options ?? hostCatalog.data;
-  const modelsLoading = modelCatalog?.loading ?? hostCatalog.isLoading;
+  const hostStillChecking = isHostModelCheckPending(hostCatalog.error);
+  const modelsLoading = modelCatalog?.loading ?? (hostCatalog.isLoading || hostStillChecking);
   // Loaded, or failed once: retries keep the query pending but can't be waited on.
+  // A host that's still checking will answer, so that isn't settled yet.
   const catalogSettled =
     !modelsLoading ||
-    (modelCatalog === undefined && (hostCatalog.failureCount > 0 || hostCatalog.isError));
+    (modelCatalog === undefined &&
+      !hostStillChecking &&
+      (hostCatalog.failureCount > 0 || hostCatalog.isError));
   const modelOptions = useMemo(
     () =>
       (catalogOptions ?? []).map((option) => ({

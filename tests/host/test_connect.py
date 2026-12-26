@@ -780,10 +780,13 @@ async def test_handle_model_options_claude_probe_failure_is_failed(
         HostModelOptionsFrame(request_id="req_models", harness="claude-native"),
     )
 
+    # The failed check backs off for 60 s before it runs again.
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="the claude model probe failed — see the host log",
+        error="Couldn't load models.",
+        reason="probe_failed",
+        retry_after_s=60.0,
     )
     _cleanup_host(host)
 
@@ -1012,8 +1015,52 @@ async def test_handle_model_options_codex_probe_failure_is_failed(
     assert result == HostModelOptionsResultFrame(
         request_id="req_models",
         status="failed",
-        error="the codex model probe failed — see the host log",
+        error="Couldn't load models.",
+        reason="probe_failed",
+        retry_after_s=60.0,
     )
+    _cleanup_host(host)
+
+
+@pytest.mark.parametrize(
+    ("accepts_pending", "expected_status", "expected_reason"),
+    [
+        pytest.param(False, "ok", None, id="older-server-waits-for-the-catalog"),
+        pytest.param(True, "failed", "probe_pending", id="newer-server-hears-pending"),
+    ],
+)
+async def test_handle_model_options_answers_a_slow_check_by_server_version(
+    monkeypatch: pytest.MonkeyPatch,
+    accepts_pending: bool,
+    expected_status: str,
+    expected_reason: str | None,
+) -> None:
+    """A check that outlasts the pending budget still reaches an older server as a catalog.
+
+    An older server turns any ``failed`` frame into a 502, so it must not hear
+    "still checking"; a newer server does, and asks again.
+    """
+    from omnigent.host import connect as host_connect
+
+    monkeypatch.setattr(host_connect, "_MODEL_OPTIONS_ANSWER_WITHIN_S", 0.05)
+    host = _make_host_process()
+
+    async def _slow_catalog() -> host_connect.ModelOptionsResult:
+        await asyncio.sleep(0.3)
+        return host_connect.ModelOptionsResult(models=[{"id": "sonnet"}], routable_models=[])
+
+    monkeypatch.setattr(host, "_probed_claude_model_options", _slow_catalog)
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(
+            request_id="req_models", harness="claude-native", accepts_pending=accepts_pending
+        ),
+    )
+
+    assert (result.status, result.reason) == (expected_status, expected_reason)
+    if expected_status == "ok":
+        assert result.models[0]["id"] == "sonnet"
+    await host._model_checks.shutdown()
     _cleanup_host(host)
 
 
@@ -1029,6 +1076,7 @@ async def test_handle_model_options_rejects_unsupported_harness() -> None:
         request_id="req_models",
         status="failed",
         error="model options are unsupported for harness 'kiro-native'",
+        reason="unsupported_harness",
     )
 
 
@@ -1157,23 +1205,26 @@ async def test_handle_model_options_missing_cursor_cli_is_quiet(
 
 
 @pytest.mark.parametrize(
-    ("outcome", "error"),
+    ("outcome", "error", "reason"),
     [
         pytest.param(
             # What a signed-out cursor-agent does: exit 1 with an auth error.
             subprocess.CalledProcessError(1, "cursor-agent", stderr="Authentication required."),
             "cursor-agent models exited with status 1; "
             "if Cursor is signed out on this host, run 'cursor-agent login'",
+            "probe_failed",
             id="signed-out",
         ),
         pytest.param(
             subprocess.TimeoutExpired("cursor-agent", 10),
             "cursor-agent models timed out on this host",
+            "probe_timeout",
             id="timeout",
         ),
         pytest.param(
             SimpleNamespace(stdout="Available models\n\n"),
             "failed to resolve Cursor model options",
+            "probe_failed",
             id="empty-listing",
         ),
     ],
@@ -1183,6 +1234,7 @@ async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cache
     caplog: pytest.LogCaptureFixture,
     outcome: object,
     error: str,
+    reason: str,
 ) -> None:
     """A failed or empty Cursor listing is a failed lookup, and the next request re-probes."""
     from omnigent.harnesses.cursor_native import main as cursor_native
@@ -1202,7 +1254,9 @@ async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cache
         HostModelOptionsFrame(request_id="second", harness="cursor-native"),
     )
 
-    assert first == HostModelOptionsResultFrame(request_id="first", status="failed", error=error)
+    assert first == HostModelOptionsResultFrame(
+        request_id="first", status="failed", error=error, reason=reason
+    )
     record = next(r for r in caplog.records if r.message.startswith("Cursor model catalog"))
     assert record.exc_info is not None
     assert second.status == "ok"
@@ -11042,6 +11096,49 @@ async def test_handle_model_options_claude_sdk_rides_the_probe_when_endpoints_li
         models=[{"id": "sonnet", "model": "claude-sonnet-5", "displayName": "Sonnet 5"}],
         routable_models=[],
     )
+    _cleanup_host(host)
+
+
+async def test_handle_model_options_claude_sdk_shares_the_claude_check_and_its_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A subscription SDK launch whose CLI probe fails says why and backs off.
+
+    The SDK rides claude-native's probe, so it shares that check: the failure
+    carries a reason and retry delay, and neither harness re-probes during it.
+    """
+    from omnigent.models.model_catalog import ModelListing
+
+    def _fake_listing(spec: object, harness: str) -> ModelListing:
+        return ModelListing(source="static", verified=False, models=(), note="no listing")
+
+    monkeypatch.setattr("omnigent.models.model_catalog.list_models_for_worker", _fake_listing)
+    host = _make_host_process()
+    probe_calls: list[int] = []
+
+    async def _failed_probe() -> None:
+        probe_calls.append(1)
+
+    monkeypatch.setattr(host, "_probed_claude_model_options", _failed_probe)
+
+    sdk = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_sdk", harness="claude-sdk", accepts_pending=True),
+    )
+    native = await host._handle_model_options(
+        HostModelOptionsFrame(
+            request_id="req_native", harness="claude-native", accepts_pending=True
+        ),
+    )
+
+    assert (sdk.status, sdk.error, sdk.reason) == (
+        "failed",
+        "Couldn't load models.",
+        "probe_failed",
+    )
+    assert sdk.retry_after_s is not None and sdk.retry_after_s >= 1.0
+    assert (native.status, native.reason) == ("failed", "probe_failed")
+    assert probe_calls == [1]
+    await host._model_checks.shutdown()
     _cleanup_host(host)
 
 

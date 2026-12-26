@@ -383,7 +383,10 @@ import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
   useHostFileMentions,
+  HostModelCatalogUnavailable,
+  isHostModelCheckPending,
   useHostModelOptions,
+  useRetryHostModelCheck,
   useHosts,
   withoutSandboxHosts,
   type Host,
@@ -4143,12 +4146,14 @@ function NewChatLandingContent({
   } = useHostModelOptions(selectedHostId, "codex-native", canLoadHostModels("codex-native"), {
     poll: selectedNativeHarness === "codex-native",
   });
-  const { data: hostPiModelOptions, isLoading: hostPiModelsLoading } = useHostModelOptions(
-    selectedHostId,
-    "pi-native",
-    canLoadHostModels("pi-native"),
-    { poll: selectedNativeHarness === "pi-native" },
-  );
+  const retryHostModelCheck = useRetryHostModelCheck(selectedHostId, selectedNativeHarness ?? "");
+  const {
+    data: hostPiModelOptions,
+    isLoading: hostPiModelsLoading,
+    error: hostPiModelsError,
+  } = useHostModelOptions(selectedHostId, "pi-native", canLoadHostModels("pi-native"), {
+    poll: selectedNativeHarness === "pi-native",
+  });
   const {
     data: hostCursorModelOptions,
     isLoading: hostCursorModelsLoading,
@@ -4185,25 +4190,25 @@ function NewChatLandingContent({
   const availableClaudeModels = availableHostModels(
     "claude-native",
     hostClaudeModelOptions,
-    hostClaudeModelsLoading,
+    hostClaudeModelsLoading || isHostModelCheckPending(hostClaudeModelsError),
     cachedHostModels?.claude,
   );
   const availableCodexModels = availableHostModels(
     "codex-native",
     hostCodexModelOptions,
-    hostCodexModelsLoading,
+    hostCodexModelsLoading || isHostModelCheckPending(hostCodexModelsError),
     cachedHostModels?.codex,
   );
   const availablePiModels = availableHostModels(
     "pi-native",
     hostPiModelOptions,
-    hostPiModelsLoading,
+    hostPiModelsLoading || isHostModelCheckPending(hostPiModelsError),
     cachedHostModels?.pi,
   );
   const availableCursorModels = availableHostModels(
     "cursor-native",
     hostCursorModelOptions,
-    hostCursorModelsLoading,
+    hostCursorModelsLoading || isHostModelCheckPending(hostCursorModelsError),
     cachedHostModels?.cursor,
   );
   const {
@@ -4747,11 +4752,30 @@ function NewChatLandingContent({
   const modelCatalogLookupEnabled = sandboxSelected
     ? sandboxPreviewEnabled && sandboxInferenceConfigured
     : selectedNativeHarness !== null && canLoadHostModels(selectedNativeHarness);
+  // A host lookup that failed for any reason (its check, or a 502/504 from an older
+  // host) reads the same short line with Try again; the detail stays on the error.
+  const hostModelsLookupFailed =
+    !sandboxSelected &&
+    pickerModelsError != null &&
+    !(
+      pickerModelsError instanceof HostModelCatalogUnavailable &&
+      pickerModelsError.status !== "unavailable"
+    );
+  // The host answered "still checking": the catalog is loading, not unavailable.
+  const hostStillCheckingModels =
+    pickerModelsError instanceof HostModelCatalogUnavailable &&
+    pickerModelsError.status === "pending";
+  // Until the selected harness's check settles, don't replace its cached catalog;
+  // launches still go ahead with the cached pick, Default or routing.
+  const hostModelCheckPending =
+    !sandboxSelected &&
+    (hostStillCheckingModels ||
+      (selectedNativeHarness === "pi-native" && isHostModelCheckPending(hostPiModelsError)));
   const modelCatalogAvailability: ModelCatalogAvailability | undefined =
     harnessTriggerDetails.some((row) => row.label === "Model") && !routingOn
       ? pickerModelOptions.length > 0
         ? "available"
-        : !modelCatalogLookupEnabled || pickerModelsLoading
+        : !modelCatalogLookupEnabled || pickerModelsLoading || hostStillCheckingModels
           ? "unknown"
           : "unavailable"
       : undefined;
@@ -4834,10 +4858,12 @@ function NewChatLandingContent({
     ],
   );
   useEffect(() => {
-    if (!pickerLoading) writeNewChatPickerOptionsCache(pickerCacheKey, pickerOptions);
+    if (!pickerLoading && !hostModelCheckPending)
+      writeNewChatPickerOptionsCache(pickerCacheKey, pickerOptions);
   }, [
     pickerCacheKey,
     pickerLoading,
+    hostModelCheckPending,
     pickerOptions,
     pickedAgentId,
     pickedHarness,
@@ -5022,8 +5048,26 @@ function NewChatLandingContent({
               {!pickerModelsLoading &&
                 pickerModelOptions.length === 0 &&
                 !sandboxOffersHarnessDefault && (
-                  <div className="whitespace-normal px-2 py-1 text-xs text-muted-foreground">
-                    {pickerModelsError?.message ?? "Models unavailable"}
+                  <div
+                    className="whitespace-normal px-2 py-1 text-xs text-muted-foreground"
+                    data-testid="new-chat-model-catalog-reason"
+                  >
+                    {hostModelsLookupFailed
+                      ? pickerModelsError instanceof HostModelCatalogUnavailable &&
+                        pickerModelsError.detail
+                        ? `Couldn't load models. ${pickerModelsError.detail}`
+                        : "Couldn't load models."
+                      : (pickerModelsError?.message ?? "Models unavailable")}
+                    {hostModelsLookupFailed && (
+                      <button
+                        type="button"
+                        className="ml-1 underline"
+                        data-testid="new-chat-model-check-retry"
+                        onClick={retryHostModelCheck}
+                      >
+                        Try again
+                      </button>
+                    )}
                   </div>
                 )}
             </>

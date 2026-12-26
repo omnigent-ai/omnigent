@@ -12,6 +12,7 @@ import { useProjects } from "@/hooks/useConversations";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { type HostDirectoryListing, useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { type Host, useHostModelOptions, useHosts } from "@/hooks/useHosts";
+import type * as HostsModule from "@/hooks/useHosts";
 import { useSandboxModelOptions } from "@/hooks/useSandboxModelOptions";
 import type * as SandboxModelOptionsModule from "@/hooks/useSandboxModelOptions";
 import type { WorkflowDetail } from "@/hooks/useWorkflow";
@@ -36,7 +37,11 @@ import {
   WorkflowSessionForm,
 } from "./WorkflowSessionDialog";
 
-vi.mock("@/hooks/useHosts", () => ({ useHosts: vi.fn(), useHostModelOptions: vi.fn() }));
+vi.mock("@/hooks/useHosts", async (original) => ({
+  isHostModelCheckPending: (await original<typeof HostsModule>()).isHostModelCheckPending,
+  useHosts: vi.fn(),
+  useHostModelOptions: vi.fn(),
+}));
 vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),

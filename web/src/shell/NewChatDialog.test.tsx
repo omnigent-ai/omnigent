@@ -137,8 +137,10 @@ import type { ServerInfo } from "@/lib/capabilities";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { sandboxSessionCatalogKey, writeModelCatalogCache } from "@/lib/modelCatalogCache";
+import { ApiError } from "@/lib/sessionsApi";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "@/lib/backgroundSessionTitlesPreferences";
 import {
+  HostModelCatalogUnavailable,
   useHostFileMentions,
   useHostModelOptions,
   fetchHosts,
@@ -363,6 +365,9 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
   return {
     useHosts: vi.fn(),
     useHostFileMentions: vi.fn(),
+    HostModelCatalogUnavailable: actual.HostModelCatalogUnavailable,
+    isHostModelCheckPending: actual.isHostModelCheckPending,
+    useRetryHostModelCheck: () => () => {},
     useHostModelOptions: vi.fn(),
     fetchHosts: fetchHostsMock,
     // The on-demand refresh reads through the mocked fetch; filtering stays real.
@@ -2810,6 +2815,40 @@ describe("NewChatLandingScreen cached picker preview", () => {
       useHostModelOptionsMock.mock.calls.filter(([, h]) => h === "claude-native").at(-1),
     ).toEqual(["host_1", "claude-native", false, { poll: false }]);
     expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
+  });
+
+  it("keeps the cached catalog and remembered model while the host is still checking", async () => {
+    const snapshot = seedResolvedPicker();
+    const cachedModels = readNewChatPickerOptionsCache(snapshot.key)?.models.claude;
+    expect(cachedModels?.length).toBeGreaterThan(0);
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? {
+            ...SUCCESS_QUERY_STATE,
+            status: "error" as const,
+            isError: true,
+            isSuccess: false,
+            data: undefined,
+            error: new HostModelCatalogUnavailable(
+              "Loading models…",
+              "pending",
+              "probe_pending",
+              5_000,
+            ),
+          }
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    renderLanding();
+
+    expect(
+      within(screen.getByTestId("new-chat-landing-agent-select")).getByTestId(
+        "new-chat-landing-agent-model-value",
+      ),
+    ).toHaveTextContent(snapshot.model ?? "");
+    expect(readNewChatPickerOptionsCache(snapshot.key)?.models.claude).toEqual(cachedModels);
+    // A launch during the check keeps the remembered model.
+    const { body } = await submitAndReadBody();
+    expect(body.model_override).toBe("sonnet");
   });
 
   it("does not offer cached models after an unresponsive CLI's catalog request fails", () => {
@@ -6106,6 +6145,89 @@ describe("NewChatLandingScreen", () => {
       "Models unavailable",
     );
   });
+
+  it.each([
+    ["pending", "Loading models…", "Codex, Model Default"],
+    ["unavailable", "Couldn't load models.", "Codex, Model unavailable"],
+  ] as const)(
+    "labels a host's %s catalog answer as loading or unavailable",
+    (status, message, accessibleName) => {
+      mockModelQueries((harness) =>
+        harness === "codex-native"
+          ? {
+              ...SUCCESS_QUERY_STATE,
+              status: "error" as const,
+              isError: true,
+              isSuccess: false,
+              data: undefined,
+              error: new HostModelCatalogUnavailable(message, status, null, 5_000),
+            }
+          : CLAUDE_MODEL_OPTIONS_RESULT,
+      );
+      renderLanding();
+      selectAgent("a2");
+
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        accessibleName,
+      );
+    },
+  );
+
+  it("keeps Default launchable while Try again's check is running", async () => {
+    const claudeAnswer = (status: "unavailable" | "pending", message: string) => ({
+      ...SUCCESS_QUERY_STATE,
+      status: "error" as const,
+      isError: true as const,
+      isSuccess: false as const,
+      data: undefined,
+      error: new HostModelCatalogUnavailable(message, status, "probe_timeout", 5_000),
+    });
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? claudeAnswer("unavailable", "Couldn't load models.")
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    const { rerenderWith } = renderLanding();
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), { target: { value: "hi" } });
+    expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled();
+
+    // Try again: the host is checking once more.
+    mockModelQueries((harness) =>
+      harness === "claude-native"
+        ? claudeAnswer("pending", "Loading models…")
+        : CLAUDE_MODEL_OPTIONS_RESULT,
+    );
+    rerenderWith({});
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.model_override).toBeUndefined();
+  });
+
+  it.each([504, 502])(
+    "reads the short failure with Try again when an older host's lookup returns %i",
+    async (status) => {
+      const detail = "host 'host_1' did not resolve model options within 15s";
+      mockModelQueries((harness) =>
+        harness === "claude-native"
+          ? {
+              ...SUCCESS_QUERY_STATE,
+              data: undefined,
+              status: "error" as const,
+              isError: true,
+              isSuccess: false,
+              error: new ApiError(detail, status, null),
+            }
+          : CODEX_MODEL_OPTIONS_RESULT,
+      );
+      renderLanding();
+      fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
+
+      const reason = await screen.findByTestId("new-chat-model-catalog-reason");
+      expect(reason).toHaveTextContent("Couldn't load models.");
+      expect(reason).not.toHaveTextContent(detail);
+      expect(within(reason).getByTestId("new-chat-model-check-retry")).toBeVisible();
+    },
+  );
 
   it("keeps effort details in the aria-label when a model query fails", () => {
     localStorage.setItem(
@@ -9918,7 +10040,12 @@ describe("NewChatLandingScreen Cursor launch-time models", () => {
     isSuccess: false,
     isError: true,
     data: undefined,
-    error: new Error(
+    // The server's 200 answer for a failed lookup keeps the host's words as the detail.
+    error: new HostModelCatalogUnavailable(
+      "Couldn't load models.",
+      "unavailable",
+      "probe_failed",
+      null,
       "cursor-agent models exited with status 1; if Cursor is signed out on this host, run 'cursor-agent login'",
     ),
   } as const;
@@ -12825,6 +12952,33 @@ describe("NewChatLandingScreen smart routing", () => {
     expect(body.cost_control_mode_override).toBe("on");
     expect(body.model_override).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  it("launches a routed session while the host is still checking its models", async () => {
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "claude-native": { routing: "on" } }),
+    );
+    useHostModelOptionsMock.mockReturnValue({
+      ...SUCCESS_QUERY_STATE,
+      status: "error",
+      isError: true,
+      isSuccess: false,
+      data: undefined,
+      error: new HostModelCatalogUnavailable("Loading models…", "pending", "probe_pending", 5_000),
+    } as unknown as ReturnType<typeof useHostModelOptions>);
+    authenticatedFetchMock.mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: "conv_routed_while_checking" }),
+    } as unknown as Response);
+    renderLanding({ smart_routing_enabled: true });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("repo"),
+    );
+
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe("a1");
+    expect(body.cost_control_mode_override).toBe("on");
   });
 
   it("keeps a rehydrated routing pick when the model catalog resolves later", async () => {
