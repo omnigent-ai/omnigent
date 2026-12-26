@@ -7325,9 +7325,28 @@ def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
     )
 
 
-async def _managed_host_connected_elsewhere(
+@dataclass(frozen=True)
+class ObservedManagedHost:
+    """A session's managed host row read before a wake, and its provider's answer if asked.
+
+    Handed to the wake ladder so it decides from what was just read instead of reading
+    it again; nothing between the two changes the host.
+
+    :param host_id: The host that was read.
+    :param host: Its row, ``None`` when it has none.
+    :param sandbox_running: The provider's sandbox status, ``None`` when it has none.
+    :param sandbox_checked: Whether the provider was asked and answered.
+    """
+
+    host_id: str
+    host: Host | None
+    sandbox_running: bool | None = None
+    sandbox_checked: bool = False
+
+
+async def observe_managed_host_connected_elsewhere(
     conv: Conversation, host: Host, app_state: Any
-) -> bool:
+) -> tuple[bool, ObservedManagedHost]:
     """
     Whether a managed host with no tunnel on this replica is connected on another one.
 
@@ -7338,14 +7357,16 @@ async def _managed_host_connected_elsewhere(
     :param conv: Session row whose host may need a wake.
     :param host: The session's managed host row.
     :param app_state: ``request.app.state`` — supplies the tracker and sandbox config.
-    :returns: ``True`` when waking the host would restart a connected host.
+    :returns: ``True`` when waking the host would restart a connected host, and what
+        was observed to decide it. A provider error is not an observation.
     """
+    observed = ObservedManagedHost(host.host_id, host)
     if not host_is_live(host):
-        return False
+        return False, observed
     tracker = getattr(app_state, "managed_launches", None)
     launch = tracker.get(conv.id) if tracker is not None else None
     if launch is not None and not launch.settled.is_set():
-        return False
+        return False, observed
     sandbox_config = getattr(app_state, "sandbox_config", None)
     try:
         running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
@@ -7355,8 +7376,21 @@ async def _managed_host_connected_elsewhere(
             conv.host_id,
             exc_info=True,
         )
-        running = None
-    return running is not False
+        return True, observed
+    return running is not False, ObservedManagedHost(
+        host.host_id, host, running, sandbox_checked=True
+    )
+
+
+async def _managed_host_connected_elsewhere(
+    conv: Conversation, host: Host, app_state: Any
+) -> bool:
+    """Whether waking a managed host would restart one connected on another replica.
+
+    See :func:`observe_managed_host_connected_elsewhere`.
+    """
+    elsewhere, _ = await observe_managed_host_connected_elsewhere(conv, host, app_state)
+    return elsewhere
 
 
 def _raise_if_unattended_relaunch_backing_off(
@@ -7464,6 +7498,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
+    observed: ObservedManagedHost | None = None,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -7490,14 +7525,21 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         :func:`_maybe_relaunch_managed_sandbox`.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
         for the rendezvous budget. The wake keeps running after the wait ends.
+    :param observed: The host row (and provider status) the caller just read, used
+        instead of reading them again.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
     sandbox_config = getattr(app_state, "sandbox_config", None)
     if host_store is None or sandbox_config is None or conv.host_id is None:
         return False
-
-    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+    if observed is not None and observed.host_id != conv.host_id:
+        observed = None
+    host = (
+        observed.host
+        if observed is not None
+        else await asyncio.to_thread(host_store.get_host, conv.host_id)
+    )
     if host is None or not host_resume_supported(host, sandbox_config):
         return False
     await _raise_if_managed_wake_misses_host_tunnel(
@@ -7529,7 +7571,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         )
 
     host_row_online = host_is_live(host)
-    sandbox_running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    sandbox_running = (
+        observed.sandbox_running
+        if observed is not None and observed.sandbox_checked
+        else await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    )
     if (
         sandbox_running is not False
         and host_row_online
@@ -7584,6 +7630,7 @@ async def ensure_runner_connected(
     request: Any = None,
     request_driven: bool | None = None,
     unattended: bool = False,
+    observed_host: ObservedManagedHost | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -7633,6 +7680,8 @@ async def ensure_runner_connected(
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
+    :param observed_host: The session's managed host as the caller just read it;
+        the stale-host check uses it instead of reading it again.
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
         runner is reachable and none is wakeable; ``conv`` is re-read after
         any wake/relaunch so the caller sees the rebound row.
@@ -7669,6 +7718,7 @@ async def ensure_runner_connected(
         request=request,
         request_driven=request_driven,
         unattended=unattended,
+        observed=observed_host,
     ):
         conv = await _reread()
         runner_client = await _get_runner_client(

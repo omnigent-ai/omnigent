@@ -95,6 +95,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store import SessionPolicyNameConflict
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
 # The trigger form's saved state; see encodeTriggerPrompt in web/.../triggerTemplates.ts.
@@ -5037,6 +5038,245 @@ def _scheduler_state(features: str, dispatch: bool) -> SimpleNamespace:
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         scheduled_task_dispatch_enabled=dispatch,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
+@pytest.mark.parametrize("host_row", ["on_another_replica", "gone", "absent"])
+async def test_a_timer_whose_host_is_on_another_replica_is_refused_unsent(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, host_row: str, retries: bool
+) -> None:
+    """A timer whose self-hosted host is connected to another replica is refused before any
+    wake, certified to precede any write; with the host nowhere, it stays unreachable.
+
+    Through the real router and wake ladder, a try reads the host row no more often than
+    with the feature off, also when the session names a host with no row (an imported
+    session) on a managed deployment.
+    """
+    from omnigent.errors import WrongReplicaError
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
+
+    host_id = "3f6c1d8e2a4b4c9d8e7f6a5b4c3d2e1f"
+    hosts = HostStore(db_uri)
+    host_elsewhere = host_row == "on_another_replica"
+    # Its tunnel is on another replica, or gone: this replica holds neither host nor runner.
+    if host_row != "absent":
+        hosts.upsert_on_connect(host_id=host_id, name="laptop", user_id=RESERVED_USER_LOCAL)
+    if host_row == "gone":
+        hosts.set_offline(host_id)
+    sandbox_config = (
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://managed-test.example.com",
+                launcher_factory=lambda: FakeSandboxLauncher(can_resume=True),
+                token_ttl_s=3600,
+                provider="islo",
+            )
+        )
+        if host_row == "absent"
+        else None
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        agent_id=None, host_id=host_id, runner_id="runner_elsewhere", workspace="/home/me/repo"
+    )
+    host_registry = HostRegistry()
+    tunnels = TunnelRegistry()
+    app_state = SimpleNamespace(
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+        ),
+        host_store=hosts,
+        host_registry=host_registry,
+        tunnel_registry=tunnels,
+        sandbox_config=sandbox_config,
+        managed_launches=None,
+    )
+    router = RunnerRouter(
+        registry=tunnels,
+        conversation_store=conversations,
+        host_registry=host_registry,
+        host_store=hosts,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    task = _task(
+        kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    dispatch = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            conversation_store=conversations,
+            host_store=hosts,
+            host_registry=host_registry,
+            tunnel_registry=tunnels,
+            runner_router=router,
+            sandbox_config=sandbox_config,
+            app_state=app_state,
+        )
+    )
+
+    refusal = (
+        WrongReplicaError if retries and host_elsewhere else fire_mod._SessionUnreachableError
+    )
+    with recorded_statements(db_uri) as statements, pytest.raises(refusal) as refused:
+        await dispatch(conv, task)
+    if isinstance(refused.value, WrongReplicaError):
+        assert refused.value.host_id == host_id
+        assert refused.value.replay_safe
+    send.assert_not_awaited()
+    # Besides the session reads every firing makes, the early check reads the host row
+    # once and the wake ladder reuses what it read. With no row, the router's absence
+    # check reads it as well, with the feature on or off.
+    host_reads = [sql for sql in statements if "FROM hosts" in " ".join(sql.split())]
+    assert len(host_reads) == (2 if host_row == "absent" else 1), host_reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["connected", "stopped", "in_flight", "unsharded"])
+@pytest.mark.parametrize("retries", [True, False], ids=["timer_host_retries", "off"])
+async def test_a_timer_never_wakes_a_managed_host_connected_to_another_replica(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, retries: bool, sandbox: str
+) -> None:
+    """A timer whose resumable managed host is connected elsewhere is refused before any wake.
+
+    Waking it here would restart a healthy host, and each retry would restart it again.
+    A stopped sandbox or a wake already in flight goes on as before, without the early
+    check reading the host or asking the provider a second time. So does a live row on a
+    deployment that doesn't shard host traffic, where no other replica can hold the host:
+    its daemon is gone, and only the wake brings it back.
+    """
+    from omnigent.errors import WrongReplicaError
+    from omnigent.runner.routing import RunnerRouter
+    from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import (
+        ManagedLaunchTracker,
+        ManagedSandboxConfig,
+        ManagedSandboxDeployment,
+    )
+    from omnigent.server.routes import _host_launch, sessions
+    from omnigent.stores.host_store import HostStore
+    from tests.server.helpers import FakeSandboxLauncher
+
+    monkeypatch.setattr(_host_launch, "_deployment_is_sharded", lambda: sandbox != "unsharded")
+    host_id = "7c1e9a24b5d84f3e8a6b0c2d4e6f8a10"
+    hosts = HostStore(db_uri)
+    hosts.register_managed_host(
+        host_id=host_id,
+        name="managed-elsewhere",
+        user_id=RESERVED_USER_LOCAL,
+        token="tok-managed-elsewhere",
+        provider="islo",
+        sandbox_id="sb-managed-elsewhere",
+        token_expires_at=2**31 - 1,
+    )
+    # Its tunnel is on another replica: the shared row is live, this replica holds nothing.
+    hosts.upsert_on_connect(host_id=host_id, name="managed-elsewhere", user_id=RESERVED_USER_LOCAL)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conv = conversations.create_conversation(
+        agent_id=None, host_id=host_id, workspace="/root/workspace"
+    )
+    launcher = FakeSandboxLauncher(can_resume=True)
+    launcher.provider = "islo"  # type: ignore[misc]
+    status_calls: list[str] = []
+
+    def _is_running(sandbox_id: str) -> bool:
+        status_calls.append(sandbox_id)
+        return sandbox != "stopped"
+
+    launcher.is_running = _is_running  # type: ignore[method-assign]
+    sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://managed-test.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="islo",
+        )
+    )
+    tracker = ManagedLaunchTracker()
+    wakes: list[str] = []
+
+    def _wake(**_: Any) -> None:
+        # Where the provider resume and host restart would start; settles at once.
+        wakes.append(host_id)
+        tracker.begin(conv.id)
+        tracker.finish(conv.id)
+
+    monkeypatch.setattr(sessions, "_kick_managed_wake", _wake)
+    host_registry = HostRegistry()
+    tunnels = TunnelRegistry()
+    app_state = SimpleNamespace(
+        feature_flags=resolve_feature_flags(
+            {"OMNIGENT_FEATURES": "timer_host_retries" if retries else ""}
+        ),
+        host_store=hosts,
+        host_registry=host_registry,
+        tunnel_registry=tunnels,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+    )
+    router = RunnerRouter(
+        registry=tunnels,
+        conversation_store=conversations,
+        host_registry=host_registry,
+        host_store=hosts,
+    )
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    task = _task(
+        kind="timer", prompt="[System: timer task_1 fired]", rrule="FREQ=SECONDLY;INTERVAL=300"
+    )
+    dispatch = fire_mod._make_reuse_dispatch(
+        _deps(
+            FakeScheduledTaskStore(rows={"task_1": task}),
+            conversation_store=conversations,
+            host_store=hosts,
+            host_registry=host_registry,
+            tunnel_registry=tunnels,
+            runner_router=router,
+            sandbox_config=sandbox_config,
+            managed_launches=tracker,
+            app_state=app_state,
+        )
+    )
+
+    # Two successive tries, as a retried firing makes.
+    for _ in range(2):
+        status_calls.clear()
+        if sandbox == "in_flight":
+            tracker.begin(conv.id)
+            asyncio.get_running_loop().call_later(0.05, tracker.finish, conv.id)
+        before = len(wakes)
+        with (
+            recorded_statements(db_uri) as statements,
+            pytest.raises(WrongReplicaError) as refused,
+        ):
+            await asyncio.wait_for(dispatch(conv, task), 10)
+        assert refused.value.host_id == host_id
+        # A connected host is refused on the one host read and provider call
+        # the early check makes. Otherwise the wake goes ahead on those same
+        # observations, so a try costs what it costs with the feature off.
+        queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+        assert len(queries) == (1 if retries and sandbox == "connected" else 3), queries
+        assert all(sql.startswith("SELECT hosts.") for sql in queries), queries
+        assert status_calls == ["sb-managed-elsewhere"]
+        # Off, a connected host is woken as before; a stopped sandbox or an unsharded
+        # deployment's live row is woken either way, and an in-flight wake is joined
+        # rather than repeated.
+        woke = {
+            "connected": not retries,
+            "stopped": True,
+            "in_flight": False,
+            "unsharded": True,
+        }[sandbox]
+        assert wakes[before:] == ([host_id] if woke else [])
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
