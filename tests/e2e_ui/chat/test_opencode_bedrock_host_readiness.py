@@ -132,7 +132,11 @@ def test_bedrock_configured_opencode_reads_ready(
 
 
 async def _drive_opencode_readiness(base_url: str, host: dict[str, Any]) -> None:
-    agents = httpx.get(f"{base_url}/v1/agents", timeout=10.0).json().get("data", [])
+    agents = (
+        httpx.get(f"{base_url}/v1/agents", params={"limit": 100}, timeout=10.0)
+        .json()
+        .get("data", [])
+    )
     builtin = next((a for a in agents if a.get("name") == _OPENCODE_AGENT_NAME), None)
     agent_id = (
         str(builtin["id"])
