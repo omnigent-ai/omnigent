@@ -46,7 +46,17 @@ function renderConsole(t, { scrollHeight }) {
     },
     resizeToContent: (size) => page.sizes.push(size),
   };
+  page.terminalSelection = "";
   dom.window.Terminal = class Terminal {
+    constructor() {
+      page.terminal = this;
+    }
+    attachCustomKeyEventHandler(handler) {
+      this.keyHandler = handler;
+    }
+    hasSelection() {
+      return page.terminalSelection !== "";
+    }
     loadAddon() {}
     open() {}
     write() {}
@@ -130,6 +140,30 @@ for (const copy of [
     );
   });
 }
+
+it("lets copy shortcuts copy a terminal selection instead of sending ^C", (t) => {
+  const page = renderConsole(t, { scrollHeight: 360 });
+  page.events.Started({ login: false, command: "host command" });
+  const passesToTerminal = (event) =>
+    page.terminal.keyHandler({ altKey: false, shiftKey: false, ...event });
+
+  assert.equal(passesToTerminal({ ctrlKey: true, key: "c" }), true);
+  page.terminalSelection = "Error: OMNIGENT_AUTH_REQUIRED";
+  assert.equal(passesToTerminal({ ctrlKey: true, key: "c" }), false);
+  assert.equal(passesToTerminal({ metaKey: true, key: "c" }), false);
+  assert.equal(passesToTerminal({ ctrlKey: true, key: "C" }), false);
+  assert.equal(passesToTerminal({ ctrlKey: true, shiftKey: true, key: "C" }), true);
+  assert.equal(passesToTerminal({ ctrlKey: true, altKey: true, key: "c" }), true);
+  assert.equal(passesToTerminal({ ctrlKey: true, key: "v" }), true);
+  assert.equal(passesToTerminal({ key: "c" }), true);
+});
+
+it("keeps the status line selectable although the page disables selection", (t) => {
+  const { document } = renderConsole(t, { scrollHeight: 360 });
+  const userSelect = (element) => document.defaultView.getComputedStyle(element).userSelect;
+  assert.equal(userSelect(document.body), "none");
+  assert.equal(userSelect(document.getElementById("status")), "text");
+});
 
 it("applies the selected appearance through supported style tokens only", (t) => {
   const { document } = renderConsole(t, { scrollHeight: 360 });
@@ -324,6 +358,7 @@ function flowHarness({ workArea } = {}) {
     ipc: new EventEmitter(),
     connects: [],
     logins: [],
+    contextMenuWindows: [],
   };
 
   class FakeWindow extends EventEmitter {
@@ -393,6 +428,10 @@ function flowHarness({ workArea } = {}) {
     preloadPath: "/bundle/src/arca_connect_preload.js",
     commandLine: (url) => `arca ssh isaac omni host --server ${url} …`,
     loginCommandLine: (url) => `arca ssh isaac omni login ${url}`,
+    attachContextMenu: (win) => {
+      world.contextMenuWindows.push(win);
+      win.webContents.on("context-menu", () => {});
+    },
     startLogin: (serverUrl) => {
       const login = {
         serverUrl,
@@ -568,6 +607,15 @@ describe("arca connect console flow", () => {
       SUCCESS_CONTENT_HEIGHT + POPUP_SHADOW_INSET * 2,
     ]);
     assert.equal(win.destroyed, false); // stays open so the output is readable
+  });
+
+  it("gives each console window the shell's context menu", () => {
+    const { world, flow } = flowHarness();
+    void flow.run(null, "https://srv.example.com");
+    world.windows[0].close();
+    void flow.run(null, "https://srv.example.com");
+    assert.deepEqual(world.contextMenuWindows, world.windows);
+    assert.equal(world.windows.length, 2);
   });
 
   it("labels preview recovery as a reconnect before asking consent", () => {
