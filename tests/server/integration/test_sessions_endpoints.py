@@ -4851,6 +4851,22 @@ async def test_session_agent_terminals_follow_selected_host(
     assert new_native_response.status_code == 200, new_native_response.text
     assert new_native_response.json()["terminals"] == ["zsh", "bash"]
 
+    # A seeded ACP picker agent's shells follow the host like a native wrapper's.
+    acp_agent = await create_test_agent(
+        client,
+        name="grok",
+        executor={"type": "omnigent", "config": {"harness": "grok"}},
+        terminals=terminal_spec,
+        include_llm=False,
+    )
+    acp_session = await _create_session(client, acp_agent["id"])
+    SqlAlchemyConversationStore(db_uri).set_host_id(
+        acp_session["id"], host_id=host_id, workspace="/tmp/acp"
+    )
+    acp_response = await client.get(f"/v1/sessions/{acp_session['id']}/agent")
+    assert acp_response.status_code == 200, acp_response.text
+    assert acp_response.json()["terminals"] == ["zsh", "bash"]
+
     custom_agent = await create_test_agent(
         client,
         name="custom-shell-agent",

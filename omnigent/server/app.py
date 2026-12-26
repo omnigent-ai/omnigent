@@ -2273,6 +2273,7 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
 
     import yaml
 
+    from omnigent.native.native_coding_agents import native_shell_terminal_spec
     from omnigent.spec import materialize_bundle
 
     raw = {
@@ -2281,6 +2282,8 @@ def _build_acp_bundle(*, harness: str, name: str) -> bytes:
         "prompt": _ACP_AGENT_PROMPT,
         "executor": {"type": "omnigent", "config": {"harness": harness}},
         "os_env": {"type": "caller_process", "cwd": ".", "sandbox": {"type": "none"}},
+        # The web shell pane, like native sessions', needs declared shells.
+        "terminals": native_shell_terminal_spec(),
     }
     with tempfile.TemporaryDirectory() as tmpdir:
         source = Path(tmpdir) / "src"

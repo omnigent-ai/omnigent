@@ -42,7 +42,7 @@ from omnigent.memory_availability import (
     MEMORY_PREFERENCE_HEADER,
     MEMORY_SEARCH_HEADER,
 )
-from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
+from omnigent.native.native_coding_agents import declares_user_shells
 from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
 from omnigent.runner.identity import (
@@ -138,6 +138,19 @@ from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
 _SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
+
+
+def _agent_declares_user_shells(agent: Agent, agent_cache: AgentCache | None) -> bool:
+    """Whether *agent*'s spec declares the user's shells; an unreadable spec does not."""
+    if agent_cache is None:
+        return False
+    try:
+        loaded = agent_cache.load(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+    except Exception:  # _to_agent_object reports the load failure
+        return False
+    return declares_user_shells(loaded.spec)
 
 
 def _tool_download_reads_verbatim(
@@ -290,7 +303,7 @@ def register_agent_routes(
         if (
             conv.host_id is not None
             and host_registry is not None
-            and native_coding_agent_for_agent_name(agent.name) is not None
+            and await asyncio.to_thread(_agent_declares_user_shells, agent, agent_cache)
         ):
             # A host on another replica is detected from the host store, a DB read.
             normalized = await asyncio.to_thread(

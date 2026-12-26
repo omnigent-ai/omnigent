@@ -1856,6 +1856,7 @@ def test_build_acp_bundle_carries_the_harness_id(tmp_path: Path) -> None:
     import io
     import tarfile
 
+    from omnigent.native.native_coding_agents import native_shell_terminal_spec
     from omnigent.spec import load
 
     data = server_app._build_acp_bundle(harness="acp:devin", name="devin")
@@ -1865,6 +1866,8 @@ def test_build_acp_bundle_carries_the_harness_id(tmp_path: Path) -> None:
     spec = load(dest)
     assert spec.name == "devin"
     assert spec.executor.config["harness"] == "acp:devin"
+    # The web shell pane appears only for agents that declare terminals.
+    assert list(spec.terminals or {}) == list(native_shell_terminal_spec())
 
 
 def test_ensure_default_native_agents_raises_when_provider_missing(
