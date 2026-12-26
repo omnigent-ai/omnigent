@@ -5049,16 +5049,13 @@ def _codex_login_usable() -> bool:
     return codex_auth_has_credential(_codex_home_config_source_from_env() / "auth.json")
 
 
-def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
-    """Built-in provider the bridged config selects without any Codex login, if any.
+def _layered_codex_config(config_profile: str | None) -> dict[str, object] | None:
+    """The bridged ``config.toml`` with the selected profile layered over it.
 
-    Layers the selected profile over ``config.toml`` the way
-    :func:`materialize_codex_config_profile` does at start.
+    Layers the profile the way :func:`materialize_codex_config_profile` does at
+    start; ``None`` when the config or the selected profile is unusable.
     """
-    from omnigent.onboarding.codex_auth_readiness import (
-        effective_self_sufficient_builtin_provider,
-        load_codex_config,
-    )
+    from omnigent.onboarding.codex_auth_readiness import load_codex_config
 
     source_home = _codex_home_config_source_from_env()
     config_path = source_home / "config.toml"
@@ -5075,7 +5072,56 @@ def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
         if not isinstance(overlay, dict):
             return None
         _merge_tables(config, copy.deepcopy(overlay))
-    return effective_self_sufficient_builtin_provider(config)
+    return config
+
+
+def _launch_config_profile(terminal_launch_args: Sequence[str]) -> str | None:
+    """The ``--profile`` Codex launch args select, or ``None`` when unset or malformed."""
+    try:
+        return codex_config_profile(terminal_launch_args)
+    except ValueError:
+        # Malformed selectors are reported where launch args are validated, at start.
+        return None
+
+
+def _ambient_builtin_codex_provider(config_profile: str | None) -> str | None:
+    """Built-in provider the bridged config selects without any Codex login, if any."""
+    from omnigent.onboarding.codex_auth_readiness import (
+        effective_self_sufficient_builtin_provider,
+    )
+
+    config = _layered_codex_config(config_profile)
+    return effective_self_sufficient_builtin_provider(config) if config is not None else None
+
+
+def _codex_config_provider_launch(
+    *, model: str | None, terminal_launch_args: Sequence[str], context: str
+) -> NativeCodexLaunch | None:
+    """Launch deferring to a custom config provider Codex authenticates without its login.
+
+    Codex reports an unset ``env_key`` itself on the first turn, not with a sign-in screen.
+    """
+    from omnigent.inner.codex_executor import _clean_codex_env
+    from omnigent.onboarding.codex_auth_readiness import (
+        effective_codex_config_auth,
+        effective_custom_provider_table,
+    )
+
+    config = _layered_codex_config(_launch_config_profile(terminal_launch_args))
+    selected = effective_custom_provider_table(config) if config is not None else None
+    if config is None or selected is None or selected[1].get("requires_openai_auth") is True:
+        return None
+    provider_id, table = selected
+    if effective_codex_config_auth(config, env=_clean_codex_env()) == "provider-ready":
+        auth_note = "Codex authenticates it itself"
+    else:
+        auth_note = (
+            f"its env_key {table.get('env_key')} is unset in the Codex launch environment, "
+            "so Codex reports it on the first turn unless the configured Codex command sets it"
+        )
+    summary = f"Codex config.toml provider {provider_id!r} ({context}; {auth_note})"
+    log_info_once(_logger, "native-codex routing: %s", summary)
+    return NativeCodexLaunch(config_overrides=[], model=model, profile=None, summary=summary)
 
 
 def _resolve_subscription_launch(
@@ -5175,7 +5221,10 @@ def resolve_native_codex_launch(
     4. else a self-sufficient built-in provider the bridged ``config.toml``
        selects, read through the ``--profile`` in *terminal_launch_args*
        (e.g. ``amazon-bedrock`` — Codex authenticates it itself);
-    5. else the codex CLI's own login.
+    5. else (also when the default provider cannot route) a custom provider
+       that config selects without ``requires_openai_auth``, e.g. an
+       ``env_key`` gateway — Codex never shows its sign-in screen for it;
+    6. else the codex CLI's own login.
 
     Without a *spec* (or when the spec carries no spec-level credential),
     credentials are controlled by ``omnigent setup`` provider config (or the
@@ -5372,12 +5421,9 @@ def resolve_native_codex_launch(
             )
 
     if entry is None:
-        try:
-            ambient_profile = codex_config_profile(terminal_launch_args)
-        except ValueError:
-            # Malformed selectors are reported where launch args are validated, at start.
-            ambient_profile = None
-        ambient_builtin = _ambient_builtin_codex_provider(ambient_profile)
+        ambient_builtin = _ambient_builtin_codex_provider(
+            _launch_config_profile(terminal_launch_args)
+        )
         if ambient_builtin is not None:
             log_info_once(
                 _logger,
@@ -5394,6 +5440,17 @@ def resolve_native_codex_launch(
                     "(Codex-native ambient config; Codex authenticates it itself)"
                 ),
             )
+        config_launch = (
+            None
+            if no_provider_overrides
+            else _codex_config_provider_launch(
+                model=model,
+                terminal_launch_args=terminal_launch_args,
+                context="no Omnigent provider configured for the codex harness",
+            )
+        )
+        if config_launch is not None:
+            return config_launch
         log_info_once(
             _logger,
             "native-codex routing: Codex CLI login (no provider configured for the Codex "
@@ -5430,9 +5487,20 @@ def resolve_native_codex_launch(
     # credential / unresolvable secret) → Codex's own login.
     _logger.warning(
         "native-codex: provider %r is the Codex default but has no usable openai "
-        "credential — falling back to Codex's own login.",
+        "credential — falling back to Codex's own provider config or login.",
         entry.name,
     )
+    config_launch = (
+        None
+        if no_provider_overrides
+        else _codex_config_provider_launch(
+            model=model,
+            terminal_launch_args=terminal_launch_args,
+            context=f"Omnigent default provider {entry.name!r} has no usable openai credential",
+        )
+    )
+    if config_launch is not None:
+        return config_launch
     return NativeCodexLaunch(
         config_overrides=no_provider_overrides,
         model=model,
