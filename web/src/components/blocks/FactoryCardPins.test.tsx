@@ -208,6 +208,7 @@ function renderChat(
                 showsWorking={false}
                 agentsError={null}
                 sandboxLaunching={false}
+                hostOffline={false}
                 spacerMeasureRef={{ current: null }}
               />
             ) : (
