@@ -146,7 +146,10 @@ function OwnerFactorySwitch({
         ? startLead.mutateAsync(projectId).catch(() => undefined)
         : undefined;
       queryClient.setQueryData(factoryKeys.optIn(projectId), confirmed);
-      await queryClient.invalidateQueries({ queryKey: ["factory", projectId] });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["factory", projectId] }),
+        queryClient.invalidateQueries({ queryKey: ["projects"], exact: true }),
+      ]);
       return { confirmed, leadSessionId: await start };
     },
   });
