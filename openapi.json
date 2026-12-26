@@ -5130,7 +5130,7 @@
       },
       "InboxItemLink": {
         "additionalProperties": false,
-        "description": "One evidence link on an item.",
+        "description": "One evidence link on an item.\n\nA `terminal` link names a session in `ref` and one of its named\nterminals in `terminal` and `terminal_session`; opening it shows that\nterminal's tab.",
         "properties": {
           "label": {
             "anyOf": [
@@ -5150,11 +5150,38 @@
             "title": "Ref",
             "type": "string"
           },
+          "terminal": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal"
+          },
+          "terminal_session": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terminal Session"
+          },
           "type": {
             "enum": [
               "session",
               "pr",
-              "url"
+              "url",
+              "terminal"
             ],
             "title": "Type",
             "type": "string"

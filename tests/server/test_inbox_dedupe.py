@@ -60,6 +60,18 @@ def test_other_links() -> None:
     )
 
 
+def test_terminal_links_name_the_session_and_its_terminal() -> None:
+    session_id = "0123456789abcdef0123456789abcdef"
+    link = {"type": "terminal", "terminal": "bash", "terminal_session": "s1"}
+    expected = f"terminal:{session_id}/terminal_bash_s1"
+
+    assert canonical_link({**link, "ref": session_id}) == expected
+    # The dashed spelling of the conversation id is the same terminal.
+    assert canonical_link({**link, "ref": "01234567-89AB-CDEF-0123-456789abcdef"}) == expected
+    # Another session key of the same terminal is a different link.
+    assert canonical_link({**link, "ref": session_id, "terminal_session": "s2"}) != expected
+
+
 @pytest.mark.parametrize(
     "link",
     [
@@ -72,6 +84,8 @@ def test_other_links() -> None:
         {"type": "url", "ref": "ftp://example.test/a"},
         {"type": "url", "ref": "https://example.com/" + "a" * 2048},
         {"type": "session", "ref": "https://example.com/c/abc"},
+        {"type": "terminal", "ref": "abc", "terminal": "bash", "terminal_session": "s1"},
+        {"type": "terminal", "ref": "0123456789abcdef0123456789abcdef", "terminal": "bash"},
     ],
     ids=[
         "unparseable",
@@ -83,6 +97,8 @@ def test_other_links() -> None:
         "non-web-scheme",
         "too-long-once-canonical",
         "session-not-an-id",
+        "terminal-session-not-an-id",
+        "terminal-without-session-key",
     ],
 )
 def test_links_the_server_cannot_store_are_rejected(link: dict[str, str]) -> None:

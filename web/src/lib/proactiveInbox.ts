@@ -10,9 +10,12 @@ export type SuggestionResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
 
 export interface SuggestionLink {
-  type: "session" | "pr" | "url";
+  type: "session" | "pr" | "url" | "terminal";
   ref: string;
   label?: string;
+  /** Terminal links only: the named terminal and its session key in session `ref`. */
+  terminal?: string;
+  terminal_session?: string;
 }
 
 /** An agent-defined button that opens a new session prefilled with `prompt`. */
@@ -388,10 +391,35 @@ export function safeWebHref(ref: string): string | null {
   }
 }
 
+/** URL params that ask a session page to show one of its named terminals. */
+export const TERMINAL_LINK_PARAM = "terminal";
+export const TERMINAL_SESSION_LINK_PARAM = "terminal_session";
+
+/**
+ * The in-app path that opens a session's named terminal tab, e.g.
+ * `/c/abc?terminal=bash&terminal_session=s1`; `null` without a name and key.
+ */
+export function terminalLinkPath(
+  sessionId: string,
+  terminal: string,
+  terminalSession: string,
+): string | null {
+  if (!sessionId.trim() || !terminal.trim() || !terminalSession.trim()) return null;
+  const query = new URLSearchParams({
+    [TERMINAL_LINK_PARAM]: terminal.trim(),
+    [TERMINAL_SESSION_LINK_PARAM]: terminalSession.trim(),
+  });
+  return `/c/${encodeURIComponent(sessionId.trim())}?${query.toString()}`;
+}
+
 export function suggestionLinkTarget(link: SuggestionLink): SuggestionLinkTarget {
   const ref = link.ref.trim();
   if (!ref) return null;
   if (link.type === "session") return { kind: "session", path: `/c/${encodeURIComponent(ref)}` };
+  if (link.type === "terminal") {
+    const path = terminalLinkPath(ref, link.terminal ?? "", link.terminal_session ?? "");
+    return path ? { kind: "session", path } : null;
+  }
   // Agents write these refs, so only plain web links are rendered as links.
   const href = safeWebHref(ref);
   return href ? { kind: "external", href } : null;

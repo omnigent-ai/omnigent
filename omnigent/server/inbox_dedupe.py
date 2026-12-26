@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from omnigent.entities import InboxItem
+from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.stores.inbox_item_store import SERVER_CARD_KEY_PREFIX, InboxItemStore
 
 _logger = logging.getLogger(__name__)
@@ -80,15 +81,18 @@ class InvalidLinkError(ValueError):
 def canonical_link(link: Mapping[str, Any]) -> str | None:
     """Return one stable string for a link, so spellings of the same target match.
 
-    Sessions become ``session:<id>`` with the bare hex conversation id. GitHub
+    Sessions become ``session:<id>`` with the bare hex conversation id, and a
+    session's named terminal ``terminal:<id>/<terminal resource id>``. GitHub
     pull request URLs keep only
     ``github.com/<owner>/<repo>/pull/<n>``, dropping subpages such as
     ``/files``. Other URLs drop the scheme, fragment, trailing slash, and the
     scheme's default port, and lowercase the host.
 
-    :param link: A link with ``type`` and ``ref``.
+    :param link: A link with ``type`` and ``ref``; a ``terminal`` link also has
+        ``terminal`` and ``terminal_session``.
     :returns: The canonical form, or ``None`` when ``ref`` is empty.
-    :raises InvalidLinkError: If a session ``ref`` is not a conversation id, if
+    :raises InvalidLinkError: If a session or terminal ``ref`` is not a
+        conversation id, if a terminal link lacks its terminal name or session, if
         a web ``ref`` is not an http(s) URL with a host and no user name or
         password, or if the canonical form is longer than
         :data:`MAX_CANONICAL_LINK_CHARS`.
@@ -100,6 +104,15 @@ def canonical_link(link: Mapping[str, Any]) -> str | None:
         if _SESSION_ID.match(ref) is None:
             raise InvalidLinkError("session links must name a conversation id")
         canonical = f"session:{ref.replace('-', '').lower()}"
+    elif link.get("type") == "terminal":
+        if _SESSION_ID.match(ref) is None:
+            raise InvalidLinkError("terminal links must name a conversation id")
+        terminal = str(link.get("terminal") or "").strip()
+        terminal_session = str(link.get("terminal_session") or "").strip()
+        if not terminal or not terminal_session:
+            raise InvalidLinkError("terminal links must name a terminal and its session")
+        resource_id = terminal_resource_id(terminal, terminal_session)
+        canonical = f"terminal:{ref.replace('-', '').lower()}/{resource_id}"
     else:
         try:
             parts = urlsplit(ref)

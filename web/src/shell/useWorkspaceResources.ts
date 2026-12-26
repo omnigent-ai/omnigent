@@ -41,7 +41,9 @@ export function useWorkspaceResources({
     [changedFiles.data],
   );
   const isChangedPath = useCallback((path: string) => changedPaths.has(path), [changedPaths]);
-  const { terminals } = useTerminals(sessionId ?? null, { reconcileWhilePending: terminalPending });
+  const { terminals, listCompleteAt: terminalListCompleteAt } = useTerminals(sessionId ?? null, {
+    reconcileWhilePending: terminalPending,
+  });
   const agentTerminal = useMemo(() => findAgentTerminal(terminals), [terminals]);
   // Hide the agent terminal from shells only when it has its own Terminal view.
   const openTerminals = useMemo(
@@ -59,6 +61,8 @@ export function useWorkspaceResources({
     changedFiles: changedFiles.data?.data ?? NO_CHANGED_FILES,
     isChangedPath,
     terminals,
+    /** Epoch ms of the last complete terminal list, 0 until one arrives. */
+    terminalListCompleteAt: terminalListCompleteAt ?? 0,
     agentTerminal,
     openTerminals,
   };
