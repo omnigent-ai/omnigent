@@ -40,6 +40,8 @@ import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
+import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
+import { resetSandboxResumes, resumeSandbox, useSandboxResumeStore } from "@/store/sandboxResume";
 
 const queryClient = new QueryClient();
 const LINKED_PR = "https://github.com/example/app/pull/42";
@@ -61,6 +63,7 @@ const fixture = vi.hoisted(() => ({
   transcriptField: false,
   hostOnline: undefined as boolean | undefined,
   livenessKind: "online",
+  sessionStatus: undefined as string | undefined,
   failedChat: "",
   failedTerminal: "",
   renderError: new Error("Grid surface render failed"),
@@ -83,14 +86,17 @@ vi.mock("@/components/HostBadge", () => ({
     sessionId,
     readOnly,
     launch,
+    starting,
   }: {
     sessionId: string;
     readOnly?: boolean;
     launch?: { stage: string } | null;
+    starting?: boolean;
   }) => (
     <span>
       Host for {sessionId}
       {readOnly && " (status only)"}
+      {starting && " (starting)"}
       {launch && ` (launch ${launch.stage})`}
       {launch === undefined && " (launch omitted)"}
     </span>
@@ -155,6 +161,7 @@ vi.mock("@/hooks/useSession", () => ({
       labels: fixture.labels,
       permissionLevel: fixture.permissionLevel,
       inferenceConfigured: fixture.inferenceConfigured,
+      status: fixture.sessionStatus,
     },
   }),
   useRootSessionId: (id: string) => id,
@@ -365,6 +372,7 @@ afterEach(() => {
   fixture.transcriptField = false;
   fixture.hostOnline = undefined;
   fixture.livenessKind = "online";
+  fixture.sessionStatus = undefined;
   fixture.failedChat = "";
   fixture.failedTerminal = "";
   fixture.discardEdits = null;
@@ -1040,6 +1048,58 @@ it("uses the terminal default and changes startup into a scoped resume action", 
   rendered.rerender(tree());
   fireEvent.click(within(first).getByRole("button", { name: "Resume session" }));
   await waitFor(() => expect(retrySession).toHaveBeenCalledWith("first"));
+
+  // Asleep, the cell's Resume joins the resume another surface already started.
+  onTestFinished(resetSandboxResumes);
+  rendered.unmount();
+  fixture.livenessKind = "host_asleep";
+  vi.mocked(retrySession)
+    .mockClear()
+    .mockReturnValueOnce(new Promise(() => {}));
+  act(() => void resumeSandbox("first"));
+  const attempt = useSandboxResumeStore.getState().bySession.first?.attempt;
+  render(tree());
+  const asleep = screen.getByRole("region", { name: "first (active)" });
+  fireEvent.click(within(asleep).getByRole("button", { name: "Resume sandbox" }));
+  await act(async () => {});
+  expect(retrySession).toHaveBeenCalledExactlyOnceWith("first");
+  expect(useSandboxResumeStore.getState().bySession.first).toMatchObject({
+    phase: "requesting",
+    attempt,
+  });
+  expect(within(asleep).getByText("Host for first (starting)")).toBeInTheDocument();
+  expect(screen.getByText("Host for second")).toBeInTheDocument();
+});
+
+it("wakes an asleep cell's sandbox for its own file links, with the full-screen view's gates", async () => {
+  onTestFinished(resetSandboxResumes);
+  onTestFinished(() => conversationRegistry.clear());
+  fixture.livenessKind = "host_asleep";
+  fixture.sessionStatus = "idle";
+  fixture.readOnlySessions = ["first"];
+  // retrySession never resolves, so only this cell's action_required stage can end the resume.
+  vi.mocked(retrySession)
+    .mockClear()
+    .mockReturnValueOnce(new Promise(() => {}));
+  render(twoCellGrid());
+  act(() => requestSandboxWake("first"));
+  act(() => requestSandboxWake("second"));
+  await waitFor(() => expect(retrySession).toHaveBeenCalledExactlyOnceWith("second"));
+  expect(screen.getByText("Host for second (starting)")).toBeInTheDocument();
+  // The read-only first cell doesn't wake.
+  expect(screen.getByText("Host for first (status only)")).toBeInTheDocument();
+  // A second view action joins the resume already on its way.
+  act(() => requestSandboxWake("second"));
+  expect(retrySession).toHaveBeenCalledOnce();
+
+  // action_required on this cell's registry entry, not the open chat's, ends its resume.
+  act(() =>
+    conversationRegistry
+      .acquire("second")
+      .setState({ sandboxStatus: { stage: "action_required", details: "Approve it" } }),
+  );
+  expect(useSandboxResumeStore.getState().bySession.second).toBeUndefined();
+  expect(screen.getByText("Host for second")).toBeInTheDocument();
 });
 
 it("keeps failed automatic recovery across grid view switches", async () => {

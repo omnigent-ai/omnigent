@@ -1,20 +1,32 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   useConversations as useTestConversations,
   useConversations,
 } from "@/hooks/useConversations";
 
 vi.mock("@/hooks/useSidebarData", () => ({ useLoadedConversations: () => useTestConversations() }));
-import { cleanup, render, screen } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 
+import { toast } from "sonner";
+
+import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import type { RunnerHealthInput, SessionLiveness } from "@/hooks/useRunnerHealth";
+import * as sessionsApi from "@/lib/sessionsApi";
+import {
+  resetSandboxResumes,
+  resumeSandbox,
+  useSandboxResumeObserver,
+  useSandboxResumeStore,
+} from "@/store/sandboxResume";
 
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: vi.fn(),
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseRunnerHealthModule>()),
   useRunnerHealth: vi.fn(),
 }));
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
@@ -245,6 +257,73 @@ describe("RunnerHealthProvider map identity", () => {
     expect(maps.at(-1)).not.toBe(maps[0]);
     expect(maps.at(-1)?.get("conv_a")).toBe(false);
   });
+});
+
+/** A view of `sessionId` that watches its sandbox resume, as every Resume surface does. */
+function ResumeWatcher({ sessionId }: { sessionId: string }) {
+  useSandboxResumeObserver(sessionId);
+  return null;
+}
+
+describe("RunnerHealthProvider host map and sandbox resumes", () => {
+  it.each(["after the request answers", "while the request is still out"] as const)(
+    "leaves a left session's resume running when its sidebar row reads online %s, until its view returns",
+    async (when) => {
+      let answer!: () => void;
+      const retry = vi.spyOn(sessionsApi, "retrySession").mockReturnValue(
+        new Promise((resolve) => {
+          answer = () => resolve({ queued: false, recovered: true });
+        }),
+      );
+      const toastError = vi.spyOn(toast, "error");
+      onTestFinished(() => {
+        resetSandboxResumes();
+        retry.mockRestore();
+        toastError.mockRestore();
+      });
+      const sidebarRow = (hostOnline: boolean) =>
+        ({
+          data: { pages: [{ data: [{ id: "conv_left", host_online: hostOnline }] }] },
+        }) as unknown as ReturnType<typeof useConversations>;
+      useConvMock.mockReturnValue(sidebarRow(false));
+      const tree = (viewing: boolean) => (
+        <MemoryRouter>
+          <RunnerHealthProvider>
+            {viewing && <ResumeWatcher sessionId="conv_left" />}
+            <HostProbe sessionId="conv_other" />
+          </RunnerHealthProvider>
+        </MemoryRouter>
+      );
+      // The provider reads the query client, so the wrapper keeps one across rerenders.
+      const client = new QueryClient();
+      const view = render(tree(true), {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      });
+      const resume = resumeSandbox("conv_left");
+      // The user opens another session, so the row's value is the stream's, which can be stale.
+      view.rerender(tree(false));
+      const rowReadsOnline = () => {
+        useConvMock.mockReturnValue(sidebarRow(true));
+        view.rerender(tree(false));
+      };
+      if (when === "while the request is still out") rowReadsOnline();
+      await act(async () => {
+        answer();
+        await resume;
+      });
+      if (when === "after the request answers") rowReadsOnline();
+      expect(useSandboxResumeStore.getState().bySession.conv_left?.phase).toBe("awaiting_online");
+      expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeUndefined();
+
+      // Back on the session, its view reads the host online and ends the resume.
+      view.rerender(tree(true));
+      expect(useSandboxResumeStore.getState().bySession.conv_left).toBeUndefined();
+      expect(useSandboxResumeStore.getState().resumedAt.conv_left).toBeTypeOf("number");
+      expect(toastError).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe("RunnerHealthProvider deduplication", () => {

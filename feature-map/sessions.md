@@ -1673,38 +1673,44 @@ host is back. In a sandbox session (for example an Arclet) whose host is
 asleep, **Reconnect host** in the composer's host menu has the server wake the
 sandbox and start the agent without sending a message, in the browser too.
 The host status dot in the composer chip and its menu spins while the sandbox
-starts and turns green once it is online. A toast appears only when the wake
-fails or, after the server answers, three regular host health checks still
-find the host offline. Extra checks, such as the one run right after the
-server answers, don't count. The checks count only once the server stops
-reporting launch progress. If the server reports the launch failed or waiting
-on the user, the dot stops and Reconnect host returns. If the server is still
-reporting launch progress 5 minutes later, Reconnect host returns without a
-toast while the dot keeps spinning on the server's stage.
+starts and turns green once it is online. A toast with **Retry** appears only
+when the wake fails: the request fails, the server reports the launch failed,
+three regular host health checks after the server answers still find the host
+offline (extra checks don't count, and the count waits while the server reports
+launch progress), 2 minutes pass after the answer with no launch progress, or
+5 minutes pass in all. Then Reconnect host returns, and
+the dot keeps spinning on a stage the server still reports. If the server
+reports the launch waiting on the user, the dot stops and Reconnect host
+returns with no toast. A wake keeps running after the user opens another
+session. There its time limit ends it without a toast, and a failed request
+shows no toast either: the session's Resume notice shows the failure with Retry
+when the user returns. Back on the session, a running wake ends as soon as the
+host reads online.
 Reloading during the wake keeps it spinning, with the stage (for example
 "Provisioning sandbox") in the chip's tooltip and in the chat. Reconnect host
 stays in the menu then, in case that stage never finishes.
-Merely opening such a session leaves the sandbox asleep; picking Files,
-Changes, or Pull Requests (in the Workspace rail or the mobile session menu)
-presses Reconnect host for the user. This only happens for editors, on an idle
-session whose launch isn't already running, and does exactly what pressing
-Reconnect host does (a pick made while session liveness is still loading wakes
-once eligibility resolves for that session). Typing a new prompt past five
-characters presses Reconnect host the same way, once per draft, so the sandbox
-warms while the prompt is written; a restored draft, a prompt recalled with ↑,
+Merely opening such a session leaves the sandbox asleep; opening a chat file
+link or picking Files, Changes, or Pull Requests (in the Workspace rail or the
+mobile session menu) wakes it as Reconnect host does. This only happens for
+editors outside a sub-agent view, on an idle session whose launch isn't already
+running (a pick made while session liveness is still loading wakes once
+eligibility resolves for that session). In a grid, each cell does the same for
+its own session's file links and picks, and its host dot spins while it wakes.
+Typing a new prompt past five characters wakes it the same way, once per
+draft, so the sandbox warms while the prompt is written; a restored draft, a
+prompt recalled with ↑,
 or a command the browser answers by itself leaves it asleep until it is edited
 or sent. Those are `/help`, `/context` and `/new`, plus `/mcp`, `/rewind` and
 `/permissions` when the session offers them, and a bare `/goal`, `/model` or
 `/effort`. Any other slash command (a skill, `/compact`, `/clear`, `/btw`,
 `/side`, `/loop`, `/model <name>`) warms it like a prompt, as does any command
-typed beside a quote, file or mention. Reconnect host, a Files, Changes,
-or Pull Requests pick, the terminal's Resume, and a tabs-sidebar shell tab's
-Resume session join one wake per session, including after switching to another
-session and back. The Resume sandbox notices (the Changes view, the tabs
-sidebar's panels and shell tabs, with their Retry, and ⌘K) share a resume of
-their own, so the two groups show their own progress until the server reports
-the launch, which every surface then shows. The Files and Pull Requests views
-say the sandbox is starting while it runs or the server reports its launch.
+typed beside a quote, file or mention. Reconnect host, those view actions and
+typing, the terminal's and a grid cell's Resume, and the Resume sandbox notices
+(the Changes view, the tabs sidebar's panels and shell tabs, and ⌘K) all join
+one shared resume per session, including after switching to another session and
+back: one request and one failure with Retry. The host dot and the Resume
+notices show its progress; the terminal's Resume shows only its own click. The Files and Pull Requests views say the sandbox is starting while it
+runs or the server reports its launch.
 
 **Message recovery:** send the first prompt while a runner is starting, or send
 another message after its runner restarts. Also open a sub-agent's conversation
@@ -2453,7 +2459,7 @@ feature overrides cannot enable unavailable ticket routes.
   `retry_session`, spins the chip and menu dots with no toast, and turns them
   green once `/health` reports the host online. Sibling tests cover a failed
   wake's error toast and Reconnect host retry, a session opened mid-wake, and a
-  wake whose stage outlasts its limit. Recalling an old prompt with ↑ leaves
+  wake whose stage outlasts the time limit. Recalling an old prompt with ↑ leaves
   it asleep and typing a prompt past five characters wakes it, in
   `test_typing_a_prompt_prewarms_asleep_sandbox` of the same file; the
   threshold, once-per-draft and browser-only command rules are in
@@ -2463,6 +2469,9 @@ feature overrides cannot enable unavailable ticket routes.
   drawers), and the one-wake-per-session sharing are covered by
   `web/src/hooks/useSandboxAutoWake.test.ts`,
   `web/src/hooks/useSessionReconnect.test.ts`,
+  `web/src/pages/ChatPage.sandboxWake.test.tsx`,
+  `web/src/grid/GridSessionPane.test.tsx`,
+  `web/src/store/sandboxResume.test.ts`,
   `web/src/shell/WorkspacePanel.test.tsx`, and
   `web/src/shell/AppShell.test.tsx`. None of them resume a live
   sandbox.

@@ -365,7 +365,8 @@ import { useChatInPanes } from "@/shell/panesViewGate";
 import { UNTITLED_CONVERSATION_LABEL } from "@/shell/sidebarNav";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
 import { ResumeWithDirectoryDialog } from "@/shell/ResumeWithDirectoryDialog";
-import { useSessionReconnect, wakeSandboxSession } from "@/hooks/useSessionReconnect";
+import { useSessionReconnect } from "@/hooks/useSessionReconnect";
+import { resumeSandbox, resumeSandboxOrThrow } from "@/store/sandboxResume";
 import {
   canAutoWakeSandbox,
   useSandboxAutoWake,
@@ -1038,7 +1039,6 @@ export function ChatPage() {
     conversationsLoaded,
   );
   const reconnectHostId = activeSession?.hostId ?? activeConv?.host_id ?? null;
-  const reconnectHostOnline = useSessionHostOnline(effectiveConvId ?? undefined);
   const {
     reconnect,
     reconnectsArca,
@@ -1052,7 +1052,6 @@ export function ChatPage() {
     hostId: reconnectHostId,
     hostName: hostRows?.find((row) => row.host_id === reconnectHostId)?.name,
     hostResumable: activeSession?.hostResumable ?? false,
-    hostOnline: reconnectHostOnline,
     isOwner: isOwnerLevel(permissionLevel),
   });
   // A message to an offline Arca host reconnects it from the desktop and waits
@@ -1202,8 +1201,8 @@ export function ChatPage() {
   // A sub-agent has no sidebar row, so until its snapshot loads nothing says it takes input.
   const approvalsReadOnly =
     readOnlyReason !== null || (activeSession == null && activeConv == null);
-  // Explicit host-requiring view actions (Files, Changes, Pull Requests) and typing
-  // a prompt wake an asleep sandbox through Reconnect host; merely opening a session does not.
+  // Explicit host-requiring view actions (file links, Files, Changes, Pull Requests) and typing
+  // a prompt wake an asleep sandbox through its shared resume; merely opening a session does not.
   // The snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
   const sandboxAutoWakeAllowed: boolean | null =
@@ -1217,7 +1216,9 @@ export function ChatPage() {
           canEdit: isEditorLevel(permissionLevel) && readOnlyReason === null && !subAgentLabel,
           status: activeSession.status,
         });
-  useSandboxAutoWake(sessionConvId, sandboxAutoWakeAllowed, () => void reconnect());
+  useSandboxAutoWake(sessionConvId, sandboxAutoWakeAllowed, () => {
+    if (sessionConvId) void resumeSandbox(sessionConvId);
+  });
   // Once present, the live session snapshot is authoritative. Memoized so the
   // derived props it feeds (modelPickerKind, effortLevels, wrapperLabel) keep a
   // stable identity across the switch's re-render burst.
@@ -1515,7 +1516,7 @@ interface MainAgentSurfaceProps {
   onShowReconnectHelp: () => void;
   /** Sending reconnects the offline Arca host, so the composer stays enabled. */
   sendReconnectsArca: boolean;
-  /** Reconnect host is waking this session's sandbox; the composer host dot spins. */
+  /** This session's shared sandbox resume is running; the composer host dot spins. */
   sandboxStarting: boolean;
   agents: Agent[] | undefined;
   selectedAgentId: string | null;
@@ -1953,9 +1954,9 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
       onShowReconnectHelp();
       return;
     }
-    // An asleep sandbox joins any wake already on its way, so Resume never races it.
+    // An asleep sandbox joins its shared resume, so Resume never races another wake.
     if (liveness.kind === "host_asleep") {
-      await wakeSandboxSession(conversationId);
+      await resumeSandboxOrThrow(conversationId);
       return;
     }
     const result = await retrySession(conversationId);
@@ -2364,7 +2365,7 @@ interface ComposerProps {
    * enabled while `unreachable`, and the placeholder says so.
    */
   sendReconnectsArca?: boolean;
-  /** Reconnect host is waking this session's sandbox; the host badge's dot spins. */
+  /** This session's shared sandbox resume is running; the host badge's dot spins. */
   sandboxStarting?: boolean;
   /**
    * Open the reconnect help dialog. Always wired to the status line's host
