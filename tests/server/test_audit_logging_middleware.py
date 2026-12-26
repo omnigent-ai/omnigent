@@ -155,8 +155,15 @@ def test_resolve_audit_route_preserves_mount_matching() -> None:
     assert _resolve_audit_route(request) == ("workspace", "/workspace", None)
 
 
+@pytest.mark.parametrize(
+    "has_iter_route_contexts",
+    [True, False],
+    ids=["iter_route_contexts", "without_iter_route_contexts"],
+)
 @pytest.mark.asyncio
-async def test_route_templates_keep_path_converters_on_included_routes() -> None:
+async def test_route_templates_keep_path_converters_on_included_routes(
+    monkeypatch: pytest.MonkeyPatch, has_iter_route_contexts: bool
+) -> None:
     """Start row, end row and metric label agree on one template, ``:path`` intact.
 
     fastapi 0.162 serves included routes through their original route objects
@@ -167,6 +174,10 @@ async def test_route_templates_keep_path_converters_on_included_routes() -> None
     from fastapi import APIRouter
 
     from omnigent.server.app import request_route_template_for_metrics
+
+    if not has_iter_route_contexts:
+        # fastapi 0.137.0 and 0.137.1 add include markers but lack this helper.
+        monkeypatch.delattr("fastapi.routing.iter_route_contexts", raising=False)
 
     template_inside_request: str | None = None
     files = APIRouter()
