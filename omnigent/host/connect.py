@@ -938,6 +938,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_TELEMETRY_ENABLED",
         # Preserve the harness stderr opt-in through daemon and runner hops.
         "OMNIGENT_HARNESS_STDERR_ENABLED",
+        # Exact model IDs opted in to receive MCP images from the OpenAI Agents harness.
+        "HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS",
         # Runner release flags must survive CLI -> daemon -> runner.
         "OMNIGENT_FEATURES",
         # Idle-reap windows and the human-wait hold the runner reads at boot

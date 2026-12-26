@@ -7494,6 +7494,7 @@ def test_host_settings_survive_daemon_and_runner_hops(
     from omnigent.cli import _build_host_daemon_env
 
     selectors = {
+        "HARNESS_OPENAI_AGENTS_IMAGE_TOOL_MODELS": "vision-model",
         "OMNIGENT_HOST_SANDBOX_BACKEND": "phoenix-kubernetes",
         "GLAB_CONFIG_DIR": str(tmp_path / "glab"),
         "GITLAB_HOST": "git.example.test:8443",
