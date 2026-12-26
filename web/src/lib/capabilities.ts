@@ -102,6 +102,7 @@ export type FeatureKey =
   | "shared_session_updates_socket"
   | "reduced_ui_polling"
   | "factory"
+  | "factory_board_push"
   | "terminal_theme_colors"
   | "terminal_file_upload"
   | "comparison_patch_diffs"

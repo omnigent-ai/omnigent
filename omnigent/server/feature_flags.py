@@ -103,6 +103,7 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
+    FACTORY_BOARD_PUSH = "factory_board_push"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
@@ -703,6 +704,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Show Agent Factory starter cards on the New session homepage",
         owner="web",
         review_by_release="0.29.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_BOARD_PUSH,
+        description="Push coalesced ticket changes to subscribed Factory boards",
+        owner="server",
+        review_by_release="0.33.0",
     ),
     FeatureDefinition(
         feature=Feature.FLOATING_COMPOSER,

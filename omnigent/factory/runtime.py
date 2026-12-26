@@ -274,6 +274,7 @@ class TicketActivityHint:
     project_id: str
     ticket_ids: frozenset[str] | None
     remote: bool = False
+    ticket_stages: dict[str, str | None] | None = None
 
 
 def _tell_activity(runtime: Any, hint: TicketActivityHint) -> None:
@@ -1451,14 +1452,23 @@ class FactoryRuntime:
         return stop
 
     def ticket_activity_hinted(
-        self, project_id: str, ticket_ids: Iterable[str] | None = None
+        self,
+        project_id: str,
+        ticket_ids: Iterable[str] | None = None,
+        *,
+        ticket_stages: dict[str, str | None] | None = None,
     ) -> None:
         """Tell activity listeners *ticket_ids* (or every ticket of the project) may have
         moved, after the write commits. Runs no query."""
         ids = None if ticket_ids is None else frozenset(ticket_ids)
         if ids is not None and not ids:
             return
-        _tell_activity(self, TicketActivityHint(current_workspace_id(), project_id, ids))
+        _tell_activity(
+            self,
+            TicketActivityHint(
+                current_workspace_id(), project_id, ids, ticket_stages=ticket_stages
+            ),
+        )
 
     def on_settings_changed(self, listener: Callable[[SettingsHint], None]) -> Callable[[], None]:
         """Call *listener* with a hint after each committed settings write on this server.
@@ -1482,7 +1492,11 @@ class FactoryRuntime:
         _tell_settings(self, SettingsHint(current_workspace_id(), project_id))
 
     def ticket_activity_received(
-        self, workspace_id: int, project_id: str, ticket_ids: Iterable[str] | None = None
+        self,
+        workspace_id: int,
+        project_id: str,
+        ticket_ids: Iterable[str] | None = None,
+        ticket_stages: dict[str, str | None] | None = None,
     ) -> None:
         """Tell activity listeners about a hint another server sent, marked ``remote``.
 
@@ -1493,7 +1507,12 @@ class FactoryRuntime:
         ids = None if ticket_ids is None else frozenset(ticket_ids)
         if ids is not None and not ids:
             return
-        _tell_activity(self, TicketActivityHint(workspace_id, project_id, ids, remote=True))
+        _tell_activity(
+            self,
+            TicketActivityHint(
+                workspace_id, project_id, ids, remote=True, ticket_stages=ticket_stages
+            ),
+        )
 
     def ticket_events_written(
         self, ticket: Ticket | TicketEvent, events: Sequence[TicketEvent] = ()
@@ -1519,7 +1538,10 @@ class FactoryRuntime:
         _tell_activity(
             self,
             TicketActivityHint(
-                change.workspace_id, change.project_id, frozenset((change.ticket_id,))
+                change.workspace_id,
+                change.project_id,
+                frozenset((change.ticket_id,)),
+                ticket_stages={ticket.id: ticket.stage_id} if isinstance(ticket, Ticket) else None,
             ),
         )
 
@@ -2712,7 +2734,7 @@ class FactoryRuntime:
         delete_ticket_files(self, project_id, ticket_id)
         deleted = self.tickets.delete_ticket(project_id, ticket_id)
         if deleted:
-            self.ticket_activity_hinted(project_id, (ticket_id,))
+            self.ticket_activity_hinted(project_id, (ticket_id,), ticket_stages={ticket_id: None})
         return deleted
 
     def project_cleanup_users(self, project: Project) -> list[str]:

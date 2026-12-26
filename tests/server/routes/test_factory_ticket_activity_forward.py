@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from pathlib import Path
@@ -28,14 +29,16 @@ from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
 from omnigent.server import shutdown_state
 from omnigent.server.auth import LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from tests._helpers.polling import poll_until
-from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket, _watching
+from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket
 from tests.server.routes.test_factory_ticket_updates_ws import board as board
 from tests.server.routes.test_factory_ticket_updates_ws import (
     factory_fast_rescan as factory_fast_rescan,
 )
+from tests.server.routes.test_session_updates_ws import _recv_until
 from tests.server.routes.test_session_updates_ws import fast_rescan as fast_rescan
-from tests.server.test_factory_access import AS_ALICE, _app, _shares
+from tests.server.test_factory_access import AS_ALICE, AS_BOB, _app, _shares
 
 PLANE_TOKEN = "test-plane-token"
 
@@ -72,6 +75,28 @@ def _mock_peer(status: list[int]) -> tuple[HttpTicketActivity, list[str]]:
     return HttpTicketActivity(client), paths
 
 
+def _assert_stage_free_full_refresh(
+    socket: Any,
+    forwarded: list[dict[str, Any]],
+    project: str,
+    ticket: str,
+    *,
+    forwarded_before: int,
+) -> None:
+    """Wait for one forwarded batch and its full-refresh frame; the ticket carries no stage."""
+    deadline = time.monotonic() + 5
+    while len(forwarded) <= forwarded_before and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert len(forwarded) > forwarded_before
+    assert _recv_until(socket, {"board_ticket_changed"}, deadline=deadline) == {
+        "type": "board_ticket_changed",
+        "project_id": project,
+        "ticket_ids": None,
+    }
+    assert forwarded[-1]["ticket_ids"] == [ticket]
+    assert ticket not in (forwarded[-1].get("ticket_stages") or {})
+
+
 @pytest.mark.usefixtures("factory_fast_rescan")
 def test_a_write_on_one_server_reaches_another_servers_socket_without_a_rescan(
     board: Any, db_uri: str, tmp_path: Path
@@ -80,18 +105,59 @@ def test_a_write_on_one_server_reaches_another_servers_socket_without_a_rescan(
     receiver, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
     receiver.state.factory_updates_rescan_seconds = lambda: -1
+    receiver.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push"}
+    )
+    plane = _plane_client(receiver)
+    forwarded: list[dict[str, Any]] = []
+    plane.event_hooks["request"].append(
+        lambda request: forwarded.append(json.loads(request.content))
+    )
     writer, _provider = _app(
         db_uri,
         tmp_path / "writer",
         "factory,factory_ticket_activity_forward",
-        ticket_activity_peer=HttpTicketActivity(_plane_client(receiver)),
+        ticket_activity_peer=HttpTicketActivity(plane),
     )
-    socket, initial = _watching(client, project, ticket)
+    socket = client.websocket_connect(
+        f"/v1/projects/{project}/factory/updates", headers=AS_BOB
+    ).__enter__()
     try:
+        socket.send_json(
+            {
+                "type": "watch",
+                "board": True,
+                "tickets": [{"project_id": project, "ticket_id": ticket}],
+            }
+        )
+        ack = _recv_until(socket, {"board_subscribed"}, deadline=time.monotonic() + 5)
+        assert ack == {"type": "board_subscribed", "project_id": project, "active": True}
+        initial = _next_ticket(socket, deadline=time.monotonic() + 5)
         with TestClient(writer) as writer_client:
             response = _comment(writer_client, project, ticket, "Written on the other server")
             assert response.status_code == 200, response.text
             changed = _next_ticket(socket, deadline=time.monotonic() + 5)
+            board_frame = _recv_until(
+                socket, {"board_ticket_changed"}, deadline=time.monotonic() + 5
+            )
+            assert board_frame == {
+                "type": "board_ticket_changed",
+                "project_id": project,
+                "tickets": [{"id": ticket, "stage_id": "open"}],
+            }
+            # Batch A: two different stages in one batch must forward no stage for the ticket.
+            for stage in ("done", "review", "done"):
+                writer.state.factory.ticket_activity_hinted(
+                    project, (ticket,), ticket_stages={ticket: stage}
+                )
+            _assert_stage_free_full_refresh(socket, forwarded, project, ticket, forwarded_before=1)
+            # Batch B: a stage-less hint, then a staged one, must not restore a stage.
+            writer.state.factory.ticket_activity_hinted(project, (ticket,))
+            for stage in ("done", "done"):
+                writer.state.factory.ticket_activity_hinted(
+                    project, (ticket,), ticket_stages={ticket: stage}
+                )
+            _assert_stage_free_full_refresh(socket, forwarded, project, ticket, forwarded_before=2)
     finally:
         socket.__exit__(None, None, None)
     assert changed == {**initial, "position": initial["position"] + 1}

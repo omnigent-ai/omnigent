@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 import uuid
@@ -20,6 +21,7 @@ from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketSto
 from omnigent.factory.work_rules import work_rules_fingerprint
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, DeploymentGate, resolve_feature_flags
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -64,21 +66,39 @@ def board(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("remote", [False, True])
-@pytest.mark.parametrize("project_socket", [False, True])
+@pytest.mark.parametrize(
+    ("remote", "project_socket", "board_traffic"),
+    [
+        (remote, project_socket, False)
+        for remote in (False, True)
+        for project_socket in (False, True)
+    ]
+    + [pytest.param(True, True, True, id="missed_hint_with_board_traffic")],
+)
 # Real socket isolation and resume guard transport wiring that a local helper review misses.
 def test_ticket_writes_reach_shared_viewers_and_reconnect(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, remote: bool, project_socket: bool
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    remote: bool,
+    project_socket: bool,
+    board_traffic: bool,
 ) -> None:
     app, client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
     if not remote:
         # The writer wake must deliver even with no useful rescan interval.
         monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 60)
+    if board_traffic:
+        app.state.feature_flags = resolve_feature_flags(
+            {FEATURES_ENV_VAR: "factory,factory_board_push"}
+        )
+        monkeypatch.setattr(ticket_updates, "BOARD_COALESCE_S", 0)
     watch = {
         "type": "watch",
         "session_ids": [],
         "tickets": [{"project_id": project, "ticket_id": ticket}],
+        **({"board": True} if board_traffic else {}),
     }
     actor = EventActor(user_id=ALICE)
     path = f"/v1/projects/{project}/factory/updates" if project_socket else "/v1/factory/updates"
@@ -88,24 +108,50 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         assert snapshot["items"] == []
         initial = _next_ticket(socket)
         deadline = None if remote else time.monotonic() + 15
-        if remote:
-            # An independent store writes the shared DB without this runtime's wake.
-            SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
-                project,
-                ticket,
-                actor=actor,
-                edit=lambda _project, _ticket, _event: TicketChange(
-                    comment={"text": "Remote write"}
-                ),
-            )
-        else:
-            response = client.post(
-                f"/v1/projects/{project}/tickets/{ticket}/comments",
-                json={"text": "Local write"},
-                headers=AS_ALICE,
-            )
-            assert response.status_code == 200, response.text
-        changed = _next_ticket(socket, deadline=deadline)
+        traffic = None
+        if board_traffic:
+            unrelated = uuid.uuid4().hex
+
+            async def publish_board_traffic() -> None:
+                while True:
+                    app.state.factory.ticket_activity_hinted(
+                        project, [unrelated], ticket_stages={unrelated: "open"}
+                    )
+                    await asyncio.sleep(0.005)
+
+            traffic = socket.portal.start_task_soon(publish_board_traffic)
+        try:
+            if board_traffic:
+                _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 2)
+            if remote:
+                # An independent store writes the shared DB without this runtime's wake.
+                SqlAlchemyProjectTicketStore(db_uri).edit_ticket(
+                    project,
+                    ticket,
+                    actor=actor,
+                    edit=lambda _project, _ticket, _event: TicketChange(
+                        comment={"text": "Remote write"}
+                    ),
+                )
+            else:
+                response = client.post(
+                    f"/v1/projects/{project}/tickets/{ticket}/comments",
+                    json={"text": "Local write"},
+                    headers=AS_ALICE,
+                )
+                assert response.status_code == 200, response.text
+            if board_traffic:
+                changed = _recv_until(
+                    socket,
+                    {"ticket_activity", "ticket_removed"},
+                    max_frames=1000,
+                    deadline=time.monotonic() + 2,
+                )
+            else:
+                changed = _next_ticket(socket, deadline=deadline)
+        finally:
+            if traffic is not None:
+                traffic.cancel()
         assert changed == {**initial, "position": initial["position"] + 1}
         if remote:
             _shares(db_uri, project, None)
@@ -120,6 +166,233 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
     assert app.state.factory._activity_by_project == {}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize(
+    ("enabled", "change"),
+    [(False, "comment"), *[(True, change) for change in ("comment", "stage", "ask", "new")]],
+)
+def test_board_only_socket_pushes_changes_when_enabled(
+    board: Any, db_uri: str, enabled: bool, change: str
+) -> None:
+    app, client, project, ticket = board
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push" if enabled else "factory"}
+    )
+    _shares(db_uri, project, LEVEL_READ)
+    with client.websocket_connect(
+        f"/v1/projects/{project}/factory/updates", headers=AS_BOB
+    ) as socket:
+        with recorded_statements(db_uri) as statements:
+            socket.send_json({"type": "watch", "session_ids": [], "tickets": [], "board": True})
+            assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
+            assert receive_json_before(socket, time.monotonic() + 15) == {
+                "type": "board_subscribed",
+                "project_id": project,
+                "active": enabled,
+            }
+            if not enabled:
+                for _ in range(2):
+                    assert (
+                        receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+                    )
+        if not enabled:
+            assert statements == []
+        assert bool(app.state.factory._activity_by_project) is enabled
+        path = f"/v1/projects/{project}/tickets/{ticket}"
+        changed = ticket
+        if change == "comment":
+            response = client.post(
+                path + "/comments", json={"text": "Another user's comment"}, headers=AS_ALICE
+            )
+        elif change == "stage":
+            response = client.patch(path, json={"stage_id": "in_progress"}, headers=AS_ALICE)
+        elif change == "ask":
+            response = client.patch(
+                path,
+                json={
+                    "add_labels": [{"key": "needs-human", "value": "Choose wording"}],
+                    "comment": f"@{BOB} Which wording should we use?",
+                },
+                headers=AS_ALICE,
+            )
+        else:
+            response = client.post(
+                f"/v1/projects/{project}/tickets", json={"title": "New ticket"}, headers=AS_ALICE
+            )
+            if response.status_code == 200:
+                changed = response.json()["id"]
+        assert response.status_code == 200, response.text
+        if enabled:
+            frame = _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 15)
+            assert frame == {
+                "type": "board_ticket_changed",
+                "project_id": project,
+                "tickets": [
+                    {
+                        "id": changed,
+                        "stage_id": "in_progress" if change == "stage" else "open",
+                    }
+                ],
+            }
+        else:
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+    assert app.state.factory._activity_by_project == {}
+
+
+@pytest.mark.usefixtures("factory_fast_rescan")
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "union",
+        "same_stage",
+        "conflicting_stages",
+        "overflow",
+        "project",
+        "legacy",
+        "delete",
+        "revoke",
+        "lost_revoke",
+        "disable",
+        "owner_flag",
+    ],
+)
+def test_board_push_coalesces_and_stops_on_access_or_flag_changes(
+    board: Any, db_uri: str, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, ticket = board
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push"}
+    )
+    _shares(db_uri, project, LEVEL_READ)
+    with client.websocket_connect(
+        f"/v1/projects/{project}/factory/updates", headers=AS_BOB
+    ) as socket:
+        socket.send_json({"type": "watch", "session_ids": [], "board": True})
+        assert receive_json_before(socket, time.monotonic() + 15)["type"] == "snapshot"
+        assert receive_json_before(socket, time.monotonic() + 15) == {
+            "type": "board_subscribed",
+            "project_id": project,
+            "active": True,
+        }
+        ids = [ticket, *[uuid.uuid4().hex for _ in range(50 if kind == "overflow" else 2)]]
+        if kind == "disable":
+            app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+        if kind == "owner_flag":
+            monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _owner: False)
+        if kind == "lost_revoke":
+            # Change the real grant without publishing the revocation hint.
+            _shares(db_uri, project, None)
+        if kind == "revoke":
+            found = app.state.factory.project(project)
+            assert found is not None
+            app.state.factory.revoke_project(found, BOB, actor=ALICE)
+
+        async def publish() -> None:
+            if kind in {"same_stage", "conflicting_stages"}:
+                for stage in ("done", "review" if kind == "conflicting_stages" else "done"):
+                    app.state.factory.ticket_activity_hinted(
+                        project, [ticket], ticket_stages={ticket: stage}
+                    )
+                return
+            if kind != "delete":
+                for changed in ids:
+                    app.state.factory.ticket_activity_hinted(
+                        project, [changed], ticket_stages={changed: "open"}
+                    )
+            if kind == "project":
+                app.state.factory.ticket_activity_hinted(project)
+            elif kind == "legacy":
+                app.state.factory.ticket_activity_hinted(project, [ticket])
+            elif kind == "delete":
+                app.state.factory.delete_ticket(project, ticket)
+
+        socket.portal.call(publish)
+        if kind in {"revoke", "lost_revoke", "disable", "owner_flag"}:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                received = receive_json_before(socket, time.monotonic() + 15)
+                assert received["type"] == "heartbeat" or received == {
+                    "type": "board_subscribed",
+                    "project_id": project,
+                    "active": False,
+                }
+            assert app.state.factory._activity_by_project == {}
+        else:
+            frame = _recv_until(socket, {"board_ticket_changed"}, deadline=time.monotonic() + 15)
+            assert frame == {
+                "type": "board_ticket_changed",
+                "project_id": project,
+                **(
+                    {"ticket_ids": None}
+                    if kind in {"overflow", "project", "legacy", "conflicting_stages"}
+                    else {
+                        "tickets": [
+                            {
+                                "id": changed,
+                                "stage_id": {"delete": None, "same_stage": "done"}.get(
+                                    kind, "open"
+                                ),
+                            }
+                            for changed in sorted(
+                                [ticket] if kind in {"same_stage", "delete"} else ids
+                            )
+                        ]
+                    }
+                ),
+            }
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                assert receive_json_before(socket, time.monotonic() + 15)["type"] == "heartbeat"
+    assert app.state.factory._activity_by_project == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_registration", [False, True])
+async def test_board_listener_lifecycle_stays_off_loop_and_joins_registration(
+    board: Any, monkeypatch: pytest.MonkeyPatch, cancel_registration: bool
+) -> None:
+    app, _client, project, _ticket = board
+    runtime = app.state.factory
+    entered, release = threading.Event(), threading.Event()
+    original = runtime.watch_ticket_activity
+    loop_thread = threading.get_ident()
+
+    def held(listener: Any, projects: Any) -> None:
+        assert threading.get_ident() != loop_thread
+        if projects:
+            entered.set()
+            assert release.wait(10)
+        original(listener, projects)
+
+    monkeypatch.setattr(runtime, "watch_ticket_activity", held)
+    watcher = ticket_updates.SocketBoard(runtime, ALICE, project, lambda: True, lambda: None)
+    registration = asyncio.create_task(watcher.watch({"board": True}, {}))
+    cleanup = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        if cancel_registration:
+            registration.cancel()
+        cleanup = asyncio.create_task(watcher.close())
+        await asyncio.sleep(0)
+        assert not cleanup.done()
+        release.set()
+        if cancel_registration:
+            with pytest.raises(asyncio.CancelledError):
+                await registration
+        else:
+            assert await registration
+        await cleanup
+        assert runtime._activity_by_project == {}
+    finally:
+        release.set()
+        await asyncio.gather(registration, return_exceptions=True)
+        if cleanup is not None:
+            await cleanup
+        await watcher.close()
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -430,16 +703,50 @@ async def test_project_watch_bounds_foreign_entries(
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
-@pytest.mark.parametrize("access", ["shared", "non_member", "owner_disabled"])
+@pytest.mark.parametrize(
+    ("access", "combined", "disable_at"),
+    [
+        (access, combined, None)
+        for access in ("shared", "non_member", "owner_disabled")
+        for combined in (False, True)
+    ]
+    + [
+        pytest.param("shared", True, 2, id="disable_before_project_access"),
+        pytest.param("shared", True, 3, id="disable_after_project_access"),
+    ],
+)
 def test_project_socket_checks_access_on_watch(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, access: str
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    access: str,
+    combined: bool,
+    disable_at: int | None,
 ) -> None:
     app, client, project, ticket = board
+    monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 60)
+    monkeypatch.setattr(ticket_updates, "BOARD_COALESCE_S", 0)
+    app.state.feature_flags = resolve_feature_flags(
+        {FEATURES_ENV_VAR: "factory,factory_board_push"}
+    )
     if access != "non_member":
         _shares(db_uri, project, LEVEL_READ)
     if access == "owner_disabled":
         monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user: user == BOB)
         assert app.state.factory.may_be_enabled()
+    board_gate_checks = 0
+    if disable_at is not None:
+        deployment_gate_enabled = ticket_updates.deployment_gate_enabled
+
+        def disable_board_push(gate: DeploymentGate, name: str) -> bool:
+            nonlocal board_gate_checks
+            if name == "factory_board_push":
+                board_gate_checks += 1
+                if board_gate_checks == disable_at:
+                    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
+            return deployment_gate_enabled(gate, name)
+
+        monkeypatch.setattr(ticket_updates, "deployment_gate_enabled", disable_board_push)
     path = f"/v1/projects/{project}/factory/updates"
     with (
         recorded_statements(db_uri) as statements,
@@ -447,16 +754,74 @@ def test_project_socket_checks_access_on_watch(
     ):
         assert statements == []
         socket.send_json(
-            {"type": "watch", "tickets": [{"project_id": project, "ticket_id": ticket}]}
+            {
+                "type": "watch",
+                "tickets": [{"project_id": project, "ticket_id": ticket}],
+                **({"board": True} if combined else {}),
+            }
         )
         assert socket.receive_json() == {"type": "snapshot", "items": []}
+        if combined:
+            assert socket.receive_json() == {
+                "type": "board_subscribed",
+                "project_id": project,
+                "active": access == "shared" and disable_at is None,
+            }
         deadline = time.monotonic() + 5
         frame = receive_json_before(socket, deadline)
         if access == "shared":
             assert frame["type"] == "ticket_activity"
             assert frame["ticket_id"] == ticket
+            access_reads = 1
+            assert sum("FROM projects" in sql for sql in statements) == access_reads, statements
+            assert sum("FROM project_identities" in sql for sql in statements) == access_reads, (
+                statements
+            )
+            assert sum("FROM project_shares" in sql for sql in statements) == access_reads, (
+                statements
+            )
+            if disable_at is not None:
+                assert board_gate_checks == disable_at
+                assert (
+                    len(app.state.factory._activity_by_project[(current_workspace_id(), project)])
+                    == 1
+                )
+                for _ in range(2):
+                    assert receive_json_before(socket, deadline)["type"] == "heartbeat"
+                response = client.post(
+                    f"/v1/projects/{project}/tickets/{ticket}/comments",
+                    json={"text": "Activity after board push stops"},
+                    headers=AS_ALICE,
+                )
+                assert response.status_code == 200, response.text
+                assert _next_ticket(socket, deadline=deadline) == {
+                    **frame,
+                    "position": frame["position"] + 1,
+                }
+            elif combined:
+                # Record only the wake, after the independent write has committed.
+                _remote_comment(db_uri, project, ticket)
+                statements.clear()
+
+                async def publish() -> None:
+                    app.state.factory.ticket_activity_received(
+                        current_workspace_id(), project, [ticket], {ticket: "open"}
+                    )
+
+                socket.portal.call(publish)
+                changed = _recv_until(socket, {"ticket_activity"}, deadline=deadline)
+                assert changed == {**frame, "position": frame["position"] + 1}
+                assert _recv_until(socket, {"board_ticket_changed"}, deadline=deadline) == {
+                    "type": "board_ticket_changed",
+                    "project_id": project,
+                    "tickets": [{"id": ticket, "stage_id": "open"}],
+                }
+                assert sum("FROM projects" in sql for sql in statements) == 1, statements
         else:
             assert frame == {"type": "ticket_removed", "project_id": project, "ticket_id": ticket}
+            assert sum("FROM projects" in sql for sql in statements) == 1, statements
+            assert sum("FROM project_identities" in sql for sql in statements) <= 1, statements
+            assert sum("FROM project_shares" in sql for sql in statements) <= 1, statements
             for _ in range(2):
                 assert receive_json_before(socket, deadline)["type"] == "heartbeat"
 

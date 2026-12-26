@@ -131,6 +131,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "pull_request_open_in_omnigent": False,
         "pull_request_metadata_sdk": False,
         "factory": False,
+        "factory_board_push": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,

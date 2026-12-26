@@ -153,6 +153,7 @@ class FakeTransport implements UpdatesTransport {
   connected = false;
   watched: string[] = [];
   tickets: TicketWatch[] = [];
+  board = false;
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
     this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
@@ -191,9 +192,17 @@ class FakeTransport implements UpdatesTransport {
     const ticketsChanged =
       options?.tickets !== undefined &&
       ticketWatchesKey(options.tickets) !== ticketWatchesKey(this.tickets);
-    if (unchanged && !ticketsChanged && options?.force !== true && options?.forceTickets !== true)
+    const boardChanged = options?.board !== undefined && options.board !== this.board;
+    if (
+      unchanged &&
+      !ticketsChanged &&
+      !boardChanged &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
       return;
     this.watched = watched;
+    if (options?.board !== undefined) this.board = options.board;
     if (options?.tickets !== undefined) this.tickets = options.tickets;
     this.watches.push([...watched].sort());
     if (this.serverLags) this.unanswered.push(watched);
@@ -429,6 +438,32 @@ describe("SharedSessionUpdates", () => {
     },
   );
 
+  it("shares board subscriptions alongside ticket watches and removes the last board interest", async () => {
+    const first = openTab([]);
+    await settle();
+    const second = openTab([]);
+    await settle();
+    second.updates.setWatchedBoard(true);
+    expect(first.transport.board).toBe(true);
+    const ticket = { project_id: "project", ticket_id: "ticket" };
+    first.updates.setWatchedTickets([ticket]);
+    expect(first.transport.board).toBe(true);
+    const frame = {
+      type: "board_ticket_changed",
+      project_id: "project",
+      tickets: [{ id: "ticket", stage_id: "open" }],
+    } as const;
+    first.transport.push({ ...frame, tickets: [...frame.tickets] });
+    expect(second.frames.at(-1)).toEqual(frame);
+    const ack = { type: "board_subscribed", project_id: "project", active: true } as const;
+    first.transport.push(ack);
+    expect(second.frames.at(-1)).toEqual(ack);
+
+    second.updates.setWatchedBoard(false);
+    expect(first.transport.board).toBe(false);
+    expect(first.transport.tickets).toEqual([ticket]);
+  });
+
   it("avoids unchanged follower snapshots but re-acknowledges fresh ticket subscribers", async () => {
     const first = openTab(["a", "b"]);
     await settle();
@@ -504,7 +539,7 @@ describe("SharedSessionUpdates", () => {
     expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 5 });
   });
 
-  it("receives fresh ticket acknowledgements after the covering snapshot resets health", async () => {
+  it("receives fresh board and ticket acknowledgements after the covering snapshot resets health", async () => {
     const first = openTab(["leader"]);
     await settle();
     const second = openTab(["follower"]);
@@ -512,19 +547,25 @@ describe("SharedSessionUpdates", () => {
     await vi.advanceTimersByTimeAsync(LEADER_SILENCE_MS);
     const ticket = { project_id: "project", ticket_id: "ticket" };
     second.updates.setWatchedTickets([ticket]);
+    second.updates.setWatchedBoard(true);
+    const boardAck = { type: "board_subscribed", project_id: "project", active: true } as const;
     second.transport.setConnected(true);
+    second.transport.push(boardAck);
     second.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
     first.transport.push({ type: "heartbeat" });
     const watches = first.transport.watches.length;
     expect(first.transport.tickets).toEqual([ticket]);
+    expect(first.transport.board).toBe(true);
     second.frames.length = 0;
     first.transport.push({ type: "snapshot", items: [row("leader")] });
+    first.transport.push(boardAck);
     expect(second.transport.running).toBe(false);
     expect(second.frames).toEqual([
       { type: "ticket_subscriptions_reset" },
       { type: "snapshot", items: [] },
+      boardAck,
     ]);
-    // A combined server watch sends its ticket acknowledgements after its snapshot.
+    // Ticket watermarks follow the snapshot and board acknowledgement.
     first.transport.push({ type: "ticket_activity", ...ticket, position: 4 });
     expect(second.frames.at(-1)).toEqual({ type: "ticket_activity", ...ticket, position: 4 });
     expect(first.transport.watches).toHaveLength(watches);

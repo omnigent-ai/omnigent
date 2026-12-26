@@ -93,6 +93,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "pull_request_open_in_omnigent": False,
         "pull_request_metadata_sdk": False,
         "factory": False,
+        "factory_board_push": False,
         "terminal_theme_colors": False,
         "terminal_file_upload": False,
         "comparison_patch_diffs": True,
@@ -197,7 +198,9 @@ def test_explicit_disable_wins_and_preserves_other_features(override: str, featu
     } - {feature}
 
 
-@pytest.mark.parametrize("feature", ["usage_page", "canvas", "claude_empty_stdin_shell"])
+@pytest.mark.parametrize(
+    "feature", ["usage_page", "canvas", "claude_empty_stdin_shell", "factory_board_push"]
+)
 def test_default_off_features_can_also_be_explicitly_disabled(feature: str) -> None:
     flags = resolve_feature_flags({FEATURES_ENV_VAR: f"{feature},-{feature}"})
 
@@ -313,6 +316,13 @@ def test_chat_composer_codemirror_is_an_opt_in_frontend_feature() -> None:
 
     assert flags.enabled(Feature.CHAT_COMPOSER_CODEMIRROR)
     assert flags.frontend_dict()["chat_composer_codemirror"] is True
+
+
+def test_factory_board_push_is_an_opt_in_frontend_feature() -> None:
+    assert resolve_feature_flags({}).frontend_dict()["factory_board_push"] is False
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory_board_push"})
+    assert flags.enabled(Feature.FACTORY_BOARD_PUSH)
+    assert flags.frontend_dict()["factory_board_push"] is True
 
 
 def test_workspace_sidebar_v2_is_an_opt_in_frontend_feature() -> None:

@@ -799,6 +799,36 @@ describe("sharing the updates socket between tabs", () => {
     socket.stop();
   });
 
+  it("keeps a board watch when ticket watches change and forwards board frames", async () => {
+    stubBrowser(false, true);
+    await loadTab();
+    const { resolveServerInfo } = await import("./capabilities");
+    const { showFactoryProject, watchTicketActivity } = await import("./ticketActivityUpdates");
+    await resolveServerInfo();
+    const listener = vi.fn();
+    const leave = showFactoryProject("project", listener);
+    const socket = latestWs();
+    socket.open();
+    expect(new URL(socket.url).pathname).toBe("/v1/projects/project/factory/updates");
+    expect(socket.sent.at(-1)).toEqual({ type: "watch", session_ids: [], board: true });
+    const stopTicket = watchTicketActivity({ project_id: "project", ticket_id: "ticket" }, vi.fn());
+    expect(socket.sent.at(-1)).toMatchObject({ board: true });
+    socket.emit({
+      type: "board_ticket_changed",
+      project_id: "project",
+      tickets: [{ id: "ticket", stage_id: "open" }],
+    });
+    expect(listener.mock.calls[0][0]).toEqual({
+      type: "board_ticket_changed",
+      project_id: "project",
+      tickets: [{ id: "ticket", stage_id: "open" }],
+    });
+    stopTicket();
+    expect(socket.closeCount).toBe(0);
+    leave();
+    expect(socket.closeCount).toBe(1);
+  });
+
   it.each([true, false])(
     "only connects for ticket subscribers and follows project switches with capability %s",
     async (projectUpdates) => {

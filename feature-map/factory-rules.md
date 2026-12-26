@@ -194,8 +194,33 @@ subscription closes with the application code 4020, and the web settings socket 
 it until its watchers or project change. Factory turned off for the deployment or the owner ends a
 subscription at its heartbeat, or when a pending hint is dispatched, with the same code. A failed
 ownership check closes with 1011, and the reconnect re-reads settings when it reopens. The
-subscription itself runs no periodic settings poll. Other viewers never opt in. Ticket writes
-don't push a project-level frame yet. Shared projects receive the same Home guidance. Current, uncapped roles can read and maintain only the linked Home through the shared-project exception; owner-wide Space listing and non-Home reads, records, publishing and deletion remain owner-private. Before linking, only the current Lead can create a new Home candidate, show it beside its own session, upload revisions and publish it once. The server records the candidate's project and creating session; publication closes this build exception until the Lead links the Space as Home. Other roles cannot create or build unlinked candidates. Revisions that roles write through the shared-project exception cannot declare `sessions.read` or `tickets.read`.
+subscription itself runs no periodic settings poll. Other viewers never opt in. Shared projects receive the same Home guidance. Current, uncapped roles can read and maintain only the linked Home through the shared-project exception; owner-wide Space listing and non-Home reads, records, publishing and deletion remain owner-private. Before linking, only the current Lead can create a new Home candidate, show it beside its own session, upload revisions and publish it once. The server records the candidate's project and creating session; publication closes this build exception until the Lead links the Space as Home. Other roles cannot create or build unlinked candidates. Revisions that roles write through the shared-project exception cannot declare `sessions.read` or `tickets.read`.
+
+With default-off `factory_board_push` on, a visible board subscribes to coalesced ticket
+changes, including tickets outside loaded pages. Access is checked off-loop at subscription
+and before every outgoing batch (three bounded SQL reads per shared viewer, two per owner);
+lost revocation hints cannot bypass it. The existing 30-second heartbeat checks live flags
+without SQL and stops disabled subscriptions. Hints carry stages without ticket reads.
+The client debounces for one second and finishes each batch before the next. Up to five
+IDs refresh the summary and every loaded page of affected source/destination lanes, rebuilding
+cursors sequentially; small hints leave search and groups until another reconciliation.
+Each ordinary lane page reads tickets and read-state: single-page comments/moves typically
+cost three/five HTTP requests. Larger, overflow, project-wide, unknown-stage and null-stage
+deletion batches refresh all active board queries, including search/groups and every loaded
+page. There are no per-ticket GETs or fixed request ceiling. Cross-replica delivery requires
+existing `factory_ticket_activity_forward` configuration and peer routing.
+An acknowledged watch changes beta safety polling from 30 to 60 seconds; it includes groups
+and excludes search. Missing/denied acknowledgements, old replicas, drops and resets retain
+or restore 30 seconds. The local clock and 60-second unknown-state protection remain.
+Hidden tabs/boards release their board subscription, ignore frames and session-driven board
+refreshes, and pause safety polling; sent requests may finish. Visibility return causes one
+full catch-up; reconnect causes one after a new positive acknowledgement, including active
+search/groups. Busy push can cost more than polling despite halving idle reads. With the
+flag off, a board-only tab opens no Factory ticket socket and adds no board-push reads;
+the owner's separate settings connection remains independent. Tests:
+`web/src/projectHome/FactorySmokeJourneys.test.tsx` and
+`tests/server/routes/test_factory_ticket_updates_ws.py`.
+
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 

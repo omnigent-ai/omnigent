@@ -198,6 +198,14 @@ class TicketActivityRequest(BaseModel):
         default=None, max_length=MAX_TICKET_ACTIVITY_IDS
     )
 
+    ticket_stages: (
+        dict[
+            Annotated[str, Field(min_length=1, max_length=64)],
+            Annotated[str, Field(min_length=1, max_length=64)] | None,
+        ]
+        | None
+    ) = Field(default=None, max_length=MAX_TICKET_ACTIVITY_IDS)
+
 
 class TicketActivityPeer(Protocol):
     """Deliver a hint to the server holding a project's open board sockets."""

@@ -11,6 +11,7 @@ const subscriptions = new Map<string, { ticket: TicketWatch; count: number }>();
 
 let projectTimer: ReturnType<typeof setTimeout> | undefined;
 let displayedProjectId: string | null = null;
+let boardSubscriptions = 0;
 
 function applyProject(): void {
   clearTimeout(projectTimer);
@@ -22,7 +23,7 @@ function applyProject(): void {
 
 function updateProject(projectId: string | null): void {
   displayedProjectId = projectId;
-  if (subscriptions.size === 0) {
+  if (subscriptions.size === 0 && boardSubscriptions === 0) {
     applyProject();
     return;
   }
@@ -30,10 +31,24 @@ function updateProject(projectId: string | null): void {
   projectTimer = setTimeout(applyProject, 500);
 }
 
-/** The displayed board selects the route. Only ticket subscriptions own the connection. */
-export function showFactoryProject(projectId: string): () => void {
+/** Select the project route, optionally retaining a board subscription. */
+export function showFactoryProject(
+  projectId: string,
+  listener?: (frame: SessionUpdatesFrame) => void,
+): () => void {
   updateProject(projectId);
-  return () => updateProject(null);
+  if (!listener) return () => updateProject(null);
+  boardSubscriptions += 1;
+  const unsubscribe = factoryUpdatesSocket.subscribe(listener);
+  factoryUpdatesSocket.setWatchedBoard(true);
+  factoryUpdatesSocket.start();
+  return () => {
+    unsubscribe();
+    boardSubscriptions -= 1;
+    factoryUpdatesSocket.setWatchedBoard(boardSubscriptions > 0);
+    if (boardSubscriptions === 0 && subscriptions.size === 0) factoryUpdatesSocket.stop();
+    updateProject(null);
+  };
 }
 
 let settingsWatchers = 0;
@@ -90,7 +105,7 @@ export function watchTicketActivity(
     entry.count -= 1;
     if (entry.count === 0) subscriptions.delete(key);
     factoryUpdatesSocket.setWatchedTickets([...subscriptions.values()].map((item) => item.ticket));
-    if (subscriptions.size === 0) {
+    if (subscriptions.size === 0 && boardSubscriptions === 0) {
       factoryUpdatesSocket.stop();
       if (projectTimer !== undefined) applyProject();
     }
