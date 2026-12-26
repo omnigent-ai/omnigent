@@ -1495,6 +1495,54 @@ async def test_opencode_model_switch_records_last_applied_model(
 
 
 @pytest.mark.asyncio
+async def test_codex_native_model_options_is_not_ready_when_no_app_server_listens(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A state file left behind by a stopped app-server answers not-ready, without a traceback.
+
+    The state names a loopback port nothing listens on, and this runner owns no
+    app-server for the session, as after a reaped pane or a runner restart.
+    """
+    import socket
+
+    conv_id = "7c1d9e44a3b2456f8d0e1f2a3b4c5d6e"
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+    app, _ = await _build_app_for_spec(_harness_spec("codex-native"))
+
+    with caplog.at_level(logging.WARNING):
+        async with _runner_client(app) as client:
+            create_resp = await client.post(
+                "/v1/sessions",
+                json={"session_id": conv_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            assert create_resp.status_code == 201, create_resp.text
+            bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(conv_id)
+            codex_native_bridge.write_bridge_state(
+                bridge_dir,
+                codex_native_bridge.CodexNativeBridgeState(
+                    session_id=conv_id,
+                    socket_path=f"ws://127.0.0.1:{closed_port}",
+                    thread_id="thread_codex",
+                    codex_home=str(tmp_path / "codex-home"),
+                ),
+            )
+
+            resp = await client.get(f"/v1/sessions/{conv_id}/codex-model-options")
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json() == {
+        "error": "codex_native_model_options_failed",
+        "detail": "Codex-native model options are not ready yet.",
+    }
+    assert "Codex-native model/list failed" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_codex_native_model_options_returns_503_until_bridge_state_exists(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
