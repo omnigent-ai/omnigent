@@ -17,6 +17,7 @@ import { useDraggable } from "@dnd-kit/core";
 import { HandIcon, MessageSquareIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket, TicketLabel } from "@/lib/factoryApi";
@@ -206,6 +207,8 @@ export interface TicketCardProps {
   >;
   dragging?: boolean;
   desktopPresentation?: boolean;
+  /** The drag overlay's copy: its chips and agents take no pointer, so they show no tooltip. */
+  dragPreview?: boolean;
 }
 
 /** A compact board card using only data already included in the ticket list response. */
@@ -221,8 +224,12 @@ export function TicketCard({
   linkProps,
   dragging = false,
   desktopPresentation = false,
+  dragPreview = false,
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
+  const overlayLinkProps = dragPreview
+    ? undefined
+    : { ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) };
   const descriptionId = useId();
   const metadataId = (part: string) => `${descriptionId}-${part}`;
   const statusContext = useCardStatus();
@@ -296,6 +303,9 @@ export function TicketCard({
         <span id={metadataId("number")} className="contents">
           <FactoryTicketNumberLabel number={ticket.number} />
         </span>
+        <span id={metadataId("activity")} className="ml-auto inline-flex">
+          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
+        </span>
       </span>
       <span className="flex items-start gap-2">
         <span
@@ -309,9 +319,6 @@ export function TicketCard({
         </span>
         <span id={metadataId("cancelled")} className="sr-only">
           {cancelled && "Cancelled"}
-        </span>
-        <span id={metadataId("activity")} className="contents">
-          {!needsYou && <TicketCardActivity status={ticket.card_status} />}
         </span>
       </span>
       <span id={metadataId("ask")} className="contents">
@@ -331,15 +338,16 @@ export function TicketCard({
         ticket={ticket}
         askShown={Boolean(chipAsk)}
         descriptionId={descriptionId}
-        chipLinkProps={{ ...linkProps, to: projectTicketPanelSearch(ticket.id, searchParams) }}
+        chipLinkProps={overlayLinkProps}
       />
       <TicketCardStall
         ticketId={ticket.id}
         status={ticket.card_status}
         descriptionId={metadataId("stall")}
       />
-      <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
-        <span className="flex min-w-0 items-center gap-2">
+      {/* On a narrow card, the agents and working line wrap below the time and owner. */}
+      <span className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span className="flex shrink-0 items-center gap-2">
           <span id={metadataId("updated")} className="shrink-0 whitespace-nowrap">
             <SessionUpdatedLabel updatedAt={ticket.updated_at} />
           </span>
@@ -349,9 +357,13 @@ export function TicketCard({
             </span>
           )}
         </span>
-        <span className="flex shrink-0 items-center gap-2">
+        <span className="ml-auto flex min-w-0 items-center justify-end gap-2">
           <span id={metadataId("agents")} className="contents">
-            <TicketCardAgents status={ticket.card_status} activityMark={!needsYou} />
+            <TicketCardAgents
+              status={ticket.card_status}
+              activityMark={!needsYou}
+              linkProps={overlayLinkProps}
+            />
           </span>
           {(ticket.comment_count > 0 || unread) && (
             <span
@@ -440,7 +452,7 @@ function TicketCardChips({
   ticket: Ticket;
   askShown: boolean;
   descriptionId: string;
-  chipLinkProps: TicketCardChipLinkProps;
+  chipLinkProps: TicketCardChipLinkProps | undefined;
 }) {
   const labels = useMemo(() => {
     const kind = ticket.labels.find((label) => label.key === "kind");
@@ -493,6 +505,7 @@ const LABEL_OVERFLOW_CLASS =
 type TicketCardChipLinkProps = Pick<ComponentProps<typeof Link>, "to"> &
   NonNullable<TicketCardProps["linkProps"]>;
 
+/** A label chip; with the card's link it also opens the ticket and shows its full text on hover. */
 function TicketCardLabelChip({
   label,
   chipLinkProps,
@@ -500,12 +513,11 @@ function TicketCardLabelChip({
   label: TicketLabel;
   chipLinkProps?: TicketCardChipLinkProps;
 }) {
-  return (
+  const badge = (
     <Badge
       variant="secondary"
-      className={cn(LABEL_CHIP_CLASS, chipLinkProps && "relative")}
+      className={cn(LABEL_CHIP_CLASS, chipLinkProps && "pointer-events-auto relative z-10")}
       style={{ maxWidth: `${TICKET_LABEL_MAX_WIDTH_RATIO * 100}%` }}
-      title={ticketCardLabelText(label)}
     >
       <span className="truncate">
         {label.key === "kind" ? (
@@ -522,11 +534,24 @@ function TicketCardLabelChip({
           {...chipLinkProps}
           aria-hidden
           tabIndex={-1}
-          title={ticketCardLabelText(label)}
           className="pointer-events-auto absolute inset-0 z-10"
         />
       )}
     </Badge>
+  );
+  if (!chipLinkProps) return badge;
+  return (
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>{badge}</TooltipTrigger>
+        <TooltipContent
+          {...CARD_TOOLTIP_GUARDS}
+          className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+        >
+          {ticketCardLabelText(label)}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
@@ -535,14 +560,13 @@ function TicketCardFittedLabels({
   chipLinkProps,
 }: {
   labels: TicketLabel[];
-  chipLinkProps: TicketCardChipLinkProps;
+  chipLinkProps: TicketCardChipLinkProps | undefined;
 }) {
   const rowRef = useRef<HTMLSpanElement>(null);
   const measureRef = useRef<HTMLSpanElement>(null);
   const [fit, setFit] = useState<{
     labels: TicketLabel[];
     count: number;
-    truncated: boolean[];
   } | null>(null);
   useLayoutEffect(() => {
     const row = rowRef.current;
@@ -550,7 +574,7 @@ function TicketCardFittedLabels({
     if (!row || !measure) return;
     const chips = [...measure.querySelectorAll<HTMLElement>("[data-label-measure]")];
     const overflows = [...measure.querySelectorAll<HTMLElement>("[data-overflow-measure]")];
-    let previous: { count: number; truncated: boolean[] } | undefined;
+    let previous: number | undefined;
     function update() {
       const count = fitTicketLabels(
         chips.map((chip) => chip.firstElementChild!.getBoundingClientRect().width),
@@ -558,17 +582,9 @@ function TicketCardFittedLabels({
         parseFloat(getComputedStyle(row!).columnGap) || 0,
         overflows.map((chip) => chip.getBoundingClientRect().width),
       );
-      const truncated = chips.map((chip) => {
-        const text = chip.firstElementChild!.firstElementChild!;
-        return text.scrollWidth > text.clientWidth;
-      });
-      if (
-        previous?.count === count &&
-        truncated.every((value, index) => value === previous!.truncated[index])
-      )
-        return;
-      previous = { count, truncated };
-      setFit({ labels, count, truncated });
+      if (previous === count) return;
+      previous = count;
+      setFit({ labels, count });
     }
     update();
     const observer = new ResizeObserver(update);
@@ -584,14 +600,8 @@ function TicketCardFittedLabels({
         data-slot="ticket-card-label-rows"
         className="flex max-h-[3.375rem] min-w-0 flex-wrap items-center gap-1.5 overflow-hidden"
       >
-        {labels.slice(0, count).map((label, index) => (
-          <TicketCardLabelChip
-            key={label.key}
-            label={label}
-            chipLinkProps={
-              fit?.labels === labels && fit.truncated[index] ? chipLinkProps : undefined
-            }
-          />
+        {labels.slice(0, count).map((label) => (
+          <TicketCardLabelChip key={label.key} label={label} chipLinkProps={chipLinkProps} />
         ))}
         {count < labels.length && <TicketCardLabels labels={labels.slice(count)} />}
       </span>

@@ -92,6 +92,7 @@ from omnigent.harness_plugins import (
     native_provider_for_key,
 )
 from omnigent.host.launch_audit import request_client_audit_attributes
+from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
@@ -119,6 +120,10 @@ from omnigent.server import (
     spaces,
     workflows,
 )
+from omnigent.server.activity_logging import (
+    ServerActivityObserver,
+    install_server_activity_observer,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -135,6 +140,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
@@ -392,6 +398,7 @@ class ServerInfoResponse(BaseModel):
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
+    comment_sharing_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -408,6 +415,10 @@ class ServerInfoResponse(BaseModel):
     # Whether ``POST /v1/inbox/items/mark-read`` marks unread items read in bounded
     # batches; a caller repeats it with the returned cursor until that is null.
     inbox_mark_all_read: bool = False
+    # Whether the same batch call takes ``dismiss: true`` and closes open
+    # (unread or read) items with the ``not_now`` resolution, atomically
+    # open-only.
+    inbox_dismiss_all: bool = False
     # Whether the deployment offers the proactive agent to this caller; each
     # user's own on/off state is at ``GET /v1/proactive-agent/settings``.
     proactive_agent_available: bool = False
@@ -499,6 +510,9 @@ class ServerInfoResponse(BaseModel):
     # POST /v1/sessions/{id}/managed-host moves a session onto a new sandbox;
     # absent on older servers, which clients treat as unsupported.
     move_to_managed_sandbox: bool = False
+    # POST /v1/sessions/{id}/managed-host accepts ``sandbox_profile_id`` for a
+    # session with no host; older servers reject the field.
+    managed_host_sandbox_profile: bool = False
     # User agents (`omnigent agent add`, GET /v1/agents?scope=user); absent on
     # older servers, which clients treat as unsupported.
     agent_install: bool = False
@@ -2698,6 +2712,7 @@ def create_app(
     ) = None,
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
+    comment_sharing: bool | Callable[[], bool] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -2740,6 +2755,7 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    activity_observer: ServerActivityObserver | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2987,6 +3003,15 @@ def create_app(
         :func:`~omnigent.server.server_config.parse_filesystem_attachment_policy`).
         A callable is evaluated per request. ``None`` uses the server config
         key of the same name, read at startup.
+    :param comment_sharing: Whether comment-only (level 5) grants may be
+        created. When disabled, such grants are rejected (403) and the Share
+        modal hides the Comment option; existing comment grants keep working.
+        Accepts a static bool, a zero-arg callable resolved per request, or
+        ``None`` — which follows the ``comment_sharing`` release feature in
+        ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
+        ``comment_sharing_enabled``.
+        Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
+        build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -3019,6 +3044,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
+    :param activity_observer: Receives a log of each operation
+        :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3027,6 +3054,10 @@ def create_app(
         raise ValueError("plane must be session, project or all")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
+    conversation_store.saved_message_delivery_enabled = lambda: deployment_gate_enabled(
+        lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
+        "saved_message_delivery",
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3208,6 +3239,7 @@ def create_app(
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
+    install_server_activity_observer(activity_observer)
 
     def factory_background_open() -> bool:
         """Read live at each pass; the Factory loops of every plane do no work while it is off."""
@@ -3336,6 +3368,12 @@ def create_app(
         # Limit FastAPI sync work independently of asyncio's default executor.
         from anyio import to_thread as _to_thread
 
+        from omnigent.server.child_questions import (
+            start_child_question_registrations,
+            stop_child_question_registrations,
+        )
+
+        start_child_question_registrations()
         _to_thread.current_default_thread_limiter().total_tokens = 200
 
         # Warn about dropped framing sources and log the effective policy once at startup.
@@ -3775,6 +3813,7 @@ def create_app(
         finally:
             if remove_ticket_activity_forwarder is not None:
                 await asyncio.to_thread(remove_ticket_activity_forwarder)
+            await stop_child_question_registrations()
             if froze_startup_heap:
                 # Lets a process that outlives this server (tests, embedders) collect it.
                 gc.unfreeze()
@@ -3797,6 +3836,7 @@ def create_app(
             session_triggers.configure(None)
             await pull_request_refresher.aclose()
             await stop_factory_retention()
+            await runner_session_initializer.shutdown()
             if app.state.factory is not None:
                 await app.state.factory.stop_role_starts()
             await app.state.role_session_create.aclose()
@@ -3868,9 +3908,9 @@ def create_app(
         conversation_store,
         permission_store=permission_store,
         auth_provider=auth_provider,
+        project_store=project_store,
     )
-    # This runs on every route that names a session: while Factory is on, an agent can't
-    # reach sessions in another project.
+    # Apply Factory isolation to every route that names a session.
     app = FastAPI(
         title="Omnigent Server",
         lifespan=_lifespan,
@@ -4162,6 +4202,7 @@ def create_app(
             ),
             agent_store=agent_store,
             agent_cache=agent_cache,
+            scheduled_task_store=scheduled_task_store,
             artifact_store=artifact_store,
             file_store=file_store,
             comment_store=comment_store,
@@ -4564,6 +4605,18 @@ def create_app(
             else filesystem_attachment_allowed_extensions
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
+    if comment_sharing is None:
+        # The feature provider is resolved at each use, unlike OMNIGENT_FEATURES,
+        # which is read at startup, so an embedded deployment can answer live.
+        app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
+            Feature.COMMENT_SHARING
+        )
+    elif callable(comment_sharing):
+        _comment_callable = comment_sharing
+        app.state.comment_sharing = lambda: bool(_comment_callable())
+    else:
+        _comment_static = bool(comment_sharing)
+        app.state.comment_sharing = lambda: _comment_static
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -4598,6 +4651,9 @@ def create_app(
         ),
     )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
+    # Lets session responses show the comment level only to clients that
+    # advertise it (older bundles would read 5 as edit/owner).
+    app.add_middleware(ClientCapabilitiesMiddleware)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
     # outermost WS middleware — a forbidden origin is closed without even
@@ -4745,12 +4801,13 @@ def create_app(
         )
         if getattr(exc, "details", None):
             error["details"] = exc.details
-        # A rate limit says when to retry, as the server's own 429s do. It relays a
-        # limit that work for this request hit, not a server budget, so it names no
-        # ``error.limit``.
+        # Relay a rate limit's hint without claiming a server budget. Parent answers
+        # use a short retry delay while their delivery attempt finishes.
         headers = (
             {"Retry-After": str(_rate_limited_retry_after_s(exc))}
             if exc.code == ErrorCode.RATE_LIMITED
+            else {"Retry-After": "2"}
+            if exc.code == ErrorCode.PARENT_ANSWER_IN_FLIGHT
             else None
         )
         return JSONResponse(status_code=exc.http_status, content={"error": error}, headers=headers)
@@ -5486,6 +5543,9 @@ def create_app(
         # grant is allowed. Independent of sharing_mode — drives whether the
         # Share modal shows the "Public access" toggle.
         public_sharing_enabled = app.state.public_sharing()
+        # comment_sharing_enabled: whether comment-only grants may be created —
+        # drives whether the Share modal offers the Comment level.
+        comment_sharing_enabled = app.state.comment_sharing()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5583,6 +5643,7 @@ def create_app(
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
+                "comment_sharing_enabled": comment_sharing_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,
@@ -5608,6 +5669,7 @@ def create_app(
                 "session_fork_workspaces": True,
                 "session_bundle_model_override": True,
                 "move_to_managed_sandbox": True,
+                "managed_host_sandbox_profile": True,
                 "agent_install": agent_store.supports_user_agents,
                 "agent_detail": True,
                 "agent_config_edit": agent_store.supports_config_edit
@@ -5697,6 +5759,7 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "inbox_items_available": app.state.inbox_items_available(),
                 "inbox_mark_all_read": app.state.inbox_items_available(),
+                "inbox_dismiss_all": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
                 "branding": branding_snapshot.config(),
@@ -5844,10 +5907,11 @@ def create_app(
             )
             if plane == "all"
             else None,
+            # The session plane serves the identity-session routes on a split deployment.
             register_role_session_stop=(
                 lambda handler: setattr(app.state, "role_session_stop", handler)
             )
-            if plane == "all"
+            if plane != "project"
             else None,
             register_session_interrupt=(
                 lambda handler: setattr(app.state, "session_interrupt", handler)
@@ -6149,12 +6213,37 @@ def create_app(
             )
             account_store.attach_spaces(app.state.deleted_account_spaces)
 
-        def _home_router(space_id: str, project_id: str, viewer_id: str) -> Any:
+        def _home_router(
+            space_id: str,
+            project_id: str | None,
+            viewer_id: str,
+            session_id: str | None,
+            reads: HomeSpaceReads,
+        ) -> Any:
             # Read at each lookup: the Factory runtime and the Spaces flag are set up around here.
             factory_runtime = getattr(app.state, "factory", None)
-            if factory_runtime is None or not app.state.spaces_available():
+            if (
+                factory_runtime is None
+                or not app.state.spaces_available()
+                or not factory_runtime.enabled_for(viewer_id)
+            ):
                 return None
-            return home_space_router_session(factory_runtime, project_id, space_id, viewer_id)
+            conversation = None
+            if project_id is None:
+                if session_id is None:
+                    return None
+                conversation = reads.conversation(conversation_store, session_id)
+                if conversation is None or conversation.project_id is None:
+                    return None
+                project_id = conversation.project_id
+            return home_space_router_session(
+                factory_runtime,
+                project_id,
+                space_id,
+                viewer_id,
+                conversation=conversation,
+                reads=reads,
+            )
 
         app.include_router(
             spaces.create_spaces_router(

@@ -1261,6 +1261,42 @@
         "title": "ChartSource",
         "type": "object"
       },
+      "ChildQuestionWake": {
+        "description": "The parent reservation and deadline a runner is trying to announce.",
+        "properties": {
+          "conversation_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "elicitation_id": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Elicitation Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "double",
+            "title": "Expires At",
+            "type": "number"
+          },
+          "generation": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Generation",
+            "type": "string"
+          }
+        },
+        "required": [
+          "conversation_id",
+          "elicitation_id",
+          "generation",
+          "expires_at"
+        ],
+        "title": "ChildQuestionWake",
+        "type": "object"
+      },
       "ChildSessionList": {
         "description": "Paginated list of child sessions; `data` is a page of `ChildSessionSummary`.",
         "properties": {
@@ -4357,6 +4393,18 @@
             "title": "Call Id",
             "type": "string"
           },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the tool was interrupted before completing.",
+            "title": "Cancelled"
+          },
           "output": {
             "description": "The tool's string result.",
             "title": "Output",
@@ -4392,10 +4440,14 @@
             "type": "boolean"
           },
           "level": {
-            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage.",
+            "description": "Numeric permission level: `1` = read, `2` = edit, `3` = manage, `5` = comment.",
+            "enum": [
+              1,
+              2,
+              3,
+              5
+            ],
             "format": "int64",
-            "maximum": 3.0,
-            "minimum": 1.0,
             "title": "Level",
             "type": "integer"
           },
@@ -5610,7 +5662,7 @@
       },
       "MarkAllReadRequest": {
         "additionalProperties": false,
-        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\n`agent_id` limits the mark to one posting agent's items, as the web\nInbox does on that agent's tab. Each call marks one bounded batch; pass the\nreply's `next_cursor` as `after` until it is `null`.",
+        "description": "Body for `POST /v1/inbox/items/mark-read`.\n\nOne bounded batch of the owner's items; `agent_id` scopes it to one\nposting agent, `dismiss` closes open items with `not_now` instead of\nmarking them read, and `after`/`newer_than` bound the walk's range.",
         "properties": {
           "after": {
             "anyOf": [
@@ -5635,6 +5687,23 @@
               }
             ],
             "title": "Agent Id"
+          },
+          "dismiss": {
+            "default": false,
+            "title": "Dismiss",
+            "type": "boolean"
+          },
+          "newer_than": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Newer Than"
           }
         },
         "title": "MarkAllReadRequest",
@@ -6853,7 +6922,7 @@
             "type": "string"
           },
           "level": {
-            "description": "Numeric permission level (1=read, 2=edit, 3=manage).",
+            "description": "Numeric permission level (1=read, 2=edit, 3=manage, 4=owner, 5=comment). A comment grant reads as 1 to clients that don't advertise the comment level.",
             "format": "int64",
             "title": "Level",
             "type": "integer"
@@ -8600,6 +8669,23 @@
             "title": "Description",
             "type": "string"
           },
+          "harnesses": {
+            "anyOf": [
+              {
+                "items": {
+                  "maxLength": 100,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harnesses"
+          },
           "id": {
             "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
             "title": "Id",
@@ -9101,6 +9187,10 @@
             "title": "Comment Anchor Metadata",
             "type": "boolean"
           },
+          "comment_sharing_enabled": {
+            "title": "Comment Sharing Enabled",
+            "type": "boolean"
+          },
           "databricks_features": {
             "title": "Databricks Features",
             "type": "boolean"
@@ -9177,6 +9267,11 @@
             "title": "Harness Install Enabled",
             "type": "boolean"
           },
+          "inbox_dismiss_all": {
+            "default": false,
+            "title": "Inbox Dismiss All",
+            "type": "boolean"
+          },
           "inbox_items_available": {
             "default": false,
             "title": "Inbox Items Available",
@@ -9204,6 +9299,11 @@
               }
             ],
             "title": "Login Url"
+          },
+          "managed_host_sandbox_profile": {
+            "default": false,
+            "title": "Managed Host Sandbox Profile",
+            "type": "boolean"
           },
           "managed_sandboxes_enabled": {
             "title": "Managed Sandboxes Enabled",
@@ -9678,6 +9778,7 @@
           "enabled_connections",
           "sharing_mode",
           "public_sharing_enabled",
+          "comment_sharing_enabled",
           "server_version",
           "smart_routing_enabled",
           "smart_routing_sources",
@@ -11270,6 +11371,18 @@
             "description": "Optional per-event LLM model override used when this event starts a fresh agent turn. Distinct from the session's bound agent; it substitutes for the agent spec's `llm.model` for that turn.",
             "title": "Model Override"
           },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Optional identity limiting a runner wake to a live child question."
+          },
           "tools": {
             "anyOf": [
               {
@@ -11648,6 +11761,17 @@
           "call_id": {
             "title": "Call Id",
             "type": "string"
+          },
+          "cancelled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled"
           },
           "created_at": {
             "description": "Unix epoch seconds of creation.",
@@ -12389,7 +12513,7 @@
         "type": "object"
       },
       "SessionList": {
-        "description": "Paginated list of sessions; `data` is a page of `SessionListItem`.",
+        "description": "Session page. Cursors may be opaque; an empty page may still have more results.",
         "properties": {
           "data": {
             "items": {
@@ -12661,7 +12785,7 @@
                 "type": "null"
               }
             ],
-            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled.",
+            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage, `4` = owner, `5` = comment. `None` when permissions are disabled.",
             "title": "Permission Level"
           },
           "project_id": {
@@ -12933,6 +13057,34 @@
             ],
             "description": "Id for the new sandbox host, 32 lowercase hex characters; `None` lets the server mint one.",
             "title": "Host Id"
+          },
+          "sandbox_profile_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sandbox profile for a session with no host and no saved profile, such as an import; `None` takes the provider's default. Only when `GET /v1/info` reports `managed_host_sandbox_profile`.",
+            "title": "Sandbox Profile Id"
+          },
+          "sandbox_profile_revision": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Revision the caller saw for `sandbox_profile_id`; a changed profile is refused with 409.",
+            "title": "Sandbox Profile Revision"
           },
           "sandbox_provider": {
             "anyOf": [
@@ -14587,7 +14739,7 @@
                 "type": "null"
               }
             ],
-            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled (single-user mode without a permission store).",
+            "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage, `4` = owner, `5` = comment. `None` when permissions are disabled (single-user mode without a permission store).",
             "title": "Permission Level"
           },
           "permission_mode": {
@@ -15353,6 +15505,17 @@
             ],
             "default": null,
             "title": "Model Override"
+          },
+          "question_wake": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ChildQuestionWake"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
           },
           "tools": {
             "anyOf": [
@@ -18033,7 +18196,7 @@
                 "type": "null"
               }
             ],
-            "description": "Opt-in that lets people with *view* (read-only) access browse the session's workspace files. `True` turns sharing on, `False` turns it off (back to edit-only, the default), `None` leaves it unchanged. Manage-gated \u2014 it sits with the grant/revoke and public-access controls that decide who can see the session. Never widens absolute-path browsing, which stays owner-only.",
+            "description": "Opt-in that lets people with *view* (read-only) access browse the session's workspace files. `True` turns sharing on, `False` turns it off (back to the default, where browsing needs comment access), `None` leaves it unchanged. Manage-gated \u2014 it sits with the grant/revoke and public-access controls that decide who can see the session. Never widens absolute-path browsing, which stays owner-only.",
             "title": "Share Workspace Files"
           },
           "silent": {
@@ -22047,7 +22210,7 @@
     },
     "/v1/inbox/items/mark-read": {
       "post": {
-        "description": "Mark one batch of the caller's unread items read, and report the unread total after.",
+        "description": "Mark one batch of the caller's unread items read \u2014 or, with\n`dismiss`, close its open items with the `not_now` resolution \u2014 and\nreport the unread total after.",
         "operationId": "mark_inbox_items_read_v1_inbox_items_mark_read_post",
         "requestBody": {
           "content": {
@@ -24774,7 +24937,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions after this session ID in sort order, e.g. `\"conv_abc123\"`.",
+            "description": "Forward cursor, from a prior page's `last_id`.",
             "in": "query",
             "name": "after",
             "required": false,
@@ -24791,7 +24954,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions before this session ID.",
+            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. After Factory is disabled, previously issued private cursors get unmarked stale errors and require a cursor-free restart. Pages may be empty while `has_more` is true. For a private `before` cursor, `has_more` means more pages further back. Raw `before` cursors keep prefix semantics: return the start of the matching prefix, with `has_more` for a longer prefix.",
             "in": "query",
             "name": "before",
             "required": false,
@@ -26472,7 +26635,7 @@
         ]
       },
       "post": {
-        "description": "Create a new review comment.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode.\n\n**Parameters**\n\n- `body` \u2014 Comment payload including path, body text, and the two range fields (start_index, end_index).\n\n**Returns:** The created comment as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission.",
+        "description": "Create a new review comment.\n\nRequires `LEVEL_COMMENT` on the session in multi-user mode.\n\n**Parameters**\n\n- `body` \u2014 Comment payload including path, body text, and the two range fields (start_index, end_index).\n\n**Returns:** The created comment as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks comment permission.",
         "operationId": "add_comment_v1_sessions__session_id__comments_post",
         "parameters": [
           {
@@ -26584,7 +26747,7 @@
     },
     "/v1/sessions/{session_id}/comments/{comment_id}": {
       "delete": {
-        "description": "Delete a comment.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode, and\nadditionally that the caller is the comment's author \u2014 one\ncollaborator may not delete another user's comment.\n\n**Returns:** `{\"deleted\": true}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission, 403 if the caller is not the comment's author, or 404 if the comment is not found or does not belong to this session.",
+        "description": "Delete a comment.\n\nRequires `LEVEL_COMMENT` on the session in multi-user mode, and\nadditionally that the caller is the comment's author \u2014 one\ncollaborator may not delete another user's comment.\n\n**Returns:** `{\"deleted\": true}`.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks comment permission, 403 if the caller is not the comment's author, or 404 if the comment is not found or does not belong to this session.",
         "operationId": "delete_comment_v1_sessions__session_id__comments__comment_id__delete",
         "parameters": [
           {
@@ -26638,7 +26801,7 @@
         ]
       },
       "patch": {
-        "description": "Update a comment's status and/or body text.\n\nRequires `LEVEL_EDIT` on the session in multi-user mode.\nEditing the `body` additionally requires the caller to be the\ncomment's author: rewriting another user's comment is forbidden,\nwhile changing only the `status` (e.g. marking it `\"addressed\"`)\nstays open to any editor as a shared review-workflow action.\n\n**Parameters**\n\n- `body` \u2014 Fields to update; `None` fields are left unchanged.\n\n**Returns:** The updated serialized comment.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks edit permission, 403 if a body edit is attempted on another user's comment, or 404 if the comment is not found.",
+        "description": "Update a comment's status and/or body text.\n\nEditing the `body` requires `LEVEL_COMMENT` on the session in\nmulti-user mode and that the caller is the comment's author:\nrewriting another user's comment is forbidden. Changing the\n`status` (e.g. marking it `\"addressed\"`) requires `LEVEL_EDIT`\nand stays open to any editor as a shared review-workflow action.\n\n**Parameters**\n\n- `body` \u2014 Fields to update; `None` fields are left unchanged.\n\n**Returns:** The updated serialized comment.\n\n**Raises**\n\n- `OmnigentError` \u2014 401/403/404 if the user lacks the required permission, 403 if a body edit is attempted on another user's comment, or 404 if the comment is not found.",
         "operationId": "update_comment_v1_sessions__session_id__comments__comment_id__patch",
         "parameters": [
           {
@@ -27337,7 +27500,7 @@
     },
     "/v1/sessions/{session_id}/managed-host": {
       "post": {
-        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, or a sandbox this server has not configured; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
+        "description": "Move an existing session onto a new server-provisioned sandbox.\n\nThe sandbox counterpart of `POST /v1/hosts/{host_id}/runners`: the\ncaller first releases the session's runner (`PATCH` with\n`runner_id: \"\"`), then this claims the session's runner, registers\nthe background launch a managed create does, and only then drops the\nold host binding. It returns before the sandbox exists. Until the new\nhost binds, the claim keeps any other host from taking the session and\na message sent meanwhile waits for the launch rather than relaunching\non the old host.\n\nA session with no host and no runner (an import, or one a failed move\nleft unbound) has nothing to move from, so the same request attaches a\nsandbox instead: no old host is read or detached, and a failed launch\nleaves the session without a host. Only an attach may choose a sandbox\nprofile, and only for a session with none saved.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionManagedHostRequest`.\n\n**Returns:** The session snapshot, with `host_id` and `workspace` null and `sandbox_status` reporting the launch.\n\n**Raises**\n\n- `OmnigentError` \u2014 403/404 unless the caller owns the session; 400 for a sub-agent or side chat, a session with no agent, one already on a sandbox, a sandbox this server has not configured, or a sandbox profile the session can't take; 409 while a runner is bound, while a sandbox is already starting for a session with no host, if the binding changed during the move, or if `body.host_id` is taken.",
         "operationId": "move_session_to_managed_host_v1_sessions__session_id__managed_host_post",
         "parameters": [
           {
@@ -32208,7 +32371,7 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.\nEvery non-template create by a shared project's Lead is marked as a Home candidate.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {

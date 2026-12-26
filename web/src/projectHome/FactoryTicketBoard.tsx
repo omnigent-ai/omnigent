@@ -124,7 +124,7 @@ import {
   FactorySetupProjectSender,
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
-  useSetupCommandQueued,
+  useSetupCommandPending,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
@@ -155,12 +155,7 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
-import {
-  BOARD_PADDING_PX,
-  collapsedLanes,
-  useLanePreferences,
-  usePhoneLane,
-} from "./factoryBoardLanes";
+import { collapsedLanes, useLanePreferences, usePhoneLane } from "./factoryBoardLanes";
 import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
@@ -977,9 +972,9 @@ function FactoryProjectHome({
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
   );
-  // Only while the sender below is mounted, so a send or a failure always ends it.
-  const setupQueued =
-    useSetupCommandQueued(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
+  // Only while the sender below is mounted, so the command showing or a failure always ends it.
+  const setupPending =
+    useSetupCommandPending(projectId, sessionPanelIdentity?.is_lead ? sessionPanelId : null) &&
     setupEligible;
 
   if (settings.isPending) {
@@ -1255,7 +1250,7 @@ function FactoryProjectHome({
                 <FactorySetupProject projectId={projectId} placement="chat" />
               ) : undefined
             }
-            emptyStatus={setupQueued ? LEAD_STARTING_STATUS : undefined}
+            emptyStatus={setupPending ? LEAD_STARTING_STATUS : undefined}
             back={
               previousPanelIdentity
                 ? {
@@ -1844,22 +1839,17 @@ export function FactoryTicketBoard({
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
   const laneRow = useRef<HTMLDivElement>(null);
-  // The lanes' row, inside its padding.
-  const boardWidth = useElementWidth(laneRow) - 2 * BOARD_PADDING_PX;
-  const fitted =
+  const collapsed =
     searchTerm === "" && !phone
       ? collapsedLanes(
           shown.map((stage) => stage.id),
           preferences,
-          boardWidth > 0 ? boardWidth : null,
-          folded ? 1 : 0,
-          // End lanes someone opened stay open, so active lanes make room.
-          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
-  // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
-  // as strips, which take drops, so no open lane collapses mid-drag.
-  const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  // A drag reveals folded end lanes as strips that take drops; open lanes stay open.
+  if (dragged !== null && !fold.expanded && ends.length > 1) {
+    for (const stage of ends) collapsed.add(stage.id);
+  }
   const dragScope = useRef(viewId);
   useLayoutEffect(() => {
     if (searchTerm === "" && dragScope.current === viewId) return;
@@ -1871,9 +1861,7 @@ export function FactoryTicketBoard({
     pendingDrag.current = false;
     activeTicket.current = null;
     setDragged(null);
-    setDragLayout(null);
   }, [searchTerm, viewId]);
-  const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
   useEffect(() => {
@@ -2035,23 +2023,19 @@ export function FactoryTicketBoard({
           onDragStart={({ active }) => {
             pendingDrag.current = false;
             move.reset();
-            const unfolding = folded ? ends.map((stage) => stage.id) : [];
             activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
-            setDragLayout(new Set([...fitted, ...unfolding]));
             setDragged(activeTicket.current);
           }}
           onDragCancel={() => {
             pendingDrag.current = false;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
           }}
           onDragEnd={({ over }) => {
             pendingDrag.current = false;
             const ticket = activeTicket.current;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
             dragEndedAt.current = Date.now();
             const stageId = over?.data.current?.stageId as string | undefined;
             if (ticket && stageId && stageId !== ticket.stage_id) move.mutate({ ticket, stageId });
@@ -2148,6 +2132,7 @@ export function FactoryTicketBoard({
                   cancelled={false}
                   selected={false}
                   desktopPresentation
+                  dragPreview
                 />
               </div>
             )}

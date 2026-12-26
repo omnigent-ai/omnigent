@@ -304,8 +304,8 @@ describe("ticket card metadata", () => {
     [true, 6, true, "Agents (6+): Builder, Reviewer, Untitled session and 3+ more"],
     [false, 4, false, ""],
   ] as const)(
-    "summarizes row hover details with status enabled=%s, total=%s, capped=%s",
-    (enabled, total, capped, agents) => {
+    "summarizes row hover details and the agents tooltip with status enabled=%s, total=%s, capped=%s",
+    async (enabled, total, capped, agents) => {
       const ticket = cardWith(null);
       const running = {
         session_id: "worker",
@@ -348,9 +348,28 @@ describe("ticket card metadata", () => {
           ? `Owner: Lee Park\nBuilder · working\nWaiting on product approval\n${agents}`
           : "Owner: Lee Park",
       );
-      if (enabled)
+      if (enabled) {
         expect(screen.getByTestId("factory-card-status-text")).not.toHaveAttribute("title");
-      expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+        // The stack sits above the card link, so only its styled tooltip shows there.
+        const trigger = screen.getByTestId("factory-card-agents").parentElement!;
+        const overlay = trigger.querySelector("a")!;
+        expect(trigger).toHaveClass("pointer-events-auto", "relative", "z-10");
+        expect(trigger).not.toHaveAttribute("title");
+        expect(overlay).not.toHaveAttribute("title");
+        if (!capped) {
+          // Its own ticket link carries presses, out of the tab order.
+          expect(overlay).toHaveAttribute("href", link.getAttribute("href"));
+          expect(overlay).toHaveAttribute("tabindex", "-1");
+          const user = userEvent.setup();
+          await user.hover(overlay);
+          expect(await screen.findByRole("tooltip")).toHaveTextContent(agents);
+          await user.click(overlay);
+          expect(screen.getByTestId("card-location")).toHaveTextContent("/?ticket=ticket-stuck");
+        }
+      } else {
+        expect(screen.queryByTestId("factory-card-agents")).toBeNull();
+        expect(link.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
+      }
     },
   );
 
@@ -438,7 +457,7 @@ describe("ticket card metadata", () => {
       expect(chip).toHaveStyle({ maxWidth: "60%" });
       expect(chip.firstElementChild).toHaveClass("truncate");
     }
-    expect(rows.children[1]).toHaveAttribute("title", "assignee: Builder (retired)");
+    expect(rows.children[1]).not.toHaveAttribute("title");
     expect(
       screen.getByRole("link", { name: "Inbox filter by project" }),
     ).toHaveAccessibleDescription(
@@ -453,45 +472,48 @@ describe("ticket card metadata", () => {
     expect(screen.queryByRole("button", { name: /labels/ })).toBeNull();
   });
 
-  it("exposes a truncated visible chip's full title on hover and keeps ticket navigation", async () => {
+  it("shows each chip's full text in a styled tooltip on hover and keeps ticket navigation", async () => {
     const resize = installLabelWidths();
-    let textWidth = 30;
-    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      return this.classList.contains("truncate") ? 80 : 0;
-    });
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
-      this: HTMLElement,
-    ) {
-      return this.classList.contains("truncate") ? textWidth : 0;
-    });
     const user = userEvent.setup();
     renderCard({
       ...cardWith(null),
-      labels: [{ key: "context", value: "Full text of a long label" }],
+      labels: [
+        { key: "context", value: "Full text of a long label" },
+        { key: "priority", value: "High" },
+      ],
     });
     const rows = document.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"]')!;
+    resize(500);
     const chipLink = rows.querySelector("a")!;
     expect(chipLink).not.toBeNull();
     expect(chipLink).toHaveClass("pointer-events-auto", "absolute", "inset-0", "z-10");
-    expect(chipLink.parentElement).toHaveClass("relative");
+    // The chip itself takes the pointer above the card link, or its tooltip never opens.
+    expect(chipLink.parentElement).toHaveClass("pointer-events-auto", "relative", "z-10");
     await user.hover(chipLink);
-    expect(chipLink).toHaveAttribute("title", "context: Full text of a long label");
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "context: Full text of a long label",
+    );
+    expect(screen.getByRole("tooltip").closest('[data-slot="tooltip-content"]')).toHaveClass(
+      "max-w-72",
+      "whitespace-pre-wrap",
+      "wrap-anywhere",
+    );
+    expect(chipLink).not.toHaveAttribute("title");
+    expect(chipLink.parentElement).not.toHaveAttribute("title");
     expect(chipLink).toHaveAttribute("href", "/?ticket=ticket-stuck");
     expect(chipLink).toHaveAttribute("tabindex", "-1");
     expect(screen.getAllByRole("link")).toHaveLength(1);
     expect(screen.getByRole("link")).toHaveAccessibleDescription(
-      /1 label: context: Full text of a long label/,
+      /2 labels: context: Full text of a long label, priority: High/,
     );
+    const nextChipLink = rows.querySelectorAll("a")[1];
+    await user.unhover(chipLink);
+    await user.hover(nextChipLink);
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("priority: High");
+    expect(screen.getByRole("tooltip")).not.toHaveTextContent("context:");
+    await user.unhover(nextChipLink);
     await user.click(chipLink);
     expect(screen.getByTestId("card-location")).toHaveTextContent("/?ticket=ticket-stuck");
-    textWidth = 100;
-    resize(500);
-    expect(rows.querySelector("a")).toBeNull();
-    textWidth = 30;
-    resize(90);
-    expect(rows.querySelector("a")).toHaveAttribute("title", "context: Full text of a long label");
   });
 
   it.each(["hover", "focus", "tap"])(
@@ -729,9 +751,7 @@ describe("ticket card metadata", () => {
     const owner = card.querySelector<HTMLElement>('[data-slot="ticket-card-owner"]')!;
     for (const target of [
       owner,
-      ...["waiting", "activity", "agents"].map((part) =>
-        screen.getByTestId(`factory-card-${part}`),
-      ),
+      ...["waiting", "activity"].map((part) => screen.getByTestId(`factory-card-${part}`)),
     ]) {
       for (
         let element: HTMLElement | null = target;
@@ -1051,8 +1071,121 @@ it("uses sign-off attention wording for a person wait with no responders", () =>
       </CardStatusProvider>
     </QueryClientProvider>,
   );
-  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Sign-off needed$/);
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent(/^Approval needed$/);
 });
+
+/** The footer's screen-reader agent summary beside *stack*, not the card's other sr-only text. */
+function agentsScreenReaderText(stack: HTMLElement) {
+  return stack.parentElement!.parentElement!.querySelector(":scope > .sr-only");
+}
+
+it.each([true, undefined, false])(
+  "keeps nameless agents in the avatar stack with redacted=%s",
+  async (redacted) => {
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents_total: 1,
+      agents: [
+        {
+          session_id: "worker",
+          name: null,
+          identity_id: null,
+          redacted,
+          state: "unknown",
+          last_update: null,
+          raised_ask: false,
+          can_respond: false,
+        },
+      ],
+    };
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    renderCard(ticket);
+    const stack = screen.getByTestId("factory-card-agents");
+    expect(within(stack).getByTestId("factory-session-placeholder")).toHaveClass("bg-card-solid");
+    expect(stack.querySelector(".lucide-bot")).not.toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(within(stack).queryByTestId("factory-card-agents-more")).toBeNull();
+    expect(screen.queryByText(/^1 agent$/)).toBeNull();
+    expect(agentsScreenReaderText(stack)).toHaveTextContent("1 agent.");
+    // The card's hover summary and the stack's tooltip carry the count; hidden sessions stay unnamed.
+    const agentsText = redacted === false ? "Agents (1): Untitled session" : "Agents (1)";
+    expect(screen.getByRole("link", { name: "Inbox filter by project" })).toHaveAttribute(
+      "title",
+      `Session activity unknown\n${agentsText}`,
+    );
+    await userEvent.setup().hover(stack.parentElement!);
+    expect((await screen.findByRole("tooltip")).textContent).toBe(agentsText);
+  },
+);
+
+it.each([
+  { visibility: "readable", name: "Example worker", redacted: false, icon: true },
+  { visibility: "hidden", name: null, redacted: true, icon: false },
+])(
+  "uses a $visibility roleless session's cached harness only when the card names it",
+  ({ name, redacted, icon }) => {
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const client = new QueryClient();
+    client.setQueryData(["session", "worker"], {
+      id: "worker",
+      title: "Private worker title",
+      harness: "codex-native",
+    });
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents_total: 1,
+      agents: [
+        {
+          session_id: "worker",
+          name,
+          identity_id: null,
+          redacted,
+          state: "unknown",
+          last_update: null,
+          raised_ask: false,
+          can_respond: false,
+        },
+      ],
+    };
+    const view = renderCard(ticket, { client });
+    const stack = screen.getByTestId("factory-card-agents");
+    const avatar = within(stack).getByTestId("factory-session-placeholder");
+    expect(avatar).toHaveClass("bg-card-solid");
+    expect(avatar.querySelector('[data-harness-icon="codex"]') !== null).toBe(icon);
+    expect(avatar.querySelector(".lucide-bot") !== null).toBe(!icon);
+    expect(view.container).not.toHaveTextContent("Private worker title");
+    expect(screen.queryByTitle("Codex")).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  { agents: null, total: 2, capped: false, overflow: "+1" },
+  { agents: [], total: 2, capped: false, overflow: "+1" },
+  { agents: null, total: 500, capped: true, overflow: "99+" },
+])(
+  "shows a bot avatar and $overflow when agents=$agents and total=$total",
+  ({ agents, total, capped, overflow }) => {
+    const ticket = cardWith(null);
+    ticket.card_status = {
+      ...ticket.card_status!,
+      agents,
+      agents_total: total,
+      agents_total_capped: capped,
+    };
+    renderCard(ticket);
+    const stack = screen.getByTestId("factory-card-agents");
+    expect(within(stack).getAllByTestId("factory-session-placeholder")).toHaveLength(1);
+    expect(stack.querySelector(".lucide-bot")).not.toBeNull();
+    expect(within(stack).getByTestId("factory-card-agents-more")).toHaveTextContent(overflow);
+    expect(screen.queryByText(`${total}${capped ? "+" : ""} agents`)).toBeNull();
+    expect(agentsScreenReaderText(stack)).toHaveTextContent(`${total}${capped ? "+" : ""} agents.`);
+  },
+);
 
 it("shows a working session's loaded harness and icon without fetching its details", async () => {
   const reads: string[] = [];
@@ -1084,6 +1217,9 @@ it("shows a working session's loaded harness and icon without fetching its detai
     harness: "claude-native",
   });
   const view = renderCard(ticket, { client });
+  expect(
+    within(screen.getByTestId("factory-card-agents")).getByTestId("factory-avatar"),
+  ).toHaveTextContent("CC");
   expect(screen.getByTitle("Claude Code")).toHaveTextContent("Claude Code");
   expect(view.container.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
   expect(view.container).toHaveTextContent("Claude Codeworking");
@@ -1091,10 +1227,10 @@ it("shows a working session's loaded harness and icon without fetching its detai
   const link = screen.getByRole("link", { name: ticket.title });
   expect(link).toHaveAttribute("title", expect.stringContaining("Claude Code"));
   expect(link.getAttribute("title")).not.toContain("claude-native-ui");
-  await userEvent.setup().hover(link);
-  expect(screen.queryByRole("tooltip")).toBeNull();
   // The native hover summary names the session once in activity and once in the agent list.
   expect(link.getAttribute("title")?.match(/Claude Code/g)).toHaveLength(2);
+  await userEvent.setup().hover(screen.getByTestId("factory-card-agents").parentElement!);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(/^Agents \(1\): Claude Code$/);
   act(() =>
     client.setQueryData(["session", "worker"], { id: "worker", harness: "future-harness" }),
   );
