@@ -46,6 +46,7 @@ def test_dev_minor_matches_doc_sync():
         ("0.18-docs", 0, True),
         ("0.18-docs", 2, False),  # commits not yet on main: not published
         ("0.28-docs", 0, False),  # the release in development
+        ("0.29-docs", 0, False),
         ("main", 0, False),
         ("1.2-docs-old", 0, False),
     ],

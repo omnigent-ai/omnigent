@@ -542,6 +542,20 @@ def test_update_conversation_id_expect_placeholder_serializes_racing_writers(
 # ---------------------------------------------------------------------------
 
 
+def test_clear_bridge_state_removes_state(bridge_dir: Path) -> None:
+    """
+    clear_bridge_state removes state.json so read_bridge_state returns None.
+
+    Guards stale-state cleanup: before a new agy launch the old state must
+    be removed so the harness waits for the new state instead of reading
+    stale sidecar coordinates.
+    """
+    _seed_active_turn(bridge_dir, None)
+    assert read_bridge_state(bridge_dir) is not None
+    clear_bridge_state(bridge_dir)
+    assert read_bridge_state(bridge_dir) is None
+
+
 def test_clear_bridge_state_noop_when_absent(bridge_dir: Path) -> None:
     """
     clear_bridge_state is a no-op when state.json does not exist.

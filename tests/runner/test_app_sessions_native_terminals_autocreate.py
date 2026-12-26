@@ -242,6 +242,9 @@ def test_read_relay_policy_config_returns_none_when_session_id_absent(
         # Memory guidance follows the startup instructions in both prompt modes,
         # and replace mode still refuses to launch without author instructions.
         ("resolved", None, [], "MEMORY GUIDANCE"),
+        ("resolved-replace", None, [], "MEMORY GUIDANCE"),
+        ("sdk-missing-replace", None, [], "MEMORY GUIDANCE"),
+        ("resolved-sdk-empty-replace", None, [], "MEMORY GUIDANCE"),
     ],
 )
 async def test_auto_create_pi_terminal_launches_required_terminal(

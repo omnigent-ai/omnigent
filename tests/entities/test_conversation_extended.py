@@ -14,6 +14,7 @@ import pytest
 from pydantic import ValidationError
 
 from omnigent.entities.conversation import (
+    NON_CONTENT_ITEM_TYPES,
     CompactionData,
     Conversation,
     ConversationItem,
@@ -323,6 +324,22 @@ def test_native_tool_data_valid() -> None:
 def test_native_tool_data_empty_item() -> None:
     ntd = NativeToolData(item={})
     assert ntd.item == {}
+
+
+# ── NON_CONTENT_ITEM_TYPES ───────────────────────────
+
+
+def test_non_content_item_types_complete() -> None:
+    """All expected non-content types are present."""
+    expected = {
+        "compaction",
+        "error",
+        "resource_event",
+        "routing_decision",
+        "slash_command",
+        "terminal_command",
+    }
+    assert expected == NON_CONTENT_ITEM_TYPES
 
 
 # ── _validate_type_matches_data ───────────────────────
