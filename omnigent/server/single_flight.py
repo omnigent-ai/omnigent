@@ -38,6 +38,7 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/sessions/[^/]+/live-mcp-servers$",
         r"^/v1/sessions/[^/]+/(child_sessions|descendants|agent_costs)$",
         r"^/v1/sessions/[^/]+/labels$",
+        r"^/v1/sessions/[^/]+/resources/terminals$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
         r"^/v1/sessions/[^/]+/resources/github$",
         r"^/v1/sessions/[^/]+/resources/github/(changes|commits|review-threads)$",

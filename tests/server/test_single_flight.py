@@ -241,14 +241,22 @@ async def test_poll_burst_shares_only_the_same_viewer(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("leaving", ["only", "leader", "follower"])
-async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
-    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str
+@pytest.mark.parametrize("resource", ["files", "terminals"])
+async def test_runner_polls_cancel_only_when_the_last_caller_disconnects(
+    runtime_init: None, db_uri: str, tmp_path: Path, leaving: str, resource: str
 ) -> None:
     # Real route authorization and a blocked remote read expose cancellation ownership races.
     session = _seed_session(db_uri, ALICE)
     app = _build_app(db_uri, tmp_path, None, f"-factory,{POLL_FEATURES}")
     entered, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
     requests = 0
+    payload = {
+        "data": [
+            {"id": "terminal_shell_s1", "type": "terminal", "metadata": {"running": True}}
+            if resource == "terminals"
+            else {"path": "example.py", "status": "modified"}
+        ]
+    }
 
     async def remote(request: httpx.Request) -> httpx.Response:
         nonlocal requests
@@ -259,9 +267,10 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
         except asyncio.CancelledError:
             cancelled.set()
             raise
-        return httpx.Response(200, json={"data": [{"path": "example.py", "status": "modified"}]})
+        return httpx.Response(200, json=payload)
 
-    path = f"/v1/sessions/{session}/resources/environments/default/changes"
+    suffix = "terminals" if resource == "terminals" else "environments/default/changes"
+    path = f"/v1/sessions/{session}/resources/{suffix}"
     polls = [_Poll(app, path)]
     if leaving != "only":
         polls.extend(_Poll(app, path) for _ in range(19))
@@ -286,7 +295,7 @@ async def test_file_polls_cancel_only_when_the_last_caller_disconnects(
             await asyncio.wait_for(asyncio.gather(*tasks), budget(5))
             for index, poll in enumerate(polls):
                 if index != gone:
-                    assert poll.body() == {"data": [{"path": "example.py", "status": "modified"}]}
+                    assert poll.body() == payload
             assert requests == 1
         finally:
             release.set()
@@ -447,6 +456,7 @@ async def test_board_poll_burst_executes_one_store_read(
         "/v1/sessions/session/child_sessions",
         "/v1/sessions/session/descendants",
         "/v1/sessions/session/agent_costs",
+        "/v1/sessions/session/resources/terminals",
         "/v1/scheduled-tasks/task/runs",
         "/v1/scheduled-tasks/task/run-steps",
         "/v1/scheduled-tasks/task/run-pull-requests",
