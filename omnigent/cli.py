@@ -2488,6 +2488,9 @@ def main() -> None:
     if not argv:
         argv = ["start"] if sys.stdin.isatty() else ["--help"]
 
+    if _is_start_shorthand(argv):
+        argv = ["start", *argv]
+
     # Shorthand: ``omnigent --harness claude [opts]`` →
     # ``run --harness claude [opts]``. Click group-level options are
     # intentionally tiny (currently only help/version); runner flags live on
@@ -2620,6 +2623,33 @@ def main() -> None:
         log_cli_error_hint(exc)
         handle_crash(exc)
         raise SystemExit(1) from exc
+
+
+_START_SHORTHAND_FLAGS = frozenset({"--no-open", "--open-in-desktop", "--non-interactive"})
+
+
+def _is_start_shorthand(argv: list[str]) -> bool:
+    """Return True when *argv* holds only ``omnigent start`` options with a remote ``--server``.
+
+    :param argv: CLI arguments without the program name, e.g.
+        ``["--server", "https://example.com", "--no-open"]``.
+    :returns: ``True`` when ``main`` should run ``argv`` as ``start``.
+    """
+    tokens = iter(argv)
+    for token in tokens:
+        if token in _START_SHORTHAND_FLAGS:
+            continue
+        if token.startswith("--server="):
+            value = token.removeprefix("--server=")
+        elif token == "--server":
+            value = next(tokens, None)
+            if value is None or value.startswith("-"):
+                return False
+        else:
+            return False
+        if _is_local_server_request(value):
+            return False
+    return True
 
 
 def _is_run_shorthand(argv: list[str]) -> bool:
