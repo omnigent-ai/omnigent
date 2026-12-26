@@ -1089,6 +1089,8 @@ class _SessionSnapshot:
         envelope's override, for resource launches after reconnect.
     :param parent_owned: ``True`` for a native/ACP transcript mirror, whose
         ``sub_agent_name`` is a display name rather than a declared child.
+    :param permission_mode: The Claude permission mode the session was created
+        in, e.g. ``"plan"``, or ``None`` when it named none.
     """
 
     ok: bool
@@ -1102,6 +1104,7 @@ class _SessionSnapshot:
     wrapper_label: str | None = None
     harness: str | None = None
     parent_owned: bool = False
+    permission_mode: str | None = None
     factory_role_automation: bool = False
 
 
@@ -3350,6 +3353,7 @@ def create_runner_app(
             wrapper_label: str | None = None
             harness: str | None = None
             parent_owned = False
+            permission_mode: str | None = None
             try:
                 resp = await server_client.get(
                     f"/v1/sessions/{session_id}", params=_SESSION_METADATA_PARAMS
@@ -3378,6 +3382,15 @@ def create_runner_app(
                     raw_harness = body.get("harness")
                     if isinstance(raw_harness, str) and raw_harness != "auto":
                         harness = raw_harness
+                    raw_launch_args = body.get("terminal_launch_args")
+                    if isinstance(raw_launch_args, list) and all(
+                        isinstance(arg, str) for arg in raw_launch_args
+                    ):
+                        from omnigent.harnesses.claude_native.bridge import (
+                            claude_launch_permission_mode,
+                        )
+
+                        permission_mode = claude_launch_permission_mode(raw_launch_args)
             except Exception:  # noqa: BLE001 — best-effort; created_at falls back to wall time
                 pass
             snapshot = _SessionSnapshot(
@@ -3392,6 +3405,7 @@ def create_runner_app(
                 wrapper_label=wrapper_label,
                 harness=harness,
                 parent_owned=parent_owned,
+                permission_mode=permission_mode,
                 factory_role_automation=_factory_role_automation(session_id),
             )
             if snapshot.ok and snapshot.agent_id is not None:
@@ -3633,6 +3647,7 @@ def create_runner_app(
         if envelope.session_id != session_id or envelope.agent_id != agent_id:
             raise ValueError("session initialization envelope identity mismatch")
         validate_runner_inference_config(envelope.snapshot.inference_config)
+        from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
 
         global _server_version, _server_accepts_inferred_status
         global _server_accepts_input_only_failures
@@ -3655,6 +3670,7 @@ def create_runner_app(
             wrapper_label=wrapper_label_from_labels(snapshot.labels),
             harness=snapshot.harness_override,
             parent_owned=is_parent_owned_subagent_labels(snapshot.labels),
+            permission_mode=claude_launch_permission_mode(snapshot.terminal_launch_args),
             factory_role_automation=factory_role_automation,
         )
         _session_start_cache[session_id] = float(snapshot.created_at)
@@ -4209,6 +4225,7 @@ def create_runner_app(
                     cwd=await _session_runtime_cwd(session_id),
                     session_id=session_id,
                     model_override=_model_override,
+                    permission_mode=_session_permission_mode(session_id),
                     genie_permission_mode=genie_mode,
                     resource_registry=resource_registry,
                 )
@@ -5466,6 +5483,10 @@ def create_runner_app(
         _session_cache_generations[conv_id] = _session_cache_generation(conv_id) + 1
         _session_harness_overrides[conv_id] = harness_override
         return True
+
+    def _session_permission_mode(conv_id: str) -> str | None:
+        snapshot = _session_snapshot_cache.get(conv_id)
+        return snapshot.permission_mode if snapshot is not None else None
 
     def _session_harness_name(conv_id: str, *, spec: AgentSpec | None = None) -> str | None:
         # The override wins: a routed session runs the harness the server
@@ -7935,6 +7956,7 @@ def create_runner_app(
                 workdir=cached_spec_workdir,
                 cwd=await _session_runtime_cwd(conv),
                 model_override=cast(str | None, msg_body.get("model_override")),
+                permission_mode=_session_permission_mode(conv),
                 session_id=conv,
                 resource_registry=resource_registry,
                 genie_permission_mode=turn_genie_mode,
@@ -8393,6 +8415,7 @@ def create_runner_app(
                     spec_resolver=spec_resolver,
                     session_id=conv_id,
                     model_override=cast(str | None, body.get("model_override")),
+                    permission_mode=_session_permission_mode(conv_id),
                     # Explicit stream selection wins; otherwise retain the
                     # session override when the turn body omits it.
                     harness_override=(
@@ -12207,6 +12230,7 @@ async def _resolve_harness_launch(
     spec_resolver: SpecResolver | None,
     session_id: str | None = None,
     model_override: str | None = None,
+    permission_mode: str | None = None,
     harness_override: str | None = None,
     sub_agent_name: str | None = None,
     cwd: Path | None = None,
@@ -12222,6 +12246,7 @@ async def _resolve_harness_launch(
     :param session_id: Session/conversation id, threaded to the resolver.
     :param model_override: Per-session ``/model`` override, applied to the
         spawn-env model so it takes effect on the SDK harnesses.
+    :param permission_mode: The session's Claude permission mode, e.g. ``"plan"``.
     :param harness_override: Per-session brain-harness override (validated
         at session create, forwarded by the server in the message body),
         e.g. ``"pi"``. Replaces the spec's ``executor.config.harness``.
@@ -12289,6 +12314,7 @@ async def _resolve_harness_launch(
                 cwd=cwd,
                 workdir=workdir,
                 model_override=model_override,
+                permission_mode=permission_mode,
                 session_id=session_id,
                 resource_registry=resource_registry,
                 genie_permission_mode=genie_permission_mode,
@@ -12421,6 +12447,7 @@ def _build_spawn_env_from_spec(
     cwd: Path | None = None,
     workdir: Path | None = None,
     model_override: str | None = None,
+    permission_mode: str | None = None,
     session_id: str | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     genie_permission_mode: str | None = None,
@@ -12441,6 +12468,8 @@ def _build_spawn_env_from_spec(
         via ``--model`` in :func:`_build_claude_native_base_args`; the
         SDK harnesses have no such arg, so the override must land in the
         env var here.)
+    :param permission_mode: The Claude permission mode the session was created
+        in, e.g. ``"plan"``; it replaces the spec's mode on ``claude-sdk``.
     :returns: The spawn-env dict, or ``None`` for native / unknown harnesses.
     """
     # Namespaced generic-ACP ids (``acp:<slug>``) canonicalize to ``acp`` so the
@@ -12656,6 +12685,8 @@ def _build_spawn_env_from_spec(
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
         if model_key is not None:
             env[model_key] = model_override
+    if permission_mode and env is not None and harness == "claude-sdk":
+        env["HARNESS_CLAUDE_SDK_PERMISSION_MODE"] = permission_mode
 
     # Routing visibility: log the resolved gateway target so operators can
     # confirm which provider a turn actually hits (api.anthropic.com /

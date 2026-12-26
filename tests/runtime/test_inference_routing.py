@@ -172,6 +172,20 @@ def test_sdk_harness_override_resolves_its_own_provider_binding() -> None:
     assert env["HARNESS_CODEX_GATEWAY_BASE_URL"] == "https://bifrost.example/v1"
 
 
+@pytest.mark.parametrize(("harness", "expected"), [("claude-sdk", "plan"), ("codex", None)])
+def test_session_permission_mode_reaches_only_claude_sdk(
+    harness: str, expected: str | None
+) -> None:
+    from omnigent.runner.app import _build_spawn_env_from_spec
+
+    with inference_config_scope(_profile()):
+        env = _build_spawn_env_from_spec(
+            _spec(harness, "model-a"), harness, permission_mode="plan"
+        )
+    assert env is not None
+    assert env.get("HARNESS_CLAUDE_SDK_PERMISSION_MODE") == expected
+
+
 def test_bound_claude_sdk_preserves_a_literal_anthropic_prefix() -> None:
     profile = _profile()
     profile["inference"] = {
