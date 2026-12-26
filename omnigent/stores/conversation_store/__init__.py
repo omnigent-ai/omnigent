@@ -890,6 +890,19 @@ class ConversationStore(ABC):
     updates, and deletion.
     """
 
+    @property
+    def read_sharing_key(self) -> int:
+        """
+        Identity of the storage this store reads, for sharing one read among callers.
+
+        A proxy that forwards attribute access to a wrapped store (one that binds
+        a per-task request context, say) reports the wrapped store's key, so
+        callers holding different proxies of one store can share a read.
+
+        :returns: ``id()`` of the store object that defines this property.
+        """
+        return id(self)
+
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
         # Callers skip sessions this omits, so the default reads each session's queue.

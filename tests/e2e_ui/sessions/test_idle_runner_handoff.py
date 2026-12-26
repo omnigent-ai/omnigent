@@ -35,7 +35,7 @@ def unavailable_when_armed(method):
         return method(self, *args, **kwargs)
     return read
 
-for name in ('get_conversation', 'get_runner_liveness'):
+for name in ('get_conversation', 'get_session_activity', 'get_runner_liveness'):
     setattr(SqlAlchemyConversationStore, name,
             unavailable_when_armed(getattr(SqlAlchemyConversationStore, name)))
 
