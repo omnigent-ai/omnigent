@@ -4674,11 +4674,14 @@ def register_resources_routes(
         )
 
     async def _with_server_pull_requests(
-        session_id: str, info: dict[str, Any], requested_at: float
+        session_id: str, info: dict[str, Any], requested_at: float, *, covers_turn: bool = True
     ) -> dict[str, Any]:
         """Store a runner or host payload's PRs, then answer with the server's list.
 
         :param requested_at: Epoch seconds the server sent the request ``info`` answers.
+        :param covers_turn: Whether ``info`` is a full
+            read that can stand in for the refresh after an ended turn. A summary
+            read cannot: it discovers no PRs the turn opened.
         """
         if pull_request_store is None:
             return _marked_read_only(info)
@@ -4697,9 +4700,16 @@ def register_resources_routes(
                 extra={"session_id": session_id},
             )
             return _marked_read_only(info)
+        # A read whose discovery failed or is still running may miss PRs the turn opened.
+        discovered = info.get("discovery_incomplete") is not True
         # A reply with only the session's links read no PR states.
-        if pull_request_refresher is not None and info.get("reply") != ASSOCIATION_REPLY:
-            pull_request_refresher.note_read(session_id, requested_at)
+        covers_turn = covers_turn and info.get("reply") != ASSOCIATION_REPLY
+        if pull_request_refresher is not None and covers_turn:
+            if discovered:
+                pull_request_refresher.note_read(session_id, requested_at)
+            else:
+                # Listed refreshes stay full reads, which retry discovery, until one finishes.
+                pull_request_refresher.note_incomplete_read(session_id, requested_at)
         return _marked_read_only(server_prs.answer(info, stored))
 
     async def _record_attached(session_id: str, info: dict[str, Any]) -> None:
@@ -4746,12 +4756,16 @@ def register_resources_routes(
         pr_url: str | None = None,
         *,
         allow_cached: bool = False,
+        summary: bool = False,
         viewer: PullRequestViewer | None = None,
     ) -> dict[str, Any]:
         """Read PR context through the runner or host and store what it reports.
 
         :param allow_cached: The client polls again soon, so the runner may answer
             from its previous read.
+        :param summary: Ask only for the selected PR's
+            state, draft flag and title. Runners and hosts that predate it ignore
+            the flag and answer with a full read.
         :param viewer: Who reads it; only the owner's read asks for the host account's rights,
             and a background refresh, with no reader, never does.
         """
@@ -4760,6 +4774,7 @@ def register_resources_routes(
             {
                 **({"pr_url": pr_url} if pr_url else {}),
                 **({"allow_cached": True} if allow_cached else {}),
+                **({"summary": True} if summary else {}),
             },
         )
         if viewer is not None:
@@ -4777,7 +4792,9 @@ def register_resources_routes(
         age = info.pop("cache_age_s", 0)
         if isinstance(age, int | float) and age > 0:
             requested_at -= age
-        return await _with_server_pull_requests(session_id, info, requested_at)
+        return await _with_server_pull_requests(
+            session_id, info, requested_at, covers_turn=not summary
+        )
 
     async def _update_host_pull_requests(
         session_id: str,
@@ -4848,8 +4865,13 @@ def register_resources_routes(
             await _store_unlink(session_id, url)
         return await _with_server_pull_requests(session_id, result, requested_at)
 
-    async def _refresh_session_pull_requests(session_id: str) -> None:
-        """Read a session's PR info from its runner or host, which stores what it reports."""
+    async def _refresh_session_pull_requests(session_id: str, *, listed: bool = False) -> None:
+        """Read a session's PR info from its runner or host, which stores what it reports.
+
+        :param listed: The session was listed, which
+            shows only its first PR's state, draft flag and title. Once the server
+            has synced the session's PRs, a summary read keeps that state current.
+        """
         conv = await _validate_session(session_id)
         if not tunnel_is_local(conv, host_registry):
             return
@@ -4861,10 +4883,16 @@ def register_resources_routes(
         # Outside a git checkout, a synced session without PRs has none to refresh.
         if conv.git_branch is None and stored is not None and stored.synced and not stored.entries:
             return
-        await _github_info(session_id, conv)
+        summary = listed and stored is not None and stored.synced and bool(stored.entries)
+        await _github_info(session_id, conv, summary=summary)
+
+    async def _refresh_listed_session_pull_requests(session_id: str) -> None:
+        await _refresh_session_pull_requests(session_id, listed=True)
 
     if pull_request_refresher is not None and pull_request_store is not None:
-        pull_request_refresher.bind(_refresh_session_pull_requests)
+        pull_request_refresher.bind(
+            _refresh_session_pull_requests, _refresh_listed_session_pull_requests
+        )
 
     @router.get("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
     async def list_session_pull_requests(

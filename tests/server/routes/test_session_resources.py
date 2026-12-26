@@ -4345,7 +4345,7 @@ async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
     noted: list[str] = []
 
     class _Refresher:
-        def bind(self, _refresh: Any) -> None:
+        def bind(self, _refresh: Any, _listed: Any = None) -> None:
             pass
 
         def note_read(self, session_id: str, _requested_at: float) -> None:
