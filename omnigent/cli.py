@@ -2761,10 +2761,10 @@ class _HostHttpResult:
         HTTP response was received because the request failed locally.
     :param body: Decoded JSON object or response text, e.g.
         ``{"data": []}`` or ``"not found"``.
-    :param unreachable: ``True`` when the request failed because nothing
-        answered at a loopback address (connection refused against the local
-        server), as opposed to a slow or erroring server or a transient
-        failure against a remote one.
+    :param unreachable: ``True`` when a loopback address refused the
+        connection (the local server is gone), as opposed to a slow or
+        erroring server, a local socket failure such as ``EMFILE``, or a
+        transient failure against a remote one.
     :param rejection: The server's rate limit or administrator ban, if it
         answered with one.
     """
@@ -3003,25 +3003,28 @@ def _host_status_reports_offline(result: _HostHttpResult | None) -> bool:
     return result.status_code == 404 and result.body.get("detail") == "host not found"
 
 
-def _daemon_host_online(record: _HostDaemonRecord, *, timeout_s: float = 2.0) -> bool:
+def _host_status_state(
+    result: _HostHttpResult | None,
+) -> Literal["online", "offline", "unknown"]:
     """
-    Probe whether a daemon's host is currently online on its server.
+    Classify a host-row probe result as online, offline, or unknown.
 
-    A daemon process being alive (PID check) does not mean its WebSocket
-    tunnel to the Omnigent server is up: the server only reports the host
-    ``online`` while a daemon holds an authenticated tunnel and has
-    heartbeated within ``HOST_LIVENESS_TTL_S``. After a server restart,
-    an ungraceful daemon death, or a flapping tunnel, the daemon can be a
-    "zombie" — alive but not registered. This probe distinguishes the two
-    so reuse can heal instead of polling a zombie until timeout.
+    The server's own offline answer counts as offline, and so does a refused
+    connection at a loopback address (``result.unreachable``): the local
+    server is gone, so its host cannot be connected. A timeout, a remote
+    connection error, a 5xx, an auth rejection, or a body that can't be read
+    says nothing about the host, so it is ``"unknown"``: a busy server must
+    not be mistaken for a dead tunnel.
 
-    :param record: Daemon record to probe.
-    :param timeout_s: Per-request HTTP timeout in seconds, e.g. ``2.0``.
-    :returns: ``True`` only when the server reports the record's host id
-        as ``"online"``; ``False`` if the host id is unknown, the server
-        is unreachable, or the host reports offline.
+    :param result: Probe result from :func:`_daemon_host_status_probe`.
+    :returns: ``"online"``, ``"offline"`` (see
+        :func:`_host_status_reports_offline`), or ``"unknown"``.
     """
-    return _host_status_reports_online(_daemon_host_status_probe(record, timeout_s=timeout_s))
+    if _host_status_reports_online(result):
+        return "online"
+    if _host_status_reports_offline(result) or (result is not None and result.unreachable):
+        return "offline"
+    return "unknown"
 
 
 def _daemon_registry_dir() -> Path:
@@ -3205,24 +3208,46 @@ def _daemon_tunnel_recovers(
     grace_s: float = _DAEMON_RECONNECT_GRACE_S,
 ) -> bool:
     """
-    Return whether a daemon's host tunnel is (or quickly becomes) online.
+    Return whether a daemon's host is online, or its status unknown, within a grace window.
 
     Probes the host status immediately, then polls for up to *grace_s* to
     let a daemon mid-reconnect (after a transient tunnel drop) re-register
     before we judge it a zombie.
 
+    Only an offline answer (the server's own, or a refused connection to the
+    local server), held for the whole window, counts against the daemon. A
+    probe whose outcome is unknown (timeout, remote connection error, 5xx,
+    auth rejection) gives no definitive answer, so the daemon is kept. A
+    daemon with no host id counts as offline. A local daemon with no
+    discoverable server is offline only if that server's process is confirmed
+    dead (see :func:`_local_server_confirmed_dead`).
+
     :param record: Daemon record to probe.
     :param grace_s: Seconds to keep polling for recovery, e.g. ``5.0``.
-    :returns: ``True`` if the host reports online within the grace window.
+    :returns: ``False`` only if every probe through the grace window is
+        offline; ``True`` otherwise.
     """
-    if _daemon_host_online(record):
-        return True
     deadline = time.monotonic() + grace_s
-    while time.monotonic() < deadline:
-        time.sleep(0.5)
-        if _daemon_host_online(record):
+    while True:
+        result = _daemon_host_status_probe(record)
+        if result is None and (record.host_id or _load_existing_host_id()) is None:
+            # Without a host id, no host row can ever report this daemon online.
+            state = "offline"
+        elif result is None and record.mode == "local" and _local_server_confirmed_dead():
+            state = "offline"
+        else:
+            state = _host_status_state(result)
+        if state == "online":
             return True
-    return False
+        if state == "unknown":
+            logging.getLogger(__name__).warning(
+                "host status unknown (no definitive answer from server); reusing daemon pid %s",
+                record.pid,
+            )
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
 
 
 def _daemon_host_identity_changed(record: _HostDaemonRecord) -> bool:
@@ -11588,6 +11613,28 @@ def _is_loopback_base_url(base_url: str) -> bool:
     return is_loopback_url(base_url)
 
 
+def _connect_refused(exc: BaseException) -> bool:
+    """
+    Report whether *exc*, or an error it wraps, is a refused TCP connection.
+
+    httpx maps every connect-time ``OSError`` (``EMFILE``, ``EADDRNOTAVAIL``,
+    ...) to ``ConnectError``, so only the wrapped socket error shows a refusal.
+
+    :param exc: Exception raised by the request, e.g. ``httpx.ConnectError``.
+    :returns: ``True`` when the exception chain holds a connection refusal.
+    """
+    from omnigent.host.connect import _connection_refused
+
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if _connection_refused(current):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _host_http_json(
     *,
     base_url: str,
@@ -11652,15 +11699,13 @@ def _host_http_json(
         return _HostHttpResult(
             status_code=0,
             body=f"{type(exc).__name__}: {exc}",
-            # Nothing accepted the connection at a loopback address: the
-            # local server is gone, not merely slow (ReadTimeout) or erroring
-            # (HTTP status). Remote connect failures stay ``False`` — DNS
-            # hiccups, network blips, or TLS faults can be transient against
-            # a live server, so callers keep the loud ``--force`` guidance.
-            unreachable=(
-                _is_loopback_base_url(base_url)
-                and isinstance(exc, (httpx.ConnectError, ConnectionRefusedError))
-            ),
+            # A loopback address refused the connection: the local server is
+            # gone, not merely slow (ReadTimeout), erroring (HTTP status), or
+            # starved of local sockets (EMFILE). Remote connect failures stay
+            # ``False`` — DNS hiccups, network blips, or TLS faults can be
+            # transient against a live server, so callers keep the loud
+            # ``--force`` guidance.
+            unreachable=_is_loopback_base_url(base_url) and _connect_refused(exc),
         )
     body: _HostJsonObject | str
     try:
