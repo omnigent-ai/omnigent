@@ -766,6 +766,8 @@ function registerDesignToolsIpc({
     const viewId = args?.conversationId;
     const entry = typeof viewId === "string" ? g.registry.get(viewId) : null;
     if (!entry) return { ok: false, error: "No browser view" };
+    if (entry.view.nativeBrowserPane)
+      return { ok: false, error: "Design tools are unavailable for native browser tabs." };
     try {
       // The Browser toolbar's More tools menu: a still of the page to show in its place.
       if (args.op === "freezeFrame") return await freezeFrame(entry, event.sender);
