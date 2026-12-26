@@ -591,11 +591,21 @@ def test_only_the_owner_grant_on_the_root_makes_the_session_owner(
         )
 
 
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
 @pytest.mark.parametrize("helper", ["check", "snapshot"])
 @pytest.mark.parametrize("owner,extra_statements", [(True, 0), (False, 1)])
 def test_factory_session_ignores_legacy_grants_with_one_project_read(
-    db_uri: str, perm_store, conv_store, helper: str, owner: bool, extra_statements: int
+    db_uri: str,
+    perm_store,
+    conv_store,
+    helper: str,
+    owner: bool,
+    extra_statements: int,
+    factory_on: bool,
 ) -> None:
+    """Factory on, a non-owner's grant costs one project read and is ignored. Factory off, the
+    filed session's check keeps it and runs the unfiled SQL."""
+    import contextlib
     from dataclasses import replace
 
     from omnigent.server.permissions import check_session_access
@@ -627,7 +637,7 @@ def test_factory_session_ignores_legacy_grants_with_one_project_read(
     )
 
     def allowed(row):
-        with factory_session_policy_scope(runtime):
+        with factory_session_policy_scope(runtime) if factory_on else contextlib.nullcontext():
             return allowed_in_scope(row)
 
     def allowed_in_scope(row):
@@ -649,8 +659,11 @@ def test_factory_session_ignores_legacy_grants_with_one_project_read(
     if helper == "snapshot":
         conv_store.set_conversation_project(conv.id, project.id)
     with recorded_statements(db_uri) as restricted:
-        assert allowed(conv) is owner
-    assert len(restricted) - len(baseline) == extra_statements
+        assert allowed(conv) is (owner or not factory_on)
+    if factory_on:
+        assert len(restricted) - len(baseline) == extra_statements
+    else:
+        assert restricted == baseline
     assert perm_store.get_direct(user, conv.id) is not None
 
 

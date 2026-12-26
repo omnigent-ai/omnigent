@@ -26,6 +26,7 @@ from omnigent.server.auth import (
     level_satisfies,
 )
 from omnigent.server.session_sharing import (
+    FactorySessionPolicy,
     factory_session_policy_scope,
     project_policy_read_scope,
     remember_session_root,
@@ -83,10 +84,6 @@ def session_access_roots(
 class ProjectSessionAccess(Protocol):
     """Session access a server's projects confer, beyond the sessions' own grants."""
 
-    def may_be_enabled(self) -> bool: ...
-
-    def enabled_for(self, owner_id: str | None) -> bool: ...
-
     def session_levels(
         self, user_id: str | None, sessions: Sequence[Conversation]
     ) -> dict[str, int]: ...
@@ -127,8 +124,10 @@ def project_session_access_scope(
     """Install live project access, optionally starting a fresh operation's policy reads."""
     token = _project_session_access.set(access)
     try:
+        # Only an access that carries the live Factory gate can turn the session policy on.
+        policy = access if isinstance(access, FactorySessionPolicy) else None
         with (
-            factory_session_policy_scope(access),
+            factory_session_policy_scope(policy),
             project_policy_read_scope(fresh=True) if fresh else contextlib.nullcontext(),
         ):
             yield

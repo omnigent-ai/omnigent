@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Conversation, Project
@@ -65,6 +65,7 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
 }
 
 
+@runtime_checkable
 class FactorySessionPolicy(Protocol):
     """The live, owner-specific Factory gate; policy reads never open sealed settings."""
 

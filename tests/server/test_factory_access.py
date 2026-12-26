@@ -1606,8 +1606,8 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("factory", "actor"),
-    [("on", ALICE), ("off", ALICE), ("everyone-off", BOB)],
-    ids=["factory-on", "factory-off", "everyone-off-collaborator"],
+    [("on", ALICE), ("off", ALICE), ("everyone-off", BOB), ("everyone-off", ALICE)],
+    ids=["factory-on", "factory-off", "everyone-off-collaborator", "everyone-off-owner"],
 )
 @pytest.mark.parametrize("path", ["clear", "rewind", "fork"])
 async def test_continuations_copy_session_grants_only_outside_a_live_factory_project(
@@ -1623,8 +1623,9 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
 
     The other user's ignored session grant stays behind and the project's Edit still reaches
     the new session. With Factory off, the grant is copied, as on main. So it is with everyone's
-    flag off for a collaborator's continuation, which leaves the project unread.
+    flag off, for the owner's or a collaborator's continuation, which leaves the project unread.
     """
+    from omnigent.server.routes.sessions import routes_core
     from tests.server.integration._session_continuation import (
         continue_session,
         create_placed_session,
@@ -1641,6 +1642,14 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
     grantee = BOB if actor == ALICE else ALICE
     headers = {"X-Forwarded-Email": actor}
     resolve_harness_as(monkeypatch, "claude-sdk")
+    seeded: list[str] = []
+    seed = routes_core.remember_session_policy_project
+
+    def record_seed(location: str, seeded_id: str, project: Any) -> None:
+        seeded.append(seeded_id)
+        seed(location, seeded_id, project)
+
+    monkeypatch.setattr(routes_core, "remember_session_policy_project", record_seed)
     async with _client(app) as client, install_live_runner(app, monkeypatch):
         placed = {} if path != "fork" else {"host": False, "runner_id": None}
         source_id = await create_placed_session(client, store, user=actor, **placed)
@@ -1672,6 +1681,8 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
 
         # Main's reads: only the fork's own project lookup.
         assert not [n for n, _ in statements if n and n.endswith("select_projects_for_access")]
+        # Only an owner whose flag is on has the fork keep its project for later checks.
+        assert set(seeded) == ({project_id} if factory == "on" else set())
         assert store.get_conversation(new_id).project_id == (
             project_id if actor == ALICE else None
         )
