@@ -26,7 +26,7 @@ set -euo pipefail
 
 # Keep these in lockstep with ui-snapshot.yml / ui-snapshot-update.yml.
 PW_IMAGE="mcr.microsoft.com/playwright/python:v1.60.0-noble@sha256:8ff591d613b01c884cc488339ed4318b4513eaf0c57a164a878ba49e70e3f384"
-NODE_IMAGE="node:20-bookworm"
+NODE_IMAGE="node:22-bookworm"
 # The pinned digest is a multi-arch manifest, and CI renders the linux/amd64
 # variant. Force it here too so an arm64 host (e.g. Apple Silicon) renders the
 # same Chromium build -- otherwise the local PNG diverges from the gate. On
@@ -59,7 +59,9 @@ if [ "$SKIP_BUILD" = true ]; then
   echo "Reusing existing SPA and Storybook builds."
 else
   echo "Building the web SPA and Storybook (Node container) ..."
-  "$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" -v "$PWD":/work -w /work "$NODE_IMAGE" \
+  # --security-opt label=disable: on SELinux hosts (Fedora/RHEL) containerized
+  # processes are denied access to the bind-mounted workspace without it.
+  "$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" --security-opt label=disable -v "$PWD":/work -w /work "$NODE_IMAGE" \
     bash -c "npm install -g pnpm@${PNPM_VERSION} && pnpm install --frozen-lockfile --filter web && pnpm --filter web run build && pnpm --filter web run build:storybook"
 fi
 
@@ -73,7 +75,7 @@ echo "Rendering + comparing the baselines in the pinned Playwright image ..."
 # too; the second must pass, separating baseline updates from render failures. UV_PROJECT_ENVIRONMENT lives in the container (not the mounted
 # repo) so no root-owned .venv leaks out.
 RENDER_FAILED=false
-if ! "$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" -v "$PWD":/work -w /work \
+if ! "$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" --security-opt label=disable -v "$PWD":/work -w /work \
   -e CI=1 \
   -e GITHUB_ACTIONS=true \
   -e OMNIGENT_PW_NO_SANDBOX=1 \
@@ -93,7 +95,7 @@ fi
 
 # Files the container wrote are root-owned; hand them back so git add works unprivileged.
 # Includes web (node_modules + build intermediates the Node container wrote).
-"$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" -v "$PWD":/work "$PW_IMAGE" \
+"$CONTAINER_RUNTIME" run --rm --platform "$PLATFORM" --security-opt label=disable -v "$PWD":/work "$PW_IMAGE" \
   chown -R "$(id -u):$(id -g)" /work/tests/e2e_ui/visual /work/"$BUILD_OUTPUT" /work/web 2>/dev/null || true
 
 echo

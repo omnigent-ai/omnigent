@@ -188,8 +188,11 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
     engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     table = SqlProject.__table__
-    # Later migrations sit above this one, so step down to it first.
+    # Later migrations sit above this one, so step down to it first; the
+    # assertion below then stays start-relative for branches that stack more
+    # migrations on top of _REVISION.
     _migrate_on_one_connection(engine, _REVISION, downgrade=True)
+    start = _get_current_db_revision(engine)
     with engine.begin() as connection:
         connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
         connection.execute(table.update().values(owner_team="platform"))
@@ -197,7 +200,9 @@ def test_downgrade_retries_after_a_failed_or_lost_stamp(
         patch.setattr(HeadMaintainer, "update_to_step", _fail_stamp)
         with pytest.raises(RuntimeError, match="version stamp interrupted"):
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-    assert _get_current_db_revision(engine) == _REVISION
+    # The interrupted stamp leaves the version where the downgrade started
+    # (this revision, after the step down above).
+    assert _get_current_db_revision(engine) == start
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
     assert _get_current_db_revision(engine) == _PREVIOUS
     _lose_stamp(engine, _REVISION, _PREVIOUS)
