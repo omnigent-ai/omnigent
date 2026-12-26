@@ -11,6 +11,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import socket
 import sys
 import tempfile
@@ -2601,8 +2602,16 @@ def _configured_app_server_command() -> tuple[str, ...]:
 
 
 def _tagged_codex_argv0(codex_path: str, registry_tag: str) -> str:
-    """Return the argv[0] carrying the crash-reap tag for a registered app-server."""
-    return f"{Path(codex_path).name} {codex_native_session_tag_cmdline_arg(registry_tag)}"
+    """Return the argv[0] carrying the crash-reap tag for a registered app-server.
+
+    A shim that picks its tool from argv[0] (such as a mise shim) is a symlink
+    to a binary of another name, so it gets the plain name without the tag.
+    """
+    name = Path(codex_path).name
+    located = shutil.which(codex_path) or codex_path
+    if Path(os.path.realpath(located)).name != name:
+        return name
+    return f"{name} {codex_native_session_tag_cmdline_arg(registry_tag)}"
 
 
 def _build_native_codex_app_server_argv(
