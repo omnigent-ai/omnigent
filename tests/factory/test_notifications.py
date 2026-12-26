@@ -826,6 +826,39 @@ async def test_a_push_reaches_each_events_current_holder(board: _Board) -> None:
     assert board.sent.to() == [holder, successor]
 
 
+@pytest.mark.parametrize("released", [False, True], ids=["old-keeps-label", "old-released"])
+async def test_a_push_reaches_a_role_moved_since_the_pass_read_it(
+    board: _Board, released: bool
+) -> None:
+    # With no lookup, a pass read the roles, then the Reviewer moved to a new session. A push of
+    # the worker's next comment must reach the new holder, not the session the pass read.
+    project = board.project()
+    board.lead(project)
+    reviewer = board.role(project, "Reviewer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    holder = reviewer.active_session_id
+    assert holder is not None
+    worker = board.session(project)
+    successor = board.session(project)
+    ticket = board.ticket(project, worker, holder)
+    tickets.update_ticket(board.factory, board.agent(project, worker), ticket, stage_id="review")
+    board.comment(project, ticket, "Ready: commit abc1234.", by=worker)
+    await board.worker.run_pass()
+    assert board.sent.to() == [holder, holder]
+    if released:
+        board.conversations.set_labels(holder, {PROJECT_IDENTITY_LABEL_KEY: ""})
+    board.factory.identities.set_active_session(
+        project.id, reviewer.id, successor, expected=holder
+    )
+    board.conversations.set_labels(successor, {PROJECT_IDENTITY_LABEL_KEY: reviewer.id})
+    changes = _written(lambda: board.comment(project, ticket, "Fixed: commit def5678.", by=worker))
+    await board.worker.after_write(changes)
+    assert board.sent.to() == [holder, holder, successor]
+    assert board.states(project, ticket)[-1] == NOTIFICATION_QUEUED
+
+
 async def test_a_lookup_that_answers_no_sessions_defers_its_callers(board: _Board) -> None:
     # Called with ids, a lookup that answers None has not said the sessions are out of use.
     project = board.project()
