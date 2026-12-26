@@ -3527,7 +3527,7 @@ async def test_mention_excludes_saved_primary_after_reassignment(
 async def test_competing_notifiers_claim_one_specialist_turn(
     board: _Board, notification_outcomes: Callable[..., dict[str, int]]
 ) -> None:
-    """A competing owner cannot reuse a committed claim or discharge the refused review."""
+    """Only the claim winner delivers to QA and counts the Docs miss while review stays pending."""
     project, ticket, author, reviewer = _legacy_review(board)
     qa = board.role(project, "QA").active_session_id
     assert qa
@@ -6762,6 +6762,56 @@ async def test_refused_link_progress_stays_bounded_and_resumes_at_fallback(
 
 
 @pytest.mark.asyncio
+async def test_optional_turn_without_a_host_reports_one_failure(
+    board: _Board,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    notification_outcomes: Callable[..., dict[str, int]],
+) -> None:
+    """A hostless optional turn is a terminal miss even when the push is replayed."""
+    from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    project = board.project()
+    ticket = board.ticket(project)
+    author = board.lead(project)
+    role = board.role(project, "Helper", running=False)
+    peer = board.conversations.create_conversation(
+        project_id=project.id,
+        agent_id=uuid.uuid4().hex,
+        runner_id="offline-runner",
+        labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+    )
+    board.factory.identities.set_active_session(project.id, role.id, peer.id)
+    changes = _written(lambda: board.comment(project, ticket, "@Helper check this", by=author))
+    permissions = SqlAlchemyPermissionStore(board.db_uri)
+    permissions.grant(OWNER, peer.id, LEVEL_OWNER)
+    app = _app(
+        board.db_uri,
+        tmp_path,
+        "factory,factory_digest_writes,factory_agent_role_mentions",
+        auth_provider=UnifiedAuthProvider(source="header"),
+        permission_store=permissions,
+    )
+    try:
+        await app.state.factory_push.after_write(changes)
+        await app.state.factory_push.after_write(changes)
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+        assert board.conversations.list_pending_inputs(peer.id) == []
+        assert notification_outcomes(by_reason=True)["failed:no_host"] == 1
+        [warning] = [r for r in caplog.records if "reason=no_host" in r.getMessage()]
+        assert warning.levelno == logging.WARNING and warning.args == (
+            project.id,
+            ticket,
+            changes[0].events[0].position,
+            role.id,
+        )
+    finally:
+        await app.state.session_inputs.shutdown()
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "transport",
     [
@@ -7193,43 +7243,20 @@ async def test_receipt_capacity_retries_admission_past_the_delivery_deadline(
             assert notification_outcomes(by_reason=True)["deferred:no_host"] == 2
             assert "reason=no_host" not in caplog.text
 
-            # The same hostless session gets only one chance at an optional turn.
-            optional = FactoryNotifications(
-                board.factory,
-                deliver,
-                clock=lambda: clock[0],
-                batch_writes_enabled=lambda: True,
-                agent_role_mentions_enabled=lambda: True,
-            )
-            other = board.ticket(project)
-            changes = _written(
-                lambda: board.comment(project, other, "@Helper check this", by=recipient)
-            )
-            await optional.after_write(changes)
-            assert board.states(project, other) == [NOTIFICATION_SKIPPED]
-            assert notification_outcomes(by_reason=True)["failed:no_host"] == 1
-            [warning] = [r for r in caplog.records if "reason=no_host" in r.getMessage()]
-            assert warning.levelno == logging.WARNING and warning.args == (
-                project.id,
-                other,
-                changes[0].events[0].position,
-                role.id,
-            )
-
             board.conversations.touch_runner_liveness(["offline-runner"], event.created_at + 3600)
             await run_at(event.created_at + 3600)
             [saved] = board.conversations.list_pending_inputs(peer)
             assert saved.id == peer_id
             assert board.conversations.list_pending_inputs(recipient) == []
-            assert sink_calls == [peer, recipient, peer, peer, peer]
+            assert sink_calls == [peer, recipient, peer, peer]
             assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
             assert await run_at(event.created_at + 7200) == []
-            assert sink_calls == [peer, recipient, peer, peer, peer]
+            assert sink_calls == [peer, recipient, peer, peer]
             await run_at(retry_at + 1)
             assert board.conversations.list_pending_inputs(peer) == [saved]
             [saved_recipient] = board.conversations.list_pending_inputs(recipient)
             assert saved_recipient.id == stable_id
-            assert sink_calls == [peer, recipient, peer, peer, peer, recipient]
+            assert sink_calls == [peer, recipient, peer, peer, recipient]
             assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
             return
         if peer:
