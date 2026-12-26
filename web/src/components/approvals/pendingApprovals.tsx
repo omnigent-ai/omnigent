@@ -16,7 +16,7 @@ import {
   cancelLocalElicitationResolution,
 } from "@/lib/localElicitationResolutions";
 import { isEditorLevel } from "@/lib/permissionsApi";
-import { approve, getSession } from "@/lib/sessionsApi";
+import { approve, getSessionSlim } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -73,7 +73,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
         row.pending_elicitations_revision ?? null,
         row.updated_at,
       ],
-      queryFn: () => getSession(row.id),
+      queryFn: () => getSessionSlim(row.id),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.

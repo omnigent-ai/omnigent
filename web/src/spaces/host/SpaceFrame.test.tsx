@@ -91,7 +91,7 @@ vi.mock("../api/spaceApi", async (importActual) => ({
 
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
-  getSession: vi.fn(),
+  getSessionSlim: vi.fn(),
   approve: vi.fn(),
 }));
 
@@ -1480,9 +1480,9 @@ describe("SpaceFrame", () => {
         value: { isActive: true },
         configurable: true,
       });
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [PROMPT],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       vi.mocked(sessionsApi.approve).mockReset();
       vi.mocked(sessionsApi.approve).mockResolvedValue(
         {} as Awaited<ReturnType<typeof sessionsApi.approve>>,
@@ -1643,10 +1643,10 @@ describe("SpaceFrame", () => {
         server: { sess_1: 1 },
       });
       await allow("p1");
-      await waitFor(() => expect(sessionsApi.getSession).toHaveBeenCalled());
+      await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalled());
 
       park(true);
-      const readsBefore = vi.mocked(sessionsApi.getSession).mock.calls.length;
+      const readsBefore = vi.mocked(sessionsApi.getSessionSlim).mock.calls.length;
       // Another session starts waiting while nobody sees the space.
       setCounts({
         local: { sess_1: 1, sess_2: 1 },
@@ -1658,13 +1658,15 @@ describe("SpaceFrame", () => {
           setTimeout(resolve, 50);
         });
       });
-      expect(vi.mocked(sessionsApi.getSession).mock.calls).toHaveLength(readsBefore);
+      expect(vi.mocked(sessionsApi.getSessionSlim).mock.calls).toHaveLength(readsBefore);
       expect(eventsOf("sessions.pendingInput")).toEqual([]);
 
       park(false);
       // Shown again: its sessions' prompts load, and the frame hears who waits now.
       await waitFor(() =>
-        expect(vi.mocked(sessionsApi.getSession).mock.calls.length).toBeGreaterThan(readsBefore),
+        expect(vi.mocked(sessionsApi.getSessionSlim).mock.calls.length).toBeGreaterThan(
+          readsBefore,
+        ),
       );
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
@@ -1808,11 +1810,11 @@ describe("SpaceFrame", () => {
 
     it("reports a child session whose prompt only its parent's row mirrors, and answers the child", async () => {
       // Only the parent is a sidebar row; its snapshot carries the child's prompt.
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [
           { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
         ],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
         local: { parent: 1 },
         server: { parent: 1 },
@@ -1844,9 +1846,9 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalled());
       expect(vi.mocked(sessionsApi.approve).mock.calls[0][0]).toBe("child");
       // Once the parent no longer mirrors it, the child counts as answered.
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       setCounts({ local: { parent: 0 }, server: { parent: 0 } });
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
@@ -1856,20 +1858,20 @@ describe("SpaceFrame", () => {
 
       // A mirrored child answered directly in its session or Inbox (without opening the space's
       // popover) is still reported as answered when its parent row clears.
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [
           { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
         ],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
           items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
         }),
       );
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
       await waitFor(() =>
         expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
@@ -1886,11 +1888,11 @@ describe("SpaceFrame", () => {
           rejectAnswer = reject;
         }),
       );
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [
           { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } },
         ],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       const { allow, show, responseFor, eventsOf, setCounts } = connectWithPendingInput({
         local: { parent: 1 },
         server: { parent: 1 },
@@ -1942,9 +1944,9 @@ describe("SpaceFrame", () => {
 
     it("keeps a mirrored child's card open while its parent's snapshot reloads or fails", async () => {
       const mirrored = { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child" } };
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [mirrored],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       const { allow, show, eventsOf, responseFor, setCounts, queryClient } =
         connectWithPendingInput({
           local: { parent: 1 },
@@ -1966,12 +1968,12 @@ describe("SpaceFrame", () => {
         const pending = new Promise((resolve, reject) => {
           hold = { resolve, reject };
         });
-        vi.mocked(sessionsApi.getSession).mockReturnValueOnce(
-          pending as unknown as ReturnType<typeof sessionsApi.getSession>,
+        vi.mocked(sessionsApi.getSessionSlim).mockReturnValueOnce(
+          pending as unknown as ReturnType<typeof sessionsApi.getSessionSlim>,
         );
         return hold;
       };
-      const snapshotCalls = () => vi.mocked(sessionsApi.getSession).mock.calls.length;
+      const snapshotCalls = () => vi.mocked(sessionsApi.getSessionSlim).mock.calls.length;
       // No report to the frame has dropped the child.
       const reports = () =>
         (eventsOf("sessions.pendingInput") as unknown as { items: { sessionId: string }[] }[]).map(
@@ -1992,7 +1994,7 @@ describe("SpaceFrame", () => {
 
       // Nor does a reload that fails. The query retries once, so the retry fails too.
       const failing = holdNextSnapshot();
-      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      vi.mocked(sessionsApi.getSessionSlim).mockRejectedValue(new Error("offline"));
       const callsBeforeFailure = snapshotCalls();
       setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_900 });
       await waitFor(() => expect(snapshotCalls()).toBe(callsBeforeFailure + 1));
@@ -2012,9 +2014,9 @@ describe("SpaceFrame", () => {
       expect(reports().every((ids) => ids.includes("child"))).toBe(true);
 
       // A loaded snapshot without the child's prompt answers it, and the report drops it.
-      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+      vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
         pendingElicitations: [PROMPT],
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
       setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_001_300 });
       await waitFor(() => expect(reports().at(-1)).toEqual(["parent"]));
       await waitFor(() =>
