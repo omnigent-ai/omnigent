@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
+import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
@@ -15,6 +16,7 @@ import {
   groupConversations,
   getConversationAgentType,
   customSortOrder,
+  isOwnedByViewer,
   isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
@@ -116,6 +118,30 @@ describe("computeNextActiveOverride", () => {
 
   it("drops the override while the new active chat hasn't loaded yet", () => {
     expect(computeNextActiveOverride("c", [a, b], { id: "a", updatedAt: 100 })).toBeNull();
+  });
+});
+
+describe("isOwnedByViewer", () => {
+  const me = "me@example.com";
+
+  it("compares the owner with the viewer when the row has one", () => {
+    expect(isOwnedByViewer({ owner: me }, me)).toBe(true);
+    expect(isOwnedByViewer({ owner: "other@example.com" }, me)).toBe(false);
+    // Identity not resolved yet: another owner's row never reads as the viewer's.
+    expect(isOwnedByViewer({ owner: "other@example.com" }, null)).toBe(false);
+  });
+
+  it("reads a row with no owner as owned when permissions are off", () => {
+    expect(isOwnedByViewer({}, me)).toBe(true);
+    expect(isOwnedByViewer({ owner: null, permission_level: null }, me)).toBe(true);
+    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_OWNER }, me)).toBe(true);
+  });
+
+  it("reads a row with no owner but the viewer's own grant as shared", () => {
+    // The session has no owner-level grant left, so the server sends owner: null with the
+    // viewer's read or edit grant in permission_level.
+    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_READ }, me)).toBe(false);
+    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_EDIT }, me)).toBe(false);
   });
 });
 
