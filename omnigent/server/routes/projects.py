@@ -189,13 +189,13 @@ def create_projects_router(
     :param auth_provider: Auth provider used to identify the requesting user.
         ``None`` in single-user mode (owner scope is ``None``).
     :param conversation_store: Resolves the calling session an agent tool names.
-    :param permission_store: Checks whether that session is shared with edit access.
+    :param permission_store: Checks that the caller owns that session.
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
 
     async def _require_private_source(request: Request, user_id: str | None) -> None:
-        """Refuse an agent-tool write whose calling session is shared with edit access."""
+        """Refuse an agent-tool write whose calling session is not the caller's own, bound one."""
         if conversation_store is not None:
             await asyncio.to_thread(
                 require_named_source_private,

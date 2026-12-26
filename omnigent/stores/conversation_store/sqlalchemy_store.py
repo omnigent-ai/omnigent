@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
 from pathlib import PureWindowsPath
@@ -38,6 +38,7 @@ from sqlalchemy import (
     union_all,
     update,
 )
+from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.engine import CursorResult, Row
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
@@ -103,6 +104,7 @@ from omnigent.db.utils import (
     is_postgresql_family,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
     shared_read_scope,
@@ -115,6 +117,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    SessionPermission,
     SlashCommandData,
     parse_item_data,
 )
@@ -192,6 +195,7 @@ from omnigent.stores.conversation_store import (
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
+    SessionListCursor,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -374,6 +378,14 @@ def _like_contains_pattern(query: str) -> str:
 # read size (row payloads vary) while the default 100-row page stays the
 # single statement it always was.
 _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
+# Fixed aggregate raw-row ceiling across pending-input refills in a single bounded
+# ``list_items`` call (strictly within the 10,001-row query-scan bound).
+_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL = 10_000
+
+# Bounds for ``list_child_conversation_ids_by_parent`` behind ``bounded_store_reads``:
+# each UNION ALL batch reads at most 20 * 500 = 10,000 rows (<= 10,001).
+_CHILD_IDS_UNION_PARENTS = 20
+_CHILD_IDS_MAX_ROWS_PER_STATEMENT = 500
 
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
@@ -384,6 +396,171 @@ _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
 )
 # Labels an agent-output append reads under the row lock it already takes.
 _AGENT_OUTPUT_LABEL_KEYS = (*_SCHEDULED_RUN_ACTIVITY_LABEL_KEYS, RUN_INTERRUPTED_AT_LABEL_KEY)
+
+
+# Transaction-wide candidate ceiling for bounded append stable-ID probes (<= 10,001).
+_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL = 10_000
+# SQLite/Cloudflare D1 bind workspace_id, conversation_id, id, LIMIT, and OFFSET per branch.
+_APPEND_STABLE_ID_BINDS_PER_BRANCH = 5
+
+
+def _append_stable_id_batch_size(dialect_name: str, is_sqlite_family: bool) -> int:
+    """Return the per-UNION-ALL stable-ID batch size respecting dialect bind-parameter ceilings."""
+    if dialect_name == "cloudflare_d1":
+        return max(
+            1,
+            min(
+                _APPEND_STABLE_ID_PROBE_BATCH,
+                _D1_MAX_BOUND_PARAMETERS // _APPEND_STABLE_ID_BINDS_PER_BRANCH,
+            ),
+        )
+    if is_sqlite_family:
+        return max(
+            1,
+            min(
+                _APPEND_STABLE_ID_PROBE_BATCH,
+                _SQLITE_MAX_BOUND_PARAMETERS // _APPEND_STABLE_ID_BINDS_PER_BRANCH,
+            ),
+        )
+    return _APPEND_STABLE_ID_PROBE_BATCH
+
+
+def _latest_eligible_stored_items_by_id(
+    session: Session,
+    conversation_id: str,
+    item_ids: Sequence[str],
+    *,
+    excluded_pending_ids: Collection[str] = (),
+) -> list[SqlConversationItem]:
+    """
+    Return the newest eligible stored row per id in *item_ids* within a fixed candidate budget.
+
+    ``created_at`` is part of ``conversation_items``'s primary key
+    ``(workspace_id, conversation_id, id, created_at)``, so one id can own several rows.
+    Each batch probes stable ids newest-first with subquery-wrapped ``UNION ALL`` equality seeks
+    (``ORDER BY created_at DESC LIMIT 1``, matching ``_read_pending_input_statuses`` so SQLite,
+    Cloudflare D1, MySQL, PostgreSQL, and CockroachDB share one SQL shape within each dialect's
+    bind-parameter ceiling). Only when an id in *excluded_pending_ids* hits a newest
+    ``pending_input`` row does the helper walk older timestamps descending via ``keyset_after``
+    until the first non-pending row or EOF.
+
+    Total probes and continuation rows examined across the locked ``append`` transaction are
+    capped at ``_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL`` (10,000 <= 10,001); exhausting the
+    budget raises ``OmnigentError(ErrorCode.CONFLICT)`` rather than silently truncating.
+    """
+    in_conversation = (
+        SqlConversationItem.workspace_id == current_workspace_id(),
+        SqlConversationItem.conversation_id == conversation_id,
+    )
+    dialect = session.get_bind().dialect
+    dialect_name = dialect.name
+    batch_size = _append_stable_id_batch_size(dialect_name, isinstance(dialect, SQLiteDialect))
+    # Normalize to bare 32-char lowercase hex so Python order matches BINARY(16)/BLOB byte order.
+    canonical_ids = sorted({uuid_to_bytes(item_id).hex() for item_id in item_ids})
+    canonical_excluded = {uuid_to_bytes(item_id).hex() for item_id in excluded_pending_ids}
+    candidates_examined = 0
+    winners: list[SqlConversationItem] = []
+
+    start = 0
+    while start < len(canonical_ids):
+        remaining_budget = _APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL - candidates_examined
+        if remaining_budget <= 0:
+            raise OmnigentError(
+                "Too many historical rows examined while probing stable item IDs",
+                code=ErrorCode.CONFLICT,
+            )
+        batch = canonical_ids[start : start + min(batch_size, remaining_budget)]
+        start += len(batch)
+        branches = [
+            select(SqlConversationItem)
+            .with_hint(SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(*in_conversation, SqlConversationItem.id == item_id)
+            .order_by(desc(SqlConversationItem.created_at))
+            .limit(1)
+            for item_id in batch
+        ]
+        if len(branches) == 1:
+            batch_rows = list(session.scalars(branches[0]).all())
+        else:
+            combined = union_all(*(select(branch.subquery()) for branch in branches))
+            batch_rows = list(
+                session.scalars(select(SqlConversationItem).from_statement(combined)).all()
+            )
+        candidates_examined += len(batch)
+        newest_by_id = {row.id: row for row in batch_rows}
+        for item_id in batch:
+            newest = newest_by_id.get(item_id)
+            if newest is None:
+                continue
+            if not (
+                item_id in canonical_excluded and newest.response_id == PENDING_INPUT_RESPONSE_ID
+            ):
+                winners.append(newest)
+                continue
+            # Newest row is an excluded pending input for a replacement; walk older timestamps
+            # descending until the first non-pending row or EOF within the aggregate budget.
+            after_created_at = newest.created_at
+            while True:
+                remaining_budget = _APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL - candidates_examined
+                if remaining_budget <= 0:
+                    raise OmnigentError(
+                        "Too many historical rows examined while probing stable item IDs",
+                        code=ErrorCode.CONFLICT,
+                    )
+                chunk_size = min(_APPEND_STABLE_ID_PROBE_BATCH, remaining_budget)
+                tail = list(
+                    session.scalars(
+                        select(SqlConversationItem)
+                        .with_hint(
+                            SqlConversationItem,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            *in_conversation,
+                            SqlConversationItem.id == item_id,
+                            keyset_after(
+                                dialect_name,
+                                (SqlConversationItem.created_at,),
+                                (after_created_at,),
+                                descending=True,
+                            ),
+                        )
+                        .order_by(desc(SqlConversationItem.created_at))
+                        .limit(chunk_size)
+                    ).all()
+                )
+                candidates_examined += len(tail)
+                eligible = next(
+                    (row for row in tail if row.response_id != PENDING_INPUT_RESPONSE_ID),
+                    None,
+                )
+                if eligible is not None:
+                    winners.append(eligible)
+                    break
+                if len(tail) < chunk_size:
+                    break
+                after_created_at = tail[-1].created_at
+    return winners
+
+
+def _last_item_position(session: Session, conversation_id: str) -> int:
+    """Return the highest item position stored for *conversation_id*, or ``-1`` if empty."""
+    position = session.scalar(
+        select(SqlConversationItem.position)
+        .with_hint(
+            SqlConversationItem,
+            "FORCE INDEX (ix_conversation_items_conversation_id_position)",
+            dialect_name="mysql",
+        )
+        .where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+        )
+        .order_by(SqlConversationItem.position.desc())
+        .limit(1)
+    )
+    return -1 if position is None else position
 
 
 def _is_agent_output(item: NewConversationItem) -> bool:
@@ -966,18 +1143,36 @@ _SELECT_SESSION_STATE_ROW = (
         SqlConversationMetadata.id == bindparam("conversation_id"),
     )
 )
+# Bounds for single-conversation label reads: rows per keyset page and keys per IN chunk.
+_LABEL_PAGE_SIZE = 500
+_LABEL_KEY_CHUNK_SIZE = 200
 _ORDINARY_LABEL_RANGES = (
     _CONVERSATION_LABELS.c.key < bindparam("receipt_prefix", RECEIPT_LABEL_PREFIX),
     _CONVERSATION_LABELS.c.key >= bindparam("receipt_prefix_end", RECEIPT_LABEL_PREFIX_END),
 )
-_SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
+_SELECT_LABELS_BASE = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
 )
-_SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
+_SELECT_LABELS_BOUNDED_BASE = _SELECT_LABELS_BASE.with_hint(
+    _CONVERSATION_LABELS, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+)
+_SELECT_LABELS_WITH_KEYS = _SELECT_LABELS_BASE.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
-_SELECT_LABELS = _SELECT_LABELS.where(or_(*_ORDINARY_LABEL_RANGES))
+_SELECT_LABELS_WITH_KEYS_ORDERED = _SELECT_LABELS_BOUNDED_BASE.where(
+    _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+).order_by(_CONVERSATION_LABELS.c.key)
+_SELECT_LABELS = _SELECT_LABELS_BASE.where(or_(*_ORDINARY_LABEL_RANGES))
+_SELECT_LABEL_RANGE_FIRST_PAGES = tuple(
+    (
+        key_range,
+        _SELECT_LABELS_BOUNDED_BASE.where(key_range)
+        .order_by(_CONVERSATION_LABELS.c.key)
+        .limit(_LABEL_PAGE_SIZE),
+    )
+    for key_range in _ORDINARY_LABEL_RANGES
+)
 _SELECT_BULK_LABEL_ROWS = select(
     # Raw bytes, converted once per conversation instead of once per label row.
     type_coerce(_CONVERSATION_LABELS.c.conversation_id, LargeBinary),
@@ -994,7 +1189,7 @@ _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABEL_ROWS.where(
 _SELECT_BULK_LABELS = union_all(
     *(_SELECT_BULK_LABEL_ROWS.where(key_range) for key_range in _ORDINARY_LABEL_RANGES)
 )
-_SELECT_ITEM_ROWS = select(
+_SELECT_ITEM_ROWS_BASE = select(
     _CONVERSATION_ITEMS.c.id,
     _CONVERSATION_ITEMS.c.response_id,
     _CONVERSATION_ITEMS.c.created_at,
@@ -1006,7 +1201,14 @@ _SELECT_ITEM_ROWS = select(
 ).where(
     _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+)
+_SELECT_ITEM_ROWS = _SELECT_ITEM_ROWS_BASE.where(
     _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
+)
+# Project the database-evaluated visibility comparison so Python filtering preserves
+# case-insensitive collations (e.g. MySQL) without putting != in WHERE before LIMIT.
+_SELECT_ITEM_ROWS_BOUNDED = _SELECT_ITEM_ROWS_BASE.add_columns(
+    (_CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID).label("is_visible")
 )
 _SELECT_PENDING_INPUTS_TO_SETTLE = (
     select(SqlConversationItem)
@@ -1048,6 +1250,11 @@ def _fetch_labels(
     yet — a conversation that was created before its spec
     declared guardrails, or before any policy wrote a label.
 
+    When ``bounded_store_reads`` is enabled, reads execute as bounded
+    primary-key statements (one per key range/page or key chunk). Under
+    ``READ COMMITTED`` isolation, separate statements can observe concurrent
+    commits between ranges or pages rather than one dictionary-wide snapshot.
+
     :param session: The active SQLAlchemy session.
     :param conversation_id: Unique conversation identifier,
         e.g. ``"conv_abc123"``.
@@ -1061,15 +1268,54 @@ def _fetch_labels(
         "workspace_id": current_workspace_id(),
         "conversation_id": conversation_id,
     }
-    statement = _SELECT_LABELS
-    if keys is not None:
-        statement = _SELECT_LABELS_WITH_KEYS
-        params["keys"] = list(keys)
-    if for_update:
-        statement = statement.with_for_update()
+    if not bounded_store_reads_enabled():
+        statement = _SELECT_LABELS
+        if keys is not None:
+            statement = _SELECT_LABELS_WITH_KEYS
+            params["keys"] = list(keys)
+        if for_update:
+            statement = statement.with_for_update()
+        with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
+            rows = session.execute(statement, params).tuples().all()
+        return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+
+    collected: list[tuple[str, str]] = []
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
-        rows = session.execute(statement, params).tuples().all()
-    return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+        if keys is not None:
+            # Sort keys so chunked FOR UPDATE reads lock rows in primary-key order.
+            unique_keys = sorted(set(keys))
+            statement = _SELECT_LABELS_WITH_KEYS_ORDERED
+            if for_update:
+                statement = statement.with_for_update()
+            for start in range(0, len(unique_keys), _LABEL_KEY_CHUNK_SIZE):
+                chunk = unique_keys[start : start + _LABEL_KEY_CHUNK_SIZE]
+                collected.extend(
+                    session.execute(statement, {**params, "keys": chunk}).tuples().all()
+                )
+        else:
+            # Walk each disjoint non-receipt range in primary-key order so no statement
+            # scans unbounded rows or touches receipt buckets.
+            dialect_name = session.get_bind().dialect.name
+            for key_range, first_stmt in _SELECT_LABEL_RANGE_FIRST_PAGES:
+                first = first_stmt.with_for_update() if for_update else first_stmt
+                page = session.execute(first, params).tuples().all()
+                collected.extend(page)
+                while len(page) == _LABEL_PAGE_SIZE:
+                    later = (
+                        _SELECT_LABELS_BOUNDED_BASE.where(
+                            key_range,
+                            keyset_after(
+                                dialect_name, (_CONVERSATION_LABELS.c.key,), (page[-1][0],)
+                            ),
+                        )
+                        .order_by(_CONVERSATION_LABELS.c.key)
+                        .limit(_LABEL_PAGE_SIZE)
+                    )
+                    if for_update:
+                        later = later.with_for_update()
+                    page = session.execute(later, params).tuples().all()
+                    collected.extend(page)
+    return {key: value for key, value in collected if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
 def _oldest_archived(labels_session: Session, member_ids: list[str], count: int) -> list[str]:
@@ -1163,6 +1409,139 @@ def _fetch_labels_bulk(
         ):
             by_raw_id.setdefault(raw_id, {})[key] = value
     return {cast(str, id_bytes_to_hex(raw_id)): labels for raw_id, labels in by_raw_id.items()}
+
+
+# Row and chunk bounds for ``list_conversations_by_runner_id`` behind ``bounded_store_reads``.
+# Each UNION ALL label batch reads at most 10 * 2 * 500 = 10,000 rows (<= 10,001).
+_RUNNER_SESSIONS_PAGE_SIZE = 500
+_RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
+_RUNNER_SESSION_LABELS_PAGE_SIZE = 500
+_RUNNER_SESSION_LABELS_UNION_CONVS = 10
+
+
+def _fetch_runner_session_labels(
+    open_session: Callable[[], AbstractContextManager[Session]],
+    conversation_ids: list[str],
+    *,
+    keys: tuple[str, ...] | None = None,
+) -> dict[str, dict[str, str]]:
+    """
+    Load the same label map as :func:`_fetch_labels_bulk` in bounded statements and transactions.
+
+    Each exact-key chunk, ``UNION ALL`` first-page batch, and continuation page opens its own
+    short-lived read session (matching ``READ COMMITTED`` cross-statement visibility rather than
+    holding one transaction open across an unbounded number of label pages).
+
+    :param open_session: Factory yielding a managed conversation-database session.
+    :param conversation_ids: At most ``_RUNNER_SESSIONS_ID_CHUNK_SIZE`` distinct ids.
+    :param keys: Optional exact label keys to load; ``None`` loads all ordinary labels.
+    :returns: Mapping ``{conversation_id: {key: value}}``; ids with no labels are absent.
+    """
+    out: dict[str, dict[str, str]] = {}
+    unique_ids = sorted(set(conversation_ids))
+    if not unique_ids or keys == ():
+        return out
+    label = SqlConversationLabel
+    workspace_id = current_workspace_id()
+    base = (
+        select(label.conversation_id, label.key, label.value)
+        .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+        .where(label.workspace_id == workspace_id)
+    )
+
+    if keys is not None:
+        exact_keys = list(dict.fromkeys(keys))
+        exact_key_set = set(exact_keys)
+        max_pairs = _RUNNER_SESSIONS_ID_CHUNK_SIZE
+        for key_start in range(0, len(exact_keys), max_pairs):
+            key_chunk = exact_keys[key_start : key_start + max_pairs]
+            ids_per_statement = max(1, max_pairs // len(key_chunk))
+            for id_start in range(0, len(unique_ids), ids_per_statement):
+                with open_session() as session:
+                    rows = list(
+                        session.execute(
+                            base.where(
+                                label.conversation_id.in_(
+                                    unique_ids[id_start : id_start + ids_per_statement]
+                                ),
+                                label.key.in_(key_chunk),
+                            )
+                        ).all()
+                    )
+                for conv_id, key, value in rows:
+                    if not key.startswith(RECOVERY_LABEL_PREFIX) or (
+                        key == EXPIRED_AUTOMATIC_LABEL and key in exact_key_set
+                    ):
+                        out.setdefault(conv_id, {})[key] = value
+        return out
+
+    page_size = _RUNNER_SESSION_LABELS_PAGE_SIZE
+    union_convs = _RUNNER_SESSION_LABELS_UNION_CONVS
+    # Walk the two disjoint non-receipt key intervals per conversation using bounded UNION ALL
+    # equality-seek batches (<= 10 conversations * 2 intervals * 500 rows = 10,000 <= 10,001) so
+    # every engine seeks PRIMARY directly without IN-before-ORDER-BY.
+    key_ranges = (label.key < RECEIPT_LABEL_PREFIX, label.key >= RECEIPT_LABEL_PREFIX_END)
+    for batch_start in range(0, len(unique_ids), union_convs):
+        batch_ids = unique_ids[batch_start : batch_start + union_convs]
+        branches = [
+            select(
+                label.conversation_id,
+                label.key,
+                label.value,
+                literal(range_idx).label("range_idx"),
+            )
+            .with_hint(label, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            .where(
+                label.workspace_id == workspace_id,
+                label.conversation_id == conv_id,
+                key_range,
+            )
+            .order_by(label.key)
+            .limit(page_size)
+            for conv_id in batch_ids
+            for range_idx, key_range in enumerate(key_ranges)
+        ]
+        with open_session() as session:
+            if session.get_bind().dialect.name == "sqlite":
+                # SQLite rejects parenthesized per-branch ORDER BY/LIMIT inside UNION ALL.
+                batch_rows = [row for branch in branches for row in session.execute(branch).all()]
+            else:
+                batch_rows = list(session.execute(union_all(*branches)).all())
+        counts: dict[tuple[str, int], int] = {}
+        last_keys: dict[tuple[str, int], str] = {}
+        for conv_id, key, value, range_idx in batch_rows:
+            branch_key = (conv_id, range_idx)
+            counts[branch_key] = counts.get(branch_key, 0) + 1
+            last_keys[branch_key] = key
+            if not key.startswith(RECOVERY_LABEL_PREFIX):
+                out.setdefault(conv_id, {})[key] = value
+        for conv_id in batch_ids:
+            for range_idx, key_range in enumerate(key_ranges):
+                branch_key = (conv_id, range_idx)
+                if counts.get(branch_key, 0) < page_size:
+                    continue
+                after_key = last_keys[branch_key]
+                while True:
+                    with open_session() as session:
+                        dialect_name = session.get_bind().dialect.name
+                        tail = list(
+                            session.execute(
+                                base.where(
+                                    label.conversation_id == conv_id,
+                                    key_range,
+                                    keyset_after(dialect_name, (label.key,), (after_key,)),
+                                )
+                                .order_by(label.key)
+                                .limit(page_size)
+                            ).all()
+                        )
+                    for row_conv_id, key, value in tail:
+                        if not key.startswith(RECOVERY_LABEL_PREFIX):
+                            out.setdefault(row_conv_id, {})[key] = value
+                    if len(tail) < page_size:
+                        break
+                    after_key = tail[-1][1]
+    return out
 
 
 def _read_session_recovery(session: Session, conversation_id: str) -> SessionRecovery | None:
@@ -1607,6 +1986,67 @@ def _latest_message_items_query(
     )
 
 
+# Page-level transaction budgets for bounded latest-message reads (strictly <= 10,001 rows/txn).
+_LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION = 10_000
+_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION = 200
+_SELECT_LATEST_MESSAGE_ROWS = (
+    select(
+        _CONVERSATION_ITEMS.c.conversation_id,
+        _CONVERSATION_ITEMS.c.id,
+        _CONVERSATION_ITEMS.c.response_id,
+        _CONVERSATION_ITEMS.c.created_at,
+        _CONVERSATION_ITEMS.c.status,
+        _CONVERSATION_ITEMS.c.position,
+        _CONVERSATION_ITEMS.c.type,
+        _CONVERSATION_ITEMS.c.data,
+        _CONVERSATION_ITEMS.c.created_by,
+    )
+    # Pin the covering type+position index on MySQL so LIMIT stops without filtering type.
+    .with_hint(
+        _CONVERSATION_ITEMS,
+        "FORCE INDEX (ix_conversation_items_conv_type_position)",
+        dialect_name="mysql",
+    )
+    .where(
+        _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+        _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+        _CONVERSATION_ITEMS.c.type == bindparam("message_type"),
+    )
+    .order_by(desc(_CONVERSATION_ITEMS.c.position))
+)
+
+
+def _latest_message_chunk(
+    session: Session,
+    workspace_id: int,
+    conversation_id: str,
+    message_type: int,
+    chunk_size: int,
+    last_position: int | None,
+) -> list[Row[Any]]:
+    """Read one bounded index-ordered chunk of latest message rows for *conversation_id*."""
+    stmt = _SELECT_LATEST_MESSAGE_ROWS
+    if last_position is not None:
+        stmt = stmt.where(
+            keyset_after(
+                session.get_bind().dialect.name,
+                (_CONVERSATION_ITEMS.c.position,),
+                (last_position,),
+                descending=True,
+            )
+        )
+    return list(
+        session.execute(
+            stmt.limit(chunk_size),
+            {
+                "workspace_id": workspace_id,
+                "conversation_id": conversation_id,
+                "message_type": message_type,
+            },
+        ).all()
+    )
+
+
 # Side chats and children read per run by a sandbox retirement; more refuses (fails closed).
 _SATELLITE_LIMIT = 100
 
@@ -1683,6 +2123,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._conv_session = make_named_managed_session_maker(
             self._conv_engine,
             query_name_prefix="omnigent.conversation_store",
+        )
+        self._conv_unshared_session = make_named_managed_session_maker(
+            self._conv_engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
         )
         self._conv_session_immediate = make_named_managed_session_maker(
             self._conv_engine,
@@ -2193,6 +2638,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
 
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        with self._conv_session("resolve_session_list_cursor") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.updated_at,
+                    self._tiebreaker_col,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).one_or_none()
+        return SessionListCursor(*row) if row is not None else None
+
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Read the inference snapshot and bound agent together using both primary keys."""
         with self._session("get_parent_launch_context") as session:
@@ -2566,12 +3027,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not parent_conversation_ids:
             return {}
+        if bounded_store_reads_enabled():
+            # Release any ambient shared_read_scope() checkout on _conv_engine first so
+            # independent per-page transactions never require two concurrent pool slots
+            # (e.g. pool_size=1, max_overflow=0) while still bounding transaction lifetime.
+            release_shared_read_session(self._conv_engine)
+            return self._child_conversation_ids_by_parent_paged(
+                lambda: self._conv_unshared_session("list_child_conversation_ids_by_parent"),
+                parent_conversation_ids,
+            )
         with self._conv_session("list_child_conversation_ids_by_parent") as ap_sess:
             return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
 
     def _child_conversation_ids_by_parent(
         self, ap_sess: Session, parent_conversation_ids: list[str]
     ) -> dict[str, list[str]]:
+        if bounded_store_reads_enabled():
+            return self._child_conversation_ids_by_parent_paged(
+                lambda: nullcontext(ap_sess), parent_conversation_ids
+            )
         unique_ids = list(dict.fromkeys(parent_conversation_ids))
         result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
         if not unique_ids:
@@ -2590,6 +3064,129 @@ class SqlAlchemyConversationStore(ConversationStore):
         for parent_id, child_id in rows:
             if parent_id is not None:
                 result[parent_id].append(child_id)
+        return result
+
+    def _child_conversation_ids_by_parent_paged(
+        self,
+        open_session: Callable[[], AbstractContextManager[Session]],
+        parent_conversation_ids: list[str],
+    ) -> dict[str, list[str]]:
+        """
+        Bounded equivalent of :meth:`_child_conversation_ids_by_parent`.
+
+        Reads ``idx_conversations_parent`` in bounded ``UNION ALL`` equality-seek
+        batches (at most ``_CHILD_IDS_UNION_PARENTS * _CHILD_IDS_MAX_ROWS_PER_STATEMENT``
+        = 10,000 rows per statement) and continues any full parent via ``keyset_after``
+        on ``(created_at DESC, id DESC)`` across all dialects, matching
+        :meth:`list_child_conversation_ids_page` without a SQLite temp B-tree.
+        Each batch and continuation page runs in its own session from *open_session*
+        (short-lived ``READ COMMITTED`` reads for ``list_child_conversation_ids_by_parent``,
+        or the caller's transaction when invoked from subtree deletion).
+        """
+        unique_ids = list(dict.fromkeys(parent_conversation_ids))
+        result: dict[str, list[str]] = {parent_id: [] for parent_id in unique_ids}
+        if not unique_ids:
+            return result
+        # Canonicalize and deduplicate DB-equivalent spellings (bare hex, dashed UUIDs,
+        # legacy conv_-prefixed IDs) before constructing SQL branches, while mapping each
+        # canonical ID back to every original caller key in ``result``.
+        canonical_ids: list[str] = []
+        keys_by_canonical: dict[str, list[str]] = {}
+        for parent_id in unique_ids:
+            try:
+                canonical = uuid_to_bytes(parent_id).hex()
+            except ValueError:
+                canonical = parent_id
+            if canonical not in keys_by_canonical:
+                canonical_ids.append(canonical)
+                keys_by_canonical[canonical] = []
+            keys_by_canonical[canonical].append(parent_id)
+        workspace_id = current_workspace_id()
+        dialect = self._conv_engine.dialect
+        dialect_name = dialect.name
+        is_sqlite_family = isinstance(dialect, SQLiteDialect) or dialect_name == "cloudflare_d1"
+        newest_first = (desc(SqlConversation.created_at), desc(SqlConversation.id))
+        page_rows = _CHILD_IDS_MAX_ROWS_PER_STATEMENT
+        union_parents = _CHILD_IDS_UNION_PARENTS
+        for start in range(0, len(canonical_ids), union_parents):
+            batch_ids = canonical_ids[start : start + union_parents]
+            branches = [
+                select(
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.id,
+                )
+                .with_hint(
+                    SqlConversation,
+                    "FORCE INDEX (idx_conversations_parent)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.parent_conversation_id == parent_id,
+                )
+                .order_by(*newest_first)
+                .limit(page_rows)
+                for parent_id in batch_ids
+            ]
+            with open_session() as ap_sess:
+                if len(branches) == 1:
+                    batch_rows = list(ap_sess.execute(branches[0]).all())
+                elif is_sqlite_family:
+                    # SQLite and Cloudflare D1 reject parenthesized per-branch ORDER BY/LIMIT
+                    # inside UNION ALL; wrapping each branch in a subquery keeps one statement
+                    # (and <= 20 * 4 = 80 binds <= D1's 100-bind ceiling).
+                    batch_rows = list(
+                        ap_sess.execute(
+                            union_all(*(select(branch.subquery()) for branch in branches))
+                        ).all()
+                    )
+                else:
+                    batch_rows = list(ap_sess.execute(union_all(*branches)).all())
+            first_page_by_parent: dict[str, list[tuple[int, str]]] = {}
+            for parent_id, created_at, child_id in batch_rows:
+                if parent_id is None:
+                    continue
+                first_page_by_parent.setdefault(parent_id, []).append((created_at, child_id))
+            for canonical_id in batch_ids:
+                parent_rows = first_page_by_parent.get(canonical_id)
+                if not parent_rows:
+                    continue
+                # Branch-local ORDER BY selects page membership, not compound arrival order.
+                parent_rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                children = [child_id for _, child_id in parent_rows]
+                if len(parent_rows) >= page_rows:
+                    created_at, child_id = parent_rows[-1]
+                    while True:
+                        with open_session() as ap_sess:
+                            tail = list(
+                                ap_sess.execute(
+                                    select(SqlConversation.created_at, SqlConversation.id)
+                                    .with_hint(
+                                        SqlConversation,
+                                        "FORCE INDEX (idx_conversations_parent)",
+                                        dialect_name="mysql",
+                                    )
+                                    .where(
+                                        SqlConversation.workspace_id == workspace_id,
+                                        SqlConversation.parent_conversation_id == canonical_id,
+                                        keyset_after(
+                                            dialect_name,
+                                            (SqlConversation.created_at, SqlConversation.id),
+                                            (created_at, child_id),
+                                            descending=True,
+                                        ),
+                                    )
+                                    .order_by(*newest_first)
+                                    .limit(page_rows)
+                                ).all()
+                            )
+                        children.extend(row[1] for row in tail)
+                        if len(tail) < page_rows:
+                            break
+                        created_at, child_id = tail[-1][0], tail[-1][1]
+                for orig_key in keys_by_canonical[canonical_id]:
+                    result[orig_key].extend(children)
         return result
 
     def list_child_conversation_ids_page(
@@ -4542,48 +5139,82 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+    def get_session_owner_bounded(
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
+    ) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
+        grants_query = select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+        if include_grants:
+            grants_query = grants_query.add_columns(
+                (SqlSessionPermission.user_id == cursor_viewer).label("viewer_matches"),
+                (SqlSessionPermission.user_id >= cursor_viewer).label("viewer_reached")
+                if cursor_viewer is not None
+                else literal(False).label("viewer_reached"),
+            )
         grants = (
-            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
-            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            grants_query.where(SqlSessionPermission.workspace_id == current_workspace_id())
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .order_by(SqlSessionPermission.user_id)
             .limit(max_grants + 1)
             .subquery()
         )
-        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+        query = (
+            select(grants, SqlUser.deleted_at)
+            if include_grants
+            else select(grants.c.user_id, grants.c.level, SqlUser.deleted_at)
+        ).outerjoin(
             SqlUser,
             and_(
                 SqlUser.workspace_id == current_workspace_id(),
                 SqlUser.id == grants.c.user_id,
             ),
         )
+        if include_grants:
+            query = query.order_by(grants.c.user_id)
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
-        if len(rows) > max_grants:
-            return BoundedSessionOwner(user_id=None, complete=False)
+        snapshot = (
+            tuple(SessionPermission(row.user_id, conversation_id, row.level) for row in rows)
+            if include_grants
+            else None
+        )
+        complete = len(rows) <= max_grants
+        cursor_granted = None
+        if include_grants and cursor_viewer is not None:
+            if any(row.viewer_matches for row in rows):
+                cursor_granted = True
+            elif complete or any(row.viewer_reached for row in rows):
+                cursor_granted = False
         return BoundedSessionOwner(
             user_id=next(
                 (
                     row.user_id
                     for row in rows
-                    if row.level >= LEVEL_OWNER
+                    if row.level == LEVEL_OWNER
                     and row.user_id != RESERVED_USER_PUBLIC
                     and row.deleted_at is None
                 ),
                 None,
-            ),
-            complete=True,
+            )
+            if complete
+            else None,
+            complete=complete,
+            grants=snapshot,
+            cursor_viewer=cursor_viewer if include_grants else None,
+            cursor_granted=cursor_granted,
         )
 
     def get_session_owner_authority(
         self, conversation_id: str, *, owner_only: bool = False
     ) -> AccountAuthority | None:
         """Read the owner grant and registration together, including external identities."""
-        from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
+        from omnigent.server.auth import LEVEL_OWNER, LEVEL_RANKS, RESERVED_USER_PUBLIC
 
         query = (
             select(SqlSessionPermission.user_id, SqlUser.account_generation)
@@ -4598,11 +5229,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .where(SqlSessionPermission.user_id != RESERVED_USER_PUBLIC)
             .where(SqlUser.deleted_at.is_(None))
-            .order_by(SqlSessionPermission.level.desc())
+            .order_by(case(LEVEL_RANKS, value=SqlSessionPermission.level, else_=0).desc())
             .limit(1)
         )
         if owner_only:
-            query = query.where(SqlSessionPermission.level >= LEVEL_OWNER)
+            query = query.where(SqlSessionPermission.level == LEVEL_OWNER)
         with self._session("select_session_owner") as session:
             row = session.execute(query).one_or_none()
             if row is None:
@@ -5561,6 +6192,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
+        bounded = bounded_store_reads_enabled()
         with self._conv_session("list_items") as session:
             is_asc = order == "asc"
             sort_fn = asc if is_asc else desc
@@ -5568,7 +6200,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             # column (roughly mirrors the message body) that this read path never
             # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
             # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = _SELECT_ITEM_ROWS
+            # When bounded_store_reads is on, pending inputs are filtered in Python via
+            # the projected DB comparison so the position index satisfies every SQL
+            # predicate before LIMIT while preserving database collation semantics.
+            stmt = _SELECT_ITEM_ROWS_BOUNDED if bounded else _SELECT_ITEM_ROWS
             parameters = {
                 "workspace_id": current_workspace_id(),
                 "conversation_id": conversation_id,
@@ -5578,8 +6213,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(item_columns.position < before_position)
             if type is not None:
                 stmt = stmt.where(item_columns.type == encode_item_type(type))
+            if bounded:
+                # Pin the index covering every predicate and ORDER BY so MySQL does
+                # not filter type after reading the plain position index.
+                stmt = stmt.with_hint(
+                    _CONVERSATION_ITEMS,
+                    "FORCE INDEX (ix_conversation_items_conv_type_position)"
+                    if type is not None
+                    else "FORCE INDEX (ix_conversation_items_conversation_id_position)",
+                    dialect_name="mysql",
+                )
             if after:
-                after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
+                after_pos = self._resolve_item_cursor_position(
+                    session, conversation_id, after, bounded=bounded
+                )
                 # "after" = further in sort direction
                 stmt = stmt.where(
                     item_columns.position > after_pos
@@ -5587,7 +6234,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     else item_columns.position < after_pos
                 )
             if before:
-                before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
+                before_pos = self._resolve_item_cursor_position(
+                    session, conversation_id, before, bounded=bounded
+                )
                 # "before" = opposite of sort direction
                 stmt = stmt.where(
                     item_columns.position < before_pos
@@ -5604,6 +6253,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             target = limit + 1  # one sentinel row decides has_more
             rows: list[Row[Any]] = []
             last_position: int | None = None
+            dropped = 0
+            raw_rows_read = 0
+            refilled = False
             while len(rows) < target:
                 chunk_stmt = stmt
                 if last_position is not None:
@@ -5612,9 +6264,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if is_asc
                         else item_columns.position < last_position
                     )
-                chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+                wanted = target - len(rows)
+                if bounded and dropped:
+                    # First refill adds the dropped count; later refills read full chunks so
+                    # large hidden runs cannot degrade into single-row refill loops.
+                    wanted = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT if refilled else wanted + dropped
+                    refilled = True
+                chunk_size = min(wanted, _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+                if bounded:
+                    remaining_budget = _LIST_ITEMS_MAX_RAW_ROWS_PER_CALL - raw_rows_read
+                    if remaining_budget <= 0:
+                        raise OmnigentError(
+                            "Too many hidden items scanned while listing conversation items",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    chunk_size = min(chunk_size, remaining_budget)
                 chunk = list(session.execute(chunk_stmt.limit(chunk_size), parameters).all())
-                rows.extend(chunk)
+                if bounded:
+                    raw_rows_read += len(chunk)
+                    kept = [row for row in chunk if row.is_visible]
+                    dropped += len(chunk) - len(kept)
+                    rows.extend(kept[: target - len(rows)])
+                else:
+                    rows.extend(chunk)
                 if len(chunk) < chunk_size:
                     break
                 last_position = chunk[-1].position
@@ -5635,6 +6307,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         cursor_id: str,
+        *,
+        bounded: bool | None = None,
     ) -> int:
         """
         Resolve an item cursor id to its ``position`` at read time.
@@ -5650,18 +6324,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param session: Open conversation-DB session.
         :param conversation_id: The conversation being listed.
         :param cursor_id: The ``after``/``before`` item id.
+        :param bounded: Whether to cap the lookup at ``LIMIT 2``; defaults to
+            :func:`bounded_store_reads_enabled`.
         :returns: The cursor item's position.
         :raises StaleCursorError: If no such item exists in this
             conversation — deleted between two page fetches, or a cursor
             id from another conversation.
         """
-        position = session.execute(
-            select(SqlConversationItem.position).where(
-                SqlConversationItem.workspace_id == current_workspace_id(),
-                SqlConversationItem.conversation_id == conversation_id,
-                SqlConversationItem.id == cursor_id,
-            )
-        ).scalar_one_or_none()
+        use_bounded = bounded_store_reads_enabled() if bounded is None else bounded
+        stmt = select(SqlConversationItem.position).where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.id == cursor_id,
+        )
+        if use_bounded:
+            # Primary key ends in created_at, so id alone is a key prefix; FORCE INDEX
+            # (PRIMARY) pins the prefix seek on MySQL and LIMIT 2 bounds the scan while
+            # preserving MultipleResultsFound on duplicate ids.
+            stmt = stmt.with_hint(
+                SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+            ).limit(2)
+        position = session.execute(stmt).scalar_one_or_none()
         if position is None:
             raise StaleCursorError(cursor_id)
         return position
@@ -5690,6 +6373,64 @@ class SqlAlchemyConversationStore(ConversationStore):
         unique_ids = list(dict.fromkeys(conversation_ids))
         result: dict[str, list[ConversationItem]] = {cid: [] for cid in unique_ids}
         if not unique_ids or per_conversation_limit <= 0:
+            return result
+
+        if bounded_store_reads_enabled():
+            workspace_id = current_workspace_id()
+            message_type = encode_item_type("message")
+            # Deduplicate DB-equivalent UUID spellings (e.g. bare hex vs hyphenated) so each
+            # conversation is queried once while keeping the exact caller keys in ``result``.
+            query_ids: list[str] = []
+            seen_canonical: set[bytes] = set()
+            for cid in unique_ids:
+                try:
+                    canonical = uuid_to_bytes(cid)
+                except ValueError:
+                    canonical = cid.encode()
+                if canonical not in seen_canonical:
+                    seen_canonical.add(canonical)
+                    query_ids.append(cid)
+
+            # Roll over a fresh unshared transaction at the page-budget boundary, carrying
+            # ``last_position`` across transactions so even a large ``per_conversation_limit``
+            # or ambient ``shared_read_scope()`` cannot hold an unbounded transaction open.
+            bounded_rows: list[Row[Any]] = []
+            pending: list[tuple[str, int, int | None]] = [
+                (cid, per_conversation_limit, None) for cid in query_ids
+            ]
+            idx = 0
+            while idx < len(pending):
+                txn_rows = 0
+                txn_stmts = 0
+                with self._conv_unshared_session(
+                    "list_latest_message_items_for_conversations"
+                ) as session:
+                    while idx < len(pending):
+                        cid, remaining, last_position = pending[idx]
+                        chunk_size = min(
+                            remaining,
+                            _LIST_ITEMS_MAX_ROWS_PER_STATEMENT,
+                            _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION,
+                        )
+                        if txn_stmts > 0 and (
+                            txn_stmts >= _LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION
+                            or txn_rows + chunk_size > _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION
+                        ):
+                            break
+                        chunk = _latest_message_chunk(
+                            session, workspace_id, cid, message_type, chunk_size, last_position
+                        )
+                        txn_stmts += 1
+                        txn_rows += chunk_size
+                        bounded_rows.extend(chunk)
+                        remaining -= len(chunk)
+                        if len(chunk) < chunk_size or remaining <= 0:
+                            idx += 1
+                        else:
+                            pending[idx] = (cid, remaining, chunk[-1].position)
+            decoded = self._decode_item_data_batch([row.data for row in bounded_rows])
+            for row, data_json in zip(bounded_rows, decoded, strict=True):
+                result[row.conversation_id].append(_to_item(row, data_json))
             return result
 
         with self._conv_session("list_latest_message_items_for_conversations") as session:
@@ -5918,33 +6659,46 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Idempotent-append probe: rows already stored under a stable id are
             # those items' result. Each id is a bind parameter, so probe in bounded
             # batches; the lock just taken serializes concurrent retries.
+            bounded = bounded_store_reads_enabled()
             stable_ids = list(
                 dict.fromkeys(item.stable_id for item in items if item.stable_id is not None)
             )
             deduped_by_id: dict[str, ConversationItem] = {}
             if stable_ids:
-                existing_rows: list[SqlConversationItem] = []
-                for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
-                    batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
-                    existing_rows.extend(
-                        session.execute(
-                            select(SqlConversationItem).where(
-                                SqlConversationItem.workspace_id == current_workspace_id(),
-                                SqlConversationItem.conversation_id == conversation_id,
-                                SqlConversationItem.id.in_(batch),
+                replaced_ids = {
+                    item.replaces_pending_id
+                    for item in items
+                    if item.replaces_pending_id is not None
+                }
+                if bounded:
+                    existing_rows = _latest_eligible_stored_items_by_id(
+                        session,
+                        conversation_id,
+                        stable_ids,
+                        excluded_pending_ids=replaced_ids,
+                    )
+                else:
+                    existing_rows = []
+                    for start in range(0, len(stable_ids), _APPEND_STABLE_ID_PROBE_BATCH):
+                        batch = stable_ids[start : start + _APPEND_STABLE_ID_PROBE_BATCH]
+                        existing_rows.extend(
+                            session.execute(
+                                select(SqlConversationItem).where(
+                                    SqlConversationItem.workspace_id == current_workspace_id(),
+                                    SqlConversationItem.conversation_id == conversation_id,
+                                    SqlConversationItem.id.in_(batch),
+                                )
                             )
+                            .scalars()
+                            .all()
                         )
-                        .scalars()
-                        .all()
-                    )
-                replaced_ids = {item.replaces_pending_id for item in items}
-                existing_rows = [
-                    row
-                    for row in existing_rows
-                    if not (
-                        row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
-                    )
-                ]
+                    existing_rows = [
+                        row
+                        for row in existing_rows
+                        if not (
+                            row.id in replaced_ids and row.response_id == PENDING_INPUT_RESPONSE_ID
+                        )
+                    ]
                 decoded = self._decode_item_data_batch([row.data for row in existing_rows])
                 deduped_by_id.update(
                     {
@@ -6179,6 +6933,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             # persist the counter below so every later append is scan-free.
             if conv_row is not None and conv_row.next_position is not None:
                 next_pos = conv_row.next_position
+            elif bounded:
+                next_pos = _last_item_position(session, conversation_id) + 1
             else:
                 next_pos = (
                     session.execute(
@@ -6622,6 +7378,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -6731,6 +7489,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # prefetch fallback.
         acl_pushdown = needs_meta_filter and self._conv_engine is self._engine
 
+        # Callers that can resolve private cursors validate before split-DB prefetch.
+        cursor_viewer = accessible_by if accessible_by is not None else owned_by
+        if cursor_viewer is not None and cursor_positions is not None:
+            for cursor_id in (after, before):
+                if cursor_id:
+                    self._require_cursor_grant(
+                        cursor_id, cursor_viewer, snapshot=(cursor_grants or {}).get(cursor_id)
+                    )
+
         qualifying_ids: list[str] | None = None
         if needs_meta_filter and not acl_pushdown:
             # Pre-fetch permission-qualifying IDs from the Omnigent DB
@@ -6760,7 +7527,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             select(SqlSessionPermission.conversation_id).where(
                                 SqlSessionPermission.workspace_id == current_workspace_id(),
                                 SqlSessionPermission.user_id == owner_user,
-                                SqlSessionPermission.level >= LEVEL_OWNER,
+                                SqlSessionPermission.level == LEVEL_OWNER,
                             )
                         ).scalars()
                     )
@@ -6774,11 +7541,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         accessible_set if accessible_set is not None else owned_set or set()
                     )
 
-        # A permission-scoped page only lists sessions the viewer has a grant
-        # on, so a cursor without one didn't come from a page. Resolving it
-        # anyway would reveal where that session sorts.
-        cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
+        # Preserve raw cursor validation after the split-DB prefetch.
+        if cursor_viewer is not None and cursor_positions is None:
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
@@ -6834,11 +7598,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if owned_by is None or owned_by == accessible_by:
                         if shared_only:
                             access_query = access_query.where(
-                                SqlSessionPermission.level < LEVEL_OWNER
+                                SqlSessionPermission.level != LEVEL_OWNER
                             )
                         elif owned_by is not None:
                             access_query = access_query.where(
-                                SqlSessionPermission.level >= LEVEL_OWNER
+                                SqlSessionPermission.level == LEVEL_OWNER
                             )
                     stmt = stmt.where(access_query.exists())
                 if shared_only:
@@ -6850,7 +7614,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
                                 SqlSessionPermission.conversation_id == SqlConversation.id,
                                 SqlSessionPermission.user_id == owner_user,
-                                SqlSessionPermission.level >= LEVEL_OWNER,
+                                SqlSessionPermission.level == LEVEL_OWNER,
                             )
                             .exists()
                         )
@@ -6861,7 +7625,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
                             SqlSessionPermission.conversation_id == SqlConversation.id,
                             SqlSessionPermission.user_id == owned_by,
-                            SqlSessionPermission.level >= LEVEL_OWNER,
+                            SqlSessionPermission.level == LEVEL_OWNER,
                         )
                         .exists()
                     )
@@ -7026,6 +7790,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
+                    cursor_position=(cursor_positions or {}).get(after),
                 )
             if before:
                 stmt = self._apply_cursor(
@@ -7036,6 +7801,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
+                    cursor_position=(cursor_positions or {}).get(before),
                 )
             stmt = stmt.order_by(
                 sort_fn(sort_col),
@@ -7087,7 +7853,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
-    def _require_cursor_grant(self, cursor_id: str, viewer: str) -> None:
+    def _require_cursor_grant(
+        self, cursor_id: str, viewer: str, *, snapshot: BoundedSessionOwner | None = None
+    ) -> None:
         """
         Reject a list cursor naming a session the viewer has no grant on.
 
@@ -7096,8 +7864,17 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param cursor_id: The ``after`` or ``before`` session ID.
         :param viewer: The user whose listing the cursor pages.
+        :param snapshot: A bounded scan with a database-collated cursor decision.
         :raises StaleCursorError: If the viewer has no grant on the session.
         """
+        if (
+            snapshot is not None
+            and snapshot.cursor_viewer == viewer
+            and snapshot.cursor_granted is not None
+        ):
+            if not snapshot.cursor_granted:
+                raise StaleCursorError(cursor_id)
+            return
         with self._session("authorize_session_list_cursor") as meta_sess:
             granted = meta_sess.execute(
                 select(SqlSessionPermission.conversation_id).where(
@@ -7421,6 +8198,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
+        cursor_position: SessionListCursor | None = None,
     ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
@@ -7448,21 +8226,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``__init__`` for the SQLite/non-SQLite choice.
         :param forward: ``True`` for ``after`` cursors, ``False`` for
             ``before`` cursors.
+        :param cursor_position: Ordering values already read for this request.
         :returns: The statement with the cursor WHERE clause applied.
         :raises StaleCursorError: If the cursor row no longer exists (it
             was deleted between two page fetches).
         """
         # Point lookup on the (workspace_id, id) key. For the non-SQLite id
         # tiebreaker this re-selects cursor_id; for SQLite it fetches rowid.
-        cursor_row = session.execute(
-            select(sort_col, tiebreaker_col).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == cursor_id,
-            )
-        ).first()
-        if cursor_row is None:
-            raise StaleCursorError(cursor_id)
-        sort_val, tiebreaker_val = cursor_row
+        # The tiebreaker is a UUID string or a SQLite rowid, bound below by column kind.
+        tiebreaker_val: Any
+        if cursor_position is not None and cursor_position.id == cursor_id:
+            sort_val = getattr(cursor_position, sort_col.key)
+            tiebreaker_val = cursor_position.tiebreaker
+        else:
+            cursor_row = session.execute(
+                select(sort_col, tiebreaker_col).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == cursor_id,
+                )
+            ).first()
+            if cursor_row is None:
+                raise StaleCursorError(cursor_id)
+            sort_val, tiebreaker_val = cursor_row
         # "after" (forward=True) = further in sort direction;
         # "before" (forward=False) = opposite of sort direction.
         #
@@ -7562,7 +8347,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``"auto"`` sentinel after first-message routing resolves).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share flag, ``False``
-            clears it (back to edit-only), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -7645,8 +8431,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             elif harness_override is not None:
                 overrides["harness_override"] = harness_override
                 overrides_changed = True
-            # Two-state flag: True stores ``"on"``, False clears it (edit-only
-            # again), None leaves it untouched.
+            # Two-state flag: True stores ``"on"``, False clears it (back to the
+            # default, where browsing needs comment access), None leaves it untouched.
             if share_workspace_files is not None:
                 overrides["share_workspace_files"] = "on" if share_workspace_files else None
                 overrides_changed = True
@@ -9182,45 +9968,116 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param label_keys: Exact label keys to hydrate; ``None`` loads all labels.
         :returns: List of :class:`Conversation` entities.
         """
-        query = select(SqlConversationMetadata).where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.runner_id == runner_id,
-        )
-        if after is not None:
-            query = query.where(SqlConversationMetadata.id > after)
-        if limit is not None:
-            query = query.order_by(SqlConversationMetadata.id).limit(limit)
-        with self._session("list_conversations_by_runner_id") as session:
-            meta_rows = session.execute(query).scalars().all()
-        if not meta_rows:
+        if not bounded_store_reads_enabled():
+            query = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.runner_id == runner_id,
+            )
+            if after is not None:
+                query = query.where(SqlConversationMetadata.id > after)
+            if limit is not None:
+                query = query.order_by(SqlConversationMetadata.id).limit(limit)
+            with self._session("list_conversations_by_runner_id") as session:
+                meta_rows = session.execute(query).scalars().all()
+            if not meta_rows:
+                return []
+            conv_ids = [m.id for m in meta_rows]
+            meta_by_id = {m.id: m for m in meta_rows}
+            with self._conv_session("list_conversations_by_runner_id") as ap_sess:
+                ap_rows = (
+                    ap_sess.execute(
+                        select(SqlConversation).where(
+                            SqlConversation.workspace_id == current_workspace_id(),
+                            SqlConversation.id.in_(conv_ids),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                # Hydrate labels (one batched query, no N+1): the runner
+                # session-init envelope is built from ``conversation.labels``, and
+                # the reconnect path (``_on_runner_connect``) sources its
+                # conversations here. Without this the envelope ships empty labels,
+                # so fork directives (carry-history / source transcript) never reach
+                # the runner and a forked native session launches without history.
+                labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
+            if limit is not None:
+                position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
+                ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
+            return [
+                _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
+                for r in ap_rows
+            ]
+
+        if limit is not None and limit <= 0:
             return []
-        conv_ids = [m.id for m in meta_rows]
-        meta_by_id = {m.id: m for m in meta_rows}
-        with self._conv_session("list_conversations_by_runner_id") as ap_sess:
-            ap_rows = (
-                ap_sess.execute(
-                    select(SqlConversation).where(
-                        SqlConversation.workspace_id == current_workspace_id(),
-                        SqlConversation.id.in_(conv_ids),
+        workspace_id = current_workspace_id()
+        meta_rows_paged: list[SqlConversationMetadata] = []
+        cursor = after
+        while True:
+            page_size = (
+                _RUNNER_SESSIONS_PAGE_SIZE
+                if limit is None
+                else min(_RUNNER_SESSIONS_PAGE_SIZE, limit - len(meta_rows_paged))
+            )
+            with self._session("list_conversations_by_runner_id") as session:
+                dialect_name = session.get_bind().dialect.name
+                query = (
+                    select(SqlConversationMetadata)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.runner_id == runner_id,
                     )
                 )
-                .scalars()
-                .all()
+                if cursor is not None:
+                    query = query.where(
+                        keyset_after(dialect_name, (SqlConversationMetadata.id,), (cursor,))
+                    )
+                query = query.order_by(SqlConversationMetadata.id).limit(page_size)
+                page = list(session.execute(query).scalars().all())
+            meta_rows_paged.extend(page)
+            if len(page) < page_size or (limit is not None and len(meta_rows_paged) >= limit):
+                break
+            cursor = page[-1].id
+        if not meta_rows_paged:
+            return []
+        conv_ids = [m.id for m in meta_rows_paged]
+        meta_by_id = {m.id: m for m in meta_rows_paged}
+        result: list[Conversation] = []
+        for start in range(0, len(conv_ids), _RUNNER_SESSIONS_ID_CHUNK_SIZE):
+            id_chunk = conv_ids[start : start + _RUNNER_SESSIONS_ID_CHUNK_SIZE]
+            with self._conv_session("list_conversations_by_runner_id") as ap_sess:
+                ap_rows = (
+                    ap_sess.execute(
+                        select(SqlConversation)
+                        .with_hint(SqlConversation, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(id_chunk),
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+            ap_by_id = {row.id: row for row in ap_rows}
+            found_ids = [conv_id for conv_id in id_chunk if conv_id in ap_by_id]
+            labels_by_conv = _fetch_runner_session_labels(
+                lambda: self._conv_session("list_conversations_by_runner_id"),
+                found_ids,
+                keys=label_keys,
             )
-            # Hydrate labels (one batched query, no N+1): the runner
-            # session-init envelope is built from ``conversation.labels``, and
-            # the reconnect path (``_on_runner_connect``) sources its
-            # conversations here. Without this the envelope ships empty labels,
-            # so fork directives (carry-history / source transcript) never reach
-            # the runner and a forked native session launches without history.
-            labels_by_conv = _fetch_labels_bulk(ap_sess, conv_ids, keys=label_keys)
-        if limit is not None:
-            position = {conv_id: index for index, conv_id in enumerate(conv_ids)}
-            ap_rows = sorted(ap_rows, key=lambda row: position[row.id])
-        return [
-            _to_conversation(r, meta_by_id.get(r.id), labels_by_conv.get(r.id, {}))
-            for r in ap_rows
-        ]
+            for conv_id in found_ids:
+                result.append(
+                    _to_conversation(
+                        ap_by_id[conv_id], meta_by_id.get(conv_id), labels_by_conv.get(conv_id, {})
+                    )
+                )
+        return result
 
     def set_host_id(
         self,
