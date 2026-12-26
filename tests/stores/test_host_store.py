@@ -1477,6 +1477,140 @@ def test_host_identity_taken(
         assert host_store.host_identity_taken(host_id=host_id, user_id=user_id, name=name) is False
 
 
+def test_bounded_host_identity_taken_uses_hinted_point_lookups_and_matches_legacy(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """Bounded host_identity_taken splits into two LIMIT 1 unique-key lookups matching legacy."""
+    engine = get_or_create_engine(db_uri)
+    other_host = "44444444444444444444444444444444"
+
+    # Empty table parity before seeding.
+    with serving_features(set()) as active:
+        assert (
+            host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+            is False
+        )
+        active.add(Feature.BOUNDED_STORE_READS)
+        assert (
+            host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+            is False
+        )
+
+    host_store.upsert_on_connect(host_id=_LIVE_HOST, name="laptop", user_id="alice@example.com")
+    host_store.upsert_on_connect(
+        host_id=_TOMBSTONED_HOST, name="retired", user_id="alice@example.com"
+    )
+    host_store.upsert_on_connect(host_id=other_host, name="desktop", user_id="alice@example.com")
+    with Session(engine) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _TOMBSTONED_HOST)
+            .values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    def _capture(fn: Any) -> tuple[bool, list[tuple[str, Any]]]:
+        seen: list[tuple[str, Any]] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            if "FROM hosts" in stmt:
+                seen.append((stmt, params))
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        try:
+            res = fn()
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+        return res, seen
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    cases = [
+        (_LIVE_HOST, "bob@example.com", "fresh", True),
+        (str(uuid.UUID(_LIVE_HOST)), "bob@example.com", "fresh", True),
+        (_TOMBSTONED_HOST, "bob@example.com", "fresh", True),
+        (_FRESH_HOST, "alice@example.com", "laptop", True),
+        (_FRESH_HOST, "alice@example.com", "retired", True),
+        (_LIVE_HOST, "alice@example.com", "laptop", True),
+        (_LIVE_HOST, "alice@example.com", "desktop", True),
+        (_FRESH_HOST, "bob@example.com", "laptop", False),
+        (_FRESH_HOST, "alice@example.com", "fresh", False),
+        # Collation-sensitive case variant matches legacy on every engine.
+        (_FRESH_HOST, "alice@example.com", "LAPTOP", engine.dialect.name == "mysql"),
+    ]
+    with serving_features(set()) as active:
+        for hid, uid, nm, expected in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off = host_store.host_identity_taken(host_id=hid, user_id=uid, name=nm)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = host_store.host_identity_taken(host_id=hid, user_id=uid, name=nm)
+            assert on == off == expected, (hid, uid, nm)
+
+        # Workspace isolation parity.
+        with workspace_scope(current_workspace_id() + 1):
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert (
+                host_store.host_identity_taken(
+                    host_id=_LIVE_HOST, user_id="alice@example.com", name="laptop"
+                )
+                is False
+            )
+
+        # SQL shape: flag OFF uses single EXISTS statement without FORCE INDEX.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_res, off_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+        )
+        assert off_res is False and len(off_stmts) == 1
+        assert "EXISTS" in off_stmts[0][0].upper() and "FORCE INDEX" not in off_stmts[0][0]
+
+        # Flag ON short-circuits on host_id hit (1 statement, LIMIT 1, PRIMARY hint).
+        active.add(Feature.BOUNDED_STORE_READS)
+        hit_res, hit_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_LIVE_HOST, user_id="bob@example.com", name="fresh"
+            )
+        )
+        assert hit_res is True and len(hit_stmts) == 1
+        assert "EXISTS" not in hit_stmts[0][0].upper()
+        assert _extract_limits(*hit_stmts[0]) == [1]
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in hit_stmts[0][0]
+
+        # Flag ON issues both LIMIT 1 unique-key lookups on host_id miss.
+        miss_res, miss_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="laptop"
+            )
+        )
+        assert miss_res is True and len(miss_stmts) == 2
+        assert all(
+            "EXISTS" not in s.upper() and _extract_limits(s, p) == [1] for s, p in miss_stmts
+        )
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in miss_stmts[0][0]
+            assert "FORCE INDEX (uq_hosts_workspace_user_id_name)" in miss_stmts[1][0]
+
+
 def test_upsert_replaces_host_id_on_owner_name_conflict(
     host_store: HostStore,
 ) -> None:
