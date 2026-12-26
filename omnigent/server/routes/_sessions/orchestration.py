@@ -2234,7 +2234,7 @@ def _build_session_response(
         pending_elicitations=(
             pending_elicitation_events
             if pending_elicitation_events is not None
-            else pending_elicitations.snapshot_for(conv.id, include_generation=True)
+            else pending_elicitations.snapshot_for(conv.id)
         ),
         # Replay un-consumed web messages on native-terminal sessions
         # so a client that posted then navigated away / rebound re-
@@ -3406,6 +3406,10 @@ async def _resolve_elicitation(
     elicitation_id = data.get("elicitation_id", "")
     with pending_elicitations.claim_answer(session_id, elicitation_id, generation) as claimed:
         if not claimed:
+            if generation is None and pending_elicitations.router_answer_in_flight(
+                session_id, elicitation_id
+            ):
+                return "in_flight"
             return (
                 "expired"
                 if pending_elicitations.native_resolution_for(session_id, elicitation_id)
@@ -19180,7 +19184,16 @@ async def _get_session_snapshot(
             if host_store is not None and sandbox_config is not None and conv.host_id is not None
             else None
         )
-        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
+        factory = getattr(request.app.state, "factory", None) if request is not None else None
+        pending = _pending_elicitation_snapshot_for_session(
+            conv_store,
+            conv,
+            include_generation=(
+                factory is not None
+                and factory.may_be_enabled()
+                and (conv.project_id is not None or conv.parent_conversation_id is not None)
+            ),
+        )
         families = None
         if request is not None:
             from omnigent.server.session_families import project_families

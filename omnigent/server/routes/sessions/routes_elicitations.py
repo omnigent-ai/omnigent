@@ -148,6 +148,8 @@ def register_elicitations_routes(
             conversation_store,
             resolved_by=_attribution_user(user_id),
         )
+        if resolution == "in_flight":
+            return {"queued": False, "already_answered": True}
         if resolution in ("stale", "expired"):
             return {"queued": False}
         await settle_pending_count_writes()

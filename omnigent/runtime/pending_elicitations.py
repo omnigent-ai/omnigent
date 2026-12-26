@@ -528,13 +528,19 @@ def claim_answer(session_id: str, elicitation_id: str, generation: str | None = 
             )
         )
         if claimed:
-            _answer_claims[key] = True
+            _answer_claims[key] = generation is not None
     try:
         yield claimed
     finally:
         if claimed:
             with _lock:
                 _answer_claims.pop(key, None)
+
+
+def router_answer_in_flight(session_id: str, elicitation_id: str) -> bool:
+    """Distinguish a competing strict router claim from an ordinary UI retry."""
+    with _lock:
+        return _answer_claims.get((session_id, elicitation_id), False)
 
 
 def begin_answer_attempt(session_id: str, elicitation_id: str, generation: str) -> bool:

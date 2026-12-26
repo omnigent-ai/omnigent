@@ -4749,11 +4749,12 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const reply = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
+      if (reply.alreadyAnswered) toast.info("This prompt was already answered");
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);

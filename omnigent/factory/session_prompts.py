@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import now_epoch
-from omnigent.entities import Conversation, Project
+from omnigent.entities import Conversation, NewConversationItem, Project, ResourceEventData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller, agent_caller
 from omnigent.factory.identity_store import ProjectIdentity
@@ -289,7 +289,8 @@ def _citation(
             "Citation must be an in-person comment from the current project owner, "
             "at most 24 hours old"
         )
-    if published is not None and event.created_at < published:
+    # Both timestamps truncate to seconds; equality cannot establish consent after publication.
+    if published is not None and event.created_at <= published:
         raise CitationRefusal("citation_before_prompt", "The owner comment predates this prompt")
 
 
@@ -496,6 +497,9 @@ async def _receive_prompt_answer(
     if body.workspace_id != current_workspace_id():
         raise _refusal("The target is outside this workspace")
     factory: FactoryRuntime = app.state.factory
+    sessions = factory.conversation_store
+    if sessions is None:
+        return SessionPromptAnswerReply(outcome="unsupported")
     answer = body.answer
 
     def authorize():
@@ -584,10 +588,13 @@ async def _receive_prompt_answer(
 
     async def audit() -> None:
         nonlocal written
+        if not await asyncio.to_thread(factory.enabled_for, caller.project.user_id):
+            raise _refusal("Factory project is unavailable")
 
         def commit(project: Project, session: Session) -> set[str]:
             _check_deadline(deadline)
-            _require_project(factory, project)
+            if not factory_enabled(project.config):
+                raise _refusal("Factory project is unavailable")
             if project.user_id != caller.project.user_id:
                 raise _refusal("The project owner changed before audit commit")
             if not pending_elicitations.generation_is_current(
@@ -633,7 +640,7 @@ async def _receive_prompt_answer(
                 for ticket, event in written:
                     factory.ticket_events_written(ticket, [event])
 
-        await asyncio.to_thread(record)
+        await to_thread_joined(record)
 
     def before_send() -> str | None:
         if time.time() >= deadline:
@@ -645,10 +652,15 @@ async def _receive_prompt_answer(
         state.started = True
         return None
 
+    resolve_data = {
+        "elicitation_id": answer.elicitation_id,
+        **verdict.model_dump(exclude_none=True),
+    }
+    outcome = "delivery_unknown"
     try:
         outcome = await resolve(
             target.id,
-            {"elicitation_id": answer.elicitation_id, **verdict.model_dump(exclude_none=True)},
+            resolve_data,
             router,
             factory.conversation_store,
             generation=answer.generation,
@@ -659,19 +671,44 @@ async def _receive_prompt_answer(
             conversation=target,
             resolved_by=caller.user_id,
         )
-    except TicketStoreError as exc:
-        raise _refusal(str(exc)) from exc
-    outcome = outcome or "delivery_unknown"
-    if outcome not in ("accepted", "delivery_unknown"):
-        state.started = False
-    if written:
-        await to_thread_joined(
-            factory.tickets.finish_prompt_answer,
-            caller.project.id,
-            destinations,
-            written[0][1].id,
-            outcome,
-        )
-        for _ticket, event in written:
-            event.payload["outcome"] = outcome
+        outcome = outcome or "delivery_unknown"
+        if outcome == "accepted":
+            await to_thread_joined(
+                sessions.append,
+                target.id,
+                [
+                    NewConversationItem(
+                        type="resource_event",
+                        response_id=answer_id,
+                        data=ResourceEventData(
+                            event_type="response.elicitation_resolved",
+                            resource_type="elicitation",
+                            resource_id=answer.elicitation_id,
+                            resource={
+                                "action": answer.action,
+                                "actor": {
+                                    "user_id": caller.user_id,
+                                    "session_id": caller.source_session_id,
+                                },
+                            },
+                        ),
+                    )
+                ],
+            )
+    except BaseException as exc:
+        outcome = "delivery_unknown" if state.started else "not_delivered"
+        if isinstance(exc, TicketStoreError):
+            raise _refusal(str(exc)) from exc
+        raise
+    finally:
+        if outcome not in ("accepted", "delivery_unknown"):
+            state.started = False
+        if written:
+            await to_thread_joined(
+                factory.tickets.finish_prompt_answer,
+                caller.project.id,
+                destinations,
+                written[0][1].id,
+                outcome,
+            )
     return SessionPromptAnswerReply.model_validate({"outcome": outcome})

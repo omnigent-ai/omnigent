@@ -2354,6 +2354,8 @@ def _publish_elicitation_resolved_to_ancestors(
 def _pending_elicitation_snapshot_for_session(
     conv_store: ConversationStore,
     conv: Conversation,
+    *,
+    include_generation: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Return pending elicitation events visible from a session snapshot.
@@ -2375,7 +2377,7 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    events = pending_elicitations.snapshot_for(conv.id, include_generation=True)
+    events = pending_elicitations.snapshot_for(conv.id, include_generation=include_generation)
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2397,7 +2399,9 @@ def _pending_elicitation_snapshot_for_session(
         if isinstance(event.get("elicitation_id"), str)
     }
     for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child_id, include_generation=True):
+        for event in pending_elicitations.snapshot_for(
+            child_id, include_generation=include_generation
+        ):
             elicitation_id = event.get("elicitation_id")
             if isinstance(elicitation_id, str) and elicitation_id in seen:
                 continue

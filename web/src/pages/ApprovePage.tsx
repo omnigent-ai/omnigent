@@ -50,7 +50,7 @@ interface ElicitationData {
 type PageState =
   | { kind: "loading" }
   | { kind: "pending"; data: ElicitationData }
-  | { kind: "resolved" }
+  | { kind: "resolved"; alreadyAnswered?: boolean }
   | { kind: "recovering" }
   // `sending` until the server accepts the verdict: a rate-limited one is still being retried.
   | { kind: "submitted"; action: "accept" | "decline" | "cancel"; sending: boolean }
@@ -232,9 +232,12 @@ export function ApprovePage() {
             }),
           },
         );
+        const reply = res.ok ? await res.json() : null;
         if (submission.current === submitted) {
           if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
-          else
+          else if (reply?.already_answered === true) {
+            setState({ kind: "resolved", alreadyAnswered: true });
+          } else
             setState((current) =>
               current.kind === "submitted"
                 ? { kind: "submitted", action, sending: false }
@@ -293,8 +296,9 @@ export function ApprovePage() {
         <Alert className="flex flex-col gap-2 border-muted py-4 px-5">
           <AlertTitle className="text-ui">Elicitation resolved</AlertTitle>
           <AlertDescription className="text-sm">
-            This approval request is no longer pending. It may have been resolved, timed out, or
-            cancelled.
+            {state.alreadyAnswered
+              ? "This prompt was already answered"
+              : "This approval request is no longer pending. It may have been resolved, timed out, or cancelled."}
           </AlertDescription>
         </Alert>
       )}
