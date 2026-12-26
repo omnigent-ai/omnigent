@@ -271,3 +271,18 @@ BACKGROUND_TITLE_CLAUDE_ECONOMY_MODEL = _BACKGROUND_TITLE_FALLBACKS["claude"].mo
 
 #: The codex-family arm background session titles pin.
 BACKGROUND_TITLE_CODEX_ECONOMY_MODEL = _BACKGROUND_TITLE_FALLBACKS["codex"].model_ids[0]
+
+#: ``dsh --profile sdk`` demands a model id at the ``initialize`` handshake and
+#: offers no pre-handshake catalog discovery call.
+DEEPSEEK_SDK_DEFAULT_MODEL_FALLBACK = StaticModelFallback(
+    model_ids=("deepseek-flash",),
+    owner="DeepSeek Harness executor (omnigent.inner.deepseek_executor)",
+    provenance="default model of @deepseek-ai/dsh's shipped sdk profile (agent-default-model)",
+    discovery_gap=(
+        "dsh --profile sdk requires a non-empty model in initialize and exposes no "
+        "pre-handshake catalog discovery RPC"
+    ),
+)
+
+#: Default model id ``dsh --profile sdk`` ships in ``agent-default-model``.
+DEEPSEEK_SDK_DEFAULT_MODEL = DEEPSEEK_SDK_DEFAULT_MODEL_FALLBACK.model_ids[0]

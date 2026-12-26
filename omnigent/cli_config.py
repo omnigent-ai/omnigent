@@ -3105,6 +3105,75 @@ def _print_kimi_auth_help() -> None:
     )
 
 
+def _manage_deepseek_harness() -> None:
+    """Run the level-2 loop for DeepSeek Harness: install ``dsh``, then auth.
+
+    ``dsh`` reaches a model three ways, and Omnigent stores a credential for
+    only one of them: a gateway or provider entry Omnigent routes itself, a
+    ``DEEPSEEK_API_KEY`` in the environment, or ``dsh login`` writing the
+    vendor's own credentials. The drill-in installs the npm package when it is
+    absent and names the three paths rather than asserting a login succeeded —
+    ``dsh`` has no status probe Omnigent can trust.
+
+    :returns: None. Side effects: may install ``@deepseek-ai/dsh`` and run
+        ``dsh login`` in the foreground.
+    """
+    from omnigent.onboarding.harness_install import (
+        DEEPSEEK_KEY,
+        harness_cli_installed,
+        harness_login,
+        install_harness_cli,
+    )
+    from omnigent.onboarding.interactive import console, select
+
+    status: str | None = None
+    while True:
+        installed = harness_cli_installed(DEEPSEEK_KEY)
+        rows: list[_HarnessMenuRow] = []
+        if not installed:
+            rows.append(_HarnessMenuRow("Install the dsh CLI (npm)", action="install"))
+        rows.append(_HarnessMenuRow("Sign in with `dsh login`", action="login"))
+        rows.append(_HarnessMenuRow("Show the gateway and API-key paths", action="help"))
+        rows.append(_HarnessMenuRow("\u2190 Back", action="back"))
+        idx = select(
+            "DeepSeek Harness \u2014 `dsh --profile sdk`",
+            [r.label for r in rows],
+            clear_on_exit=True,
+            status=status or ("\u2713 `dsh` found on PATH" if installed else None),
+        )
+        if idx < 0:  # Esc / q
+            return
+        action = rows[idx].action
+        if action == "back":
+            return
+        if action == "install":
+            console.print("  [dim]Installing @deepseek-ai/dsh\u2026[/dim]")
+            status = (
+                "\u2713 dsh installed"
+                if install_harness_cli(DEEPSEEK_KEY)
+                else "Install failed \u2014 run `npm install -g @deepseek-ai/dsh` by hand"
+            )
+        elif action == "login":
+            if not installed:
+                status = "Install the dsh CLI first"
+                continue
+            console.print("  [dim]Signing in to DeepSeek (dsh login will open)\u2026[/dim]")
+            harness_login(DEEPSEEK_KEY)
+            status = "dsh login finished \u2014 it stores its own credentials"
+        elif action == "help":
+            console.print(
+                "\n  DeepSeek Harness reaches a model three ways:\n"
+                "    1. A gateway or provider entry in `~/.omnigent/config.yaml`"
+                " (any OpenAI-compatible endpoint, vLLM included) \u2014 Omnigent"
+                " mounts it as a route in the session overlay.\n"
+                "    2. `DEEPSEEK_API_KEY` in the environment, using DeepSeek's"
+                " own provider.\n"
+                "    3. `dsh login`, after which dsh reads its own credentials"
+                " from `DSH_HOME`.\n"
+            )
+            status = None
+
+
 def _manage_kimi_harness() -> None:
     """Run the level-2 loop for Kimi Code: install the CLI and drive sign-in.
 
@@ -4240,6 +4309,7 @@ def _run_configure_harnesses_interactive() -> None:
     from omnigent.onboarding.harness_install import (
         COPILOT_KEY,
         CURSOR_KEY,
+        DEEPSEEK_KEY,
         DEVIN_KEY,
         GENIE_KEY,
         GOOSE_KEY,
@@ -4322,6 +4392,9 @@ def _run_configure_harnesses_interactive() -> None:
     # Sentinel marking the Genie row. Genie Code CLI owns its auth and model
     # (its own ``genie`` onboarding), so it is not a provider family.
     _GENIE = "\x00genie"
+    # Sentinel marking the DeepSeek Harness row — it is not a provider family:
+    # a gateway entry, a DeepSeek key, or ``dsh login`` each stand on their own.
+    _DEEPSEEK = "\x00deepseek"
     # Sentinels for the generic-ACP rows. Each configured agent gets its own row
     # (``_ACP_AGENT_PREFIX + slug`` → per-agent remove drill-in); import/add rows
     # jump straight into those flows. Not a provider family — each ACP agent owns
@@ -4847,6 +4920,33 @@ def _run_configure_harnesses_interactive() -> None:
             )
         openclaw_discovery = discover_openclaw_agents()
         openclaw_imported = openclaw_agents_to_acp_entries(openclaw_discovery.agents)
+        # DeepSeek Harness ships as ``@deepseek-ai/dsh`` (npm) and takes a
+        # gateway, a DeepSeek key, or its own CLI login.
+        if harness_cli_installed(DEEPSEEK_KEY):
+            rows.append(
+                (
+                    _DEEPSEEK,
+                    "DeepSeek Harness",
+                    "Installed",
+                    "ready",
+                    "Route it at a gateway, a DeepSeek key, or `dsh login`.",
+                )
+            )
+        else:
+            deepseek_spec = harness_install_spec(DEEPSEEK_KEY)
+            deepseek_package = (
+                deepseek_spec.package if deepseek_spec else None
+            ) or "@deepseek-ai/dsh"
+            rows.append(
+                (
+                    _DEEPSEEK,
+                    "DeepSeek Harness",
+                    _cli_absence_label(DEEPSEEK_KEY),
+                    "missing",
+                    _install_hint(f"npm install -g {deepseek_package}"),
+                )
+            )
+
         count = len(openclaw_imported)
         if count:
             noun = "agent" if count == 1 else "agents"
@@ -4948,5 +5048,7 @@ def _run_configure_harnesses_interactive() -> None:
             _manage_kiro_harness()
         elif selected_target == _KIMI:
             _manage_kimi_harness()
+        elif selected_target == _DEEPSEEK:
+            _manage_deepseek_harness()
         else:  # Quit row (or, defensively, a non-family row)
             return

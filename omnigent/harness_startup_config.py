@@ -99,6 +99,7 @@ def _canonicalize(harness: str) -> str:
 # harness id doesn't match its underlying command name.
 _HARNESS_BINARY_BASE: dict[str, str] = {
     "claude-sdk": "claude",
+    "deepseek": "dsh",
 }
 
 

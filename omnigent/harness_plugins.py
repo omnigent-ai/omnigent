@@ -655,6 +655,23 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         streaming=True,
         instruction_delivery=_ID.COMPOSED_PER_TURN,
     ),
+    # dsh --profile sdk: stdio JSON-RPC, a session overlay routing the model,
+    # and both inbound decision requests (approval, user questions).
+    "deepseek": _C(
+        _IM.CLI_SUBPROCESS,
+        _EL.JSONRPC,
+        _RS.WARM_REATTACH,
+        _EF.OPENAI,
+        _MF.MULTI,
+        _AU.OMNIGENT_CREDENTIAL,
+        subagents=False,
+        interrupt=True,
+        streaming=True,
+        live_queue=True,
+        images=True,
+        compaction=True,
+        instruction_delivery=_ID.COMPOSED_PER_TURN,
+    ),
     # Genie Code CLI serves codex's app-server protocol; it signs in and picks
     # its model through its own onboarding.
     "genie": _C(
@@ -834,6 +851,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
             "copilot",
             "cursor",
             "cursor-native",
+            "deepseek",
             "devin-native",
             "genie",
             "goose",
@@ -869,6 +887,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "copilot": "omnigent.inner.copilot_harness",
         "cursor": "omnigent.inner.cursor_harness",
         "cursor-native": "omnigent.inner.cursor_native_harness",
+        "deepseek": "omnigent.inner.deepseek_harness",
         "genie": "omnigent.inner.genie_harness",
         "goose": "omnigent.inner.goose_harness",
         "goose-native": "omnigent.inner.goose_native_harness",
@@ -889,6 +908,10 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "agy": "antigravity",
         "agy-native": "antigravity-native",
         "claude": "claude-sdk",
+        # The vendor spells the CLI "dsh"; these spellings resolve to the id.
+        "deepseek-harness": "deepseek",
+        "deepseek-sdk": "deepseek",
+        "dsh": "deepseek",
         # Both vendor spellings resolve to the native wrap, mirroring
         # ``opencode`` -> ``opencode-native``. ``devin-acp`` was the built-in ACP
         # row, removed in 0.14: keeping the id aliased is what stops a session,
@@ -976,6 +999,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex": "HARNESS_CODEX_MODEL",
         "copilot": "HARNESS_COPILOT_MODEL",
         "cursor": "HARNESS_CURSOR_MODEL",
+        "deepseek": "HARNESS_DEEPSEEK_MODEL",
         "goose": "HARNESS_GOOSE_MODEL",
         "hermes": "HARNESS_HERMES_MODEL",
         "kimi": "HARNESS_KIMI_MODEL",
@@ -1007,6 +1031,7 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
         "codex": "Codex",
         "copilot": "Copilot",
         "cursor": "Cursor",
+        "deepseek": "DeepSeek Harness",
         "devin-native": "Devin",
         "genie": "Genie",
         "hermes": "Hermes",
