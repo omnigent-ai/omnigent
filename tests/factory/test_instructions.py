@@ -48,6 +48,7 @@ from omnigent.factory.role_launch import (
     role_permission_args,
     role_permission_config_labels,
     role_person_permission_choice,
+    role_person_permission_labels,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -903,23 +904,70 @@ async def test_role_init_reapplies_saved_mode(
 
         # A newer live selection invalidates an init built from a stale snapshot.
         stale = dataclasses.replace(current, agent_id="agent_instr")
-        store.set_labels(
-            session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed, mode_label: changed}
+        widening_race = (
+            harness == "claude-native" and configured == "auto" and configuration_source == "role"
         )
-        with pytest.raises(OmnigentError, match="changed during initialization"):
-            await session_instructions.session_init_payload_with_window(
-                build_runner_session_init_payload(stale, server_version="1.0"), stale
+        with monkeypatch.context() as patch:
+            if widening_race:
+                identities.update_identity(
+                    project_id,
+                    role.id,
+                    actor_user_id=None,
+                    session_overrides={"permission_mode": "auto"},
+                )
+                store.update_conversation(
+                    session.id, terminal_launch_args=role_permission_args(harness, "plan")
+                )
+                store.set_labels(
+                    session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: "plan", mode_label: "plan"}
+                )
+                stale = dataclasses.replace(
+                    store.get_conversation(session.id), agent_id="agent_instr"
+                )
+                person_labels = role_person_permission_labels(stale, "plan", fresh="auto")
+                reconcile = store.set_labels_if_match
+
+                def pick_before_init(
+                    session_id: str,
+                    expected: dict[str, str | None],
+                    updates: dict[str, str],
+                    **kwargs: Any,
+                ) -> bool:
+                    if expected:
+                        store.set_labels(session_id, person_labels)
+                    return reconcile(session_id, expected, updates, **kwargs)
+
+                patch.setattr(store, "set_labels_if_match", pick_before_init)
+            else:
+                store.set_labels(
+                    session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed, mode_label: changed}
+                )
+            with pytest.raises(OmnigentError, match="changed during initialization"):
+                await session_instructions.session_init_payload_with_window(
+                    build_runner_session_init_payload(stale, server_version="1.0"), stale
+                )
+        if widening_race:
+            restored = store.get_conversation(session.id)
+            assert restored is not None
+            assert restored.terminal_launch_args == role_permission_args(harness, "plan")
+            assert role_person_permission_choice(restored.labels) == role_person_permission_choice(
+                person_labels
+            )
+            for key in (mode_label, ROLE_PERMISSION_MODE_LABEL_KEY, revision_key):
+                assert restored.labels.get(key) == stale.labels.get(key)
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": changed},
             )
 
         # An older replica's args-only picker also invalidates a stale init.
-        # The preceding label conflict leaves the saved configuration authoritative.
-        store.update_conversation(
-            session.id, terminal_launch_args=role_permission_args(harness, running)
-        )
         stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
-        store.update_conversation(
-            session.id, terminal_launch_args=role_permission_args(harness, changed)
-        )
+        other_args = role_permission_args(harness, changed)
+        if other_args == stale.terminal_launch_args:
+            other_args = role_permission_args(harness, running)
+        store.update_conversation(session.id, terminal_launch_args=other_args)
         with pytest.raises(OmnigentError, match="changed during initialization"):
             await session_instructions.session_init_payload_with_window(
                 build_runner_session_init_payload(stale, server_version="1.0"), stale
@@ -1010,6 +1058,13 @@ async def test_role_init_reapplies_saved_mode(
         if harness == "claude-native" and configuration_source == "role" and configured == "auto":
             from omnigent.factory.identities import _RoleAgents
 
+            # The definition-pin scenarios start without the earlier owner's choice.
+            store.set_labels(
+                session.id,
+                role_permission_config_labels(
+                    harness, changed, role_permission_args(harness, None)
+                ),
+            )
             agents = SqlAlchemyAgentStore(db_uri)
             agent = agents.create(uuid.uuid4().hex, "pinned-role", "pinned-role/bundle")
             artifacts = LocalArtifactStore(str(tmp_path / "role-artifacts"))

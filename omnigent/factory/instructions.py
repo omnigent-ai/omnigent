@@ -366,6 +366,7 @@ class FactoryInstructionsProvider:
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABELS,
+                role_observed_permission_args,
                 role_permission_args,
                 role_permission_harness,
                 role_permission_launch_labels,
@@ -395,8 +396,8 @@ class FactoryInstructionsProvider:
                 )
                 updates = {}
                 args = None
+                resolved_mode = None
                 if harness in ROLE_PERMISSION_MODE_LABELS:
-                    resolved_mode = None
                     if conversation.parent_conversation_id is None:
                         choice = role_person_permission_choice(conversation.labels)
                         try:
@@ -449,6 +450,32 @@ class FactoryInstructionsProvider:
                         terminal_launch_args=args,
                         expected_terminal_launch_args=conversation.terminal_launch_args,
                     ):
+                        if (
+                            store is not None
+                            and harness in ROLE_PERMISSION_MODE_LABELS
+                            and resolved_mode is not None
+                        ):
+                            snapshot_args = role_session_permission_args(
+                                harness, conversation.labels, conversation.terminal_launch_args
+                            )
+                            if (
+                                role_observed_permission_args(
+                                    harness, conversation.labels, snapshot_args, resolved_mode
+                                )
+                                != args
+                            ):
+                                # A label conflict may follow a committed widening of the args.
+                                if not store.set_labels_if_match(
+                                    conversation.id,
+                                    {},
+                                    {},
+                                    terminal_launch_args=snapshot_args,
+                                    expected_terminal_launch_args=args,
+                                ):
+                                    _logger.info(
+                                        "Launch args changed for %s; skipped restoring stale init",
+                                        conversation.id,
+                                    )
                         raise OmnigentError(
                             "The role permission mode changed during initialization; retry",
                             code=ErrorCode.CONFLICT,
