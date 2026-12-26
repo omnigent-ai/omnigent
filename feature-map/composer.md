@@ -790,7 +790,11 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   time-of-day greeting. With Factory on for you and `factory_home_ideas` on
   (off by default), choose an idea card under **Build your Agent Factory**: it
   replaces the draft and focuses the composer without sending
-  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). The composer is then in
+  (`web/src/shell/NewChatDialog.linkedPrompt.test.tsx`). **Custom**, above the
+  cards, enters the same mode with an empty prompt asking what the factory
+  should do; it clears a card's untouched prompt but keeps typed text and tags.
+  Its name, **My project**, skips one a saved project has (**My project 2**, …),
+  even once the list loads late, until renamed or created. The composer is then in
   project mode: Send reads **Create project**, and a bar above the prompt names
   the project and its folder. Click the name to rename it (Enter keeps, Escape
   discards), or open the folder to choose a new folder, the current one, or

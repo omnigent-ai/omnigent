@@ -16284,13 +16284,18 @@ describe("starter card project mode", () => {
 
   describe("Custom", () => {
     const input = () => screen.getByTestId("new-chat-landing-input");
+    const name = () => screen.getByTestId("home-project-name");
+    const listProjects = (data: Project[] | undefined) =>
+      useProjectsMock.mockReturnValue(
+        data ? { ...SUCCESS_QUERY_STATE, data } : { ...PENDING_QUERY_STATE, data: undefined },
+      );
 
     it("names the project My project and clears a card's prompt", async () => {
       await chooseCard();
       fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
       expect(input()).toHaveValue("");
       expect(input()).toHaveAttribute("placeholder", "Describe what your factory should do…");
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(name()).toHaveTextContent(/^My project$/);
       expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
         "my-project (new folder)",
       );
@@ -16299,25 +16304,101 @@ describe("starter card project mode", () => {
       expect(screen.getByRole("button", { name: CARD })).not.toHaveTextContent("In the composer");
     });
 
-    it("keeps text the person wrote, an edited card prompt included", async () => {
+    it("keeps text the person wrote with its tags, an edited card prompt included", async () => {
+      useConversationsMock.mockReturnValue({
+        data: {
+          pages: [
+            {
+              data: [
+                { id: "s_alpha", object: "conversation", title: "Alpha planning", labels: {} },
+              ],
+            },
+          ],
+        },
+      });
+      factoryProject.create.mockResolvedValue({
+        project: { id: "proj_1", name: "My project" },
+        factory: true,
+        leadSessionId: "lead_1",
+      });
       const prompt = await chooseCard();
-      fireEvent.change(input(), { target: { value: `${prompt} Start with the billing service.` } });
+      const tagging = `${prompt} @`;
+      fireEvent.change(input(), { target: { value: tagging, selectionStart: tagging.length } });
+      fireEvent.click(screen.getByTestId("session-mention-category-sessions"));
+      fireEvent.click(screen.getByTitle("Tag session Alpha planning"));
+      const edited = `${prompt} @Alpha planning first`;
+      fireEvent.change(input(), { target: { value: edited, selectionStart: edited.length } });
       fireEvent.click(screen.getByRole("button", { name: CUSTOM }));
-      expect(input()).toHaveValue(`${prompt} Start with the billing service.`);
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project");
+      expect(input()).toHaveValue(edited);
+      expect(name()).toHaveTextContent(/^My project$/);
+
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
+      expect(factoryProject.queueSetup.mock.calls[0][1].brief).toContain(
+        `${prompt} [Session: "Alpha planning" id=s_alpha subagent=no] first`,
+      );
     });
 
-    it("skips a name a saved project has", async () => {
-      useProjectsMock.mockReturnValue({
-        ...SUCCESS_QUERY_STATE,
-        data: [
-          { id: "proj_a", name: "My project" },
-          { id: "proj_b", name: "My project 2" },
-        ],
-      });
-      renderLanding(FACTORY_IDEAS_INFO);
+    it("skips a name a saved project has, one listed after Custom is chosen included", async () => {
+      listProjects(undefined);
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
       fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
-      expect(screen.getByTestId("home-project-name")).toHaveTextContent("My project 3");
+      expect(name()).toHaveTextContent(/^My project$/);
+      listProjects([
+        { id: "proj_a", name: "My project" },
+        { id: "proj_b", name: "My project 2" },
+      ]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^My project 3$/);
+      expect(screen.getByTestId("home-project-folder")).toHaveTextContent(
+        "my-project-3 (new folder)",
+      );
+    });
+
+    it("keeps a name the person chose when the projects load", async () => {
+      listProjects(undefined);
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      fireEvent.click(name());
+      fireEvent.change(screen.getByTestId("home-project-name-input"), {
+        target: { value: "Support desk" },
+      });
+      fireEvent.keyDown(screen.getByTestId("home-project-name-input"), { key: "Enter" });
+      listProjects([{ id: "proj_a", name: "My project" }]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^Support desk$/);
+    });
+
+    it.each(["Enter", "blur"] as const)(
+      "keeps skipping a taken name when the projects load with the name editor open, closed by %s",
+      async (close) => {
+        listProjects(undefined);
+        const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+        fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+        fireEvent.click(name());
+        listProjects([{ id: "proj_a", name: "My project" }]);
+        rerenderWith(FACTORY_IDEAS_INFO);
+        const editor = screen.getByTestId("home-project-name-input");
+        if (close === "Enter") fireEvent.keyDown(editor, { key: "Enter" });
+        else fireEvent.blur(editor);
+        expect(name()).toHaveTextContent(/^My project 2$/);
+      },
+    );
+
+    it("keeps the name a project was saved with while its setup waits for a retry", async () => {
+      const saved = { id: "proj_1", name: "My project" };
+      factoryProject.create.mockRejectedValueOnce(
+        new FactorySetupError(saved, new Error("Server unavailable")),
+      );
+      const { rerenderWith } = renderLanding(FACTORY_IDEAS_INFO);
+      fireEvent.click(await screen.findByRole("button", { name: CUSTOM }));
+      fireEvent.change(input(), { target: { value: "Triage our support inbox." } });
+      fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+      await screen.findByTestId("home-project-retry");
+      // The list now has the saved project itself, which mustn't rename it.
+      listProjects([saved]);
+      rerenderWith(FACTORY_IDEAS_INFO);
+      expect(name()).toHaveTextContent(/^My project$/);
     });
 
     it("creates the project and briefs its Lead with the typed description", async () => {
