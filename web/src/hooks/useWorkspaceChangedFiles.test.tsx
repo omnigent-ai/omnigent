@@ -46,6 +46,7 @@ import {
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
   useSessionActive,
+  useSessionTurnEndedAt,
   useWorkspaceAllFiles,
   useWorkspaceChangedFiles,
   useWorkspaceDirectories,
@@ -1839,6 +1840,8 @@ describe("useWorkspaceChangedFiles trailing-edge invalidate", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
 
     // Status flips to idle: trailing invalidate should fire one more fetch.
+    const turnEnd = renderHook(() => useSessionTurnEndedAt("conv_live"));
+    const idleAt = Date.now();
     stubChatStore("conv_live", "idle");
     rerender(
       <QueryClientProvider client={qc}>
@@ -1849,6 +1852,7 @@ describe("useWorkspaceChangedFiles trailing-edge invalidate", () => {
     expect(fetchMock.mock.calls[2][0]).toBe(
       "/v1/sessions/conv_live/resources/environments/default/changes",
     );
+    expect(turnEnd.result.current).toBeGreaterThanOrEqual(idleAt);
   });
 
   it("does not invalidate when status stays idle across renders", async () => {
@@ -2178,6 +2182,8 @@ describe("useWorkspaceFileExists", () => {
 
     fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await relist();
+    // A failed refresh keeps the hit but no longer settles it.
+    await waitFor(() => expect(result.current.cited).toMatchObject({ settled: false }));
     expect(result.current.cited.exists).toBe(true);
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
     await relist();

@@ -8,6 +8,7 @@ import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   fetchWorkspaceFileSearch,
   resolveChatFilePath,
+  useSessionTurnEndedAt,
   useWorkspaceServeable,
   workspaceDirListingQuery,
   workspaceListingVerdict,
@@ -77,11 +78,14 @@ function normalizeAbsolute(path: string): string {
 
 type CandidateState = "file" | "folder" | "missing" | "pending";
 
-function candidateState(listing: DirListingPage | null | undefined, path: string): CandidateState {
-  const verdict = workspaceListingVerdict(listing, path);
+function candidateState(
+  listing: { data?: DirListingPage | null; isSuccess: boolean },
+  path: string,
+): CandidateState {
+  const verdict = workspaceListingVerdict(listing.data, path);
   if (verdict.exists) return "file";
   if (verdict.isDirectory) return "folder";
-  return verdict.settled ? "missing" : "pending";
+  return verdict.settled && listing.isSuccess ? "missing" : "pending";
 }
 
 export function useFileReference(
@@ -102,6 +106,7 @@ export function useFileReference(
 
   const candidates = reference?.candidates ?? [];
   const renderedAt = firstRenderedAt(`${conversationId}\n${candidates.join("\n")}`);
+  const turnEndedAt = useSessionTurnEndedAt(conversationId);
   const resolutions = candidates.map((candidate) => {
     const resolution = resolveReferenceCandidate(candidate, root, home);
     return resolution === null && environmentRoot === null && /^[/~]/.test(candidate)
@@ -146,7 +151,7 @@ export function useFileReference(
       break;
     }
     const query = listings[index];
-    let state = candidateState(query.isSuccess ? query.data : null, resolution.path);
+    let state = candidateState(query, resolution.path);
     if (state === "pending" && !checking) continue;
     if (state === "missing" && missIsOutdated(query, renderedAt)) state = "pending";
     if (state === "file" && folderHintAt(index)) state = "missing";
@@ -193,11 +198,13 @@ export function useFileReference(
     }
   }
 
+  // An unresolved reference checks again once a turn ends, as the agent may have written it.
+  const checkedSince = winner < 0 && !searchMatch ? Math.max(renderedAt, turnEndedAt) : renderedAt;
   const outdated = listings
     .map((query, index) => {
       const path = resolvedPaths[index];
       if (!checking || path === null || !query.isSuccess || query.isFetching) return false;
-      return candidateState(query.data, path) === "missing" && missIsOutdated(query, renderedAt);
+      return candidateState(query, path) === "missing" && missIsOutdated(query, checkedSince);
     })
     .join();
   const searchOutdated =
@@ -206,12 +213,12 @@ export function useFileReference(
     search.isSuccess &&
     !search.isFetching &&
     !searchMatch &&
-    missIsOutdated(search, renderedAt);
+    missIsOutdated(search, checkedSince);
   useEffect(() => {
     outdated.split(",").forEach((flag, index) => {
-      if (flag === "true") void listings[index]?.refetch();
+      if (flag === "true") void listings[index]?.refetch({ cancelRefetch: false });
     });
-    if (searchOutdated) void search.refetch();
+    if (searchOutdated) void search.refetch({ cancelRefetch: false });
   }, [outdated, searchOutdated, listings, search]);
 
   const citation =

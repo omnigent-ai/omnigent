@@ -32,6 +32,9 @@ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ToolCard } from "./ToolCard";
 import type * as EditorLinksModule from "@/lib/editorLinks";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
+import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
   launchEditorLinkMock: vi.fn(),
@@ -1985,5 +1988,140 @@ describe("a link to a changed file while the changed-files list loads", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Line 100" }));
     expect(openFile).toHaveBeenCalledWith("src/citation_target.py", { line: 100 });
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/search?"))).toBe(false);
+  });
+});
+
+describe("references to files the agent writes", () => {
+  const SPACED = "Architecture & Migration/2026-10-27-glue-federation-improvement-options.md";
+  const PLAN = "accounts/acme/account-factory/research/2026-12-01-perf-skills-plan.md";
+  const initialChat = useChatStore.getState();
+  let workspaceFiles: string[] = [];
+  let failListings = false;
+
+  afterEach(() => {
+    cleanup();
+    conversationRegistry.clear();
+    useChatStore.setState(initialChat, true);
+  });
+
+  function relativeListing(paths: string[]): Response {
+    return jsonResponse({
+      object: "list",
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
+      has_more: false,
+    });
+  }
+
+  // Lists and searches `workspaceFiles`; a folder holding none of them is absent.
+  function serveWorkspace(files: string[]): void {
+    workspaceFiles = files;
+    failListings = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      const { pathname, searchParams } = new URL(url, "http://localhost");
+      const route = pathname.split("/environments/default/")[1] ?? "";
+      if (route === "search") {
+        const name = searchParams.get("q");
+        return relativeListing(workspaceFiles.filter((path) => path.split("/").pop() === name));
+      }
+      if (!route.startsWith("filesystem")) return jsonResponse({ detail: "Not Found" }, 404);
+      if (failListings) return jsonResponse({ detail: "Internal Server Error" }, 500);
+      const segment = decodeURIComponent(route.replace(/^filesystem\/?/, ""));
+      const host = searchParams.get("base") === "host";
+      const folder = host ? `/${segment}` : segment;
+      const listed = workspaceFiles.filter(
+        (path) => path.slice(0, Math.max(path.lastIndexOf("/"), 0)) === folder,
+      );
+      if (!listed.length) return jsonResponse({ detail: "Not Found" }, 404);
+      return host ? dirListing(listed) : relativeListing(listed);
+    });
+  }
+
+  function SessionPane() {
+    useWorkspaceChangedFiles("conv_1");
+    return null;
+  }
+
+  function renderReply(markdown: string): QueryClient {
+    changedPaths = [];
+    openFile.mockClear();
+    useChatStore.setState({ conversationId: "conv_1", sessionStatus: "running" });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <SessionPane />
+        <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
+          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  it("opens inline code whose first folder has spaces and an ampersand", async () => {
+    serveWorkspace([SPACED]);
+    renderReply(`The doc is ready at \`${SPACED}\`.`);
+
+    fireEvent.click(await screen.findByRole("button", { name: SPACED }));
+    expect(openFile).toHaveBeenCalledWith(SPACED);
+  });
+
+  it("opens a path cited relative to a folder below the working folder", async () => {
+    serveWorkspace([`notes/${PLAN}`, "notes/other.md"]);
+    renderReply(`The plan is at \`${PLAN}\`.`);
+
+    fireEvent.click(await screen.findByRole("button", { name: PLAN }));
+    expect(openFile).toHaveBeenCalledWith(`notes/${PLAN}`);
+  });
+
+  it.each([
+    ["below the working folder", PLAN, `notes/${PLAN}`],
+    [
+      "outside the workspace",
+      "/tmp/lodge/notes/e8/344-review.md",
+      "/tmp/lodge/notes/e8/344-review.md",
+    ],
+  ])(
+    "opens a path cited before its file was written %s once the turn ends",
+    async (_, cited, stored) => {
+      serveWorkspace(["notes/other.md"]);
+      renderReply(`I'll write it to \`${cited}\`.`);
+      await settleQueries();
+      expect(screen.queryByRole("button", { name: cited })).toBeNull();
+
+      workspaceFiles = [...workspaceFiles, stored];
+      await act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 5);
+          }),
+      );
+      expect(screen.queryByRole("button", { name: cited })).toBeNull();
+      act(() => useChatStore.setState({ sessionStatus: "idle" }));
+
+      fireEvent.click(await screen.findByRole("button", { name: cited }));
+      expect(openFile).toHaveBeenCalledWith(stored);
+    },
+  );
+
+  it("keeps a verified path clickable when a refresh of its folder fails", async () => {
+    serveWorkspace(["docs/plan.md"]);
+    const client = renderReply("See `docs/plan.md`.");
+    await screen.findByRole("button", { name: "docs/plan.md" });
+
+    failListings = true;
+    await act(() => client.refetchQueries({ queryKey: ["workspace-dir-listing", "conv_1"] }));
+    expect(client.getQueryState(["workspace-dir-listing", "conv_1", "docs"])?.status).toBe("error");
+    await settleQueries();
+    fireEvent.click(screen.getByRole("button", { name: "docs/plan.md" }));
+    expect(openFile).toHaveBeenCalledWith("docs/plan.md");
+  });
+
+  it("leaves a word of a missing spaced file name unlinked, but links a later path", async () => {
+    serveWorkspace(["final.md", "docs/b.md"]);
+    renderReply("See /home/u/missing/My final.md and docs/b.md.");
+
+    await screen.findByRole("button", { name: "docs/b.md" });
+    await settleQueries();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
   });
 });

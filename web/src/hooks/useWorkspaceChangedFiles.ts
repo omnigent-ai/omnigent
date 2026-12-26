@@ -14,7 +14,7 @@
 // gracefully when the runner has no OS environment for the session
 // (e.g. cloud-only agents).
 
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   type DefaultOptions,
   type Query,
@@ -110,6 +110,27 @@ export function useTrailingInvalidate(
     if (typeof invalidate === "function") invalidate(queryClient, conversationId);
     else void queryClient.invalidateQueries({ queryKey: [invalidate, conversationId] });
   }, [conversationId, sessionActive, queryClient, invalidate]);
+}
+
+const turnEndedAt = new Map<string, number>();
+const turnEndListeners = new Set<() => void>();
+
+function subscribeTurnEnds(listener: () => void): () => void {
+  turnEndListeners.add(listener);
+  return () => turnEndListeners.delete(listener);
+}
+
+/** When this tab last saw the session's agent turn end, or 0 before it has. */
+export function useSessionTurnEndedAt(conversationId: string | undefined): number {
+  return useSyncExternalStore(subscribeTurnEnds, () =>
+    conversationId ? (turnEndedAt.get(conversationId) ?? 0) : 0,
+  );
+}
+
+function invalidateChangedFilesAfterTurn(queryClient: QueryClient, conversationId: string): void {
+  turnEndedAt.set(conversationId, Date.now());
+  turnEndListeners.forEach((listener) => listener());
+  void queryClient.invalidateQueries({ queryKey: ["workspace-changed-files", conversationId] });
 }
 
 // The primary workspace environment is always "default".  Terminals also each
@@ -356,7 +377,7 @@ export function useWorkspaceChangedFiles(
     enabled: queryEnabled,
   });
   const sessionActive = useSessionActive(conversationId);
-  useTrailingInvalidate(conversationId, sessionActive, "workspace-changed-files");
+  useTrailingInvalidate(conversationId, sessionActive, invalidateChangedFilesAfterTurn);
   return useQuery({
     queryKey: ["workspace-changed-files", conversationId],
     queryFn: ({ signal }) => fetchWorkspaceChangedFiles(conversationId!, signal),
@@ -1248,7 +1269,8 @@ export function useWorkspaceFileExists(
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
   // not run-and-found-nothing — it must never read as "verified absent".
   if (!candidate) return { exists: false, isDirectory: false, settled: false };
-  return workspaceListingVerdict(query.isSuccess ? query.data : null, candidate);
+  const verdict = workspaceListingVerdict(query.data, candidate);
+  return { ...verdict, settled: query.isSuccess && verdict.settled };
 }
 
 /**
@@ -1295,10 +1317,10 @@ export function workspaceDirListingQuery(
 }
 
 /**
- * What a completed parent listing (or null while none has completed) says
- * about `path`. Only a listing that genuinely completed proves absence: errors
- * and unavailable-runner responses leave the answer open. A hit settles even
- * a truncated page, but a miss on one doesn't — the file may lie past the limit.
+ * What the latest parent listing (or null before one loaded) says about `path`.
+ * A hit settles even a truncated page, but a miss on one doesn't — the file may
+ * lie past the limit. Callers settle a miss only when the query succeeded: a
+ * failed refresh keeps the earlier hits but proves nothing absent.
  */
 export function workspaceListingVerdict(
   listing: DirListingPage | null | undefined,

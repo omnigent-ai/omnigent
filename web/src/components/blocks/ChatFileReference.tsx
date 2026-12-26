@@ -138,7 +138,14 @@ export function ProseFileReference({
       : text.length
     : Math.min(...merged.candidateLengths);
   const linked = text.slice(0, length);
-  const tail = <ProseText text={text.slice(length)} />;
+  // A word inside the file name of a longer, rejected path is part of that name, not a new path.
+  const insideRejectedName = (start: number) =>
+    resolved.status !== "file" &&
+    merged.candidateLengths.some(
+      (end) =>
+        end > length && start + length > text.lastIndexOf("/", end - 1) && start + length < end,
+    );
+  const tail = <ProseText text={text.slice(length)} skip={insideRejectedName} />;
   if (!resolved.open) {
     return (
       <>
@@ -173,11 +180,12 @@ export function ProseFileReference({
   );
 }
 
-function ProseText({ text }: { text: string }) {
+function ProseText({ text, skip }: { text: string; skip?: (start: number) => boolean }) {
   const references = useMemo(() => findProseFileReferences(text), [text]);
   const parts: React.ReactNode[] = [];
   let cursor = 0;
   for (const reference of references) {
+    if (skip?.(reference.start)) continue;
     const end = reference.extents[0].end;
     parts.push(
       text.slice(cursor, reference.start),
