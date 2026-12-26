@@ -11480,9 +11480,16 @@ def create_runner_app(
         finally:
             await await_joined(release())
 
+    def _agent_mcp_server_statuses(session_id: str) -> list[_JsonObject]:
+        spec = _unwrap_spec_entry(_session_spec_cache.get(session_id))
+        if mcp_manager is None or spec is None:
+            return []
+        return mcp_manager.server_statuses(spec)
+
     register_live_mcp_routes(
         app,
         process_manager=process_manager,
+        agent_mcp_servers=_agent_mcp_server_statuses,
         claude_native=ClaudeNativeMcpControls(
             session_harness_name=_session_harness_name,
             native_pane_status=_native_pane_status,

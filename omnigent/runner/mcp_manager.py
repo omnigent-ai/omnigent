@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 from collections.abc import Awaitable, Callable
@@ -19,6 +20,7 @@ from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorDa
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.process_logging import redact_log_text
 from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.server.feature_flags import host_tool_isolation_enabled, host_tools_isolated_for_spec
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
@@ -237,6 +239,22 @@ def _build_accept_content(
 
 
 _POOL_SPEC_CAPACITY = 8
+_URL_QUERY_OR_FRAGMENT = re.compile(r"(https?://[^\s?#'\"<>]*)[?#][^\s'\"<>]*")
+
+
+def _describe_connect_error(exc: BaseException) -> str:
+    """Name the connect failure itself, not the MCP client's one-task exception group."""
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    # Its message quotes the rejected request bytes, which can be a configured header value.
+    if isinstance(exc, httpx.LocalProtocolError):
+        return "LocalProtocolError: invalid HTTP request; check this server's URL and headers"
+    # Its message names the final request URL, which a redirect can give a credential.
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        return f"HTTPStatusError: {status} {httpx.codes.get_reason_phrase(status)}".rstrip()
+    message = _URL_QUERY_OR_FRAGMENT.sub(r"\1", f"{type(exc).__name__}: {exc}")
+    return redact_log_text(message)
 
 
 @dataclass
@@ -1145,7 +1163,7 @@ class RunnerMcpManager:
                 except Exception as exc:  # noqa: BLE001
                     record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
-                        server.error = f"{type(exc).__name__}: {exc}"
+                        server.error = _describe_connect_error(exc)
                         server.connection = None
                         server.tools = []
                     _logger.warning(
@@ -1194,6 +1212,25 @@ class RunnerMcpManager:
 
         if close_after_connect is not None:
             await self._safe_close(close_after_connect, spec_hash, server.config.name)
+
+    def server_statuses(self, spec: AgentSpec) -> list[_JsonObject]:
+        """Connection state of each of *spec*'s pooled MCP servers that has tried to connect."""
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
+        if not configs:
+            return []
+        entry = self._specs.get(compute_spec_hash(configs, self._stdio_cwd))
+        if entry is None:
+            return []
+        statuses: list[_JsonObject] = []
+        for name, ref in entry.servers.items():
+            server = ref.entry
+            if server.connection is not None:
+                statuses.append({"name": name, "status": "connected"})
+            elif server.connect_task is not None and not server.connect_task.done():
+                statuses.append({"name": name, "status": "pending"})
+            elif server.error is not None:
+                statuses.append({"name": name, "status": "failed", "error": server.error})
+        return statuses
 
     def status_snapshot(self) -> _JsonObject:
         """JSON-able view of pool state for introspection."""
