@@ -1018,9 +1018,18 @@ def _forget_unattended(done: asyncio.Task[Any]) -> None:
         )
 
 
-async def _finish_despite_cancellation[T](work: Coroutine[Any, Any, T], *, name: str) -> T:
-    """Await *work*, letting it run to its end if the request is cancelled."""
-    task = asyncio.create_task(work, name=name)
+async def _finish_despite_cancellation[T](
+    work: Coroutine[Any, Any, T], *, name: str, store: ConversationStore | None = None
+) -> T:
+    """Await *work*, letting it run to its end if the request is cancelled.
+
+    *store*, when given, starts the task (:meth:`ConversationStore.create_background_task`).
+    """
+    task = (
+        store.create_background_task(work, name=name)
+        if store is not None
+        else asyncio.create_task(work, name=name)
+    )
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -8678,7 +8687,9 @@ def register_core_routes(
         # back) even if the request is cancelled, e.g. by a client disconnect,
         # so a cancellation never strands a half-made successor; meanwhile the
         # move guard refuses a retry.
-        return await _finish_despite_cancellation(move(), name=f"continue-{source.id}")
+        return await _finish_despite_cancellation(
+            move(), name=f"continue-{source.id}", store=conversation_store
+        )
 
     async def replace_role_session(
         request: Request,

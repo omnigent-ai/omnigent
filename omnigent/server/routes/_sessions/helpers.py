@@ -8428,7 +8428,7 @@ def _start_managed_launch_task(
         if failed is not None and failed.error is not None:
             await settle(await hold_to_settle(), record_failure(failed.error))
 
-    launch_task = asyncio.create_task(launch_and_record_failure())
+    launch_task = conversation_store.create_background_task(launch_and_record_failure())
     if entry is not None and startup is not None:
         entry.settlement_pending = True
 
