@@ -16,13 +16,17 @@ This test drives the REAL transport end to end: a real ``tmux`` server on a
 private socket advertised through the production ``write_tmux_target``, and a
 fake Claude TUI that renders the framed chat composer, visibly commits the
 pasted draft, then STALLS (stops reading stdin, queueing input in the pty)
-well past the legacy 10s give-up before recovering and processing the queued
-submit. Delivery must succeed:
+past the whole submit window before recovering and processing the queued
+submit. The TUI has not read the queued Enter yet, so the bridge must keep
+waiting instead of reporting the message undelivered moments before it runs.
+Delivery must succeed:
 
 - ``inject_user_message`` -- the public bridge delivery call -- returns
   instead of raising the delivery-timeout ``RuntimeError``.
 - ``ClaudeNativeExecutor.run_turn`` yields ``TurnComplete`` -- not the
   ``ExecutorError`` failed turn -- and never logs the delivery failure.
+- No extra Enter reaches the TUI after the submit: re-sent Enters that queued
+  behind the unread one would replay into the turn the message started.
 
 Runs with no LLM, no ``claude`` binary and no server -- only ``tmux``::
 
@@ -52,6 +56,7 @@ from omnigent.harnesses.claude_native.bridge import (
 )
 from omnigent.inner.claude_native_executor import ClaudeNativeExecutor
 from omnigent.inner.executor import ExecutorError, TurnComplete
+from omnigent.terminals import program_status
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires tmux on PATH")
 
@@ -59,15 +64,15 @@ pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="requires t
 # the bridge looks for in the input box to confirm the paste committed.
 _MESSAGE = "deliver me despite a slow tui"
 
-# How long the fake TUI stays unresponsive after the draft commits. Past the
-# legacy 10s fixed submit window (where delivery used to hard-fail), and clear
-# of the current submit ceiling so a healthy recovery lands inside it.
-_TUI_STALL_S = 13.0
+# How long the fake TUI stays unresponsive after the draft commits: past the
+# whole submit window, as Claude Code stalls on a starved host. Tied to the
+# window constant so the stall keeps crossing it if the window is tuned.
+_TUI_STALL_S = _SUBMIT_VERIFY_TIMEOUT_S + 10.0
 
-# Upper bound on how long a single delivery may take: the submit ceiling plus
-# slack for tmux/readiness overhead and queued-input replay. Tied to the
-# ceiling constant so this bound tracks it if the window is later tuned.
-_DELIVERY_BOUND_S = _SUBMIT_VERIFY_TIMEOUT_S + 5.0
+# Upper bound on how long a single delivery may take: the stall plus slack for
+# tmux/readiness overhead and queued-input replay.
+_DELIVERY_BOUND_S = _TUI_STALL_S + 10.0
+
 
 # The fake Claude TUI. It renders the framed composer Claude Code shows -- a
 # box rule, a prompt row, a closing rule -- so the bridge's readiness gate and
@@ -83,12 +88,16 @@ PROMPT_GLYPH = "\\u276f"
 RULE = "\\u2500" * 30
 STALL_TRIGGER = sys.argv[1]
 STALL_S = float(sys.argv[2])
+# "swallow-enter": after the trigger, keep reading but treat Enter as ignored,
+# like a responsive TUI that rejects the submit (the draft stays in the box).
+SWALLOW_ENTER = sys.argv[3:4] == ["swallow-enter"]
 
 
-def render(draft, transcript):
+def render(draft, transcript, empty_enters):
     sys.stdout.write("\\x1b[2J\\x1b[H")
     for line in transcript:
         sys.stdout.write(line + "\\r\\n")
+    sys.stdout.write("empty enters: " + str(empty_enters) + "\\r\\n")
     sys.stdout.write(RULE + "\\r\\n")
     sys.stdout.write(PROMPT_GLYPH + " " + draft + "\\r\\n")
     sys.stdout.write(RULE + "\\r\\n")
@@ -102,7 +111,8 @@ def main():
     chars = []
     transcript = []
     stalled = False
-    render("", transcript)
+    empty_enters = 0
+    render("", transcript, empty_enters)
     try:
         while True:
             data = os.read(fd, 1)
@@ -112,22 +122,27 @@ def main():
             if byte == 3:  # Ctrl-C tears the pane down cleanly on teardown
                 break
             if byte == 13:  # Enter submits a non-empty draft
+                if SWALLOW_ENTER and stalled:
+                    continue
                 if chars:
                     transcript.append("sent: " + "".join(chars))
                     chars = []
-                    render("", transcript)
+                else:
+                    empty_enters += 1
+                render("", transcript, empty_enters)
                 continue
             if byte < 0x20:
                 # Other control bytes (Escape, Ctrl-A/Ctrl-K, the ESC of
                 # bracketed-paste markers) are swallowed.
                 continue
             chars.append(chr(byte))
-            render("".join(chars), transcript)
+            render("".join(chars), transcript, empty_enters)
             if not stalled and STALL_TRIGGER in "".join(chars):
                 # The draft has visibly committed; go unresponsive past the
                 # legacy fixed submit window while input queues in the pty.
                 stalled = True
-                time.sleep(STALL_S)
+                if not SWALLOW_ENTER:
+                    time.sleep(STALL_S)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
@@ -137,10 +152,14 @@ main()
 
 
 @pytest.fixture
-def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
+def stalling_claude_pane(request: pytest.FixtureRequest) -> Iterator[tuple[Path, str]]:
     """A claude-native bridge dir advertising a real tmux pane whose fake TUI
-    commits the pasted draft, stalls past the legacy submit window, then
-    accepts the queued submit.
+    commits the pasted draft, stalls past the submit window, then accepts the
+    queued submit.
+
+    With ``request.param`` true the TUI runs behind the production program-status
+    relay, as a default Claude launch does: the relay drains the pane's terminal
+    into an inner one, where the unread Enter then waits.
 
     Yields the bridge dir and the tmux socket path. The tmux server is always
     killed on teardown, even when the test body raises.
@@ -150,6 +169,18 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
     socket_path = work / "t.sock"
     tui_path = work / "fake_claude_tui.py"
     tui_path.write_text(_FAKE_CLAUDE_TUI, encoding="utf-8")
+    command = [sys.executable, str(tui_path), _MESSAGE, str(_TUI_STALL_S)]
+    if getattr(request, "param", False):
+        command = [
+            sys.executable,
+            str(Path(program_status.__file__)),
+            "--state-file",
+            str(work / "program-status.json"),
+            "--app",
+            "claude-code",
+            "--",
+            *command,
+        ]
 
     subprocess.run(
         [
@@ -164,10 +195,7 @@ def stalling_claude_pane() -> Iterator[tuple[Path, str]]:
             "80",
             "-y",
             "24",
-            sys.executable,
-            str(tui_path),
-            _MESSAGE,
-            str(_TUI_STALL_S),
+            *command,
         ],
         check=True,
         timeout=30.0,
@@ -203,7 +231,7 @@ def test_inject_user_message_delivers_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],
 ) -> None:
     """The bridge delivery call out-waits a transiently unresponsive TUI and
-    the committed draft is submitted -- not abandoned as undelivered."""
+    the committed draft is submitted once -- not abandoned as undelivered."""
     bridge_dir, socket_path = stalling_claude_pane
 
     start = time.monotonic()
@@ -214,24 +242,41 @@ def test_inject_user_message_delivers_despite_stalled_submit(
     # TUI never stalled would trivially pass) and still land within the ceiling.
     assert _TUI_STALL_S - 2.0 <= elapsed <= _DELIVERY_BOUND_S, elapsed
 
-    # The message left the input box and landed in the transcript.
-    pane = _capture_pane(socket_path, "claude")
+    # The message left the input box and landed in the transcript, and no
+    # re-sent Enter replayed after it once the TUI caught up.
+    pane = _settled_pane(socket_path)
     assert "sent: " in pane and _MESSAGE[:20] in pane, pane
+    assert "empty enters: 0" in pane, pane
 
 
+def _settled_pane(socket_path: str) -> str:
+    """Capture the fake TUI after any Enter still queued behind the submit has reached it."""
+    deadline = time.monotonic() + 3.0
+    pane = _capture_pane(socket_path, "claude")
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        pane = _capture_pane(socket_path, "claude")
+    return pane
+
+
+@pytest.mark.skipif(
+    not Path("/proc/self/fd/0").exists(),
+    reason="finding the relay's inner terminal needs /proc",
+)
+@pytest.mark.parametrize("stalling_claude_pane", [True], indirect=True, ids=["relayed"])
 async def test_run_turn_completes_despite_stalled_submit(
     stalling_claude_pane: tuple[Path, str],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """``ClaudeNativeExecutor.run_turn`` completes the turn once the stalled
-    TUI catches up -- it must not log ``failed to deliver message to harness``
-    or yield the ``ExecutorError`` the runner would surface to the web UI as a
-    failed turn."""
-    bridge_dir, _socket_path = stalling_claude_pane
+    """``ClaudeNativeExecutor.run_turn`` completes the turn once a TUI stalled
+    past the whole submit window catches up -- it must not report the message
+    undelivered or yield the ``ExecutorError`` the runner would surface to the
+    web UI as a failed turn."""
+    bridge_dir, socket_path = stalling_claude_pane
     executor = ClaudeNativeExecutor(bridge_dir=bridge_dir)
 
     events = []
-    with caplog.at_level("ERROR", logger="omnigent.inner.claude_native_executor"):
+    with caplog.at_level("WARNING", logger="omnigent.inner.claude_native_executor"):
         start = time.monotonic()
         async for event in executor.run_turn(
             messages=[{"role": "user", "content": _MESSAGE}],
@@ -247,6 +292,11 @@ async def test_run_turn_completes_despite_stalled_submit(
     assert isinstance(events[0], TurnComplete), events[0]
     assert _TUI_STALL_S - 2.0 <= elapsed <= _DELIVERY_BOUND_S, elapsed
 
+    messages = [record.getMessage() for record in caplog.records]
     assert not any(
-        "failed to deliver message to harness" in record.getMessage() for record in caplog.records
-    ), [record.getMessage() for record in caplog.records]
+        "failed to deliver message to harness" in message or "not delivered" in message
+        for message in messages
+    ), messages
+    pane = _settled_pane(socket_path)
+    assert "sent: " in pane and _MESSAGE[:20] in pane, pane
+    assert "empty enters: 0" in pane, pane

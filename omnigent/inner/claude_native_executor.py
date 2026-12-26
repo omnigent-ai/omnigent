@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     SWITCH_MODEL_DIALOG_HINT,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
+    ClaudeInputUnread,
     ClaudeMessageNotAccepted,
     ClaudePromptTimeout,
     ClaudeSignInPending,
@@ -53,6 +54,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     ExecutorWait,
+    InjectionDeliveryAmbiguous,
     Message,
     TextChunk,
     ToolSpec,
@@ -164,6 +166,8 @@ class ClaudeNativeExecutor(Executor):
             keystrokes (one terminal per conversation).
         :param content: User-supplied content, usually a string.
         :returns: ``True`` when tmux accepted the keystrokes.
+        :raises InjectionDeliveryAmbiguous: Claude had not read the submit Enter
+            by the deadline and may still run the message, so it must not be resent.
         """
         del session_key
         if not _session_is_active(self._bridge_dir, self._request_session_id):
@@ -187,6 +191,8 @@ class ClaudeNativeExecutor(Executor):
                 # Claude queues a live message mid-turn and runs its prompt hook later,
                 # after other messages, so a sender named now could attach to another.
                 await self._inject_prompt(text, framework_notices(content, written=False))
+        except ClaudeInputUnread as exc:
+            raise InjectionDeliveryAmbiguous(str(exc)) from exc
         except RuntimeError:
             return False
         return True

@@ -112,7 +112,10 @@ def test_claude_refused_message_survives_reload(
     script = (
         "#!/bin/sh\n"
         'if [ "$1" = "--version" ]; then echo "2.1.296 (Claude Code)"; exit 0; fi\n'
-        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(tui))} {shlex.quote(trigger)} 120\n"
+        # A TUI that reads the submit Enter but keeps the draft rejects the message;
+        # one that stops reading may still run it, so it is not a refusal.
+        f"exec {shlex.quote(sys.executable)} {shlex.quote(str(tui))} {shlex.quote(trigger)} 0 "
+        "swallow-enter\n"
     )
     monkeypatch.setenv("OPENAI_BASE_URL", f"{mock_llm_server_url}/v1")
     monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
