@@ -62,6 +62,7 @@ from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
+from omnigent.errors import ErrorCode
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -178,6 +179,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
@@ -955,6 +957,7 @@ class _DiscoveryPage:
     row_cursors: bool = False
     # Per-row positions to resume after, used instead of the row id when set.
     row_positions: tuple[str, ...] | None = None
+    cursor_expired: bool = False
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -983,6 +986,27 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
+    """Distinguish expired positions from retryable discovery read failures."""
+    try:
+        body = response.json()
+    except ValueError:
+        return _DiscoveryPage([], False, failed=True)
+    if response.status_code == 400 and isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
+            details = error.get("details")
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
+                return _DiscoveryPage([], False, cursor_expired=True)
+    if response.status_code != 200:
+        return _DiscoveryPage([], False, failed=True)
+    return _parse_discovery_page(body)
+
+
 def _bounded_discovery_result(
     sections: dict[str, list[_JsonObject]],
     *,
@@ -999,6 +1023,15 @@ def _bounded_discovery_result(
 
     ``default_limit`` caps paged rows when the caller passes no ``limit``.
     """
+    if any(page.cursor_expired for page in source_pages.values()):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name}: this listing's position expired; list again without a cursor."
+                ),
+                "code": ErrorCode.STALE_CURSOR,
+            }
+        )
     paged = page_sections or tuple(sections)
     complete = json.dumps(sections)
     if (
@@ -1802,6 +1835,7 @@ async def _get_session_metadata(
     session_id: str,
     *,
     timeout: float,
+    headers: dict[str, str] | None = None,
     include_items: bool = False,
     include_usage: bool = False,
     include_liveness: bool = False,
@@ -1819,6 +1853,7 @@ async def _get_session_metadata(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
     :param timeout: Request timeout in seconds.
+    :param headers: Optional request headers, e.g. the orchestration source.
     :param include_items: Return the latest committed ``items``.
     :param include_usage: Return ``total_cost_usd`` / ``usage_by_model``.
     :param include_liveness: Return ``runner_online`` / ``host_online``.
@@ -1835,6 +1870,7 @@ async def _get_session_metadata(
     return await server_client.get(
         _session_url(session_id),
         params={name: "true" if enabled else "false" for name, enabled in flags.items()},
+        headers=headers,
         timeout=timeout,
     )
 
@@ -7269,6 +7305,7 @@ async def _session_get_info_via_rest(
             server_client,
             raw_target,
             timeout=30.0,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
             include_usage=include_usage,
             include_liveness=True,
             include_live_status=True,
@@ -7412,7 +7449,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -7456,12 +7493,14 @@ async def _session_share_via_rest(
             }
         )
     # Friendly level name -> the server's numeric permission level
-    # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
-    level_by_name = {"read": 1, "edit": 2, "manage": 3}
+    # (see GrantPermissionRequest; comment is 5, not between read and edit).
+    # "manage" is no longer advertised but still accepted from older callers.
+    level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
@@ -7474,7 +7513,13 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied: dict[str, str] = {"error": "access_denied", "session_id": target}
+        # A 403 isn't always about ownership — e.g. the server refuses comment
+        # grants while comment sharing is off — so pass its reason along.
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public
@@ -7788,13 +7833,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    return _parse_discovery_page(body)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -8268,6 +8307,7 @@ async def _session_list_via_rest(
             sessions_page = await _collect_global_sessions(
                 server_client,
                 agent_name,
+                conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
                 project=project,
@@ -8339,12 +8379,15 @@ async def _collect_created_sessions(
         page = await _collect_global_sessions(
             server_client,
             agent_name,
+            conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
             project=project,
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
+        if page.cursor_expired:
+            return page
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
             return _DiscoveryPage(
@@ -8657,6 +8700,7 @@ async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
@@ -8683,6 +8727,7 @@ async def _collect_global_sessions(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
         non-empty string.
+    :param conversation_id: Calling session for the orchestration source header, if known.
     :param include_archived: Also return archived sessions, each marked
         ``archived``.
     :param visibility: The server's ownership filter. ``"mine"`` (the
@@ -8723,17 +8768,16 @@ async def _collect_global_sessions(
     if after is not None:
         params["after"] = after
     try:
-        resp = await server_client.get("/v1/sessions", params=params, timeout=30.0)
+        resp = await server_client.get(
+            "/v1/sessions",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            timeout=30.0,
+        )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    page = _parse_discovery_page(body)
-    if page.failed:
+    page = _discovery_response_page(resp, sent_cursor=after)
+    if page.failed or page.cursor_expired:
         return page
     rows = page.rows
     if scope_locally:

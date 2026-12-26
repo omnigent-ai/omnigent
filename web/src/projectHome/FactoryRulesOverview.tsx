@@ -10,7 +10,7 @@ import {
   listFactoryShares,
   type FactorySettings,
 } from "@/lib/factoryApi";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { FileTextIcon, LinkIcon, Settings2Icon } from "lucide-react";
 import { toast } from "sonner";
@@ -99,7 +99,8 @@ export function FactoryRulesOverview({
     initialData: null,
     gcTime: Infinity,
   });
-  const manage = settings.permission_level >= LEVEL_MANAGE;
+  // A Comment grant's raw level is above Manage's, so rank levels rather than compare them.
+  const manage = grantCovers(settings.permission_level, LEVEL_MANAGE);
   const pendingProposals = usePendingMandateProposals(
     projectId,
     active && manage && !refusal.data,
@@ -213,7 +214,7 @@ export function FactoryRulesOverview({
         <Section
           title="Stages"
           edit={
-            settings.permission_level >= LEVEL_EDIT && onStages
+            grantCovers(settings.permission_level, LEVEL_EDIT) && onStages
               ? { label: "Edit stages", open: onStages }
               : undefined
           }
@@ -331,9 +332,12 @@ export function FactoryRulesOverview({
             {owner ? "You own this project." : "You do not own this project."} Your access:{" "}
             {owner
               ? "Owner"
-              : (({ 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner" } as Record<number, string>)[
-                  settings.permission_level
-                ] ?? "Not available yet")}
+              : ((
+                  { 1: "Viewer", 2: "Editor", 3: "Manager", 4: "Owner", 5: "Commenter" } as Record<
+                    number,
+                    string
+                  >
+                )[settings.permission_level] ?? "Not available yet")}
             .
           </p>
           {!manage ? (

@@ -120,6 +120,10 @@ from omnigent.server import (
     spaces,
     workflows,
 )
+from omnigent.server.activity_logging import (
+    ServerActivityObserver,
+    install_server_activity_observer,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -136,6 +140,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.background_session_titles import (
     install_coordinator as install_background_title_coordinator,
 )
+from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.disconnect_evidence import DisconnectEvidence, drop_attributes
 from omnigent.server.feature_flags import (
     DeploymentGate,
@@ -393,6 +398,7 @@ class ServerInfoResponse(BaseModel):
     sharing_mode: Literal["on", "read_only", "restricted_read_only", "off"]
     public_sharing_enabled: bool
     public_sharing_max_level: Literal["read", "edit"] = "read"
+    comment_sharing_enabled: bool
     sibling_session_destinations: Literal[
         "current_host", "current_host_or_new_sandbox", "any_host"
     ] = "any_host"
@@ -2706,6 +2712,7 @@ def create_app(
     ) = None,
     harness_install: bool | Callable[[], bool] | None = None,
     mcp_disabled_servers: bool | Callable[[], bool] | None = None,
+    comment_sharing: bool | Callable[[], bool] | None = None,
     server_config: dict[str, Any] | None = None,
     feature_flags: FeatureFlags | None = None,
     extension_state: ExtensionPluginState | None = None,
@@ -2748,6 +2755,7 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    activity_observer: ServerActivityObserver | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2995,6 +3003,15 @@ def create_app(
         :func:`~omnigent.server.server_config.parse_filesystem_attachment_policy`).
         A callable is evaluated per request. ``None`` uses the server config
         key of the same name, read at startup.
+    :param comment_sharing: Whether comment-only (level 5) grants may be
+        created. When disabled, such grants are rejected (403) and the Share
+        modal hides the Comment option; existing comment grants keep working.
+        Accepts a static bool, a zero-arg callable resolved per request, or
+        ``None`` — which follows the ``comment_sharing`` release feature in
+        ``OMNIGENT_FEATURES``. Reported by ``GET /v1/info`` as
+        ``comment_sharing_enabled``.
+        Rollback order: see the ``3fd1939f09ed`` migration docstring. An older
+        build treats level 5 as owner access.
     :param server_config: Resolved non-secret server settings. The optional
         ``session_title_instructions`` string augments the isolated automatic
         title prompt. ``None`` loads the standard server config.
@@ -3027,6 +3044,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
+    :param activity_observer: Receives a log of each operation
+        :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3220,6 +3239,7 @@ def create_app(
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
+    install_server_activity_observer(activity_observer)
 
     def factory_background_open() -> bool:
         """Read live at each pass; the Factory loops of every plane do no work while it is off."""
@@ -3311,6 +3331,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             # Merge checks read GitHub as the project owner's connected account.
             github_credential=lambda user_id: github_pr_status.viewer_credential(
@@ -4227,6 +4251,10 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
+            ),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
             ),
@@ -4585,6 +4613,18 @@ def create_app(
             else filesystem_attachment_allowed_extensions
         )
         app.state.filesystem_attachment_policy = lambda: _static_policy
+    if comment_sharing is None:
+        # The feature provider is resolved at each use, unlike OMNIGENT_FEATURES,
+        # which is read at startup, so an embedded deployment can answer live.
+        app.state.comment_sharing = lambda: app.state.feature_flags.enabled(
+            Feature.COMMENT_SHARING
+        )
+    elif callable(comment_sharing):
+        _comment_callable = comment_sharing
+        app.state.comment_sharing = lambda: bool(_comment_callable())
+    else:
+        _comment_static = bool(comment_sharing)
+        app.state.comment_sharing = lambda: _comment_static
     # Tracks in-flight background managed-host launches (POST
     # /v1/sessions returns before the sandbox exists) so a message
     # racing the provision can rendezvous instead of failing with
@@ -4619,6 +4659,9 @@ def create_app(
         ),
     )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
+    # Lets session responses show the comment level only to clients that
+    # advertise it (older bundles would read 5 as edit/owner).
+    app.add_middleware(ClientCapabilitiesMiddleware)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
     # outermost WS middleware — a forbidden origin is closed without even
@@ -5508,6 +5551,9 @@ def create_app(
         # grant is allowed. Independent of sharing_mode — drives whether the
         # Share modal shows the "Public access" toggle.
         public_sharing_enabled = app.state.public_sharing()
+        # comment_sharing_enabled: whether comment-only grants may be created —
+        # drives whether the Share modal offers the Comment level.
+        comment_sharing_enabled = app.state.comment_sharing()
         # server_version is the installed omnigent package version (same
         # source as /api/version), surfaced so the web UI can show it in the
         # session info popover alongside the per-session host version.
@@ -5605,6 +5651,7 @@ def create_app(
                 "sharing_mode": sharing_mode.value,
                 "public_sharing_enabled": public_sharing_enabled,
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
+                "comment_sharing_enabled": comment_sharing_enabled,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
                 "smart_routing_enabled": smart_routing_enabled,

@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
+from omnigent.factory import notifications
 from omnigent.factory.board_reads import NOT_A_BOARD_READER
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
@@ -172,9 +173,16 @@ def _change_stage_after_admission(board: Board) -> Iterator[None]:
     ],
 )
 async def test_cross_board_intake_contract(
-    board: Board, db_uri: str, transport: str, actor: str, gate: str
+    board: Board,
+    db_uri: str,
+    transport: str,
+    actor: str,
+    gate: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Real ingress, stores and delivery agree on attribution, flags and the committed stage."""
+    # A slow CI host can outlast the inline push's budget; this contract checks the push itself.
+    monkeypatch.setattr(notifications, "PUSH_TIMEOUT_SECONDS", 60.0)
     person = "delegate@example.com" if actor == "delegate" else ALICE
     SqlAlchemyPermissionStore(db_uri).ensure_user(person)
     if person != ALICE:
