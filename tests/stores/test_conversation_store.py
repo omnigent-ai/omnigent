@@ -10306,6 +10306,54 @@ def test_get_session_connectivity_reports_imported(
     assert result[plain.id].imported is False
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_get_session_connectivity_reads_only_marker_presence(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+    from tests._helpers.statements import recorded_statements
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+    markers = [
+        {},
+        {FORK_SOURCE_LABEL_KEY: ""},
+        {IMPORT_SOURCE_LABEL_KEY: ""},
+        {FORK_SOURCE_LABEL_KEY: "source", IMPORT_SOURCE_LABEL_KEY: "codex"},
+        {FORK_SOURCE_LABEL_KEY.upper(): "source", IMPORT_SOURCE_LABEL_KEY.upper(): "codex"},
+        {FORK_SOURCE_LABEL_KEY + " ": "source", IMPORT_SOURCE_LABEL_KEY + " ": "codex"},
+    ]
+    conversations = [
+        store.create_conversation(runner_id="connectivity-runner", labels=labels)
+        for labels in markers
+    ]
+    store.touch_runner_liveness(["connectivity-runner"], 2_000_000)
+    # The same id in another workspace must not supply this workspace's flags.
+    with workspace_scope(41):
+        store.create_conversation(conversation_id=conversations[0].id, labels=markers[3])
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        result = store.get_session_connectivity(
+            [conversation.id for conversation in conversations] + [conversations[0].id, "0" * 32]
+        )
+    assert set(result) == {conversation.id for conversation in conversations}
+    for conversation, labels in zip(conversations, markers, strict=True):
+        connectivity = result[conversation.id]
+        assert connectivity.runner_id == "connectivity-runner"
+        assert connectivity.host_id is None
+        assert connectivity.runner_last_seen == 2_000_000
+        assert connectivity.needs_workspace is (FORK_SOURCE_LABEL_KEY in labels)
+        assert connectivity.imported is (IMPORT_SOURCE_LABEL_KEY in labels)
+
+    reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    assert len(reads) == (1 if store._engine is store._conv_engine else 2), reads
+    assert all("conversation_labels.value" not in statement for statement in reads), reads
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        assert store.get_session_connectivity([]) == {}
+    assert statements == []
+
+
 def test_get_session_connectivity_empty_input_skips_query(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

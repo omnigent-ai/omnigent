@@ -1324,10 +1324,10 @@ class ConversationStore(ABC):
 
         Powers the sidebar's online-dot batch check (``GET /health``)
         without the N+1 fan-out of calling :meth:`get_conversation`
-        per id (each of which also issues a second labels query). One
-        ``SELECT`` over the conversations table plus one over the
-        connectivity-label rows (the fork-source marker). Missing ids
-        are omitted from the result.
+        per id (each of which also issues a second labels query).
+        Reads the runner/host binding and connectivity-marker presence
+        in one statement when their tables share a database, or two
+        reads for split databases. Missing ids are omitted from the result.
 
         :param conversation_ids: Session/conversation IDs to look up,
             e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
