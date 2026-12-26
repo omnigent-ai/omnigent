@@ -112,8 +112,10 @@ async def test_elicitation_post_reposts_after_transport_cut_with_same_envelope(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sever_headers", [{}, {"Retry-After": "60"}], ids=["bare", "hinted"])
 async def test_elicitation_post_resets_backoff_after_a_gateway_severed_poll(
     monkeypatch: pytest.MonkeyPatch,
+    sever_headers: dict[str, str],
 ) -> None:
     """
     A gateway-severed HELD poll resets the retry backoff; fast failures grow it.
@@ -176,7 +178,8 @@ async def test_elicitation_post_resets_backoff_after_a_gateway_severed_poll(
             if outcome == "cut":
                 raise httpx.ReadError("connection refused", request=request)
             if outcome == "5xx":
-                return httpx.Response(504, request=request)
+                # A severed held poll's Retry-After must not delay the re-park.
+                return httpx.Response(504, headers=sever_headers, request=request)
             return httpx.Response(200, json={"action": "accept"}, request=request)
 
     client = _ScriptedElicitationClient()
@@ -222,6 +225,236 @@ async def test_elicitation_post_retries_gateway_5xx(
     # 2 = the 502 attempt + the successful retry; 1 would mean 5xx was
     # treated as a final answer and the prompt abandoned.
     assert len(client.posts) == 2
+
+
+@pytest.mark.asyncio
+async def test_elicitation_post_waits_out_a_5xx_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's ``Retry-After`` is a floor on the re-POST's wait, as a 429's is."""
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        """
+        Record the wait instead of sleeping.
+
+        :param seconds: Wait the loop asked for.
+        :returns: None.
+        """
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _record_sleep)
+
+    class _UnavailableOnceClient:
+        """Stub client that answers 503 with ``Retry-After: 5``, then 200."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the first POST with a hinted 503, accept the next.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The scripted response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            if self.posts == 1:
+                return httpx.Response(503, headers={"Retry-After": "5"}, request=request)
+            return httpx.Response(200, json={"action": "accept"}, request=request)
+
+    client = _UnavailableOnceClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is not None and response.status_code == 200
+    assert client.posts == 2
+    assert len(sleeps) == 1 and 5.0 <= sleeps[0] <= 6.0, sleeps
+
+
+@pytest.mark.asyncio
+async def test_elicitation_post_caps_a_huge_5xx_retry_after_at_the_interactive_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's ``Retry-After: 3600`` waits at most the 60 s interactive cap, not an hour."""
+    sleeps: list[float] = []
+
+    async def _record_sleep(seconds: float) -> None:
+        """
+        Record the wait instead of sleeping.
+
+        :param seconds: Wait the loop asked for.
+        :returns: None.
+        """
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _record_sleep)
+
+    class _UnavailableOnceClient:
+        """Stub client that answers 503 with ``Retry-After: 3600``, then 200."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the first POST with a long-hinted 503, accept the next.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The scripted response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            if self.posts == 1:
+                return httpx.Response(503, headers={"Retry-After": "3600"}, request=request)
+            return httpx.Response(200, json={"action": "accept"}, request=request)
+
+    client = _UnavailableOnceClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is not None and response.status_code == 200
+    cap_s = fwd._CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS
+    assert cap_s == 60.0
+    assert len(sleeps) == 1 and cap_s <= sleeps[0] <= cap_s * 1.2, sleeps
+
+
+@pytest.mark.asyncio
+async def test_elicitation_post_gives_up_on_a_5xx_retry_after_past_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fast 503 whose ``Retry-After`` outlasts the budget ends the wait instead of
+    re-POSTing early."""
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _instant_retry_sleep)
+    hint_s = int(fwd._CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS) + 60
+
+    class _UnavailableClient:
+        """Stub client that answers every POST 503 with a hint past the budget."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Refuse the POST with a long-hinted 503.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The 503 response.
+            """
+            del json, timeout
+            self.posts += 1
+            request = httpx.Request("POST", url)
+            return httpx.Response(503, headers={"Retry-After": str(hint_s)}, request=request)
+
+    client = _UnavailableClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    assert response is None
+    assert client.posts == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hint_s", [60, 200_000], ids=["waited", "past-budget"])
+async def test_elicitation_post_honors_a_fast_503_hint_after_a_429_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    hint_s: int,
+) -> None:
+    """A fast 503 after a long 429 wait is still a fast refusal: its ``Retry-After`` paces
+    the re-POST, or ends the wait when it outlasts the budget."""
+    from omnigent.util import http_retry
+
+    loop = asyncio.get_running_loop()
+    clock = {"t": 0.0}
+    monkeypatch.setattr(loop, "time", lambda: clock["t"])
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["t"])
+    elicitation_sleeps: list[float] = []
+
+    async def _advance(seconds: float) -> None:
+        """
+        Advance the fake clock instead of sleeping.
+
+        :param seconds: Wait the 429 helper asked for.
+        :returns: None.
+        """
+        clock["t"] += seconds
+
+    async def _record_sleep(seconds: float) -> None:
+        """
+        Record the forwarder's own wait and advance the fake clock.
+
+        :param seconds: Wait the loop asked for.
+        :returns: None.
+        """
+        elicitation_sleeps.append(seconds)
+        clock["t"] += seconds
+
+    monkeypatch.setattr(http_retry, "_sleep", _advance)
+    monkeypatch.setattr(fwd, "_elicitation_retry_sleep", _record_sleep)
+    script = [
+        httpx.Response(429, headers={"Retry-After": "12"}),
+        httpx.Response(503, headers={"Retry-After": str(hint_s)}),
+        httpx.Response(200, json={"action": "accept"}),
+    ]
+
+    class _ScriptedClient:
+        """Stub client answering 429, then a fast hinted 503, then 200."""
+
+        def __init__(self) -> None:
+            self.posts = 0
+
+        async def post(self, url: str, *, json: dict, timeout: httpx.Timeout) -> httpx.Response:
+            """
+            Return the next scripted response at once.
+
+            :param url: Request URL.
+            :param json: Codex JSON-RPC request envelope (ignored).
+            :param timeout: Per-attempt budget (ignored).
+            :returns: The scripted response.
+            """
+            del json, timeout
+            self.posts += 1
+            response = script[self.posts - 1]
+            response.request = httpx.Request("POST", url)
+            return response
+
+    client = _ScriptedClient()
+
+    response = await fwd._post_codex_elicitation_request(
+        client,  # type: ignore[arg-type]  # stub implements the one used method
+        "conv_x",
+        event=_ELICITATION_EVENT,
+    )
+
+    if hint_s == 60:
+        assert response is not None and response.status_code == 200
+        assert client.posts == 3
+        assert len(elicitation_sleeps) == 1 and 60.0 <= elicitation_sleeps[0] <= 72.0
+    else:
+        assert response is None
+        assert client.posts == 2
+        assert elicitation_sleeps == []
 
 
 @pytest.mark.asyncio

@@ -3008,6 +3008,7 @@ def _scripted_client(
         timeout elapses (a held poll whose reply never arrives; ignores ``held_s``)
       * ``"5xx"``     — a 503 response (hard iff ``held_s`` < the floor; a
         gateway 5xx ending a held poll is a sever)
+      * ``"5xx:<s>"`` — a 503 response with ``Retry-After: <s>``
       * ``"401"`` / ``"403"`` — an auth rejection
       * ``"429"`` / ``"429:<s>"`` — a rate limiter's 429 with ``Retry-After: 7``
         (or ``<s>``)
@@ -3067,6 +3068,13 @@ def _scripted_client(
                 raise httpx.ReadTimeout("no reply before the read timeout", request=req)
             if kind == "5xx":
                 return httpx.Response(503, text="upstream down", request=req)
+            if kind.startswith("5xx:"):
+                return httpx.Response(
+                    503,
+                    headers={"Retry-After": kind.partition(":")[2]},
+                    text="upstream down",
+                    request=req,
+                )
             if kind in ("401", "403"):
                 return httpx.Response(int(kind), text="Invalid Token", request=req)
             if kind.startswith("429"):
@@ -3758,6 +3766,83 @@ def test_reattach_waits_out_a_rate_limit_and_re_posts_the_same_elicitation(
     # Retry-After (7 s) is the floor, with at most 20% jitter on top.
     assert len(waits) == 2 and all(7.0 <= wait <= 7.0 * 1.2 for wait in waits), waits
     assert len({body["_omnigent_elicitation_id"] for body in client.bodies}) == 1
+
+
+@pytest.mark.parametrize("kind", ["5xx:600", "5xx:3600"])
+def test_reattach_caps_a_huge_503_retry_after_at_the_interactive_cap(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A 503 Retry-After far past the 60 s interactive cap holds the prompt at most the cap.
+
+    Policy caps an interactive call's 5xx hint at 60 s (plus up to 20% spread) even
+    though the human-answer window is a day long. A 429's hint is honored in full.
+    """
+    client = _scripted_client(
+        script=[(kind, 0.0), (kind, 0.0), ("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        hook_label="claude permission",
+    )
+
+    assert resp is not None and resp.status_code == 200
+    waits = [later - earlier for earlier, later in itertools.pairwise(client.calls)]
+    cap_s = claude_native_hook._PERMISSION_MAX_RETRY_AFTER_S
+    assert cap_s == 60.0
+    assert len(waits) == 2 and all(cap_s <= wait <= cap_s * 1.2 for wait in waits), waits
+
+
+def test_reattach_gives_up_on_a_503_retry_after_past_the_time_left(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503 whose Retry-After outlasts the time left to answer ends the wait at once."""
+    hint_s = int(claude_native_hook._PERMISSION_TIMEOUT_S) + 60
+    client = _scripted_client(
+        script=[(f"5xx:{hint_s}", 0.0), ("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        hook_label="claude permission",
+    )
+
+    assert resp is None
+    assert len(client.calls) == 1
+    assert client.clock["t"] < 1.0
+
+
+def test_reattach_keeps_the_backoff_over_a_short_503_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 503's hint is only a floor: a short one never undercuts the grown backoff."""
+    client = _scripted_client(
+        script=[("5xx:1", 0.0)] * 4 + [("ok", 0.0)],
+        monkeypatch=monkeypatch,
+        sleep_advances_clock=True,
+    )
+    monkeypatch.setattr(native_policy_hook.httpx, "Client", client)
+
+    resp = claude_native_hook._post_hook_with_reattach(
+        url="http://127.0.0.1:8787/v1/sessions/conv_x/hooks/permission-request",
+        headers={},
+        payload={"hook_event_name": "PermissionRequest", "tool_name": "Bash"},
+        hook_label="claude permission",
+    )
+
+    assert resp is not None and resp.status_code == 200
+    waits = [later - earlier for earlier, later in itertools.pairwise(client.calls)]
+    assert [round(w) for w in waits[:3]] == [1, 2, 4], waits
 
 
 def test_reattach_ban_after_a_rate_limit_is_final(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -101,7 +101,12 @@ from omnigent.process_logging import log_info_once
 from omnigent.runner.launch_failure import is_codex_provider_auth_failure
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
-from omnigent.util.http_retry import RateLimitGate, retry_wait_seconds, wait_out_rate_limits
+from omnigent.util.http_retry import (
+    RateLimitGate,
+    parse_retry_after,
+    retry_wait_seconds,
+    wait_out_rate_limits,
+)
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
@@ -204,6 +209,8 @@ _CODEX_ELICITATION_CONNECT_TIMEOUT_SECONDS = 30.0
 # idle long-polls); later retries back off.
 _CODEX_ELICITATION_RETRY_INITIAL_BACKOFF_SECONDS = 1.0
 _CODEX_ELICITATION_RETRY_MAX_BACKOFF_SECONDS = 30.0
+# Longest 5xx Retry-After honored on an interactive ask (retry policy: 60 s cap).
+_CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS = 60.0
 # A POST held at least this long before failing was severed by the gateway at
 # its request cap, not refused by a sick server, so its retry must not back off
 # — see the backoff reset in :func:`_post_codex_elicitation_request`.
@@ -6805,7 +6812,8 @@ async def _post_codex_elicitation_request(
     server-side (keeping the approval card alive) and can collect a
     verdict that landed between attempts via the server's pre-resolved
     tombstone. Retries transport errors and 5xx responses within the
-    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget. A 429 means a
+    ``_CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS`` budget, a fast 5xx's
+    ``Retry-After`` as a floor on the wait. A 429 means a
     rate limiter refused the request before the server took it, so it is
     waited out inside the same budget (``Retry-After`` as a floor, then a
     jittered backoff that grows) and sent again. Other 2xx and 4xx
@@ -6826,12 +6834,19 @@ async def _post_codex_elicitation_request(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _CODEX_ELICITATION_REQUEST_TIMEOUT_SECONDS
     backoff_s = _CODEX_ELICITATION_RETRY_INITIAL_BACKOFF_SECONDS
+    # Start of the latest POST, so a held poll is told apart from 429 waits before it.
+    send_started = [loop.time()]
+
+    async def _send() -> httpx.Response:
+        send_started[0] = loop.time()
+        return await client.post(url, json=event, timeout=timeout)
+
     while True:
         response: httpx.Response | None = None
-        attempt_started = loop.time()
+        send_started[0] = loop.time()
         try:
             response = await wait_out_rate_limits(
-                lambda: client.post(url, json=event, timeout=timeout),
+                _send,
                 budget_s=max(0.0, deadline - loop.time()),
             )
         except httpx.HTTPError:
@@ -6840,7 +6855,7 @@ async def _post_codex_elicitation_request(
                 event.get("method"),
                 exc_info=True,
             )
-        held_s = loop.time() - attempt_started
+        held_s = loop.time() - send_started[0]
         if response is not None and response.status_code == 429:
             # Still limited when the budget ran out: the request never reached the user,
             # so nobody may be answered for. A decline would reach Codex as "rejected
@@ -6861,13 +6876,33 @@ async def _post_codex_elicitation_request(
                 response.status_code,
                 event.get("method"),
             )
-        if loop.time() + backoff_s >= deadline:
+        # A fast 5xx's Retry-After is a floor, as on a 429; one past the budget ends the
+        # wait. A severed held poll ignores it and re-POSTs inside the re-park grace.
+        delay_s = backoff_s
+        remaining_s = deadline - loop.time()
+        if response is not None and held_s < _CODEX_ELICITATION_HELD_POLL_FLOOR_SECONDS:
+            if (parse_retry_after(response.headers.get("retry-after")) or 0.0) > remaining_s:
+                _logger.warning(
+                    "Codex elicitation hook Retry-After (%s) outlasts the retry budget: method=%s",
+                    response.status_code,
+                    event.get("method"),
+                )
+                return None
+            delay_s = max(
+                backoff_s,
+                retry_wait_seconds(
+                    response,
+                    backoff=backoff_s,
+                    max_hint=min(_CODEX_ELICITATION_MAX_RETRY_AFTER_SECONDS, remaining_s),
+                ),
+            )
+        if loop.time() + delay_s >= deadline:
             _logger.warning(
                 "Codex elicitation hook retry budget exhausted: method=%s",
                 event.get("method"),
             )
             return None
-        await _elicitation_retry_sleep(backoff_s)
+        await _elicitation_retry_sleep(delay_s)
         if held_s >= _CODEX_ELICITATION_HELD_POLL_FLOOR_SECONDS:
             # The gateway severed a held poll rather than a sick server refusing
             # it: re-POST inside the server's re-park grace so the approval card
