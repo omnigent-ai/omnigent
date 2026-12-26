@@ -265,6 +265,7 @@ _USAGE_METADATA_BATCH_SIZE = 500
 # Remembered external ids checked per call. An id past the bound is not reported present,
 # so its session is read again, which is safe.
 _MAX_EXTERNAL_ID_PROBES = 200
+_EXTERNAL_SESSION_PAGE_SIZE = 500
 _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
@@ -2742,20 +2743,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         session alike. Returns the earliest-created match when more than one row
         carries the id (the historical duplicate a fixed dedup should collapse).
         """
-        with self._session("select_conversation_by_external_session_id") as session:
-            ids = list(
-                session.execute(
-                    select(SqlConversationMetadata.id).where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.external_session_id == external_session_id,
-                    )
-                ).scalars()
+        candidates = (
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.external_session_id == external_session_id,
             )
-        matches = sorted(
-            self.get_conversations(ids).values(),
-            key=lambda c: (c.created_at, c.id),
+            .order_by(SqlConversationMetadata.id)
+            .limit(_EXTERNAL_SESSION_PAGE_SIZE)
         )
-        return matches[0] if matches else None
+        earliest: Conversation | None = None
+        page = candidates
+        while True:
+            with self._session("select_conversation_by_external_session_id") as session:
+                ids = list(session.scalars(page))
+            for match in self.get_conversations(ids).values():
+                if earliest is None or (match.created_at, match.id) < (
+                    earliest.created_at,
+                    earliest.id,
+                ):
+                    earliest = match
+            if len(ids) < _EXTERNAL_SESSION_PAGE_SIZE:
+                return earliest
+            # Advance past the raw page even if every conversation in it is gone or hidden.
+            page = candidates.where(
+                keyset_after(self._engine.dialect.name, (SqlConversationMetadata.id,), (ids[-1],))
+            )
 
     def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
         """Which of these external ids a live conversation still records.

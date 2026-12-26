@@ -7999,6 +7999,37 @@ def test_find_conversation_by_external_session_id_returns_earliest(
     assert len([s for s in statements if re.search(r"\bFROM conversations\b", s)]) == 1
 
 
+def test_find_conversation_by_external_session_id_pages_past_orphans(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale page must not hide later matches or break the id tie-break across pages."""
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_EXTERNAL_SESSION_PAGE_SIZE", 2)
+    with conversation_store._session_immediate("seed_orphan_metadata") as session:
+        for digit in ("1", "2"):
+            session.add(SqlConversationMetadata(id=digit * 32, external_session_id="dup"))
+    # The third page beats the second by time and the fourth by id.
+    for digit, created_at in (("3", 2000), ("4", 1000), ("5", 500), ("6", 600), ("7", 500)):
+        monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda stamp=created_at: stamp)
+        conv = conversation_store.create_conversation(conversation_id=digit * 32)
+        conversation_store.set_external_session_id(conv.id, "dup")
+
+    with recorded_statements(
+        engines=[conversation_store._conv_engine, conversation_store._engine]
+    ) as statements:
+        found = conversation_store.find_conversation_by_external_session_id("dup")
+
+    assert found is not None
+    assert found.id == "5" * 32
+    pages = [s for s in statements if "external_session_id =" in s]
+    assert len(pages) == 4
+    assert all("LIMIT" in page for page in pages)
+    assert len([s for s in statements if re.search(r"\bFROM conversations\b", s)]) == len(pages)
+
+
 def test_set_external_session_id_rejects_overwrite_with_different_value(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
