@@ -433,7 +433,7 @@ async def test_a_session_a_capped_lead_creates_starts_with_its_cap(
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
     from tests.server.test_factory_tools import _call, _with_tools
 
-    # The Lead stays private: a project-shared session can't launch independent sessions.
+    # The Lead's project has no other members.
     client, lead_id, _role_id, lead_headers = await _factory_message_peers(
         factory_client_for, db_uri, shared=False
     )

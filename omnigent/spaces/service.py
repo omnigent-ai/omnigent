@@ -2281,7 +2281,7 @@ class SpaceService:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
             hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
-            # else's, or shared with edit access), it only shows the space there.
+            # else's, or shared with edit or comment access), it only shows the space there.
             if (
                 permissions.publish
                 and handles_actions
@@ -2957,8 +2957,8 @@ class SpaceService:
                 home_checked=home_checked,
             )
         ):
-            # A deleted or archived session, or one since shared with edit access, no longer
-            # takes the space's work; the next one started from the space replaces it.
+            # A deleted or archived session, or one since shared with edit or comment access,
+            # no longer takes the space's work; the next one started from the space replaces it.
             return {"session_id": None, "version": record.version}
         return {"session_id": session_id, "version": record.version}
 
@@ -3032,7 +3032,7 @@ class SpaceService:
             raise SpaceError(
                 "PERMISSION_DENIED",
                 "That session can't do this space's actions: use one of your own sessions "
-                "that isn't shared with edit access",
+                "that isn't shared with edit access or comment access",
                 403,
             )
         return self._register_space_session(space, session_id)

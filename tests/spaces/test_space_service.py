@@ -3824,6 +3824,7 @@ REFRESH_AUTOMATION = {
 }
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 def test_a_suggested_automation_reaches_viewers_agents_and_later_revisions(
     spaces: Fixture,
 ) -> None:
