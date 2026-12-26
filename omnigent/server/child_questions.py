@@ -912,6 +912,14 @@ async def answer_child_question(
             runner_forwarded=runner_forwarded,
         )
         if resolution in ("stale", "in_flight"):
+            if (
+                resolution == "in_flight"
+                and not runner_forwarded
+                and _handoffs.get((child_id, elicitation_id)) is handoff
+                and handoff.state == "answering"
+            ):
+                # No verdict left this call; let the router's existing claim finish.
+                handoff.state = "active"
             return {"error": "stale"}
         return {"status": "answered"}
     except BaseException as error:

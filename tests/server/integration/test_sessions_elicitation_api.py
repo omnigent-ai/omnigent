@@ -975,6 +975,8 @@ async def test_post_resolve_invalid_action_returns_422(
 
 
 async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+
     async with question_family(db_uri, "claude-native") as family:
         event = question_event("claude-native", "Color?", ["Blue"])
         await family.offer(event, "claude-native")
@@ -985,3 +987,20 @@ async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str) -> N
             assert claimed
             assert await family.answer() == {"error": "stale"}
         assert pending_elicitations.lookup("question", conversation_id=family.child_id) is not None
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"outcome": "accepted"})
+            ),
+            base_url="http://runner",
+        ) as runner:
+            result = await _resolve_elicitation(
+                family.child_id,
+                {"elicitation_id": "question", "action": "accept", "content": {"Color?": "Blue"}},
+                None,
+                family.store,
+                generation=generation,
+                runner_client=runner,
+            )
+        assert result == "accepted"
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        assert await family.answer() == {"error": "stale"}

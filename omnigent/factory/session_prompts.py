@@ -669,6 +669,10 @@ async def _receive_prompt_answer(
         **verdict.model_dump(exclude_none=True),
     }
     outcome = "delivery_unknown"
+
+    def accepted() -> None:
+        state.accepted = True
+
     try:
         outcome = await resolve(
             target.id,
@@ -682,12 +686,19 @@ async def _receive_prompt_answer(
             runner_client=client,
             conversation=target,
             resolved_by=caller.user_id,
+            on_accepted=accepted,
         )
-        outcome = outcome or "delivery_unknown"
-        state.accepted = outcome == "accepted"
+        state.accepted = state.accepted or outcome == "accepted"
+        outcome = "accepted" if state.accepted else outcome or "delivery_unknown"
     except BaseException as exc:
-        outcome = "delivery_unknown" if state.started else "not_delivered"
-        if isinstance(exc, TicketStoreError):
+        outcome = (
+            "accepted"
+            if state.accepted
+            else "delivery_unknown"
+            if state.started
+            else "not_delivered"
+        )
+        if not state.accepted and isinstance(exc, TicketStoreError):
             raise _refusal(str(exc)) from exc
         raise
     finally:
@@ -738,18 +749,21 @@ async def _receive_prompt_answer(
                         )
                     )
                 for step, operation in work:
-                    try:
-                        await operation()
-                    except Exception as exc:
-                        # Policy values and SQL parameters must not enter this warning.
-                        _logger.warning(
-                            "Prompt answer bookkeeping failed: %s "
-                            "(session_id=%s elicitation_id=%s)",
-                            step,
-                            target.id,
-                            answer.elicitation_id,
-                            exc_info=(RuntimeError, RuntimeError(type(exc).__name__), None),
-                        )
+                    for _ in range(2 if step == "audit receipt" else 1):
+                        try:
+                            await operation()
+                            break
+                        except Exception as exc:  # noqa: BLE001 - bookkeeping cannot revoke a verdict
+                            # Policy values and SQL parameters must not enter this warning.
+                            _logger.warning(
+                                "Prompt answer bookkeeping failed: %s "
+                                "(session_id=%s elicitation_id=%s exception_type=%s)",
+                                step,
+                                target.id,
+                                answer.elicitation_id,
+                                type(exc).__name__,
+                                extra={"exception_type": type(exc).__name__},
+                            )
 
             # A confirmed verdict survives cancellation of its request or deadline.
             await await_joined(complete())
