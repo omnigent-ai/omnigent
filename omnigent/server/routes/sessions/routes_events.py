@@ -5729,7 +5729,8 @@ def register_events_routes(
         :raises OmnigentError: 404 if no session or no access,
             403 if insufficient permissions, 409 if
             ``delete_branch=true`` and the host is offline so
-            worktree cleanup cannot run.
+            worktree cleanup cannot run, 400 ``wrong_replica`` if
+            ``delete_branch=true`` and the host is live on another replica.
         """
         user_id = _require_user(request, auth_provider)
         if permission_store is not None and user_id is not None:

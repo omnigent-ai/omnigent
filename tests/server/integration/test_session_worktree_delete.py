@@ -33,6 +33,7 @@ from omnigent.host.git_worktree import (
     remove_worktree,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.routes._host_launch import configure_host_sharding
 from omnigent.server.routes._host_worktree import (
     WORKTREE_ROOT_LABEL_KEY,
     worktree_root_fingerprint,
@@ -46,6 +47,13 @@ from tests.host.test_git_worktree import _branch_exists, _git
 pytestmark = pytest.mark.asyncio
 
 _HOST_ID = "a65b7d8e4613a95946c9134383308ac7"
+
+
+@pytest.fixture()
+def app(app: FastAPI, db_uri: str) -> FastAPI:
+    """The shared app plus the host store production always wires in."""
+    app.state.host_store = HostStore(db_uri)
+    return app
 
 
 class _FakeWebSocket:
@@ -462,6 +470,44 @@ async def test_delete_with_flag_when_host_offline_returns_conflict(
     conv_id = _make_worktree_conversation(db_uri)
 
     resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+    _assert_worktree_offline_conflict(resp)
+    _assert_session_still_exists(db_uri, conv_id)
+
+
+async def test_sharded_delete_with_flag_redirects_when_host_is_on_another_replica(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A live host whose tunnel is on another replica gets a re-addressable refusal."""
+    _upsert_host_row(db_uri)
+    conv_id = _make_worktree_conversation(db_uri)
+
+    configure_host_sharding(True)
+    try:
+        resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+    finally:
+        configure_host_sharding(False)
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "wrong_replica"
+    _assert_session_still_exists(db_uri, conv_id)
+
+
+async def test_sharded_delete_with_flag_when_host_offline_returns_conflict(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An offline host stays a 409 when sharded, so clients don't re-address forever."""
+    _upsert_host_row(db_uri)
+    HostStore(db_uri).set_offline(_HOST_ID)
+    conv_id = _make_worktree_conversation(db_uri)
+
+    configure_host_sharding(True)
+    try:
+        resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+    finally:
+        configure_host_sharding(False)
+
     _assert_worktree_offline_conflict(resp)
     _assert_session_still_exists(db_uri, conv_id)
 

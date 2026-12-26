@@ -12197,9 +12197,11 @@ async def _remove_session_worktree_best_effort(
     :param expected_root_fingerprint: Recorded root identity; absent legacy sessions
         may only remove their exact stored workspace.
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
-        host cannot be reached to run git. Create-rollback leaves this
-        ``False`` so a failed create still surfaces its original error.
+        host cannot be reached to run git, or ``WRONG_REPLICA`` if it is live
+        on another replica. Create-rollback leaves this ``False`` so a failed
+        create still surfaces its original error.
     """
+    from omnigent.server.routes._host_launch import host_absent_error
     from omnigent.server.routes._host_worktree import (
         WorktreeHostUnavailableError,
         WorktreeProxyError,
@@ -12210,6 +12212,7 @@ async def _remove_session_worktree_best_effort(
     )
     from omnigent.server.routes._workspace_validation import _is_subpath_of
 
+    host = None
     if host_store is not None:
         host = await asyncio.to_thread(host_store.get_host, host_id, include_deleted=True)
         if host is not None and host.sandbox_provider is not None:
@@ -12256,6 +12259,9 @@ async def _remove_session_worktree_best_effort(
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         if fail_if_unavailable:
+            absent = host_absent_error(host) if host is not None else None
+            if isinstance(absent, WrongReplicaError):
+                raise absent
             raise OmnigentError(
                 _DELETE_WORKTREE_OFFLINE_MESSAGE,
                 code=ErrorCode.CONFLICT,
