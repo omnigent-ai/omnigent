@@ -358,10 +358,10 @@ def test_role_edit_refuses_unknown_approval_id() -> None:
             True,
             [
                 "Adds the built-in approval “Owner approval”.",
-                "Adds the approval “Owner approval” with chosen approvers.",
+                "Adds the approval “Owner approval” with chosen approvers: editor.",
             ],
         ),
-        ("", True, ["Adds the approval “Owner approval” with chosen approvers."]),
+        ("", True, ["Adds the approval “Owner approval” with chosen approvers: editor."]),
         ("", False, []),
     ],
     ids=["built-in", "built-in-chosen", "custom-chosen", "custom-owner-only"],
@@ -568,6 +568,11 @@ def test_work_rules_changes_describes_each_kind_of_change_once() -> None:
                     "approvers": {"roles": ["editor"]},
                 },
                 {"name": "Extra approval", "when": [{}]},
+                {
+                    "name": "Release approval",
+                    "when": [{}],
+                    "approvers": {"roles": ["manager"], "members": ["reviewer@example.com"]},
+                },
             ],
         }
     )
@@ -579,6 +584,7 @@ def test_work_rules_changes_describes_each_kind_of_change_once() -> None:
         "Changes the approval “Risk approval”: renames it to “Risk check”; "
         "removes or edits a condition; changes who approves to editor; changes when it's asked.",
         "Adds the approval “Extra approval”.",
+        "Adds the approval “Release approval”, approved by manager, reviewer@example.com.",
         "Removes the approval “Product approval”.",
     ]
     addition = RoleWorkRules.model_validate(before.document())

@@ -289,13 +289,15 @@ def _approval_change_parts(
     elif include_additions and any(condition not in previous for condition in conditions):
         parts.append("adds a condition")
     if _approver_choices(old) != _approver_choices(new):
-        choices = [*new.approvers.roles, *new.approvers.members] if new.approvers else []
-        parts.append(
-            "changes who approves to " + (", ".join(choices) if choices else "the owner only")
-        )
+        parts.append(f"changes who approves to {_approver_names(new.approvers)}")
     if old.ask_at != new.ask_at:
         parts.append("changes when it's asked")
     return parts
+
+
+def _approver_names(approvers: Approvers | None) -> str:
+    choices = [*approvers.roles, *approvers.members] if approvers else []
+    return ", ".join(choices) if choices else "the owner only"
 
 
 def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -> list[str]:
@@ -317,7 +319,10 @@ def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -
         if new.id in APPROVAL_NAMES:
             reasons.append(f"Adds the built-in approval “{new.name.strip()}”.")
         if new.approvers is not None:
-            reasons.append(f"Adds the approval “{new.name.strip()}” with chosen approvers.")
+            reasons.append(
+                f"Adds the approval “{new.name.strip()}” with chosen approvers: "
+                f"{_approver_names(new.approvers)}."
+            )
     return reasons
 
 
@@ -384,7 +389,10 @@ def work_rules_changes(before: WorkRules, after: RoleWorkRules) -> list[str]:
     for rule in after.approvals:
         old = previous_approvals.get(rule.id) if rule.id else None
         if old is None:
-            changes.append(f"Adds the approval “{rule.name.strip()}”.")
+            approved_by = (
+                f", approved by {_approver_names(rule.approvers)}" if rule.approvers else ""
+            )
+            changes.append(f"Adds the approval “{rule.name.strip()}”{approved_by}.")
         elif parts := _approval_change_parts(old, rule, include_additions=True):
             changes.append(f"Changes the approval “{old.name}”: {'; '.join(parts)}.")
     for rule in before.approvals:

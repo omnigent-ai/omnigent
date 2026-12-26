@@ -376,9 +376,9 @@ async def test_new_signoff_authority_waits_for_owner_acceptance(make: Any) -> No
     proposal = (await client.get(path)).json()
     assert proposal["reasons"] == [
         "Adds the built-in approval “Owner approval”.",
-        "Adds the approval “Owner approval” with chosen approvers.",
+        "Adds the approval “Owner approval” with chosen approvers: editor.",
     ]
-    assert proposal["changes"] == ["Adds the approval “Owner approval”."]
+    assert proposal["changes"] == ["Adds the approval “Owner approval”, approved by editor."]
     assert (await client.post(path + "/accept")).status_code == 200
     settings = await asyncio.to_thread(lambda: factory_settings(runtime.project(project).config))
     assert settings["work_rules"]["approvals"][0]["approvers"]["roles"] == ["editor"]

@@ -141,6 +141,8 @@ with **Back** above the content returning to that chat (its tooltip names it), i
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+In the Lead's chat, ask the Lead to change kinds or approvals. A loosening shows its
+proposal card there, with **Accept** for the owner and **Dismiss** for Managers.
 
 When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
 the project owner can open **⋯ → Home space** to link or remove one of their non-template
