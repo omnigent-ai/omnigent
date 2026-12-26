@@ -174,7 +174,7 @@ def scan(path: Path) -> list[tuple[int, str]]:
     :returns: One entry per flagged call site.
     """
     try:
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         tree = ast.parse(source)
     except (SyntaxError, UnicodeDecodeError):
         return []
