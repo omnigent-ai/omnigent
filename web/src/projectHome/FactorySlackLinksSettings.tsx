@@ -8,7 +8,6 @@ import {
   type InfiniteData,
 } from "@tanstack/react-query";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -243,6 +242,7 @@ function EnabledSlackLinksSettings({
     lead_not_started: "Lead not started",
   };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
+  const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
   const submit = () => {
     if (!channelId || link.isPending) return;
@@ -264,21 +264,24 @@ function EnabledSlackLinksSettings({
     <section className="flex flex-col gap-3 border-t pt-4" aria-labelledby={titleId}>
       <div>
         <h3 id={titleId} className="flex items-center gap-2 font-medium text-ui">
-          Slack channels <Badge variant="outline">Beta</Badge>
+          Slack channels
         </h3>
-        <p className="text-muted-foreground text-sm">
-          {canManage
-            ? "Link channels that should belong to this project. A channel can belong to only one project. Linking sets up a private Slack watcher; unlinking stops it. Changes save immediately."
-            : "Channels linked to this project are answered by its Lead. Your project role has read-only access to these connection details."}
-        </p>
+        {canLink && (
+          <p className="text-muted-foreground text-sm">Link a Slack channel to this project.</p>
+        )}
+        {canManage && currentLinks.length > 0 && (
+          <p className="text-muted-foreground text-sm">
+            Unlink this channel to connect a different one.
+          </p>
+        )}
+        {!canManage && (
+          <p className="text-muted-foreground text-sm">
+            Channels linked to this project are answered by its Lead. Your project role has
+            read-only access to these connection details.
+          </p>
+        )}
       </div>
 
-      {canManage && (
-        <p className="text-muted-foreground text-sm">
-          Manage the watcher here. Open watcher shows its status and history. Start the Lead to
-          receive requests.
-        </p>
-      )}
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
           <Spinner className="size-4" /> Loading linked channels…
@@ -299,12 +302,23 @@ function EnabledSlackLinksSettings({
           {currentLinks.map((current) => (
             <li
               key={current.id}
-              className="flex items-center justify-between gap-3 rounded-md border px-3 py-2"
+              className="@container/slack-link flex min-w-0 flex-col gap-3 rounded-md border p-3"
             >
-              <div className="min-w-0 text-sm">
-                <p className="truncate font-medium">
-                  {current.channel_name ? `#${current.channel_name}` : current.channel_id}
-                </p>
+              <div className="min-w-0 text-sm break-words">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="truncate font-medium">
+                    {current.channel_name ? `#${current.channel_name}` : current.channel_id}
+                  </p>
+                  {current.manager_state && (
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+                      <span
+                        aria-hidden="true"
+                        className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
+                      />
+                      {stateLabels[current.manager_state]}
+                    </span>
+                  )}
+                </div>
                 {(current.channel_name || current.team_id) && (
                   <p className="truncate text-muted-foreground">
                     {current.channel_name ? current.channel_id : current.team_id}
@@ -324,60 +338,60 @@ function EnabledSlackLinksSettings({
                   </p>
                 )}
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                {current.manager_state && (
-                  <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
-                )}
-                {canManage && current.manager_state === "needs_repair" && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={repair.isPending || unlink.isPending || desiredState.isPending}
-                    onClick={() => repair.mutate(current.id)}
-                    aria-label={`Repair ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
-                  >
-                    Repair
-                  </Button>
-                )}
-                {canManage && current.manager_task_id && (
-                  <Link
-                    to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
-                    className="text-sm underline"
-                  >
-                    Open watcher
-                  </Link>
-                )}
-                {canManage && current.desired_state && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={desiredState.isPending || repair.isPending || unlink.isPending}
-                    onClick={() =>
-                      desiredState.mutate({
-                        id: current.id,
-                        paused: current.desired_state !== "paused",
-                      })
-                    }
-                    aria-label={`${current.desired_state === "paused" ? "Resume" : "Pause"} ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
-                  >
-                    {current.desired_state === "paused" ? "Resume" : "Pause"}
-                  </Button>
-                )}
-                {canManage && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={unlink.isPending || repair.isPending || desiredState.isPending}
-                    onClick={() => unlink.mutate(current.id)}
-                    aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
-                  >
-                    Unlink
-                  </Button>
-                )}
-              </div>
+              {canManage && (
+                <div className="flex flex-col gap-2 border-t pt-3 @[20rem]/slack-link:flex-row @[20rem]/slack-link:items-center @[20rem]/slack-link:justify-between">
+                  <div className="flex items-center gap-3 empty:hidden">
+                    {current.manager_state === "needs_repair" && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        disabled={repair.isPending || unlink.isPending || desiredState.isPending}
+                        onClick={() => repair.mutate(current.id)}
+                        aria-label={`Repair ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                      >
+                        Repair
+                      </Button>
+                    )}
+                    {current.manager_task_id && (
+                      <Link
+                        to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
+                        className="text-sm whitespace-nowrap text-primary underline underline-offset-4 hover:text-primary/80"
+                      >
+                        Open watcher
+                      </Link>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {current.desired_state && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={desiredState.isPending || repair.isPending || unlink.isPending}
+                        onClick={() =>
+                          desiredState.mutate({
+                            id: current.id,
+                            paused: current.desired_state !== "paused",
+                          })
+                        }
+                        aria-label={`${current.desired_state === "paused" ? "Resume" : "Pause"} ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                      >
+                        {current.desired_state === "paused" ? "Resume" : "Pause"}
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={unlink.isPending || repair.isPending || desiredState.isPending}
+                      onClick={() => unlink.mutate(current.id)}
+                      aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                    >
+                      Unlink
+                    </Button>
+                  </div>
+                </div>
+              )}
             </li>
           ))}
         </ul>
@@ -419,7 +433,7 @@ function EnabledSlackLinksSettings({
         </p>
       )}
 
-      {canManage && (
+      {canLink && (
         <div className="grid gap-2 sm:grid-cols-2">
           <label className="flex flex-col gap-1 text-sm">
             <span>Channel link or ID</span>
@@ -469,12 +483,12 @@ function EnabledSlackLinksSettings({
           </label>
         </div>
       )}
-      {canManage && link.isError && (
+      {canLink && link.isError && (
         <p id={linkErrorId} role="alert" className="text-destructive text-sm">
           <LinkErrorMessage error={link.error} />
         </p>
       )}
-      {canManage && (
+      {canLink && (
         <>
           <Alert id={linkNoticeId} role="note" className="bg-muted/50">
             <InfoIcon />

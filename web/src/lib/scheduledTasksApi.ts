@@ -14,6 +14,10 @@ import { authenticatedFetch } from "./identity";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
+import {
+  omnigentEventTriggerFromWire,
+  type OmnigentEventTriggerConfig,
+} from "./omnigentEventTriggers";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
@@ -79,12 +83,23 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
+export interface ScheduledTaskManagedBy {
+  kind: "slack_binding" | "connection_rule";
+  project_id: string;
+  connection_id: string;
+  provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
+  watcher: "current" | "retiring";
+  slack_channel_id: string | null;
+  run_blocked_reason: string | null;
+}
+
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
  * server preserves the JSON key `owner_user_id` for the owning user even though
  * the DB column is `user_id`; it's surfaced here as `ownerUserId`.
  */
 export interface ScheduledTask {
+  readonly managedBy?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -93,6 +108,8 @@ export interface ScheduledTask {
    * Null for a trigger automation when the server decides when it polls (automations v2).
    */
   rrule: string | null;
+  /** The Omnigent events that run the task instead of its schedule; `null` for other tasks. */
+  triggerConfig?: OmnigentEventTriggerConfig | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -247,7 +264,10 @@ export interface CreateScheduledTaskInput {
   workflowId?: string | null;
   /** This run's specifics for `workflowId`. */
   workflowDetails?: string;
-  rrule: string;
+  /** Required unless `triggerConfig` runs the task on events, for which the server sets one. */
+  rrule?: string;
+  /** Runs the task on Omnigent events, on a server with the `session_triggers` feature on. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   agentId: string;
   timezone?: string;
   modelOverride?: string | null;
@@ -302,6 +322,8 @@ export interface UpdateScheduledTaskInput {
   name?: string;
   prompt?: string;
   rrule?: string;
+  /** Replaces the task's event trigger; a task with one takes no `rrule`. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   /**
    * Rebind the task to a different agent, switching the harness its future
    * firings run. The server clears `modelOverride` / `reasoningEffort` /
@@ -347,10 +369,13 @@ export interface UpdateScheduledTaskInput {
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
 interface ScheduledTaskWire {
+  managed_by?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
   rrule: string | null;
+  // Absent on servers that predate event triggers.
+  trigger_config?: Record<string, unknown> | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -459,7 +484,9 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     name: wire.name,
     prompt: wire.prompt,
     rrule: wire.rrule,
+    triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
+    managedBy: wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
@@ -766,9 +793,10 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.prompt !== undefined) body.prompt = input.prompt;
   if (input.workflowId) body.workflow_id = input.workflowId;
   if (input.workflowDetails) body.workflow_details = input.workflowDetails;
@@ -870,7 +898,8 @@ export async function updateScheduledTask(
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.prompt !== undefined) body.prompt = input.prompt;
-  if (input.rrule !== undefined) body.rrule = input.rrule;
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.agentId !== undefined) body.agent_id = input.agentId;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride !== undefined) body.model_override = input.modelOverride;

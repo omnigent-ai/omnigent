@@ -13,10 +13,14 @@
 
 const { EventEmitter } = require("node:events");
 const { outsideStep } = require("./macChromeStep");
+const { isOktaVerifyLink, signInWallsFor, wallCheckExpression } = require("./oktaVerify");
 
 const VIEWER_JPEG_QUALITY = 85;
 // A hidden or stalled pane must not stop Chrome painting for good.
 const ACK_TIMEOUT_MS = 1000;
+// How often the shown page is checked for a sign-in this profile can't finish, while it is on one
+// of their sites: the identity provider shows it without navigating.
+const SIGN_IN_WALL_POLL_MS = 2000;
 const MIN_VIEWPORT = 200;
 const MAX_VIEWPORT_WIDTH = 3840;
 const MAX_VIEWPORT_HEIGHT = 2160;
@@ -286,6 +290,9 @@ class MacChromeViewer extends EventEmitter {
     quality = VIEWER_JPEG_QUALITY,
     viewport = null,
     now = Date.now,
+    // Opens an Okta Verify link on this Mac (oktaVerify.js); absent, the link stays Chrome's.
+    openOktaVerify = null,
+    wallPollMs = SIGN_IN_WALL_POLL_MS,
   }) {
     super();
     this.connection = connection;
@@ -295,6 +302,12 @@ class MacChromeViewer extends EventEmitter {
     this.log = log;
     this.quality = quality;
     this.now = now;
+    this.openOktaVerify = openOktaVerify;
+    this.wallPollMs = wallPollMs;
+    // The shown page's address, and the sign-in wall it shows as last told to the pane.
+    this.pageUrl = "";
+    this.signInWall = null;
+    this.wallTimer = null;
 
     this.closed = false;
     this.page = null;
@@ -344,6 +357,8 @@ class MacChromeViewer extends EventEmitter {
     this.connection.on("event", this.onBrowserEvent);
     this.tabs.on?.("changed", this.onTabsChanged);
     this.ackTimer = setInterval(() => this.ackStale(), ACK_TIMEOUT_MS / 2);
+    this.wallTimer = setInterval(() => void this.checkSignInWall(), this.wallPollMs);
+    this.wallTimer.unref?.();
     // A viewer never keeps the app alive on its own.
     this.ackTimer.unref?.();
     // The tab the agent acts in (shown, else last used, else first), so opening the pane moves neither.
@@ -525,6 +540,7 @@ class MacChromeViewer extends EventEmitter {
       const index = history?.currentIndex ?? 0;
       const shownInfo = infoById.get(this.targetId) ?? {};
       const current = entries[index] ?? {};
+      this.pageUrl = current.url ?? shownInfo.url ?? "";
       this.sendJson({
         type: "state",
         url: current.url ?? shownInfo.url ?? "",
@@ -600,7 +616,35 @@ class MacChromeViewer extends EventEmitter {
       void this.sendState();
     } else if (method === "Page.javascriptDialogOpening") {
       this.answerDialog(params);
+    } else if (method === "Page.frameRequestedNavigation") {
+      void this.handOffAppLink(params?.url);
     }
+  }
+
+  // Headless Chrome can't ask to open another app, so an Okta sign-in would wait for good:
+  // the shown page's Okta Verify link, and no other app link, opens on this Mac.
+  async handOffAppLink(url) {
+    if (!this.openOktaVerify || !isOktaVerifyLink(url)) return;
+    const opened = await this.openOktaVerify(url).catch(() => "failed");
+    if (opened === "opened") this.notice("Opening Okta Verify on this Mac…");
+  }
+
+  /** Tell the pane when the shown page refuses this Chrome profile, and when it stops. */
+  async checkSignInWall() {
+    if (this.closed || !this.page) return;
+    const walls = signInWallsFor(this.pageUrl);
+    let wall = null;
+    if (walls.length > 0) {
+      const result = await this.cdp("Runtime.evaluate", {
+        expression: wallCheckExpression(walls),
+        returnByValue: true,
+      }).catch(() => undefined);
+      if (result === undefined) return;
+      wall = typeof result?.result?.value === "string" ? result.result.value : null;
+    }
+    if (this.closed || wall === this.signInWall) return;
+    this.signInWall = wall;
+    this.sendJson({ type: "sign_in_wall", reason: wall });
   }
 
   // A screencast can't show a dialog and an open one stops the page, so it's answered as the
@@ -890,6 +934,7 @@ class MacChromeViewer extends EventEmitter {
     this.post({ macChromeClose: true, code, reason });
     this.closed = true;
     clearInterval(this.ackTimer);
+    clearInterval(this.wallTimer);
     this.connection.off("close", this.onConnectionClose);
     this.connection.off("event", this.onBrowserEvent);
     this.tabs.off?.("changed", this.onTabsChanged);

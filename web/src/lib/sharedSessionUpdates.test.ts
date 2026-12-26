@@ -1,5 +1,6 @@
 // Guards shared-tab watch acknowledgement and discovery through browser transport boundaries.
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { type OmnigentBackgroundTaskKind, setOmnigentHostConfig } from "./host";
 import type { SessionListWireItem } from "./sessionListCache";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
 import { SessionUpdatesSocket } from "./sessionUpdatesSocket";
@@ -85,6 +86,11 @@ class FakeChannelHub {
 
   /** While set, tabs' requests to join wait here, as they do while the leader's tab is busy. */
   heldWatches: (() => void)[] | null = null;
+  /**
+   * When set, relayed frames arrive in a later task, as a real BroadcastChannel
+   * delivers them, so a receiving tab can't run inside the sender's call stack.
+   */
+  queueFrames = false;
 
   post(sender: FakeChannel, message: unknown): void {
     const send = () => {
@@ -94,6 +100,10 @@ class FakeChannelHub {
         }
       }
     };
+    if (this.queueFrames && (message as { type?: string }).type === "frame") {
+      setTimeout(send, 0);
+      return;
+    }
     if (this.heldWatches !== null && (message as { type?: string }).type === "watch") {
       this.heldWatches.push(send);
       return;
@@ -351,12 +361,30 @@ describe("SharedSessionUpdates", () => {
       const second = new SharedSessionUpdates(new SessionUpdatesSocket(), () =>
         environment("follower"),
       );
+      // The host task each tab's listener runs in, and any task started inside another.
+      let currentTask: OmnigentBackgroundTaskKind | null = null;
+      const nestedTasks: OmnigentBackgroundTaskKind[] = [];
+      setOmnigentHostConfig({
+        runBackgroundTask: (kind, task) => {
+          if (currentTask !== null) nestedTasks.push(kind);
+          const previousTask = currentTask;
+          currentTask = kind;
+          try {
+            task();
+          } finally {
+            currentTask = previousTask;
+          }
+        },
+      });
+      hub.queueFrames = true;
       const received: SessionUpdatesFrame[] = [];
       const announcements: string[][] = [];
+      const receivedIn: (OmnigentBackgroundTaskKind | null)[] = [];
       const watched = target === "leader" ? first : second;
       watched.subscribe((frame, discovered = []) => {
         received.push(frame);
         announcements.push([...discovered]);
+        receivedIn.push(currentTask);
       });
       try {
         const firstIds = target === "leader" ? ["card-session"] : ["other"];
@@ -369,21 +397,33 @@ describe("SharedSessionUpdates", () => {
         second.start();
         await settle();
         wire.emit({ type: "snapshot", items: firstIds.map(row) });
+        await settle();
         if (target === "follower") expect(received).toEqual([]);
         wire.emit({ type: "snapshot", items: [row("card-session"), row("other")] });
+        await settle();
         expect(received.at(-1)).toEqual({ type: "snapshot", items: [row("card-session")] });
         received.length = 0;
+        receivedIn.length = 0;
         (target === "leader" ? second : first).setWatched(["other", "new-other"]);
         wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
+        await settle();
         expect(received.at(-1)).toEqual({ type: "snapshot", items: [] });
         watched.setWatched([]);
         wire.emit({ type: "snapshot", items: [row("other"), row("new-other")] });
         wire.emit({ type: "changed", items: [row("card-session")] });
+        await settle();
         expect(received.at(-1)).toEqual({ type: "changed", items: [row("card-session")] });
         expect(announcements.at(-1)).toEqual(["card-session"]);
+        wire.emit({ type: "heartbeat" });
+        await settle();
+        expect(received.at(-1)).toEqual({ type: "heartbeat" });
+        // Each frame reaches the tab inside one session_update task of its own; a heartbeat in none.
+        expect(receivedIn).toEqual([...received.slice(0, -1).map(() => "session_update"), null]);
+        expect(nestedTasks).toEqual([]);
       } finally {
         first.stop();
         second.stop();
+        setOmnigentHostConfig({});
         vi.unstubAllGlobals();
       }
     },
@@ -643,6 +683,23 @@ describe("SharedSessionUpdates", () => {
     const second = openTab(["b"]);
     await settle();
     const watchesBefore = first.transport.watches.length;
+    // The host task each frame reaches the joining tab in. The leader's fake socket runs
+    // in none, so any task the joining tab is in is one it started.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const receivedIn: (OmnigentBackgroundTaskKind | null)[] = [];
+    second.updates.subscribe(() => receivedIn.push(currentTask));
     first.transport.push({ type: "snapshot", items: [row("a"), row("b")] });
     first.transport.push({ type: "changed", items: [row("a")] });
     first.transport.push({ type: "changed", items: [row("b")] });
@@ -656,6 +713,10 @@ describe("SharedSessionUpdates", () => {
       ["changed", "new"],
       ["hosts_changed"],
     ]);
+    first.transport.push({ type: "heartbeat" });
+    expect(second.frames.at(-1)).toEqual({ type: "heartbeat" });
+    // Each relayed frame starts a session_update task of its own in this tab; a heartbeat none.
+    expect(receivedIn).toEqual(["session_update", "session_update", null]);
 
     // It asked once. Asking again on each frame would make the leader restate every tab's rows.
     expect(hub.heldWatches).toHaveLength(1);

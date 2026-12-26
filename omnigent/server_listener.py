@@ -45,9 +45,18 @@ def inherited_server_listener(descriptor: int) -> socket.socket:
     try:
         if listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM:
             raise click.UsageError("Inherited listener must be a stream socket")
-        if not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN):
+        try:
+            listening = listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+        except OSError:
+            # macOS has no SO_ACCEPTCONN (ENOPROTOOPT). listen() is harmless on a socket that
+            # already listens, and makes sure this one does.
+            listener.listen(socket.SOMAXCONN)
+            listening = True
+        if not listening:
             raise click.UsageError("Inherited listener must already be listening")
     except BaseException:
         listener.close()
         raise
+    # Keep a later exec'd child from holding the port after this server exits.
+    listener.set_inheritable(False)
     return listener

@@ -550,7 +550,7 @@ describe("Factory files", () => {
       if (management) {
         await manage();
         fill("Move to folder", "archive");
-        if (source === "delete") click("Delete file…");
+        if (source === "delete") click("Delete file");
         const oldControl = button(source === "move" ? "Move" : "Delete permanently");
         expect(oldControl).toBeEnabled();
         act(downgrade);
@@ -626,6 +626,7 @@ describe("Factory files", () => {
 
   it.each([
     ["text/plain", 2],
+    ["text/html", 2],
     ["application/pdf", 8],
     ["image/png", 10],
     ["video/mp4", 50],
@@ -656,7 +657,24 @@ describe("Factory files", () => {
     expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
-  it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
+  it("previews uploaded HTML in the shared sandbox", async () => {
+    const state = await serve();
+    state.file.content_type = "text/html";
+    state.content = "<h1>Project preview</h1><script>unsafe()</script>";
+    mount();
+    const frame = await screen.findByTitle("HTML preview");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame.getAttribute("srcdoc")).toContain(state.content);
+    expect(frame).toHaveAttribute("sandbox");
+    const sandbox = frame.getAttribute("sandbox")!;
+    expect(sandbox).not.toContain("allow-same-origin");
+    expect(sandbox).not.toContain("allow-top-navigation");
+    expect(
+      screen.queryByText("Preview unavailable for this file type. Download to open it."),
+    ).toBeNull();
+  });
+
+  it.each(["image/svg+xml", "application/octet-stream"])(
     "keeps unsupported uploaded bytes inert: %s",
     async (mime) => {
       const state = await serve();
@@ -983,7 +1001,7 @@ describe("Factory files", () => {
       ["/?artifact=file&comment=comment"],
     );
     await manage();
-    click("Delete file…");
+    click("Delete file");
     let confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(
       within(confirm.closest<HTMLElement>('[role="dialog"]')!).getByRole("button", {
@@ -991,7 +1009,7 @@ describe("Factory files", () => {
       }),
     );
     expect(writes(state)).toEqual([]);
-    click("Delete file…");
+    click("Delete file");
     confirm = await screen.findByRole("button", { name: "Delete permanently" });
     fireEvent.click(confirm);
     fireEvent.keyDown(document, { key: "Escape" });
@@ -1055,7 +1073,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
         await screen.findByLabelText("Name");
         fill("Name", "Revised title");
         fill("URL", "https://example.com/revised");
@@ -1092,7 +1110,7 @@ describe("Factory files", () => {
           await screen.findByRole("button", { name: "Actions for Design notes" }),
           { button: 0 },
         );
-        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Move to" }));
         fill("Move to folder", "archive");
         click("Move");
       } else {
@@ -2100,7 +2118,7 @@ describe("project comment draft lifetimes", () => {
       }
       const finish = status === 500 ? holdRequest(state, "DELETE") : null;
       await manage();
-      click("Delete file…");
+      click("Delete file");
       fireEvent.click(await screen.findByRole("button", { name: "Delete permanently" }));
       if (finish) {
         cleanup();

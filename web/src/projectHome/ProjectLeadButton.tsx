@@ -171,9 +171,11 @@ export function useProjectLeadRequest(projectId: string) {
 export function ProjectLeadButton({
   projectId,
   onOpen,
+  plain = false,
 }: {
   projectId: string;
   onOpen?: () => void;
+  plain?: boolean;
 }) {
   const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, { onOpen });
   if (!lead || !sessionId) return null;
@@ -185,7 +187,8 @@ export function ProjectLeadButton({
       <TooltipTrigger asChild>
         <Button
           type="button"
-          variant="outline"
+          variant={plain ? "ghost" : "outline"}
+          className={plain ? "border-none bg-transparent shadow-none" : undefined}
           size="icon"
           aria-label={label}
           aria-expanded={open}

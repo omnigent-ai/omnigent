@@ -6,7 +6,7 @@ route consults the injected provider.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlProject
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.sharing_policy import SharingPolicyProvider, require_factory_sharing_allowed
@@ -170,7 +170,13 @@ class _StructuralProvider:
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         return self.inner.session_levels(user_id, session_ids)
 
     def on_project_created(self, project: Project) -> None:
@@ -205,9 +211,11 @@ def _build_app(
     scheduled_task_store: Any = None,
     scheduled_task_dispatch: Any = None,
     without_project_store: bool = False,
+    ticket_activity_peer: Any = None,
 ) -> FastAPI:
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     return create_app(
+        ticket_activity_peer=ticket_activity_peer,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),

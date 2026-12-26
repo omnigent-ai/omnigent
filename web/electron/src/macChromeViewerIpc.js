@@ -15,6 +15,7 @@ const {
   previewCopySignInsToMacChrome,
   resetMacChromeProfile,
 } = require("./macChromeSignIns");
+const { createOktaVerifyOpener } = require("./oktaVerify");
 
 const VIEWER_PORT_MESSAGE = "omnigent:mac-chrome-viewer-port";
 const MAC_CHROME_VIEWER_CHANNELS = Object.freeze({
@@ -25,6 +26,7 @@ const MAC_CHROME_VIEWER_CHANNELS = Object.freeze({
   copyPreview: "omnigent:mac-chrome:copy-sign-ins-preview",
   copy: "omnigent:mac-chrome:copy-sign-ins",
   reset: "omnigent:mac-chrome:reset",
+  openOktaVerify: "omnigent:mac-chrome:open-okta-verify",
 });
 // Panes per Chrome; each holds a page session and a screencast.
 const MAX_VIEWERS_PER_CHROME = 16;
@@ -58,7 +60,10 @@ async function askToCopySignIns(
           cancelId: 0,
           noLink: true,
           message: "Your Chrome has no sign-ins for these sites",
-          detail: `The Google Chrome profile "${profileName}" has no cookies for the ${requested} ${requested === 1 ? "site" : "sites"} asked for, so nothing was copied.`,
+          detail:
+            requested === null
+              ? `The Google Chrome profile "${profileName}" has no sign-ins to import, so nothing was copied.`
+              : `The Google Chrome profile "${profileName}" has no cookies for the ${requested} ${requested === 1 ? "site" : "sites"} asked for, so nothing was copied.`,
         }
       : {
           type: "warning",
@@ -97,8 +102,12 @@ function registerMacChromeViewerIpc(
     copySignIns = copySignInsToMacChrome,
     confirmCopy = (event, request) =>
       askToCopySignIns(dialog, BrowserWindow?.fromWebContents?.(event.sender), request),
+    // Electron's shell.openExternal; Okta Verify links only, each checked again (oktaVerify.js).
+    openExternal = null,
   },
 ) {
+  // One for the viewers and the pane's own handoff, so a page can't open the app twice as often.
+  const openOktaVerify = openExternal ? createOktaVerifyOpener({ openExternal }) : null;
   // Attaches under way, by Chrome: each holds its slot under the cap while it reaches Chrome.
   const attachingByOwner = new WeakMap();
   // Each signed-in account of a server has its own Mac Chrome profile.
@@ -206,6 +215,7 @@ function registerMacChromeViewerIpc(
         port: port1,
         viewport,
         log,
+        openOktaVerify,
       });
     } catch (error) {
       release();
@@ -288,12 +298,27 @@ function registerMacChromeViewerIpc(
       return await profileWork(owner, () =>
         copySignIns({
           domains: args?.domains,
+          // Every site in the user's Chrome; main's own confirm names what that holds.
+          all: args?.all === true,
           // Through the host, so its browser-level hold is on before the copy uses Chrome.
           connect: async () => (await host.tabsFor(owner, host.serverOf(event))).connection,
           confirm: (request) => confirmCopy(event, request),
           log,
         }),
       );
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+
+  // The host's Chrome hands its Okta Verify link to the pane, which asks here when the
+  // session's host is this Mac.
+  ipcMain.handle(MAC_CHROME_VIEWER_CHANNELS.openOktaVerify, async (event, args) => {
+    try {
+      // Only a server window may ask, as for every other channel here.
+      ownerFor(event, args);
+      if (!openOktaVerify) return { status: "not_supported" };
+      return { status: await openOktaVerify(args?.url) };
     } catch (error) {
       return errorResult(error);
     }

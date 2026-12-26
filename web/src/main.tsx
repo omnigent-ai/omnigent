@@ -25,6 +25,7 @@ import { createBootServerInfo, followServerInfo, withBootTimeout } from "./lib/b
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
 import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
@@ -37,6 +38,7 @@ import {
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
+import { applyFullWidthChat, readFullWidthChat } from "./lib/fullWidthChatPreferences";
 import { initChatStore } from "./store/chatStore";
 import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
@@ -95,6 +97,8 @@ applyMacElectronShellAttribute();
 // Keep the desktop layout in the desktop app, whatever its window width.
 applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
+// Engines without highlight inheritance get the per-element ::selection/::highlight() rules.
+markMissingHighlightInheritance(document.documentElement);
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
 // shell; assert the iOS shell's legacy bottom pill hidden before the router
@@ -122,6 +126,7 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+applyFullWidthChat(readFullWidthChat());
 // The floating panel is a second window on this origin; it follows a palette changed in another.
 followThemePaletteChanges();
 
@@ -146,7 +151,6 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
     if (info === "loading") return;
-    if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');

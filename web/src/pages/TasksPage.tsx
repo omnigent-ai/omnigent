@@ -13,6 +13,7 @@
  * endpoint.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ClockIcon,
@@ -134,6 +135,7 @@ function filterAndSortTasks(
 }
 
 export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }) {
+  useDocumentTitle("Automations");
   const newTaskButtonRef = useRef<HTMLButtonElement>(null);
   const introButtonRef = useRef<HTMLButtonElement>(null);
   // The guide shows once by itself; each click on the info button reopens it.

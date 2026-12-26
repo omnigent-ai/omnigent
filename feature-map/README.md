@@ -120,8 +120,6 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 - [Factory Config navigation](./factory-rules.md) covers the Factory-only Config shell,
   stable views, the access list with permission levels, and the Share action. **Config → Ticket kinds → Edit**
   is owner-only. Once saved, tighter rules cannot be undone.
-- [Factory project Summary](./factory-summary.md) covers spend allocations, activity
-  insights and recorded PR metrics under one project view.
 
 - [Automation failure visibility](./automation-failures.md) covers failed-run card
   warnings, Inbox surfacing, session deduplication and browser-local dismissal.
@@ -192,7 +190,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   `omnigent login`, host daemon credentials, Databricks auth modes, and embedded
   authentication for project writes.
 - [Sessions](./sessions.md) covers the sidebar, whole-session and message forks,
-  custom-agent targets, fork access checks, archive, reconnect, and resume.
+  custom-agent targets, fork access checks, archive, reconnect, resume, and the
+  Share dialog.
 - [Video recordings](./video-rendering.md) covers inline chat playback, remote
   recording links, file previews, and download fallbacks.
 - [Data-file table preview](./data-table-preview.md) covers CSV, TSV, Excel and
@@ -239,7 +238,7 @@ map an area, remove it here in the same change.
 - Files and the workspace browser: `tests/e2e_ui/files/`, `tests/browser_ui/files/`
 - Comments: `tests/e2e_ui/comments/`
 - Sharing and session permissions: `tests/e2e_ui/collaboration/` (only automation
-  sharing and its managed-session warning are mapped)
+  sharing, its managed-session warning and the session Share dialog are mapped)
 - GitHub integration: `tests/e2e_ui/github/`
 - Scheduled tasks: `tests/e2e_ui/scheduled/`
 - Saved workflows and cloning: `tests/e2e_ui/workflows/`

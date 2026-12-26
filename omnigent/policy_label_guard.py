@@ -16,6 +16,9 @@ from omnigent.session_level_cap import reject_level_cap_labels
 
 def reject_policy_label_writes(keys: Iterable[str]) -> None:
     """Refuse a bundle's label declarations or a policy's label writes to these keys."""
+    # Deferred: the conversation store imports this module's callers.
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEYS
+
     present = set(keys)
     reject_level_cap_labels(present)
     if CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY in present:
@@ -25,7 +28,7 @@ def reject_policy_label_writes(keys: Iterable[str]) -> None:
             code=ErrorCode.INVALID_INPUT,
         )
     for key in sorted(present):
-        if server_owned_label(key):
+        if server_owned_label(key) or key.casefold() in PROJECT_IDENTITY_LABEL_KEYS:
             raise OmnigentError(
                 f"label {key!r} is server-internal and cannot be set or cleared",
                 code=ErrorCode.INVALID_INPUT,

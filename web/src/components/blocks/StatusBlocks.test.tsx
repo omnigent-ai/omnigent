@@ -315,6 +315,10 @@ describe("ErrorBanner", () => {
     ["agent_startup_pending", "The agent is still starting in the session terminal."],
     ["codex_thread_not_started", "Codex stopped before it could start, so this turn never ran."],
     [
+      "host_process_limit",
+      "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
+    [
       "transient_upstream_error",
       "The model service hit a temporary error mid-response; retrying usually continues the turn.",
     ],
@@ -558,6 +562,19 @@ describe("ErrorBanner", () => {
     );
     expect(screen.getByTestId("error-headline")).toHaveTextContent(
       "Message not delivered. Try sending it again.",
+    );
+  });
+
+  it("names a refused Claude Code message in the headline", () => {
+    render(
+      <ErrorBanner
+        message="inner executor error: Answer the pending Claude question or permission request before sending a message."
+        source="harness"
+        code="claude_prompt_pending"
+      />,
+    );
+    expect(screen.getByTestId("error-headline")).toHaveTextContent(
+      "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal.",
     );
   });
 

@@ -15,9 +15,11 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, setHomeSpace, writeErrorMessage } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { useSpaces } from "@/spaces/ui/spaceQueries";
 import { readFactorySettings } from "./useFactoryProject";
+import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 
 export function FactoryHomeSpaceDialog({
   projectId,
@@ -41,6 +43,7 @@ export function FactoryHomeSpaceDialog({
   const supported = settings.data !== undefined && "home_space_id" in settings.data;
   const currentId = settings.data?.home_space_id ?? null;
   const [chosenId, setChosenId] = useState<string | null | undefined>(undefined);
+  const [removeHomeSpaceFor, setRemoveHomeSpaceFor] = useState<string | null>(null);
   const selectedId = chosenId === undefined ? currentId : chosenId;
 
   const activeProject = useRef<string | null>(projectId);
@@ -52,8 +55,14 @@ export function FactoryHomeSpaceDialog({
   }, [projectId]);
 
   const save = useMutation({
-    mutationFn: (spaceId: string | null) => setHomeSpace(projectId, spaceId),
-    onSuccess: (updated, spaceId) => {
+    mutationFn: ({
+      spaceId,
+      expectedHomeSpaceId,
+    }: {
+      spaceId: string | null;
+      expectedHomeSpaceId?: string;
+    }) => setHomeSpace(projectId, spaceId, expectedHomeSpaceId),
+    onSuccess: (updated, { spaceId }) => {
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       // Do not navigate after the dialog unmounts or switches to another project.
@@ -61,7 +70,16 @@ export function FactoryHomeSpaceDialog({
       onSaved?.(spaceId);
       onClose();
     },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        setChosenId(undefined);
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
+    },
   });
+  if (removeHomeSpaceFor !== null && removeHomeSpaceFor !== currentId && !save.isPending) {
+    setRemoveHomeSpaceFor(null);
+  }
 
   // Templates are blueprints for creating spaces, not runnable project Home pages.
   const candidates = (spaces.data ?? []).filter((space) => space.share_mode !== "template");
@@ -71,6 +89,20 @@ export function FactoryHomeSpaceDialog({
     selectedId !== null &&
     selectedId !== currentId &&
     !settings.isPending;
+
+  if (removeHomeSpaceFor !== null) {
+    return (
+      <FactoryRemoveHomeSpaceDialog
+        projectName={projectName}
+        pending={save.isPending}
+        error={
+          save.isError ? `Couldn’t remove Home space: ${writeErrorMessage(save.error)}` : undefined
+        }
+        onClose={() => setRemoveHomeSpaceFor(null)}
+        onConfirm={() => save.mutate({ spaceId: null, expectedHomeSpaceId: removeHomeSpaceFor })}
+      />
+    );
+  }
 
   return (
     <Dialog
@@ -174,7 +206,10 @@ export function FactoryHomeSpaceDialog({
               variant="ghost"
               className="text-destructive hover:text-destructive"
               disabled={save.isPending}
-              onClick={() => save.mutate(null)}
+              onClick={() => {
+                save.reset();
+                setRemoveHomeSpaceFor(currentId);
+              }}
             >
               Remove Home space
             </Button>
@@ -189,7 +224,7 @@ export function FactoryHomeSpaceDialog({
               type="button"
               disabled={!canSave}
               onClick={() => {
-                if (selectedId !== null) save.mutate(selectedId);
+                if (selectedId !== null) save.mutate({ spaceId: selectedId });
               }}
             >
               Save

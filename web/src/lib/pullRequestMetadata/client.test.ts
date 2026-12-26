@@ -354,6 +354,88 @@ describe("readers", () => {
     expect(title(other, moved)).toBe("Host two");
   });
 
+  it("keeps a move back across a reload, refusing the host it left again", async () => {
+    const first = await tab();
+    const moved = { ...ACTIVE, hostId: "host-2" };
+    const read = (shown: string, sentAt: number, readAt = 10) => ({
+      sentAt,
+      readAt,
+      data: { title: shown },
+      fields: ["title" as const],
+    });
+    first.recordRead(ACTIVE, URL, read("Host one", 100));
+    first.recordRead(moved, URL, read("Host two", 200));
+    await first.flush();
+    first.close();
+
+    // After a reload, a call sent to host one after the move takes the session back.
+    const second = await tab();
+    second.recordRead(ACTIVE, URL, read("Back", 300, 5));
+    expect(title(second, ACTIVE)).toBe("Back");
+    await second.flush();
+    second.close();
+
+    const third = await tab();
+    third.recordRead(moved, URL, read("Late", 250, 1_000_000));
+    expect(title(third, ACTIVE)).toBe("Back");
+    expect(title(third, moved)).toBeUndefined();
+  });
+
+  it("shares a move back with another open tab, which then refuses the host it left", async () => {
+    const mover = await tab();
+    const other = await tab();
+    const moved = { ...ACTIVE, hostId: "host-2" };
+    const read = (shown: string, sentAt: number, readAt = 10) => ({
+      sentAt,
+      readAt,
+      data: { title: shown },
+      fields: ["title" as const],
+    });
+    mover.recordRead(ACTIVE, URL, read("Host one", 100));
+    mover.recordRead(moved, URL, read("Host two", 200));
+    await mover.flush();
+    await vi.waitFor(() => expect(title(other, moved)).toBe("Host two"));
+
+    mover.recordRead(ACTIVE, URL, read("Back", 300, 5));
+    await mover.flush();
+    await vi.waitFor(() => expect(title(other, ACTIVE)).toBe("Back"));
+    other.recordRead(moved, URL, read("Late", 250, 1_000_000));
+
+    expect(title(other, moved)).toBeUndefined();
+    expect(title(other, ACTIVE)).toBe("Back");
+  });
+
+  it("refuses a change's answer recorded without its send time once the session moved", async () => {
+    const client = await tab(null);
+    const moved = { ...ACTIVE, hostId: "host-2" };
+    client.recordRead(ACTIVE, URL, {
+      sentAt: 100,
+      readAt: 10,
+      data: { title: "Host one" },
+      fields: ["title"],
+    });
+    client.recordRead(moved, URL, {
+      sentAt: 200,
+      readAt: 10,
+      data: { title: "Host two" },
+      fields: ["title"],
+    });
+
+    client.recordMutationAnswer(ACTIVE, URL, { isDraft: true }, 1_000_000);
+    client.recordMutationAnswer(moved, URL, { isDraft: true }, 20);
+
+    expect(client.get({ pr: PR, reader: ACTIVE })).toBeUndefined();
+    expect(client.get({ pr: PR, reader: moved })?.data).toMatchObject({
+      title: "Host two",
+      isDraft: true,
+    });
+
+    // With its send time, a change answered by the host the session left takes it back.
+    client.recordMutationAnswer(ACTIVE, URL, { isDraft: false }, 5, 300);
+    expect(client.get({ pr: PR, reader: ACTIVE })?.data.isDraft).toBe(false);
+    expect(client.get({ pr: PR, reader: moved })).toBeUndefined();
+  });
+
   it("refuses an answer about a pull request on another GitHub host than the reader's", async () => {
     const client = await tab(null);
     const enterprise = { ...ACTIVE, githubHost: "code.example.com" };

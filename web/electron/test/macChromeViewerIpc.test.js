@@ -345,6 +345,28 @@ describe("macChromeViewerIpc", () => {
     assert.equal(owner.holds, 0);
   });
 
+  it("opens a host Chrome's Okta Verify link for the pane, that scheme alone", async () => {
+    const opened = [];
+    const harness = ipcHarness(fakeChromeOwner(), {
+      openExternal: async (url) => opened.push(url),
+    });
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+    assert.deepEqual(
+      await harness.invoke(CHANNELS.openOktaVerify, { url: "https://evil.example/" }),
+      {
+        status: "refused",
+      },
+    );
+    assert.deepEqual(await harness.invoke(CHANNELS.openOktaVerify, { url: link }), {
+      status: "opened",
+    });
+    // Asked again at once, as a page might: not opened twice.
+    assert.deepEqual(await harness.invoke(CHANNELS.openOktaVerify, { url: link }), {
+      status: "too_soon",
+    });
+    assert.deepEqual(opened, [link]);
+  });
+
   it("drops a window's viewers when it navigates or closes", async () => {
     const owner = fakeChromeOwner();
     const harness = ipcHarness(owner);
