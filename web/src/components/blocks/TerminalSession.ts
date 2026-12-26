@@ -230,6 +230,12 @@ export type ConnectionState =
  *
  * Pure helper — exported for direct unit testing.
  *
+ * Note {@link WS_CLOSE_WRONG_REPLICA} (4400) is deliberately NOT in this
+ * set: how to recover depends on the deployment, so TerminalView handles it
+ * separately. Where the slice key itself misroutes, a same-URL reconnect
+ * would rebuild the same key and land on the same wrong replica, so the view
+ * re-dials once without the key; elsewhere it retries with the same key.
+ *
  * :param code: The WebSocket close code from the ``close`` event,
  *     e.g. ``1006``.
  * :returns: ``true`` when the close is transport-shaped and a
