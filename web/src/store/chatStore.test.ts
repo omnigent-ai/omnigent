@@ -12558,7 +12558,12 @@ describe("chatStore — live delta streaming (claude-native)", () => {
   }
 
   /** One `response.output_text.delta` frame carrying native streaming ids. */
-  function nativeDelta(messageId: string, index: number, delta: string, final: boolean): string {
+  function nativeDelta(
+    messageId: string,
+    index: number | undefined,
+    delta: string,
+    final: boolean,
+  ): string {
     return sse("response.output_text.delta", { delta, message_id: messageId, index, final });
   }
 
@@ -12676,17 +12681,29 @@ describe("chatStore — live delta streaming (claude-native)", () => {
     controller.abort();
   });
 
-  it("commits a frame's later chunks in one store update", async () => {
+  it("commits a frame's later chunks in one store update and at most one history scan", async () => {
+    let historyReads = 0;
+    const history = itemsToBlocks([
+      userMessage("prev", "prompt"),
+      assistantMessage("prev", "reply"),
+    ]).map((block) => ({
+      ...block,
+      get ctx() {
+        historyReads += 1;
+        return block.ctx;
+      },
+    }));
     useChatStore.setState({
       conversationId: "conv_live_frame",
-      blocks: [],
+      blocks: history,
       isNativeTerminalSession: true,
     });
     const { sink, controller, manual } = startPump("conv_live_frame");
     sink.push(nativeDelta("m1", 0, "a ", false));
     await tick();
     // The first chunk paints without waiting for a frame.
-    expect(provisional()?.fullText).toBe("a ");
+    const first = provisional();
+    expect(first?.fullText).toBe("a ");
 
     let commits = 0;
     const unsubscribe = useChatStore.subscribe(() => {
@@ -12697,10 +12714,33 @@ describe("chatStore — live delta streaming (claude-native)", () => {
     }
     await tick();
     expect(commits).toBe(0);
+    historyReads = 0;
     manual.fire();
     unsubscribe();
     expect(commits).toBe(1);
+    expect(historyReads).toBeLessThanOrEqual(history.length);
+    expect(first?.fullText).toBe("a ");
     expect(provisional()?.fullText).toBe("a b c d ");
+    controller.abort();
+  });
+
+  it("tracks gaps within a frame across unindexed chunks and split code fences", async () => {
+    useChatStore.setState({ conversationId: "conv_live_mixed", isNativeTerminalSession: true });
+    const { sink, controller } = startPump("conv_live_mixed");
+    sink.push(nativeDelta("m1", 0, "``", false));
+    sink.push(nativeDelta("m1", 1, "`", false));
+    sink.push(nativeDelta("m1", undefined, "ts\n", false));
+    sink.push(nativeDelta("m1", 3, "x", false));
+    sink.push(nativeDelta("m1", 4, "()", false));
+    sink.push(nativeDelta("m1", undefined, "\n", true));
+    await tick();
+
+    expect(provisional()).toMatchObject({
+      fullText: "```ts\nx()\n",
+      hasCodeBlocks: true,
+      streamIndex: 4,
+      previewInterrupted: true,
+    });
     controller.abort();
   });
 
