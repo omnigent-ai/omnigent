@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { Conversation } from "@/hooks/useConversations";
+import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
 import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
@@ -950,6 +950,37 @@ it("keeps nested drafts at the representative's active or frozen sort position",
       customSortOrder({ base: "updated", since: 100, ids: [] }),
     ).map((row) => row.id),
   ).toEqual(["conv_b", "conv_a", "temp:draft"]);
+});
+
+it("orders nested sessions by the selected ordering beneath their head and drafts", () => {
+  const family = { id: "family", representative_id: "parent", pinned: false };
+  const row = (id: string, createdAt: number, updatedAt: number, extra = {}): Conversation => ({
+    ...conversation(id, id, new Date(0)),
+    created_at: createdAt,
+    updated_at: updatedAt,
+    family,
+    ...extra,
+  });
+  const rows = [
+    row("parent", 10, 20),
+    row("older", 20, 50),
+    row("newer", 30, 40),
+    row("temp:draft", 60, 20, { provisional: true }),
+    row("other", 25, 45, { family: undefined }),
+  ];
+  const order = (sortBy: SessionSortBy, activeOverride: ActiveChatOverride | null = null) =>
+    orderSessionFamilies(sortConversations(rows, activeOverride, null, sortBy)).map((c) => c.id);
+
+  expect(order("updated_at")).toEqual(["parent", "temp:draft", "older", "newer", "other"]);
+  expect(order("created_at")).toEqual(["parent", "temp:draft", "newer", "older", "other"]);
+  // The open nested session holds its slot until you navigate away.
+  expect(order("updated_at", { id: "older", updatedAt: 35 })).toEqual([
+    "other",
+    "parent",
+    "temp:draft",
+    "newer",
+    "older",
+  ]);
 });
 
 describe("Custom order", () => {

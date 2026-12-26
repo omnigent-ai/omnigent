@@ -800,6 +800,14 @@ _read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScope
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
+# A confirmed role Stop fences only the runner it validated; absent means every runner.
+_interrupt_fence_runners: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+def _lift_interrupt_fence(session_id: str) -> None:
+    """Lift a session's Stop or interrupt fence together with its runner pin."""
+    _interrupt_fenced_sessions.discard(session_id)
+    _interrupt_fence_runners.pop(session_id, None)
 
 
 # Markers belong to one runner and expire after teardown plus disconnect grace.
@@ -1438,7 +1446,9 @@ __all__ = [
     "_deferred_elicitation_clear_tasks",
     "_intentional_runner_stop_locks",
     "_intentional_stop_sessions",
+    "_interrupt_fence_runners",
     "_interrupt_fenced_sessions",
+    "_lift_interrupt_fence",
     "_llm_response_denied_turns",
     "_logger",
     "_managed_launch_tasks",

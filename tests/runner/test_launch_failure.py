@@ -287,6 +287,7 @@ _PROCESS_LIMIT_OUTPUT = (
         "RuntimeError: can't start new thread",
         "bash: fork: retry: try again",
         "sh: 1: Cannot fork",
+        "  #  Assertion failed: (0) == (uv_thread_create(t.get(), start_thread, this))",
     ],
 )
 def test_classifies_host_process_limit_from_output(output: str) -> None:
@@ -1231,6 +1232,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("databricks_sign_in_pending", "Databricks sign-in"),
         ("agent_startup_pending", "still starting"),
         ("codex_thread_not_started", "never ran"),
+        ("host_process_limit", "ran out of processes"),
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
         ("harness_not_configured", "isn't set up on the host"),

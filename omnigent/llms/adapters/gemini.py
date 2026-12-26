@@ -501,17 +501,10 @@ def _gemini_stream_chunk_to_chat(
     :returns: Iterator of Chat Completions chunk dicts.
     """
     candidates = data.get("candidates", [])
+    usage_meta = data.get("usageMetadata")
     if not candidates:
-        # Usage-only chunk
-        if usage_meta := data.get("usageMetadata"):
-            yield {
-                "id": f"gemini-{int(time.time())}",
-                "object": "chat.completion.chunk",
-                "created": int(time.time()),
-                "model": None,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
-                "usage": _extract_usage(usage_meta),
-            }
+        if usage_meta:
+            yield _stream_usage_chunk(usage_meta)
         return
 
     candidate = candidates[0]
@@ -571,7 +564,7 @@ def _gemini_stream_chunk_to_chat(
             tool_call_index += 1
 
     if finish_reason:
-        yield {
+        finish_chunk: dict[str, Any] = {
             "id": f"gemini-{int(time.time())}",
             "object": "chat.completion.chunk",
             "created": int(time.time()),
@@ -584,6 +577,26 @@ def _gemini_stream_chunk_to_chat(
                 }
             ],
         }
+        if usage_meta:
+            finish_chunk["usage"] = _extract_usage(usage_meta)
+            usage_meta = None
+        yield finish_chunk
+
+    # Intermediate Gemini chunks can carry usageMetadata before finishReason.
+    if usage_meta:
+        yield _stream_usage_chunk(usage_meta)
+
+
+def _stream_usage_chunk(usage_meta: dict[str, Any]) -> dict[str, Any]:
+    """Build a Chat Completions chunk carrying only Gemini usage metadata."""
+    return {
+        "id": f"gemini-{int(time.time())}",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": None,
+        "choices": [{"index": 0, "delta": {}, "finish_reason": None}],
+        "usage": _extract_usage(usage_meta),
+    }
 
 
 def _normalize_finish_reason(reason: str | None) -> str | None:

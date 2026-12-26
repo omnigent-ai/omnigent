@@ -23,6 +23,7 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from sqlalchemy.exc import DBAPIError, DisconnectionError
@@ -36,11 +37,18 @@ from omnigent.runner.session_init_protocol import (
 from omnigent.util.http_retry import jittered_retry_delay
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, ConversationItem
 
 _logger = logging.getLogger(__name__)
 _clock = time.monotonic
 _Read = TypeVar("_Read")
+
+
+@dataclass
+class SessionInstructionsRead:
+    """The deferred notice from an instruction read, including its eligibility and reservation."""
+
+    failure_notice: Callable[[], list[ConversationItem]] | None = None
 
 
 def _pause(seconds: float, cancelled: threading.Event) -> None:
@@ -126,6 +134,9 @@ class SessionInstructionsProvider(Protocol):
     It may also define ``current_skills(conversation) -> Iterable[str]``: the names of
     Omnigent's own skills to offer the session, e.g. ``{"setup-project"}``, read on the
     same worker thread as its text.
+
+    An optional ``on_read_failure(conversation)`` reserves and returns a notice writer.
+    Successful initialization runs that writer and broadcasts the saved items.
     """
 
     def current_instructions(self, conversation: Conversation) -> str | None:
@@ -232,6 +243,7 @@ def _read_providers(
     *,
     retry_transient: bool = False,
     cancelled: threading.Event | None = None,
+    read: SessionInstructionsRead | None = None,
 ) -> tuple[str | None, bool, frozenset[str] | None]:
     """*providers*' joined text, or ``None``, whether any provider failed, and their skills.
 
@@ -252,6 +264,9 @@ def _read_providers(
                 else provider.current_instructions(conversation)
             )
         except Exception:
+            notify = getattr(provider, "on_read_failure", None)
+            if read is not None and notify is not None:
+                read.failure_notice = notify(conversation)
             _logger.warning(
                 "Session instructions provider %s failed; "
                 "the session keeps its previous instructions, if any",
@@ -291,6 +306,7 @@ async def session_init_payload_with_window(
     conversation: Conversation,
     *,
     store_slots: asyncio.Semaphore | None = None,
+    read: SessionInstructionsRead | None = None,
 ) -> dict[str, object]:
     """*payload* with the providers' text and the session's current launch window.
 
@@ -299,9 +315,23 @@ async def session_init_payload_with_window(
     """
     launch = SessionInitLaunch()
     body = await with_session_instructions(
-        payload, conversation, store_slots=store_slots, launch=launch
+        payload, conversation, store_slots=store_slots, launch=launch, read=read
     )
     return with_launch_window(body, launch)
+
+
+async def read_session_init_payload(
+    payload: dict[str, object],
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+) -> tuple[dict[str, object], SessionInstructionsRead]:
+    """Return the launch payload and the read outcome for successful-init completion."""
+    read = SessionInstructionsRead()
+    body = await session_init_payload_with_window(
+        payload, conversation, store_slots=store_slots, read=read
+    )
+    return body, read
 
 
 async def session_init_launch_window(
@@ -325,6 +355,7 @@ async def with_session_instructions(
     *,
     store_slots: asyncio.Semaphore | None = None,
     launch: SessionInitLaunch | None = None,
+    read: SessionInstructionsRead | None = None,
 ) -> dict[str, object]:
     """Add the providers' text for *conversation* to a session-init *payload*.
 
@@ -367,6 +398,7 @@ async def with_session_instructions(
                     applying,
                     retry_transient=True,
                     cancelled=cancelled,
+                    read=read,
                 )
             finally:
                 _init_launch.reset(token)

@@ -117,7 +117,7 @@ export function FactoryHarnessLabel({
   if (!label) return null;
   return (
     <span className="inline-flex min-w-0 items-center gap-1" title={label}>
-      <FactoryHarnessIcon agent={agent} className="size-3.5" />
+      <FactoryHarnessIcon agent={agent} className="size-3.5 shrink-0" />
       <span className="truncate">{label}</span>
     </span>
   );
@@ -177,7 +177,8 @@ export function FactoryCachedHarnessLabel({
   return (
     <span className="inline-flex min-w-0 items-center gap-1">
       <FactoryHarnessLabel agent={agent} />
-      {working && <span>working</span>}
+      {/* A narrow card shortens the harness name before the word "working". */}
+      {working && <span className="shrink-0">working</span>}
     </span>
   );
 }
