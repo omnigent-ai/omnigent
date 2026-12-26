@@ -20,7 +20,7 @@ import "react-pdf/dist/Page/TextLayer.css";
 import { MessageSquarePlusIcon, MinusIcon, PlusIcon } from "lucide-react";
 import { fileContentToBlob, type FileContentResponse } from "@/hooks/useFileContent";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment } from "@/hooks/usePermissions";
 import { Button } from "@/components/ui/button";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
@@ -79,7 +79,7 @@ export interface PdfViewerProps {
 
 /** Workspace PDFs derive commenting access from their session. */
 export function PdfViewer(props: PdfViewerProps) {
-  const canComment = useCanEdit(props.conversationId);
+  const canComment = useCanComment(props.conversationId);
   return <PdfDocumentViewer {...props} canComment={canComment} />;
 }
 
@@ -141,7 +141,7 @@ export function PdfDocumentViewer({
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
-  canComment: canEdit,
+  canComment,
   selectionActionContainer,
   onTextLayerReady,
 }: Omit<PdfViewerProps, "conversationId" | "data"> & {
@@ -273,7 +273,7 @@ export function PdfDocumentViewer({
         return;
       }
 
-      if (!canEdit) return;
+      if (!canComment) return;
       if (!container.contains(range.commonAncestorContainer)) return;
       const text = sel.toString();
       if (!text.trim()) return;
@@ -309,7 +309,7 @@ export function PdfDocumentViewer({
 
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [canEdit, onSetActiveSelection, selectionActionContainer]);
+  }, [canComment, onSetActiveSelection, selectionActionContainer]);
 
   // Dismiss the floating button on mousedown outside or scroll.
   useEffect(() => {
@@ -423,7 +423,7 @@ export function PdfDocumentViewer({
       </div>
 
       {floating &&
-        canEdit &&
+        canComment &&
         onSetActiveSelection &&
         createPortal(
           <button
