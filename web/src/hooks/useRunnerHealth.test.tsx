@@ -180,6 +180,53 @@ describe("useRunnerHealth", () => {
     },
   );
 
+  it("polls at the given interval and at once when the refresh key changes", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValue(mockHealth({ conv_a: { runner_online: true } }));
+    const sessions = [input("conv_a")];
+    const { result, rerender } = renderHook(
+      ({ refreshKey }) => useRunnerHealth(sessions, 60_000, refreshKey),
+      { initialProps: { refreshKey: "conv_a:true" } },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(result.current.get("conv_a")?.runner_online).toBe(true);
+
+    await act(() => vi.advanceTimersByTimeAsync(59_000));
+    expect(fetchMock).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(1_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockResolvedValue(mockHealth({ conv_a: { runner_online: false } }));
+    rerender({ refreshKey: "conv_a:false" });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.current.get("conv_a")?.runner_online).toBe(false);
+  });
+
+  it("retries a failed refresh on the fast backoff, not the slow interval", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValue(mockHealth({ conv_a: { runner_online: false } }));
+    const sessions = [input("conv_a")];
+    const { result, rerender } = renderHook(
+      ({ refreshKey }) => useRunnerHealth(sessions, 60_000, refreshKey),
+      { initialProps: { refreshKey: "conv_a:false" } },
+    );
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledOnce();
+
+    fetchMock.mockRejectedValueOnce(new Error("offline"));
+    fetchMock.mockResolvedValue(mockHealth({ conv_a: { runner_online: true } }));
+    rerender({ refreshKey: "conv_a:true" });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.get("conv_a")?.runner_online).toBe(false);
+
+    await act(() => vi.advanceTimersByTimeAsync(20_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.current.get("conv_a")?.runner_online).toBe(true);
+  });
+
   it("retains an in-flight poll until the session IDs actually change", async () => {
     let finishHealth!: (response: Response) => void;
     fetchMock.mockReturnValueOnce(
