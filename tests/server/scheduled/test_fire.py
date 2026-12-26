@@ -5584,6 +5584,8 @@ def test_session_approval_skipping_mode(
         (["--profile", "open"], True),
         (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
         (["--permission-mode=auto"], False),
+        # agy's Auto keeps its reviewer and pins Tool Permission to request review.
+        (["--mode", "auto", "--settings", '{"toolPermission":"request-review"}'], False),
         (["--append-system-prompt=--dangerously-skip-permissions"], False),
     ],
 )

@@ -621,12 +621,18 @@ describe("a role's session settings", () => {
   });
 
   it.each([
-    ["pi-native", "native-pi", "ask", "Ask before Pi’s changes"],
-    ["antigravity-native", "agy-native", "request-review", "Ask every time"],
-  ])("offers %s's role mode only once the server declares it", (harness, alias, mode, label) => {
+    ["pi-native", "native-pi", "ask", ["ask"]],
+    // Claude's order, most to least careful.
+    [
+      "antigravity-native",
+      "agy-native",
+      "request-review",
+      ["request-review", "plan", "accept-edits", "auto"],
+    ],
+  ])("offers %s's role modes only once the server declares one", (harness, alias, mode, values) => {
     expect(identityPermissionModes(harness)).toEqual([]);
     expect(identityPermissionModes(harness, { "claude-native": "default" })).toEqual([]);
-    expect(identityPermissionModes(alias, { [harness]: mode })).toEqual([{ value: mode, label }]);
+    expect(identityPermissionModes(alias, { [harness]: mode }).map((m) => m.value)).toEqual(values);
   });
 
   it("waits for the server's role modes before it refuses a Pi role or offers it a mode", async () => {
