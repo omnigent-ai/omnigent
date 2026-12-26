@@ -1220,6 +1220,20 @@ _SELECT_PENDING_INPUTS_TO_SETTLE = (
     .order_by(SqlConversationItem.id)
     .limit(MAX_STORED_PENDING_INPUTS + 1)
 )
+_PENDING_INPUT_PAGE = (
+    select(*_SELECT_ITEM_ROWS.selected_columns)
+    .where(
+        _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
+        _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+    )
+    .order_by(_CONVERSATION_ITEMS.c.position, _CONVERSATION_ITEMS.c.id)
+    .limit(bindparam("page_size"))
+)
+_IS_PENDING_INPUT = _CONVERSATION_ITEMS.c.response_id == PENDING_INPUT_RESPONSE_ID
+_SELECT_PENDING_INPUT_PAGE = _PENDING_INPUT_PAGE.where(_IS_PENDING_INPUT)
+# Without statistics, SQLite can favor the position index for ORDER BY and walk
+# the entire transcript, even for an empty queue. Only pending rows need sorting.
+_SELECT_PENDING_INPUT_PAGE_SQLITE = _PENDING_INPUT_PAGE.where(func.unlikely(_IS_PENDING_INPUT))
 
 
 def _pending_inputs_to_settle(session: Session, conversation_id: str) -> list[SqlConversationItem]:
@@ -5557,12 +5571,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         after: int | None = None,
         limit: int = MAX_PENDING_INPUTS,
     ) -> tuple[list[ConversationItem], int | None]:
-        query = select(SqlConversationItem).where(
-            SqlConversationItem.workspace_id == current_workspace_id(),
-            SqlConversationItem.conversation_id == conversation_id,
-            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-        )
+        rows: Sequence[Any]
         if bounded_store_reads_enabled():
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            )
             # Read the stored queue in response-id index order to avoid a filesort.
             with self._conv_session("list_pending_inputs") as session:
                 rows = list(
@@ -5577,18 +5592,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                 key=lambda row: (row.position, row.id),
             )
         else:
-            # The cursor is the last returned position. The response-id index bounds
-            # the read to the conversation's pending rows, including retained failures.
+            # The cursor is the last returned position. Only the conversation's pending
+            # rows, including retained failures, need sorting.
+            page_query = (
+                _SELECT_PENDING_INPUT_PAGE_SQLITE
+                if self._conv_engine.dialect.name == "sqlite"
+                else _SELECT_PENDING_INPUT_PAGE
+            )
             if after is not None:
-                query = query.where(SqlConversationItem.position > after)
+                page_query = page_query.where(_CONVERSATION_ITEMS.c.position > after)
             with self._conv_session("list_pending_inputs") as session:
-                rows = list(
-                    session.scalars(
-                        query.order_by(SqlConversationItem.position, SqlConversationItem.id).limit(
-                            limit + 1
-                        )
-                    )
-                )
+                rows = session.execute(
+                    page_query,
+                    {
+                        "workspace_id": current_workspace_id(),
+                        "conversation_id": conversation_id,
+                        "page_size": limit + 1,
+                    },
+                ).all()
         more = len(rows) > limit
         rows = rows[:limit]
         decoded = self._decode_item_data_batch([row.data for row in rows])
