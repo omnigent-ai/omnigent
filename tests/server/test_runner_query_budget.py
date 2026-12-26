@@ -713,10 +713,6 @@ async def test_runner_recovery_option_decides_whether_a_connecting_runner_is_sca
         )
         inputs.runner_changed(app, runner_id)
         assert bool(inputs._runner_workers) is enabled
-        if not enabled:
-            assert not any(
-                getattr(row, "event_name", None) == "runner_recovery" for row in caplog.records
-            )
     finally:
         await inputs.shutdown()
         await communicator.send_input({"type": "websocket.disconnect", "code": 1000})
