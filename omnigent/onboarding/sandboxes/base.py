@@ -1242,9 +1242,8 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             if host_config is not None or self.capabilities.resume_stopped
             else None
         )
-        early_config_write = config_write if repos else None
         workspace_root, host_waits = self._resolve_workspace_root(
-            sandbox_id, repos, config_write=early_config_write
+            sandbox_id, repos, config_write=config_write
         )
         dial_gate = new_host_dial_gate_path() if host_waits else None
         workspace = workspace_root
@@ -1252,8 +1251,6 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
             if on_stage is not None:
                 on_stage("starting")
-        if config_write is not None and early_config_write is None:
-            self.run(sandbox_id, config_write)
         env_prefix = " ".join(
             f"{key}={shlex.quote(value)}"
             for key, value in (
@@ -1335,8 +1332,10 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         """
         Create ``<HOME>/workspace`` and say whether the host can start before the clones.
 
-        :param config_write: A host config write to run in the same exec; giving it
-            also asks whether the installed host can wait for the workspace.
+        :param repos: The repositories about to be cloned.
+        :param config_write: The host config write to run first in the same exec,
+            from :func:`render_host_config_write_command`. With *repos* it also asks
+            the installed host whether it can wait for the workspace.
         :returns: The workspace root, e.g. ``"/home/agent/workspace"``, and whether
             the installed host waits for the dial gate.
         """
@@ -1350,7 +1349,9 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
         # $HOME creates nothing and is reported below.
         command = _PREPARE_WORKSPACE_COMMAND
         if config_write is not None:
-            command = f"{config_write} >/dev/null && {{ {command}; }}{_DIAL_GATE_PROBE_COMMAND}"
+            command = f"{config_write} >/dev/null && {{ {command}; }}"
+            if repos:
+                command += _DIAL_GATE_PROBE_COMMAND
         home, _, mark = self.run(sandbox_id, command).stdout.partition("\n")
         home = home.strip()
         if not home:

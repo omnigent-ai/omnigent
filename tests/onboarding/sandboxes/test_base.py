@@ -447,6 +447,28 @@ def test_start_host_asks_nothing_of_the_host_without_repos() -> None:
     assert "OMNIGENT_HOST_DIAL_GATE" not in launcher.backgrounded[0]
 
 
+def test_start_host_writes_the_config_in_the_workspace_exec() -> None:
+    """A launch without repos reaches the host launch in one exec."""
+    launcher = _WaitingHostLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+        host_config=_GATEWAY_HOST_CONFIG,
+    )
+
+    config_write = render_host_config_write_command(_GATEWAY_HOST_CONFIG)
+    workspace_exec, host_launch = launcher.commands
+    assert (
+        workspace_exec
+        == f"{config_write} >/dev/null && {{ {base_module._PREPARE_WORKSPACE_COMMAND}; }}"
+    )
+    assert "omnigent host --server" in host_launch
+
+
 def test_start_host_keeps_the_old_order_without_a_config_write_to_share() -> None:
     """Repos but no host config: nothing pays for opening a gate, so none is offered."""
     launcher = _WaitingHostLauncher()
@@ -488,7 +510,8 @@ def test_workspace_probe_reports_a_waiting_host_and_keeps_the_prepare_status(
                 commands.append(command)
                 return RemoteCommandResult(returncode=0, stdout="/root", stderr="")
 
-        _CommandCapture()._resolve_workspace_root("sb-1", [], config_write=config_write)
+        repos = [RepoWorkspace(url="https://github.com/org/repo", branch=None, repo_name="repo")]
+        _CommandCapture()._resolve_workspace_root("sb-1", repos, config_write=config_write)
         return subprocess.run(
             ["sh", "-c", commands[0]],
             capture_output=True,
@@ -765,7 +788,10 @@ def test_start_host_writes_host_config_before_launching_the_host() -> None:
         host_config=_GATEWAY_HOST_CONFIG,
     )
 
-    write_index = launcher.commands.index(render_host_config_write_command(_GATEWAY_HOST_CONFIG))
+    config_write = render_host_config_write_command(_GATEWAY_HOST_CONFIG)
+    write_index = next(
+        i for i, cmd in enumerate(launcher.commands) if cmd.startswith(config_write)
+    )
     # run_background funnels through run(), so the wrapped host launch is
     # also in `commands` — the write must precede it.
     host_index = next(
@@ -1050,7 +1076,8 @@ def test_start_host_without_host_config_runs_cleanup_on_resumable_launcher() -> 
         server_url="https://srv",
     )
 
-    cleanup_index = launcher.commands.index(render_host_config_write_command({}))
+    cleanup = render_host_config_write_command({})
+    cleanup_index = next(i for i, cmd in enumerate(launcher.commands) if cmd.startswith(cleanup))
     host_index = next(
         i for i, cmd in enumerate(launcher.commands) if "omnigent host --server" in cmd
     )
