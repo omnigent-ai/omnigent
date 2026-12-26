@@ -7679,10 +7679,11 @@ def _import_cli_error(message: str, *, host_related: bool = False) -> click.Clic
     return exc
 
 
-def _is_host_related_import_failure(code: str | None, status: int | None) -> bool:
-    """Whether a failed import is about the host tunnel (or a 401 rejection).
+def _is_host_related_import_failure(code: str | None) -> bool:
+    """Whether a failed import is about the host tunnel.
 
-    Only those failures can be helped by the stale-host ``omnigent stop`` hint.
+    Only those failures can be helped by the stale-host ``omnigent stop`` hint. A 401
+    is not one: the server refused the credential the CLI signed its own request with.
     """
     from omnigent.session_import.errors import ImportErrorCode
 
@@ -7692,7 +7693,36 @@ def _is_host_related_import_failure(code: str | None, status: int | None) -> boo
         ImportErrorCode.HOST_DISCONNECTED,
         ImportErrorCode.HOST_UNRESPONSIVE,
     )
-    return code in host_tunnel_codes or status == 401
+    return code in host_tunnel_codes
+
+
+def _rejected_import_credential_hint(base_url: str) -> str:
+    """What to check when the server refuses the CLI's own credential (HTTP 401).
+
+    The override token, when set, takes precedence over a saved ``omnigent login``,
+    so a token minted elsewhere can refuse a login that would otherwise succeed.
+    """
+    from omnigent.chat import _REMOTE_AUTH_TOKEN_ENV
+
+    if os.environ.get(_REMOTE_AUTH_TOKEN_ENV, "").strip():
+        return (
+            f"The server rejected the token in {_REMOTE_AUTH_TOKEN_ENV}, which this CLI "
+            "sends instead of your `omnigent login`. Check which profile or workspace "
+            "minted it, then unset it or set a token for this server."
+        )
+    import urllib.parse
+
+    from omnigent.util.server_url import display_server_url
+
+    # The hint prints a copy-pasteable login command, so drop any URL userinfo.
+    parsed = urllib.parse.urlsplit(base_url)
+    display = display_server_url(parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl())
+    return (
+        "The server rejected the credential this CLI sent. Check which profile or "
+        "workspace minted it: a Databricks CLI profile (DATABRICKS_CONFIG_PROFILE, "
+        "DATABRICKS_HOST) for another workspace is not accepted here. "
+        f"If your login expired or was revoked, run `{cli_invocation()} login {display}`."
+    )
 
 
 # Older servers name the existing session only in the 409 message.
@@ -8237,9 +8267,11 @@ def import_session_command(
         if isinstance(result.raw_exc, ServerRejectionError):
             raise result.raw_exc
         fixes = "".join(f"\n    {command}" for command in result.fix_commands)
+        if result.http_status == 401:
+            fixes += f"\n{_rejected_import_credential_hint(base_url)}"
         raise _import_cli_error(
             f"{result.message or 'Import failed'}{fixes}",
-            host_related=_is_host_related_import_failure(result.code, result.http_status),
+            host_related=_is_host_related_import_failure(result.code),
         )
 
     # Distinct sessions are independent conversations on the server (their own
@@ -8279,6 +8311,7 @@ def import_session_command(
     failed_count = 0
     retryable_count = 0
     host_related = False
+    credential_rejected = False
     # Report in the caller's requested order, not worker completion order.
     for target in import_targets:
         sid = target[1]
@@ -8302,9 +8335,8 @@ def import_session_command(
             failed_count += 1
             if outcome.retryable:
                 retryable_count += 1
-            host_related = host_related or _is_host_related_import_failure(
-                outcome.code, outcome.http_status
-            )
+            host_related = host_related or _is_host_related_import_failure(outcome.code)
+            credential_rejected = credential_rejected or outcome.http_status == 401
             _echo_import_failure(f"Failed {sid}: ", outcome)
 
     click.echo(f"\nImported: {imported_count}")
@@ -8327,8 +8359,12 @@ def import_session_command(
                 "Run the same command again to retry; sessions already imported are skipped.",
                 err=True,
             )
+        credential_hint = (
+            f"\n{_rejected_import_credential_hint(base_url)}" if credential_rejected else ""
+        )
         raise _import_cli_error(
-            f"{failed_count} session(s) failed to import", host_related=host_related
+            f"{failed_count} session(s) failed to import{credential_hint}",
+            host_related=host_related,
         )
 
 

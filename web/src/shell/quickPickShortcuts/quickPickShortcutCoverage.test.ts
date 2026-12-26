@@ -109,6 +109,7 @@ describe("shortcuts that wait for quick_pick_palette", () => {
     const nativeChords = openSessionCommands({
       canAddAgent: true,
       pinnable: true,
+      factoryRoleCurrent: false,
       pinned: false,
       pinSaving: false,
       canShare: true,

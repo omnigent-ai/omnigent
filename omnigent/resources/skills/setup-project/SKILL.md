@@ -147,6 +147,9 @@ and reuse one that fits instead of adding another. A typical team is one
 engineer and a reviewer, plus a UI reviewer when the work is something people
 see.
 
+Don't duplicate a role for parallelism; let its main session start workers for
+independent tickets.
+
 This plan is the last question, asked as in section 2. Say the mandate is
 drafted, and that you'll show it with the team once they reply. Give a short
 plan: the scope, the first tickets you'd file, and each role you'd add or
@@ -259,7 +262,7 @@ went through, it has the `factory-mandate-proposal` block too.
 
    Only a proposal that went through has an id. If none did, leave this block
    out, and say in the paragraph why it was refused and what to do next. For
-   example, a project holds at most 50 proposals, so dismissing old ones under
+   example, a project holds at most 50 proposals, so rejecting old ones under
    the board's ⋯ menu → **Edit mandate** makes room. If only a revision was
    refused, show the last proposal that went through, and say in the paragraph
    which changes it doesn't have yet, why, and what to do next.

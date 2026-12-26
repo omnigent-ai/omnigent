@@ -38,6 +38,7 @@ class Feature(StrEnum):
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
+    CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
     SIBLING_ROOM_PRECHECK = "sibling_room_precheck"
@@ -65,6 +66,7 @@ class Feature(StrEnum):
     AUTOMATION_OVERLAP_QUEUE = "automation_overlap_queue"
     AUTOMATION_POLICIES = "automation_policies"
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
+    AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     SESSION_TIMERS = "session_timers"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     SESSION_LOOPS = "session_loops"
@@ -95,6 +97,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
+    SPACE_OPERATION_HISTORY = "space_operation_history"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -124,6 +127,9 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    COMMENT_SHARING = "comment_sharing"
+    TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
 
 
 class FeatureIntent(StrEnum):
@@ -159,6 +165,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="runner",
         review_by_release="0.27.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CHILD_QUESTIONS_TO_PARENT,
+        description="Offer informational child questions to their parent agent for 60 seconds",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(
@@ -375,6 +388,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.AUTOMATION_RANDOM_MINUTE,
+        description=(
+            "A new automation's default schedule runs at a random minute past 9:00, drawn "
+            "once per draft, so automations left at the default don't all start at once; "
+            "off, it runs at 9:00"
+        ),
+        owner="web",
+        review_by_release="0.34.0",
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.SESSION_LOOPS,
@@ -659,6 +683,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OPERATION_HISTORY,
+        description=(
+            "Each new Space document revision lists the operations of the revisions before it, "
+            "so a write checks for a retry from the newest revision alone. Turn on only once "
+            "every server reads that list"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SPACE_SHARING,
         description=(
             "Sharing spaces and their templates with people and groups. Off refuses new grants "
@@ -925,6 +961,39 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
         default_enabled=False,
     ),
+    FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.28.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.TERMINAL_REWIND_CONTINUATION,
+        description=(
+            "Let Claude Code's own /rewind in a native terminal move the session to a fork "
+            "that continues it: the fork copies the source's grants (at most 100) and at "
+            "most 10000 history items; the runner asks /v1/info before it forks"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
+        description=(
+            "Resume a dormant managed host once across server replicas: each resume claims "
+            "a shared lease, and a wake no request started skips a running sandbox whose "
+            "host is live on another replica"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1080,6 +1149,13 @@ def _serving_feature_enabled(feature: Feature) -> bool:
         return False
 
 
+def child_questions_to_parent_stamp() -> bool | None:
+    """The server's live child-question answer; absent outside a serving process."""
+    if _serving_feature_flags is None:
+        return None
+    return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
 def kms_envelope_writes_enabled() -> bool:
     """Whether an oversized credential write may request a new KMS data key."""
     return _serving_feature_enabled(Feature.KMS_ENVELOPE_WRITES)
@@ -1121,6 +1197,25 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def space_operation_history_enabled() -> bool:
+    """
+    Whether a new Space document revision lists the operations of the revisions before it.
+
+    Read on each revision write; off, revisions are written exactly as before.
+    """
+    return _serving_feature_enabled(Feature.SPACE_OPERATION_HISTORY)
+
+
+def managed_resume_single_flight_enabled() -> bool:
+    """
+    Whether a managed-host resume coordinates with other replicas, right now.
+
+    Read at each resume before any provider status call or lease write, so off adds
+    neither and resumes exactly as before.
+    """
+    return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:
