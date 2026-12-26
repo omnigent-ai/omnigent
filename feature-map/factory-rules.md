@@ -20,6 +20,8 @@ Only project owners can edit **Approvals**.
   Config visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages, ticket drafts and board scroll. Phone ticket overlays
   cover the main view. Config scroll is retained per project and section.
+  The last ticket/session panel is remembered per viewer and project, restored on initial
+  arrival or an in-app link (not Back or Forward), and forgotten when closed.
 - `contents`: Only the selected section is visible. Mandate shows the agent
   instructions; Stages shows the stages/review stage; Ticket kinds shows optional kinds and start guidance. Approvals shows approval rules. Agent teams shows reviewers and routing.
   Ownership & access shows the caller's access and, for Managers/owners, a bounded,
@@ -38,9 +40,19 @@ Only project owners can edit **Approvals**.
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
-  Agent & model, Team shows the effective harness and permission mode when
-  available. The owner can pick a supported mode, inherit the default, or
-  remove an unsupported mode with **Remove permission_mode**.
+  Agent & model, Team shows the assigned agent (or Project default) and its
+  effective harness separately, plus the permission mode when available.
+  The owner's Agent picker also edits the harness; only the owner can change
+  the permission mode. Picking an agent with a different effective harness resets
+  Model, Effort and Permission mode to Project default, or to a supported mode
+  when that harness requires an explicit choice. Plan → Codex resets to Project
+  default. Picking another agent on the same harness preserves these values. The owner
+  can inherit the default or remove an unsupported mode with
+  **Remove permission_mode**. Picking the project's agent default preserves an
+  explicit role mode when the effective harness stays the same. Placement repair clears a stale harness
+  override or pins the replacement agent's native harness when a different
+  concrete project harness would take over. It preserves compatible owner
+  modes and rejects an incompatible mode without changing the saved role.
   On pi-native, this picker and Project settings' **Default permission mode**
   offer only **Ask before Pi’s changes** (Omnigent's `ask` mode), and only when
   `/v1/harnesses` declares Pi's `factory_role_modes` entry. An older server
@@ -51,7 +63,11 @@ Only project owners can edit **Approvals**.
   100 with an explicit Load more agents control. Role-derived placements and agents
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
-  reject stale settings with Reload, and apply only at the next start. Unset agents
+  reject stale settings with Reload. Owner permission picker choices and observed
+  downgrades survive reconnects; observed escalations apply only to the live session.
+  A changed configured permission mode applies at the next initialization when it
+  belongs to the session's harness and narrows its stored mode. Use the session's
+  permission picker to widen its mode. Other settings apply at the next start. Unset agents
   inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
@@ -69,19 +85,30 @@ Only project owners can edit **Approvals**.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
 - In **Config → Approvals**, choose **Add approval** or **Edit** on a saved rule.
-  Name the approval, select ticket kinds, requester and risk, then choose whether
-  to show it only or ask before starting or completing. All filters in a group
-  must match. Any matching group is sufficient. **Save** writes one change and
-  **Cancel** discards it. **Delete** requires confirmation and retains history.
+  Name the approval. Use **+ Add** in **Conditions** to select one or more kinds, active stages, a requester
+  and label filters. Match a label by name or include its exact value. Suggestions
+  come from recent tickets. Without label-filter support, **Risk** replaces **Labels**.
+  On older servers returning format-2 work rules, approvals and ticket kinds are read-only.
+  Their saved Optional and Paused states remain visible; update the server to edit them.
+  Sign-offs, `needs-human` and `waiting` are reserved.
+  A ticket must meet every filter in a group, with any
+  selected kind and any selected stage. Empty stage selections match any stage.
+  A stage an approval uses cannot be removed or made an end stage until the owner
+  clears its approval references. **+ Add OR group** adds another way to match. No filters
+  means all tickets. Choose whether to ask before starting or before completing.
+  With stages selected, **Ask before starting** means when entering that stage, before
+  work there starts; **Ask before completing** means before leaving that stage.
+  Every format-3 approval is active. Optional, Paused and **Save and activate** are gone from editing.
+  **Save** writes one change and **Cancel** discards it. **Delete** requires confirmation and retains history.
   Owners can preview the software development template when no approvals are configured.
   Select approvals to see which ticket kinds **Apply template** will create. Existing
-  kinds and their instructions are preserved. Previously paused approvals stay paused
-  until the owner explicitly chooses **Save and activate**.
+  kinds and their instructions are preserved.
 - **Approvals** on a ticket shows applicable rules and recorded decisions.
-  Delegation is staged off by default. Only deployments enforcing compatible
-  readers and membership writers (including rollback targets) may supply
-  `app.state.factory_approval_writers_ready`. With that guarantee and built-in sharing,
-  owners select **Approvers** by exact role or named Editor or Manager. Any selected
+  Conditions follow the current ticket stage and labels. A filter never changes who can edit
+  a label. If edits make a rule stop matching, its decision stays recorded and
+  applies again when the ticket matches, unless the decision is withdrawn or reset.
+  With built-in sharing, owners select **Approvers** by role or named Editor or Manager.
+  Remove a selection with its ×. Any selected
   person can sign. Commit rules require the full reviewed SHA. The signer or owner
   can withdraw. Ticket edits preserve decisions. Policy changes reset the affected
   rule and membership changes reset all configured decisions. Unconfigured custom
@@ -117,8 +144,9 @@ the default route. Inside Home, toolbar actions refresh the Space, toggle commen
 `/space/:id`, switch the linked Space, or remove it; if the Space is deleted or unshared,
 Home shows a recovery notice with **Choose another space** and **Remove Home space** actions.
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
-the prompt closes if the Home space changes meanwhile.
-Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role) when the project has no other editors and that session is the viewer's own and not shared. Delivery registers that session as the viewer's space session, replacing its earlier registration, so later actions from the Space's other surfaces also go to it, including after the Home link is removed or Factory is turned off.
+the prompt closes if the Home space changes meanwhile. Removal checks that Home is
+still the one shown; if it changed, it stays linked and the current Home appears instead.
+Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
 closes it. That draft is the one the session's chat panel on the board keeps, not the session
@@ -137,18 +165,37 @@ read of a project, the viewer is asked: Allow is remembered in this browser for 
 versions of a space the viewer owns and for the current version of anyone else's (Space details lists **Ask again** to forget it), Don't allow lasts for the
 page load, and Not now (closing the prompt) refuses that call and asks again on the next one. While the Home tab is hidden, the Space's ticket calls fail as unavailable and read nothing.
 
-When Spaces are on and the project has no other editors (no Edit or Manage grant to
-another user), the Lead offers a "<project name> overview" Space for the Home tab. It builds the
-Space when none is linked, declares `tickets.read` only if the page needs ticket data, publishes
+When Spaces are on, including when the project has Editor or Manager shares,
+the Lead offers a "<project name> overview" Space for the Home tab. It builds the
+Space when none is linked, declares `tickets.read` only on an unshared project if the page needs ticket data, publishes
 it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
 overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
 events), for the project's owner: the Space must be the owner's, published and not a template,
 and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
-Space; it never deletes it. An open board without a Home space re-reads the project's settings
-on its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about
-30 seconds without a reload. A shared project gets no Home space guidance from the Lead.
+Space; it never deletes it. An open board without a Home space re-reads the project's settings on
+its existing 30 s clock (owners with Spaces on only), so the Home tab appears within about 30
+seconds without a reload. An owner's displayed board also keeps a settings connection to its
+project's updates route (`changes: ["settings"]`, on a watch that carries no tickets) while the
+board is visible, when the server advertises `factory_project_settings_changes`. The server admits
+that opt-in only for the project's live owner: Factory must be on for the viewer in memory before
+any project read. A socket is either a ticket socket or a settings socket. Settings are admitted
+only on a socket with no ticket watches; an admitted settings subscription ignores ticket
+interests until a settings-only watch with `changes: []` unsubscribes it. Ownership is always
+enforced. One process-level settings listener, registered at app setup, dispatches each committed
+settings write (settings, stage edits, identity retirement) on the event loop to that project's
+admitted sockets only, in bounded batches per callback. The connection sends `settings_changed` to
+them, and the board re-reads on it and again when the connection reopens. Cleanup disables the
+project, so its subscriptions end with 4020 instead of receiving a frame. Writes made on another
+server are not pushed. The 30 s clock picks them up only while no Home space is linked; otherwise
+they show on the board's next settings read, such as a reopen or reload. A refused or ended
+subscription closes with the application code 4020, and the web settings socket stays stopped on
+it until its watchers or project change. Factory turned off for the deployment or the owner ends a
+subscription at its heartbeat, or when a pending hint is dispatched, with the same code. A failed
+ownership check closes with 1011, and the reconnect re-reads settings when it reopens. The
+subscription itself runs no periodic settings poll. Other viewers never opt in. Ticket writes
+don't push a project-level frame yet. Shared projects receive the same Home guidance. Current, uncapped roles can read and maintain only the linked Home through the shared-project exception; owner-wide Space listing and non-Home reads, records, publishing and deletion remain owner-private. Before linking, only the current Lead can create a new Home candidate, show it beside its own session, upload revisions and publish it once. The server records the candidate's project and creating session; publication closes this build exception until the Lead links the Space as Home. Other roles cannot create or build unlinked candidates. Revisions that roles write through the shared-project exception cannot declare `sessions.read` or `tickets.read`.
 
 The Lead builds a Home page unique to the project's mandate, not another Board view. It writes the page's own Space records and keeps both the page and its data current as the project progresses. When there is no data yet, the page uses the space skill's illustrated empty-state pattern to explain Home and what will appear. The SDK exposes `client.ui.visible` and `client.ui.onVisibilityChange` so pages can respond when shown or hidden; older hosts may not provide them. Tests: `tests/factory/test_role_guidance.py`, `tests/spaces/test_space_skill.py`, and `web/src/spaces/sdk/omnigentSdkRuntimeSource.test.ts`.
 
