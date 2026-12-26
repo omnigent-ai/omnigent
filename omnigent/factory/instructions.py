@@ -443,15 +443,35 @@ class FactoryInstructionsProvider:
                         )
                     }
                     store = self._runtime.conversation_store
-                    if store is None or not store.set_labels_if_match(
+                    conflict = OmnigentError(
+                        "The role permission mode changed during initialization; retry",
+                        code=ErrorCode.CONFLICT,
+                    )
+                    if store is None:
+                        raise conflict
+                    # Commit the args first so a label conflict only undoes this init's own write.
+                    args_changed = args != conversation.terminal_launch_args
+                    if args_changed and not store.set_labels_if_match(
                         conversation.id,
-                        expected,
-                        updates,
+                        {},
+                        {},
                         terminal_launch_args=args,
                         expected_terminal_launch_args=conversation.terminal_launch_args,
                     ):
+                        raise conflict
+                    args_check = (
+                        {}
+                        if args_changed
+                        else {
+                            "terminal_launch_args": args,
+                            "expected_terminal_launch_args": conversation.terminal_launch_args,
+                        }
+                    )
+                    if not store.set_labels_if_match(
+                        conversation.id, expected, updates, **args_check
+                    ):
                         if (
-                            store is not None
+                            args_changed
                             and harness in ROLE_PERMISSION_MODE_LABELS
                             and resolved_mode is not None
                         ):
@@ -464,7 +484,6 @@ class FactoryInstructionsProvider:
                                 )
                                 != args
                             ):
-                                # A label conflict may follow a committed widening of the args.
                                 if not store.set_labels_if_match(
                                     conversation.id,
                                     {},
@@ -476,10 +495,7 @@ class FactoryInstructionsProvider:
                                         "Launch args changed for %s; skipped restoring stale init",
                                         conversation.id,
                                     )
-                        raise OmnigentError(
-                            "The role permission mode changed during initialization; retry",
-                            code=ErrorCode.CONFLICT,
-                        )
+                        raise conflict
                     launch.permission_labels = updates
                 if harness in ROLE_PERMISSION_MODE_LABELS:
                     launch.permission_launch_args = args

@@ -12453,8 +12453,8 @@ def _session_live_permission_mode(
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    Claude uses its report, Codex uses the shared confirmed-preset resolver, and Genie
-    uses its launch flags.
+    Claude's report wins over its launch flags. Codex uses the shared confirmed-preset
+    resolver, and Genie uses its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :param agent: The session's already-loaded agent, when available.

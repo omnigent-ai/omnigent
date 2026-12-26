@@ -907,27 +907,49 @@ async def test_role_init_reapplies_saved_mode(
         widening_race = (
             harness == "claude-native" and configured == "auto" and configuration_source == "role"
         )
+        if widening_race:
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": "auto"},
+            )
+            store.update_conversation(
+                session.id, terminal_launch_args=role_permission_args(harness, "plan")
+            )
+            store.set_labels(
+                session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: "plan", mode_label: "plan"}
+            )
+            stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
+            # Init B wins; init A's stale args compare must not undo B's committed result.
+            await initialize()
+            winner = store.get_conversation(session.id)
+            assert winner is not None
+            assert winner.terminal_launch_args == role_permission_args(harness, "auto")
+            assert (
+                json.loads(winner.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])["configured_mode"]
+                == "auto"
+            )
+            assert winner.labels["omnigent.claude_native.launch_permission_mode"] == "auto"
+            with pytest.raises(OmnigentError, match="changed during initialization"):
+                await session_instructions.session_init_payload_with_window(
+                    build_runner_session_init_payload(stale, server_version="1.0"), stale
+                )
+            after_stale = store.get_conversation(session.id)
+            assert after_stale is not None
+            assert after_stale.terminal_launch_args == winner.terminal_launch_args
+            assert after_stale.labels == winner.labels
+            # Start the separate owner-choice race from Plan again.
+            store.update_conversation(
+                session.id, terminal_launch_args=role_permission_args(harness, "plan")
+            )
+            stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
         with monkeypatch.context() as patch:
             if widening_race:
-                identities.update_identity(
-                    project_id,
-                    role.id,
-                    actor_user_id=None,
-                    session_overrides={"permission_mode": "auto"},
-                )
-                store.update_conversation(
-                    session.id, terminal_launch_args=role_permission_args(harness, "plan")
-                )
-                store.set_labels(
-                    session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: "plan", mode_label: "plan"}
-                )
-                stale = dataclasses.replace(
-                    store.get_conversation(session.id), agent_id="agent_instr"
-                )
                 person_labels = role_person_permission_labels(stale, "plan", fresh="auto")
                 reconcile = store.set_labels_if_match
 
-                def pick_before_init(
+                def pick_before_labels(
                     session_id: str,
                     expected: dict[str, str | None],
                     updates: dict[str, str],
@@ -937,7 +959,7 @@ async def test_role_init_reapplies_saved_mode(
                         store.set_labels(session_id, person_labels)
                     return reconcile(session_id, expected, updates, **kwargs)
 
-                patch.setattr(store, "set_labels_if_match", pick_before_init)
+                patch.setattr(store, "set_labels_if_match", pick_before_labels)
             else:
                 store.set_labels(
                     session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed, mode_label: changed}
