@@ -34,6 +34,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.debug_logging import StageTimings, debug_event
 from omnigent.entities import (
     Conversation,
@@ -117,6 +118,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.routes._content_type import (
     require_json_content_type,
     require_octet_stream_content_type,
@@ -4886,19 +4888,31 @@ def register_resources_routes(
         :param after: The ``last_id`` (PR URL) of the previous page.
         :returns: A page of linked PRs in display order.
         """
-        await _validate_session(session_id, request, LEVEL_READ)
-        after = after or None
-        if pull_request_store is None:
-            return SessionPullRequestList()
-        try:
-            page = await asyncio.to_thread(
-                pull_request_store.list_page, session_id, limit=limit, after_url=after
-            )
-        except LookupError as exc:
-            raise HTTPException(
-                status_code=400, detail="`after` is not a pull request linked to this session"
-            ) from exc
-        return server_prs.list_page(page)
+        user_id = _get_user_id(request, auth_provider)
+
+        def _read_page() -> SessionPullRequestList:
+            # Authorization and the stored PRs can share one checkout per engine.
+            with shared_read_scope():
+                access = require_access_and_level_sync(
+                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                )
+                conv = access.conversation or conversation_store.get_conversation(session_id)
+                if conv is None:
+                    raise _session_not_found()
+                if pull_request_store is None:
+                    return SessionPullRequestList()
+                try:
+                    page = pull_request_store.list_page(
+                        session_id, limit=limit, after_url=after or None
+                    )
+                except LookupError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="`after` is not a pull request linked to this session",
+                    ) from exc
+            return server_prs.list_page(page)
+
+        return await asyncio.to_thread(_read_page)
 
     @router.delete("/sessions/{session_id}/pull-requests", response_model=SessionPullRequestList)
     async def unlink_session_pull_request(
