@@ -376,6 +376,7 @@ from omnigent.server.routes._sessions.helpers import (
     _handle_advise_models_mcp,
     _HostRunnerStopAttempt,
     _inheritable_parent_runner_id,
+    _inherited_parent_acp_permission_mode,
     _inherited_parent_permission_launch_args,
     _invalidate_runner_backed_snapshot_state,
     _is_acp_executor_harness,
@@ -10179,11 +10180,15 @@ async def _forward_event_to_runner(
                     extra={"session_id": session_id},
                 )
 
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_TURN_KEYS
     from omnigent.tools.browser_agent_tools import (
         browser_agent_tools_turn_flag,
         host_chrome_turn_flag,
     )
 
+    # The ACP mode is server-owned; runners that read it from the turn trust these keys.
+    for key in ACP_PERMISSION_MODE_TURN_KEYS:
+        forwarded_data.pop(key, None)
     # Flatten SessionEventInput {type, data} into the runner's
     # discriminated-union shape {type, ...data_fields}. The runner's
     # POST handler expects the harness event shape, not the
@@ -15319,6 +15324,36 @@ def _spec_pins_launch_mode(spec: AgentSpec, launch_args: list[str] | None) -> bo
     return owner_mode is not None and owner_mode == spec.executor.config.get("permission_mode")
 
 
+def _person_creates_top_level(
+    request: Request,
+    body: SessionCreateInput,
+    *,
+    created_by: Conversation | None,
+    created_by_scheduled_task_id: str | None,
+    identity_source_session_id: str | None,
+    continuation: Conversation | None,
+    role_session: RoleSessionRequest | None,
+    approval_required: bool,
+) -> bool:
+    """Whether a person creates this top-level session in person, e.g. from New Chat.
+
+    Not an agent, automation, child, worker, identity, continuation or role session, and
+    not one whose actions need approval.
+    """
+    from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+
+    return (
+        not request_from_agent(request)
+        and body.parent_session_id is None
+        and created_by is None
+        and created_by_scheduled_task_id is None
+        and identity_source_session_id is None
+        and continuation is None
+        and role_session is None
+        and not approval_required
+    )
+
+
 async def _create_session_from_existing_agent(
     conversation_store: ConversationStore,
     agent_store: AgentStore,
@@ -16077,9 +16112,19 @@ async def _create_session_from_existing_agent(
                 selected_harness, body.permission_mode
             )
         else:
+            person_top_level = _person_creates_top_level(
+                request,
+                body,
+                created_by=created_by,
+                created_by_scheduled_task_id=created_by_scheduled_task_id,
+                identity_source_session_id=identity_source_session_id,
+                continuation=continuation,
+                role_session=role_session,
+                approval_required=approval_required,
+            )
             try:
                 permission_launch_args = created_session_launch_args(
-                    selected_harness, body.permission_mode
+                    selected_harness, body.permission_mode, person_top_level=person_top_level
                 )
             except ValueError as exc:
                 raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
@@ -16489,6 +16534,36 @@ async def _create_session_from_existing_agent(
             for mode, flags in PERMISSION_LAUNCH_ARGS[selected_harness].items()
             if flags == validated_launch_args
         )
+    # A client's ACP label was dropped by _reject_server_reserved_label_seed; the mode is
+    # the validated permission_mode or the parent's.
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        ACP_PERMISSION_MODES,
+    )
+
+    acp_permission_mode = body.permission_mode
+    # A sub-agent nothing configured starts in its parent's mode; its spec's own mode wins.
+    if (
+        acp_permission_mode is None
+        and inherits_modes
+        and needs_launch_args_from_spec
+        and _spec_leaves_permission_mode_open(own_spec)
+    ):
+        acp_permission_mode = await asyncio.to_thread(
+            _inherited_parent_acp_permission_mode,
+            _parent_for_routing,
+            selected_harness,
+            child_host_id=body.host_id,
+            shares_parent_runner=parent_runner_id is not None,
+            conversation_store=conversation_store,
+            factory_active=lambda: (
+                factory_active
+                if factory_active is not None
+                else _worker_factory_active(request, launch_project, _parent_for_routing)
+            ),
+        )
+    if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
+        initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 
@@ -17192,6 +17267,28 @@ def _create_session_from_bundle(
             # A child never runs Genie unflagged, which means full access.
             terminal_launch_args = genie_agent_created_launch_args(terminal_launch_args)
         metadata = metadata.model_copy(update={"terminal_launch_args": terminal_launch_args})
+        acp_permission_mode = (
+            _inherited_parent_acp_permission_mode(
+                parent,
+                _spec_harness(spec),
+                child_host_id=metadata.host_id,
+                shares_parent_runner=runner_id is not None,
+                conversation_store=conversation_store,
+                factory_active=lambda: (
+                    request is not None and _worker_factory_active(request, project, parent)
+                ),
+            )
+            if _spec_leaves_permission_mode_open(spec)
+            else None
+        )
+        if acp_permission_mode is not None:
+            from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+            labels = {
+                **(metadata.labels or {}),
+                ACP_PERMISSION_MODE_LABEL_KEY: acp_permission_mode,
+            }
+            metadata = metadata.model_copy(update={"labels": labels})
     elif metadata.terminal_launch_args is None:
         # Top-level bundle create (the ``omnigent run <dir>`` shape): honor the
         # spec's explicit bypass opt-ins (e.g. codex-native ``yolo: true``);

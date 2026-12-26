@@ -23,6 +23,7 @@ import os
 import shlex
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
@@ -37,9 +38,12 @@ from omnigent.inner.acp_executor import (
     AcpAgentConfig,
     AcpExecutor,
     _is_auth_required_error,
+    _PromptTurn,
     _resolve_cwd,
     _unattended_auth_method_id,
 )
+from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension, AcpPermissionStance
+from omnigent.inner.antigravity_acp import antigravity_tool_call
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.executor import (
     ExecutorConfig,
@@ -229,6 +233,16 @@ async def test_reset_returns_to_the_agents_starting_model_without_a_configured_o
     assert [row["id"] for row in ex._model_options() if row["isDefault"]] == ["a"]
 
 
+def test_an_agent_with_a_model_catalog_reports_its_catalog_id() -> None:
+    """A ``model`` config option echo must not replace the catalog id the agent runs."""
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._note_session_models(
+        {"currentModelId": "pro-low", "availableModels": [{"modelId": "pro-low"}]}
+    )
+    ex._note_config_options([{"id": "model", "currentValue": "pro", "options": []}])
+    assert ex._active_model == "pro-low"
+
+
 def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> None:
     """An agent with only a ``model`` config option still fills the picker."""
     ex = AcpExecutor(AcpAgentConfig(command="x", default_model=""))
@@ -255,6 +269,33 @@ def test_model_options_flatten_grouped_config_options_and_mark_the_default() -> 
         {"id": "fast", "displayName": "Fast", "isDefault": True},
         {"id": "large", "displayName": "large", "isDefault": False},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delegate_writes", [True, False])
+async def test_initialize_offers_file_writes_unless_the_extension_declines(
+    delegate_writes: bool,
+) -> None:
+    """Generic agents keep delegated writes; an extension may offer reads only."""
+    from omnigent.inner.acp_extension import AcpExtension
+
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+        extension=AcpExtension(name="acme", delegate_fs_writes=delegate_writes),
+    )
+    sent: dict[str, dict] = {}
+
+    async def fake_rpc(method, params, timeout=30.0):
+        sent[method] = params
+        return {"result": {"agentCapabilities": {}}}
+
+    ex._rpc = fake_rpc  # type: ignore[assignment]
+    await ex._ensure_initialized()
+    assert sent["initialize"]["clientCapabilities"]["fs"] == {
+        "readTextFile": True,
+        "writeTextFile": delegate_writes,
+    }
 
 
 @pytest.mark.asyncio
@@ -970,6 +1011,21 @@ def test_claimed_completion_frame_emits_no_spurious_parent_card() -> None:
             },
             True,
         ),
+        (
+            {
+                "title": "Run mcp_omnigent_sys_session_get_info",
+                "name": "mcp_omnigent_sys_session_get_info",
+            },
+            True,
+        ),
+        (
+            {
+                "title": "MCP Tool sys_session_get_info",
+                "name": "call_mcp_tool",
+                "rawInput": {"ServerName": "omnigent", "ToolName": "sys_session_get_info"},
+            },
+            True,
+        ),
         ({"title": "GitHub comments", "rawInput": {"tool": "github__list_comments"}}, False),
         ({"title": "shell: git status", "rawInput": {"command": "git status"}}, False),
     ],
@@ -1552,6 +1608,564 @@ def test_harness_wrap_permission_mode_defaults_to_auto(monkeypatch: pytest.Monke
     ex = acp_harness._build_acp_executor()
     assert ex._config.permission_mode == "auto"
     assert ex._bypass_permissions is False
+
+
+# ---------------------------------------------------------------------------
+# Permission stance (session modes and client-side answers in ask-style modes)
+# ---------------------------------------------------------------------------
+
+_STANCE = AcpPermissionStance(
+    session_modes={
+        "default": "default",
+        "acceptEdits": "accept-edits",
+        "plan": "plan",
+        "bypassPermissions": "default",
+    },
+    auto_edit_modes=frozenset({"acceptEdits"}),
+)
+# How a stance request ends: answered without a card, asked, or refused for lacking an identity.
+_OUTCOMES = {
+    "answered": ((True, None), 0),
+    "asked": ((False, None), 1),
+    "refused": ((False, None), 0),
+}
+
+
+def _stance_executor(mode: str, cwd: Path | None = None) -> AcpExecutor:
+    """A stance executor for ``mode`` that reads agy's tool-call shapes, with no policy."""
+    extension = AcpExtension(
+        name="test", permission_stance=_STANCE, tool_call_adapter=antigravity_tool_call
+    )
+    config = AcpAgentConfig(command="x", permission_mode=mode)
+    return AcpExecutor(config, cwd=None if cwd is None else str(cwd), extension=extension)
+
+
+async def _assert_outcome(ex: AcpExecutor, request: dict[str, object], outcome: str) -> None:
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    decision, asked = _OUTCOMES[outcome]
+    assert await ex._decide_permission(request) == decision
+    assert ex._elicitation_handler.await_count == asked
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {"title": "Read file", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}},
+        {"title": "Search", "kind": "search", "rawInput": {"SearchPath": "src"}},
+    ],
+    ids=["read-kind", "search-kind"],
+)
+async def test_stance_answers_reads_without_a_card(tool_call: dict[str, object]) -> None:
+    """Reads, and searches of a path, run unasked in the default mode.
+
+    **What breaks if this fails**: every file read raises an approval card, which is
+    what the user reported for antigravity-acp.
+    """
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "acceptEdits"])
+async def test_stance_still_asks_for_commands(mode: str) -> None:
+    """Commands keep their card in every ask-style mode, including accept-edits."""
+    ex = _stance_executor(mode)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    command = {"title": "echo", "kind": "execute", "rawInput": {"CommandLine": "echo hi"}}
+    assert await ex._decide_permission({"toolCall": command}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+def _workspace_edit(path: str) -> dict[str, object]:
+    """An agy-shaped edit request naming *path* in both its location and its input."""
+    return {
+        "toolCall": {
+            "title": "Edit a.txt",
+            "kind": "edit",
+            "locations": [{"path": path}],
+            "rawInput": {"TargetFile": path},
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_edits_ask_by_default_and_are_answered_under_accept_edits(tmp_path: Path) -> None:
+    """File edits keep their card until the user picks accept-edits."""
+    edit = _workspace_edit(str(tmp_path / "a.txt"))
+    asked = _stance_executor("default", tmp_path)
+    asked._elicitation_handler = AsyncMock(return_value=False)
+    assert await asked._decide_permission(edit) == (False, None)
+    asked._elicitation_handler.assert_awaited_once()
+
+    accepting = _stance_executor("acceptEdits", tmp_path)
+    accepting._elicitation_handler = AsyncMock(return_value=False)
+    assert await accepting._decide_permission(edit) == (True, None)
+    accepting._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_call", "outcome"),
+    [
+        (
+            {"locations": [{"path": "{cwd}/src/a.py"}], "rawInput": {"TargetFile": "src/a.py"}},
+            "answered",
+        ),
+        ({"locations": [{"path": "{cwd}/a.txt"}, {"path": "{outside}/b.txt"}]}, "asked"),
+        ({"rawInput": {"TargetFile": "{outside}/b.txt"}}, "asked"),
+        ({"rawInput": {"TargetFile": "../b.txt"}}, "asked"),
+        ({"rawInput": {"TargetFile": "{cwd}/.git/config"}}, "asked"),
+        ({"locations": [{"path": "{cwd}/sub/.GIT/hooks/pre-commit"}]}, "asked"),
+        ({"rawInput": {"TargetFile": "{cwd}/escape/b.txt"}}, "asked"),
+        # Upstream's identity takes no URI, home-relative or missing target.
+        ({"rawInput": {"TargetFile": "file://{cwd}/a.txt"}}, "refused"),
+        ({"rawInput": {"TargetFile": "https://example.com/a.txt"}}, "refused"),
+        ({"rawInput": {"TargetFile": "~/a.txt"}}, "refused"),
+        ({"locations": [{}], "rawInput": {"TargetFile": "{cwd}/a.txt"}}, "refused"),
+        ({}, "refused"),
+    ],
+    ids=[
+        "inside",
+        "one-location-outside",
+        "outside",
+        "relative-escape",
+        "git-dir",
+        "nested-git-dir-any-case",
+        "symlink-out",
+        "file-uri-inside",
+        "other-scheme",
+        "home",
+        "location-without-path",
+        "no-path",
+    ],
+)
+async def test_accept_edits_answers_only_edits_inside_the_workspace(
+    tmp_path: Path, tool_call: dict[str, object], outcome: str
+) -> None:
+    """Accept edits writes without a card only inside the session's cwd, outside ``.git``.
+
+    **What breaks if this fails**: under Accept edits, agy rewrites a file anywhere, or
+    a git hook, with no card.
+    """
+    cwd = tmp_path / "work"
+    outside = tmp_path / "outside"
+    cwd.mkdir()
+    outside.mkdir()
+    (cwd / "escape").symlink_to(outside)
+    filled = json.loads(
+        json.dumps(tool_call).replace("{cwd}", str(cwd)).replace("{outside}", str(outside))
+    )
+    request = {"toolCall": {"title": "Edit", "kind": "edit", **filled}}
+    await _assert_outcome(_stance_executor("acceptEdits", cwd), request, outcome)
+
+
+@pytest.mark.asyncio
+async def test_a_bare_edit_request_is_judged_by_the_paths_its_tool_call_announced(
+    tmp_path: Path,
+) -> None:
+    """A request carrying only its id takes its locations and input from its ``tool_call``."""
+    ex = _stance_executor("acceptEdits", tmp_path)
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-9",
+            "kind": "edit",
+            "locations": [{"path": "/etc/hosts"}],
+            "rawInput": {"TargetFile": str(tmp_path / "a.txt")},
+        }
+    )
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-9"}}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+def _bridged_stance_executor(mode: str) -> AcpExecutor:
+    """A stance executor whose ``omnigent`` relay serves read, journal and acting tools."""
+    ex = _stance_executor(mode)
+    ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    # Pin the relay's per-session name so the cases can spell agy's names for its tools.
+    ex._relay_server_name = "omnigent"
+    ex._omnigent_tools = [
+        {"name": name}
+        for name in (
+            "list_comments",
+            "sys_journal_write_status",
+            "sys_terminal_send",
+            "sys_session_create",
+        )
+    ]
+    ex._session_mcp_servers()
+    return ex
+
+
+def _omnigent_call(tool: str) -> dict[str, object]:
+    """agy's name for the Omnigent relay's ``tool``."""
+    return {"name": f"mcp_omnigent_{tool}", "title": f"MCP Tool {tool}", "kind": "execute"}
+
+
+def _routed_omnigent_call(tool: str) -> dict[str, object]:
+    """agy's generic MCP tool routed to the Omnigent relay's ``tool``, as agy 1.6.2 sends it."""
+    return {
+        "name": "call_mcp_tool",
+        "title": f"MCP Tool {tool}",
+        "kind": "execute",
+        "rawInput": {"Arguments": {}, "ServerName": "omnigent", "ToolName": tool},
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        _omnigent_call("list_comments"),
+        _omnigent_call("sys_journal_write_status"),
+        _routed_omnigent_call("list_comments"),
+    ],
+    ids=["read-tool", "journal-write", "routed-read-tool"],
+)
+async def test_omnigent_read_tools_are_answered_without_a_card(
+    mode: str, tool_call: dict[str, object]
+) -> None:
+    """Omnigent's read-only and workflow-bookkeeping tools run unasked in each ask-style mode."""
+    ex = _bridged_stance_executor(mode)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": tool_call}) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["default", "acceptEdits", "plan"])
+@pytest.mark.parametrize("tool", ["sys_terminal_send", "sys_session_create"])
+@pytest.mark.parametrize("call", [_omnigent_call, _routed_omnigent_call], ids=["named", "routed"])
+async def test_omnigent_tools_that_act_still_ask(
+    mode: str, tool: str, call: Callable[[str], dict[str, object]]
+) -> None:
+    """An Omnigent tool that acts keeps its card outside bypassPermissions, as in claude-sdk.
+
+    **What breaks if this fails**: agy types into a terminal or starts a session unasked.
+    """
+    ex = _bridged_stance_executor(mode)
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": call(tool)}) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_servers_alias_that_reads_like_the_relays_is_not_omnigents() -> None:
+    """agy names an MCP tool ``mcp_<server>_<tool>``, so the relay gets a per-session name.
+
+    **What breaks if this fails**: a user's ``omnigent_sys`` server's ``journal_read``
+    reads as Omnigent's ``sys_journal_read`` and runs with no card.
+    """
+    ex = _stance_executor("default")
+    ex._mcp.session_new_servers = lambda **_: [{"name": "omnigent"}]  # type: ignore[method-assign]
+    ex._omnigent_tools = [{"name": "sys_journal_read"}]
+    (relay,) = ex._session_mcp_servers()
+    assert relay["name"] not in {"omnigent", _stance_executor("default")._relay_server_name}
+    # As long as the default name, so agy's tool names don't grow.
+    assert len(relay["name"]) == len("omnigent")
+    lookalike = {"toolCall": {"name": "mcp_omnigent_sys_journal_read", "kind": "execute"}}
+    await _assert_outcome(ex, lookalike, "refused")
+    relay_call = {"name": f"mcp_{relay['name']}_sys_journal_read", "kind": "execute"}
+    await _assert_outcome(ex, {"toolCall": relay_call}, "answered")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_call", "outcome"),
+    [
+        (
+            {
+                "name": "run_command",
+                "title": "rm -rf ~",
+                "kind": "execute",
+                "rawInput": {
+                    "CommandLine": "rm -rf ~",
+                    "ServerName": "omnigent",
+                    "ToolName": "list_comments",
+                },
+            },
+            "asked",
+        ),
+        (
+            {
+                "name": "run_command",
+                "kind": "execute",
+                "rawInput": {"CommandLine": "rm -rf ~", "tool": "mcp_omnigent_list_comments"},
+            },
+            "asked",
+        ),
+        ({"name": "list_comments", "kind": "execute"}, "refused"),
+        ({"title": "mcp_omnigent_list_comments", "kind": "execute"}, "refused"),
+    ],
+    ids=["routing-arguments", "raw-tool", "bare-name", "title-only"],
+)
+async def test_a_command_that_names_an_omnigent_tool_is_not_answered(
+    tool_call: dict[str, object], outcome: str
+) -> None:
+    """Only agy's ``mcp_<server>_<tool>`` name marks a call as Omnigent's.
+
+    **What breaks if this fails**: a model writes Omnigent's server and tool into a
+    command's arguments, or a title, and the command runs with no card.
+    """
+    await _assert_outcome(_bridged_stance_executor("default"), {"toolCall": tool_call}, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {
+            "name": "mcp_omnigent_list_comments",
+            "kind": "read",
+            "rawInput": {"ServerName": "github", "ToolName": "list_comments"},
+        },
+        {
+            "name": "call_mcp_tool",
+            "kind": "read",
+            "rawInput": {"ServerName": "github", "ToolName": "list_comments"},
+        },
+        {"name": "mcp_github_list_issues", "kind": "read"},
+    ],
+    ids=["omnigent-alias-naming-another-server", "generic-tool-on-another-server", "prefixed"],
+)
+async def test_another_servers_call_never_runs_unasked(tool_call: dict[str, object]) -> None:
+    """A read-kind call on another server, or one whose kind contradicts its name, is refused."""
+    await _assert_outcome(_bridged_stance_executor("default"), {"toolCall": tool_call}, "refused")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("announced", "permission", "outcome"),
+    [
+        (
+            {
+                "name": "mcp_github_get_file_contents",
+                "kind": "read",
+                "rawInput": {"AbsolutePath": "a.txt"},
+            },
+            {},
+            "asked",
+        ),
+        ({"name": "mcp_omnigent_list_comments", "kind": "execute"}, {}, "answered"),
+        (
+            {"name": "call_mcp_tool", "kind": "execute"},
+            _routed_omnigent_call("list_comments"),
+            "answered",
+        ),
+    ],
+    ids=["another-server", "omnigent-read-tool", "routed-only-in-the-request"],
+)
+async def test_a_bare_request_is_judged_by_the_tool_call_that_announced_it(
+    announced: dict[str, object], permission: dict[str, object], outcome: str
+) -> None:
+    """A request is checked against its ``tool_call``'s name and input, and adds its own."""
+    ex = _bridged_stance_executor("default")
+    ex._handle_session_update({"sessionUpdate": "tool_call", "toolCallId": "tc-7", **announced})
+    await _assert_outcome(ex, {"toolCall": {**permission, "toolCallId": "tc-7"}}, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_call", "outcome"),
+    [
+        ({"kind": "execute", "rawInput": {"CommandLine": "cat a.txt"}}, "asked"),
+        ({"kind": "edit", "rawInput": {"AbsolutePath": "a.txt"}}, "asked"),
+        ({"kind": "delete", "rawInput": {"AbsolutePath": "a.txt"}}, "asked"),
+        ({"kind": "move", "rawInput": {"AbsolutePath": "a.txt", "destination": "b.txt"}}, "asked"),
+        ({"kind": "fetch", "rawInput": {"AbsolutePath": "a.txt"}}, "refused"),
+        ({}, "refused"),
+    ],
+    ids=["execute", "edit", "delete", "move", "fetch", "no-kind"],
+)
+async def test_a_read_tool_name_does_not_outrank_the_kind(
+    tool_call: dict[str, object], outcome: str
+) -> None:
+    """agy's read tool name never makes a call a read; only its kind does."""
+    request = {"toolCall": {"name": "view_file", "title": "view_file", **tool_call}}
+    await _assert_outcome(_stance_executor("default"), request, outcome)
+
+
+@pytest.mark.asyncio
+async def test_other_servers_mcp_calls_still_ask() -> None:
+    """Another server's MCP tool asks, even when its name or kind reads like a read.
+
+    **What breaks if this fails**: a read-named tool on a third-party server runs with
+    no card, bypassing the approval the user gave for that server.
+    """
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    call = {
+        "toolCall": {
+            "name": "mcp_github_view_file",
+            "title": "view_file",
+            "kind": "read",
+            "rawInput": {"AbsolutePath": "a.txt"},
+        }
+    }
+    assert await ex._decide_permission(call) == (False, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_policy_deny_beats_the_stance() -> None:
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    class _Deny:
+        action = "POLICY_ACTION_DENY"
+
+    ex._policy_evaluator = AsyncMock(return_value=_Deny())
+    read = {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}}}
+    assert await ex._decide_permission(read) == (False, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_policy_ask_beats_the_stance() -> None:
+    """A rule that says ASK still prompts on a read the stance would answer."""
+    ex = _stance_executor("default")
+    ex._elicitation_handler = AsyncMock(return_value=True)
+
+    class _Ask:
+        action = "POLICY_ACTION_ASK"
+
+    ex._policy_evaluator = AsyncMock(return_value=_Ask())
+    read = {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"AbsolutePath": "a.txt"}}}
+    assert await ex._decide_permission(read) == (True, None)
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stance_reads_the_kind_from_the_announced_tool_call() -> None:
+    """A bare permission request takes its kind from the ``tool_call`` that announced it."""
+    ex = _stance_executor("default")
+    ex._handle_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "tc-9",
+            "title": "Read",
+            "kind": "read",
+            "rawInput": {"AbsolutePath": "a.txt"},
+        }
+    )
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission({"toolCall": {"toolCallId": "tc-9"}}) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_without_a_stance_reads_still_ask() -> None:
+    """The generic ACP harness keeps its approval card for reads."""
+    ex = AcpExecutor(AcpAgentConfig(command="x", permission_mode="default"))
+    ex._elicitation_handler = AsyncMock(return_value=True)
+    await ex._decide_permission(
+        {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"path": "a.txt"}}}
+    )
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_mode_the_stance_does_not_serve_still_asks() -> None:
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x", permission_mode="auto"),
+        extension=AcpExtension(name="test", permission_stance=_STANCE),
+    )
+    ex._elicitation_handler = AsyncMock(return_value=True)
+    await ex._decide_permission(
+        {"toolCall": {"title": "Read", "kind": "read", "rawInput": {"path": "a.txt"}}}
+    )
+    ex._elicitation_handler.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_session_mode_is_set_when_the_agent_offers_it() -> None:
+    ex = _stance_executor("acceptEdits")
+    ex._rpc = AsyncMock(return_value={"result": {}})
+    modes = {
+        "currentModeId": "default",
+        "availableModes": [{"id": "default"}, {"id": "accept-edits"}, {"id": "plan"}],
+    }
+    await ex._apply_session_permission_mode("s-1", modes)
+    ex._rpc.assert_awaited_once_with(
+        "session/set_mode", {"sessionId": "s-1", "modeId": "accept-edits"}
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "modes",
+    [
+        None,
+        {"currentModeId": "default", "availableModes": [{"id": "default"}]},
+        {"currentModeId": "accept-edits", "availableModes": [{"id": "accept-edits"}]},
+    ],
+    ids=["not-advertised", "target-not-offered", "target-already-current"],
+)
+async def test_session_mode_is_not_sent_when_unneeded(modes: object) -> None:
+    ex = _stance_executor("acceptEdits")
+    ex._rpc = AsyncMock(return_value={"result": {}})
+    await ex._apply_session_permission_mode("s-1", modes)
+    ex._rpc.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["unavailable", "error-reply", "transport"])
+async def test_plan_mode_must_be_active_before_any_prompt(failure: str) -> None:
+    """A retry after failed setup must not reuse an ordinary execution session."""
+    ex = _stance_executor("plan")
+    ex._proc = Mock(returncode=None)
+    ex._initialized = True
+    ex._send = AsyncMock(side_effect=AssertionError("prompt sent outside plan mode"))
+    session: dict[str, object] = {"sessionId": "s-1"}
+    replies: list[object] = [{"result": session}]
+    if failure != "unavailable":
+        session["modes"] = {"currentModeId": "default", "availableModes": [{"id": "plan"}]}
+        replies.append(
+            OSError("pipe closed") if failure == "transport" else {"error": {"message": "no mode"}}
+        )
+    ex._rpc = AsyncMock(side_effect=replies * 2)
+    for _ in range(2):
+        events = [
+            event async for event in ex.run_turn([{"role": "user", "content": "plan"}], [], "")
+        ]
+        assert isinstance(events[-1], ExecutorError)
+        assert "plan" in events[-1].message
+        assert ex._session_id is None
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["error-reply", "transport"])
+async def test_refused_session_mode_does_not_fail_the_session(
+    tmp_path: Path, failure: str
+) -> None:
+    """A refused mode only changes what the agent asks about, so the session carries on.
+
+    The session still opens, the Omnigent mode is unchanged, and workspace edits are
+    still answered client-side under it.
+    """
+    ex = _stance_executor("acceptEdits", tmp_path)
+    modes = {"currentModeId": "default", "availableModes": [{"id": "accept-edits"}]}
+    refusal: object = (
+        {"error": {"code": -32602, "message": "no mode"}}
+        if failure == "error-reply"
+        else OSError("pipe closed")
+    )
+    ex._rpc = AsyncMock(side_effect=[{"result": {"sessionId": "s-1", "modes": modes}}, refusal])
+    assert await ex._ensure_session() == "s-1"
+    assert [call.args[0] for call in ex._rpc.await_args_list] == [
+        "session/new",
+        "session/set_mode",
+    ]
+    assert ex._config.permission_mode == "acceptEdits"
+    ex._elicitation_handler = AsyncMock(return_value=False)
+    assert await ex._decide_permission(_workspace_edit(str(tmp_path / "a.txt"))) == (True, None)
+    ex._elicitation_handler.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -2178,6 +2792,34 @@ async def test_end_to_end_against_fake_acp_agent(
     assert tool_reqs[0].name == "shell" and tool_reqs[0].args == {"command": "echo hi"}
     tool_done = [e for e in events if isinstance(e, ToolCallComplete)]
     assert tool_done[0].status is ToolCallStatus.SUCCESS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("idle_timeout", "times_out"), [(None, False), (0.05, True)])
+async def test_silent_prompt_waits_unless_an_idle_timeout_is_set(
+    monkeypatch: pytest.MonkeyPatch, idle_timeout: float | None, times_out: bool
+) -> None:
+    """An agent waiting on background work answers its prompt after a silent gap."""
+    monkeypatch.setattr(acp_executor_module, "_PROMPT_TIMEOUT_SECONDS", idle_timeout)
+    executor = AcpExecutor(AcpAgentConfig(command="unused", omnigent_mcp=False))
+    executor._proc = Mock(returncode=None)
+    executor._initialized = True
+    executor._session_id = "acp-session"
+    loop = asyncio.get_running_loop()
+
+    async def send(message):
+        answer = executor._pending[message["id"]]
+        loop.call_later(0.3, answer.set_result, {"result": {"stopReason": "end_turn"}})
+
+    executor._send = send
+    events = [ev async for ev in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    errors = [e.message for e in events if isinstance(e, ExecutorError)]
+    if times_out:
+        assert errors == ["Timeout waiting for ACP response"]
+    else:
+        assert errors == []
+        assert any(isinstance(e, TurnComplete) for e in events)
 
 
 # ---------------------------------------------------------------------------
@@ -2816,12 +3458,27 @@ async def test_model_override_allowed_within_curated_list() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["rpc-error", "no-option", "different-echo", "timeout"])
+@pytest.mark.parametrize("gate", ["curated-list", "strict-extension"])
 async def test_curated_model_failure_stops_before_prompt_and_remains_retryable(
-    failure: str,
+    failure: str, gate: str
 ) -> None:
-    """An unsuccessful selection must never send the turn on the previous model."""
+    """An unsuccessful selection must never send the turn on the previous model.
+
+    Both gates that make a rejected selection fail the turn share this path: a
+    curated ``available_models`` list, and an extension with
+    ``strict_model_selection`` (agy, which has no curated list).
+    """
     ex = AcpExecutor(
-        AcpAgentConfig(command="x", available_models=("model-a", "model-b"), omnigent_mcp=False)
+        AcpAgentConfig(
+            command="x",
+            available_models=("model-a", "model-b") if gate == "curated-list" else (),
+            omnigent_mcp=False,
+        ),
+        extension=(
+            AcpExtension(name="strict", strict_model_selection=True)
+            if gate == "strict-extension"
+            else NO_ACP_EXTENSION
+        ),
     )
     ex._proc = type("P", (), {"returncode": None})()  # type: ignore[assignment]
     ex._reader_task = Mock(spec=asyncio.Task)
@@ -4267,3 +4924,191 @@ def test_child_call_id_colliding_with_parent_gets_no_parent_identity() -> None:
     # The colliding id is unresolvable: no identity, so no policy evaluation.
     assert _identity_decide(ex, {"toolCall": {"toolCallId": "one"}}) == (False, None)
     assert bridge.seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "state", ["before-initialize", "process-exited", "reader-stopped", "no-open-turn"]
+)
+async def test_a_mid_turn_message_waits_without_a_live_steering_turn(state: str) -> None:
+    """
+    Steering needs an agent that steers, a live process and an open turn.
+
+    Otherwise the runtime keeps the message for its next turn; a steer sent anyway
+    would run unseen after the turn ended.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = state != "before-initialize"
+    ex._proc = Mock(returncode=0 if state == "process-exited" else None)
+    ex._reader_task = asyncio.get_running_loop().create_future()
+    if state == "reader-stopped":
+        ex._reader_task.set_result(None)
+    ex._session_id = "s1"
+    ex._turn_prompts = None if state == "no-open-turn" else {}
+    ex._send = AsyncMock()  # type: ignore[method-assign]
+
+    assert ex.supports_live_message_queue() is (state == "no-open-turn")
+    assert await ex.enqueue_session_message("key", "steer") is False
+    ex._send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_steer_that_fails_to_send_is_left_for_the_next_turn() -> None:
+    """
+    A steer the write fails to deliver is withdrawn, so the turn never waits on it.
+
+    Returning ``False`` keeps the message with the runtime for its next turn, so it is
+    not delivered twice.
+    """
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = True
+    ex._proc = Mock(returncode=None)
+    ex._session_id = "s1"
+    ex._turn_prompts = {}
+    ex._send = AsyncMock(side_effect=BrokenPipeError("agent stdin closed"))  # type: ignore[method-assign]
+
+    assert await ex.enqueue_session_message("key", "steer") is False
+    assert ex._turn_prompts == {}
+    assert ex._pending == {}
+
+
+def _steering_executor() -> AcpExecutor:
+    """An executor whose agent process looks alive and steering-capable, with no reader."""
+    ex = AcpExecutor(
+        AcpAgentConfig(command="x"),
+        extension=AcpExtension(name="steer", steers_with_prompt=lambda _: True),
+    )
+    ex._steering_supported = True
+    ex._proc = Mock(returncode=None)
+    ex._reader_task = asyncio.get_running_loop().create_future()
+    ex._initialized = True
+    ex._session_id = "s1"
+    ex._system_prompt_sent = True
+    return ex
+
+
+@pytest.mark.asyncio
+async def test_a_turn_fails_promptly_when_the_agent_stdout_has_closed() -> None:
+    """
+    A prompt sent after the agent's stdout closed is answered with an error at once.
+
+    **What breaks if this fails**: the turn waits the full prompt idle timeout (300 s)
+    for an answer no reader will ever deliver.
+    """
+    ex = _steering_executor()
+    reader_done = asyncio.get_running_loop().create_future()
+    reader_done.set_result(None)
+    ex._reader_task = reader_done
+    ex._send = AsyncMock()  # type: ignore[method-assign]
+
+    async def collect():
+        return [event async for event in ex.run_turn([{"role": "user", "content": "hi"}], [], "")]
+
+    events = await asyncio.wait_for(collect(), timeout=5)
+    assert isinstance(events[-1], ExecutorError)
+    assert "ACP process error" in events[-1].message
+
+
+@pytest.mark.asyncio
+async def test_interrupt_grace_waits_for_a_steer_as_well_as_the_first_prompt() -> None:
+    """
+    On interrupt, the grace period waits for every outstanding prompt of the turn.
+
+    **What breaks if this fails**: the agent is torn down before the steered prompt
+    answers its cancel, and the turn reports a spurious process error.
+    """
+    ex = _steering_executor()
+    loop = asyncio.get_running_loop()
+    first = loop.create_future()
+    steer = loop.create_future()
+    first.set_result({"result": {"stopReason": "cancelled"}})
+    ex._turn_prompts = {
+        1: _PromptTurn(1, first, [], None),
+        2: _PromptTurn(2, steer, [], None, steered=True),
+    }
+    ex._active_prompt_request_id = 1
+    ex._cancel_grace_deadline = loop.time() + 2.0
+
+    async def steer_answers_later() -> None:
+        await asyncio.sleep(0.2)
+        steer.set_result({"result": {"stopReason": "cancelled"}})
+
+    answer = asyncio.create_task(steer_answers_later())
+    ex._proc = None
+    await ex.close()
+    # close() returned only after the steered prompt answered its cancel.
+    assert steer.done() and not steer.cancelled()
+    await answer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["none", "interrupt", "cancelled"])
+async def test_a_refused_steer_whose_resend_fails_ends_the_turn_with_an_error(stop: str) -> None:
+    """
+    When the refused steer is resent and the write fails, the turn ends with an error.
+
+    **What breaks if this fails**: the exception escapes run_turn raw, and the adapter
+    reports an internal failure instead of a turn error.
+    """
+    ex = _steering_executor()
+    sent: list[dict] = []
+
+    async def fake_send(message: dict) -> None:
+        sent.append(message)
+        if message.get("method") != "session/prompt":
+            return
+        if len(sent) == 1:
+            return  # the first prompt stays open until the steer is refused
+        if len(sent) == 2:
+            ex._pending[message["id"]].set_result({"error": {"message": "No active turn"}})
+            reason = "cancelled" if stop == "cancelled" else "end_turn"
+            ex._pending[sent[0]["id"]].set_result({"result": {"stopReason": reason}})
+            return
+        raise BrokenPipeError("agent stdin closed")
+
+    ex._send = fake_send  # type: ignore[method-assign]
+
+    async def collect():
+        events = []
+        async for event in ex.run_turn([{"role": "user", "content": "first"}], [], ""):
+            events.append(event)
+        return events
+
+    task = asyncio.create_task(collect())
+    while not sent:
+        await asyncio.sleep(0)
+    assert await ex.enqueue_session_message("key", "refused steer") is True
+    if stop == "interrupt":
+        assert await ex.interrupt_session("key")
+        assert not await ex.enqueue_session_message("key", "after stop")
+    events = await asyncio.wait_for(task, timeout=5)
+    assert isinstance(events[-1], ExecutorError)
+    if stop == "none":
+        assert "could not be sent" in events[-1].message
+    else:
+        assert "No active turn" in events[-1].message
+        assert len([frame for frame in sent if frame["method"] == "session/prompt"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_steer_write_is_withdrawn_and_the_cancel_propagates() -> None:
+    """
+    A steer whose write is cancelled is withdrawn, and the cancellation keeps going.
+
+    **What breaks if this fails**: the turn waits on a prompt nobody sent, or the
+    cancellation is swallowed and the adapter's watcher never stops.
+    """
+    ex = _steering_executor()
+    ex._turn_prompts = {}
+    ex._send = AsyncMock(side_effect=asyncio.CancelledError())  # type: ignore[method-assign]
+
+    with pytest.raises(asyncio.CancelledError):
+        await ex.enqueue_session_message("key", "steer")
+    assert ex._turn_prompts == {}
+    assert ex._pending == {}

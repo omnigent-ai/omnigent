@@ -93,6 +93,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODES,
     GENIE_PERMISSION_MODE_ENV,
     GENIE_UNKNOWN_PERMISSION_MODE,
     PERMISSION_LAUNCH_ARGS,
@@ -2047,6 +2048,9 @@ def create_runner_app(
     # snapshot and updated by ``effort_change``. In-process harnesses learn the
     # effort only from the forwarded turn body, which is built field by field.
     _session_reasoning_effort: dict[str, str] = {}
+    # session_id → the ACP permission mode from the session-init snapshot's own field, the
+    # only source trusted: an older server forwards client labels and event data as sent.
+    _session_acp_permission_modes: dict[str, str] = {}
     _session_skills_cache: dict[
         str, tuple[float, list[SkillSpec], bool, bool, frozenset[str]]
     ] = {}
@@ -3663,6 +3667,10 @@ def create_runner_app(
             _session_sub_agent_names[session_id] = envelope.sub_agent_name
         if snapshot.reasoning_effort:
             _session_reasoning_effort[session_id] = snapshot.reasoning_effort
+        if snapshot.acp_permission_mode:
+            _session_acp_permission_modes[session_id] = snapshot.acp_permission_mode
+        else:
+            _session_acp_permission_modes.pop(session_id, None)
         _session_init_envelopes[session_id] = (time.monotonic(), envelope)
         # Save the session's instructions so that every launch after this one adds them.
         # An empty string clears the saved text; a message without the field keeps it.
@@ -4211,6 +4219,7 @@ def create_runner_app(
                     model_override=_model_override,
                     genie_permission_mode=genie_mode,
                     resource_registry=resource_registry,
+                    acp_permission_mode=_session_acp_permission_modes.get(session_id),
                 )
             except (OmnigentError, HarnessSandboxValidationError) as exc:
                 policy_error = exc.__cause__ if isinstance(exc, OmnigentError) else exc
@@ -5315,6 +5324,7 @@ def create_runner_app(
         _session_snapshot_locks.pop(session_id, None)
         _session_init_envelopes.pop(session_id, None)
         _session_reasoning_effort.pop(session_id, None)
+        _session_acp_permission_modes.pop(session_id, None)
         _session_spec_locks.pop(session_id, None)
         _session_fs_registries.pop(session_id, None)
         _session_agent_ids.pop(session_id, None)
@@ -7938,6 +7948,7 @@ def create_runner_app(
                 session_id=conv,
                 resource_registry=resource_registry,
                 genie_permission_mode=turn_genie_mode,
+                acp_permission_mode=_session_acp_permission_modes.get(conv),
             )
             # Gated harnesses use nullable to avoid the fallback literal.
             _authored_bg = raw_author_instructions(cached_spec) is not None
@@ -8407,6 +8418,7 @@ def create_runner_app(
                         _reject_unresolved_sub_agent, generation=spec_cache_generation
                     ),
                     genie_permission_mode=_turn_genie_mode(conv_id, body),
+                    acp_permission_mode=_session_acp_permission_modes.get(conv_id),
                 )
                 harness_name, spawn_env = launch.harness, launch.spawn_env
                 selected_spec_entry = launch.spec_entry
@@ -12214,6 +12226,7 @@ async def _resolve_harness_launch(
     effective_spec_entry: _SpecEntry | None = None,
     on_unresolved_sub_agent: _UnresolvedSubAgentHandler | None = None,
     genie_permission_mode: str | None = None,
+    acp_permission_mode: str | None = None,
 ) -> _HarnessLaunch:
     """Resolve harness type + spawn-env from the agent spec.
 
@@ -12292,6 +12305,7 @@ async def _resolve_harness_launch(
                 session_id=session_id,
                 resource_registry=resource_registry,
                 genie_permission_mode=genie_permission_mode,
+                acp_permission_mode=acp_permission_mode,
             )
             return _HarnessLaunch(harness, spawn_env, _rewrap_like(spec_entry, spec, workdir))
 
@@ -12424,6 +12438,7 @@ def _build_spawn_env_from_spec(
     session_id: str | None = None,
     resource_registry: SessionResourceRegistry | None = None,
     genie_permission_mode: str | None = None,
+    acp_permission_mode: str | None = None,
 ) -> dict[str, str] | None:
     """Build spawn-env from spec — mirrors workflow.py's helpers.
 
@@ -12441,6 +12456,9 @@ def _build_spawn_env_from_spec(
         via ``--model`` in :func:`_build_claude_native_base_args`; the
         SDK harnesses have no such arg, so the override must land in the
         env var here.)
+    :param acp_permission_mode: The session's ACP permission mode, e.g.
+        ``"acceptEdits"``, or ``None`` to keep the spec's. Only ACP harnesses that
+        take a session mode read it.
     :returns: The spawn-env dict, or ``None`` for native / unknown harnesses.
     """
     # Namespaced generic-ACP ids (``acp:<slug>``) canonicalize to ``acp`` so the
@@ -12580,6 +12598,9 @@ def _build_spawn_env_from_spec(
             env = _build_acp_cli_spawn_env(
                 effective_spec, harness=harness, cwd=cwd, workdir=workdir, session_id=session_id
             )
+            if ACP_CLI_HARNESSES[harness].forwards_model:
+                # Like generic ACP: reset restores the spec's model, or the agent's own.
+                env["HARNESS_ACP_DEFAULT_MODEL"] = getattr(spec.executor, "model", None) or ""
         else:
             builder_path = spawn_env_builders().get(harness)
             if builder_path is not None:
@@ -12596,6 +12617,15 @@ def _build_spawn_env_from_spec(
                 return None
     except ImportError:
         return None
+
+    # The session's own mode (set at create) outranks the spec's permission_mode; a value
+    # the harness doesn't offer keeps the spec's.
+    if (
+        env is not None
+        and acp_permission_mode is not None
+        and acp_permission_mode in ACP_PERMISSION_MODES.get(harness, ())
+    ):
+        env["HARNESS_ACP_PERMISSION_MODE"] = acp_permission_mode
 
     if env is not None:
         from omnigent.inner.agent_env import desktop_session_passthrough, strip_desktop_session_env

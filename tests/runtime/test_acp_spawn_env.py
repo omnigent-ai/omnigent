@@ -378,6 +378,53 @@ def test_permission_mode_threads_into_env_var(_isolate_config: Path) -> None:
     assert env["HARNESS_ACP_PERMISSION_MODE"] == "bypassPermissions"
 
 
+@pytest.mark.parametrize(
+    ("spec_mode", "session_mode", "expected"),
+    [
+        ("bypassPermissions", "acceptEdits", "acceptEdits"),
+        ("bypassPermissions", None, "bypassPermissions"),
+        (None, "plan", "plan"),
+        (None, None, None),
+        ("plan", "yolo", "plan"),
+        (None, "auto", None),
+    ],
+    ids=[
+        "session-overrides-spec",
+        "spec-fallback",
+        "session-only",
+        "neither",
+        "unknown-session-mode",
+        "mode-antigravity-acp-lacks",
+    ],
+)
+def test_session_permission_mode_overrides_the_spec(
+    _isolate_config: Path, spec_mode: str | None, session_mode: str | None, expected: str | None
+) -> None:
+    """A mode chosen at create reaches the antigravity-acp child; the spec is the fallback.
+
+    A turn's mode outside the harness's own modes falls back too, so a stray turn field
+    can't pick one.
+    """
+    from omnigent.runner.app import _build_spawn_env_from_spec
+
+    _write_acp_config(_isolate_config)
+    spec = _make_spec(harness="antigravity-acp", permission_mode=spec_mode)
+    env = _build_spawn_env_from_spec(spec, "antigravity-acp", acp_permission_mode=session_mode)
+    assert env is not None
+    assert env.get("HARNESS_ACP_PERMISSION_MODE") == expected
+
+
+def test_session_permission_mode_ignored_outside_acp_modes(_isolate_config: Path) -> None:
+    """A stray session mode never reaches a harness that takes none, e.g. the generic ACP wrap."""
+    from omnigent.runner.app import _build_spawn_env_from_spec
+
+    _write_acp_config(_isolate_config)
+    spec = _make_spec(harness="acp:goose")
+    env = _build_spawn_env_from_spec(spec, "acp:goose", acp_permission_mode="acceptEdits")
+    assert env is not None
+    assert "HARNESS_ACP_PERMISSION_MODE" not in env
+
+
 def test_no_permission_mode_omits_env_var(_isolate_config: Path) -> None:
     """Absent ``permission_mode`` leaves the harness wrap on its ``auto`` default."""
     _write_acp_config(_isolate_config)

@@ -42,10 +42,13 @@ Env vars read at startup:
   agent authenticating from a variable needs it named here). Names only — each
   value is read from this process's own environment.
 - ``HARNESS_ACP_PROMPT_TIMEOUT_S``: optional idle (time-without-progress) deadline in
-  seconds for a prompt turn (default 300); must be positive and finite or the child aborts.
+  seconds for a prompt turn (default none; the harness turn idle watchdog still applies);
+  must be positive and finite or the child aborts.
 - ``HARNESS_ACP_PERMISSION_MODE``: Omnigent permission stance, ``auto`` (default) or
   ``bypassPermissions`` — the latter skips the approval card for a tool call no
   policy had an opinion on, so a headless agent runs without parking on prompts.
+  A vendor stance may also serve ``default``, ``acceptEdits`` and ``plan`` (see
+  :class:`~omnigent.inner.acp_extension.AcpPermissionStance`).
 - ``HARNESS_ACP_INJECT_SYSTEM_PROMPT``: ``"0"`` to skip folding the Omnigent system
   prompt into the first ACP turn. Recommended for Pi-fork agents (e.g. ``omp``) that
   fully own their own system prompt — prepending Omnigent's text can cause the agent's
@@ -155,6 +158,8 @@ def _build_acp_executor(extension: AcpExtension = NO_ACP_EXTENSION) -> Executor:
         permission_mode=permission_mode,
         inject_system_prompt=inject_system_prompt,
     )
+    if extension.configure is not None:
+        config = extension.configure(config)
     return AcpExecutor(config=config, cwd=cwd, os_env=_resolve_os_env(), extension=extension)
 
 

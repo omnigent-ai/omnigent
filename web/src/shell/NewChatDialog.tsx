@@ -356,6 +356,8 @@ import {
   CLAUDE_NATIVE_PERMISSION_MODES,
 } from "@/lib/claudePermissionMode";
 import {
+  ACP_DEFAULT_PERMISSION_MODE,
+  acpPermissionOptions,
   AGY_NATIVE_DEFAULT_SKIP_MODE,
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
@@ -3382,6 +3384,8 @@ function NewChatLandingContent({
   const [permissionMode, setPermissionMode] = useState<string>(
     () => restoredDraft?.permissionMode ?? CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
   );
+  // ACP session permission mode (e.g. antigravity-acp), kept apart from Claude's.
+  const [acpPermissionMode, setAcpPermissionMode] = useState<string>(ACP_DEFAULT_PERMISSION_MODE);
   // Codex approval preset, selected from the composer permissions menu.
   const [approvalMode, setApprovalMode] = useState<string>(
     () => restoredDraft?.approvalMode ?? CODEX_NATIVE_DEFAULT_APPROVAL_MODE,
@@ -4117,6 +4121,13 @@ function NewChatLandingContent({
   const isGenieAgent = effectiveHarness === "genie";
   const permissionHarness = selectedNativeHarness ?? (isGenieAgent ? "genie" : null);
   const approvalModeTable = isGenieAgent ? GENIE_PERMISSION_MODES : CODEX_NATIVE_APPROVAL_MODES;
+  // The ACP harness the session will run (a per-session pick, else the agent's own) when it
+  // takes a permission mode. ACP agents aren't native coding agents, so the native picker skips them.
+  const acpHarnessCandidate = pickedHarness ?? selectedAgent?.harness ?? null;
+  const acpPermissionHarness =
+    selectedNativeHarness === null && acpPermissionOptions(acpHarnessCandidate).length > 0
+      ? acpHarnessCandidate
+      : null;
   // Probe only the selected, available harness. Older hosts without readiness
   // metadata remain eligible, matching the picker's setup warnings. A CLI that
   // missed its version check still launches, so its catalog stays loadable.
@@ -5252,7 +5263,9 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : nativePermissionOptions(permissionHarness);
+    : acpPermissionHarness
+      ? acpPermissionOptions(acpPermissionHarness)
+      : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5273,6 +5286,11 @@ function NewChatLandingContent({
         setSmartRoutingApproval(approval.value);
         writeSmartRoutingApproval(approval.value);
       }
+      return;
+    }
+    if (acpPermissionHarness) {
+      setAcpPermissionMode(mode);
+      rememberPickerOptions(acpPermissionHarness, { mode });
       return;
     }
     if (!permissionHarness) return;
@@ -5459,6 +5477,19 @@ function NewChatLandingContent({
     ).some((option) => option.value === projectDefaultEffort)
       ? projectDefaultEffort
       : null;
+  // An ACP chat starts on the mode last picked for its harness, else Ask.
+  useEffect(() => {
+    if (!acpPermissionHarness) return;
+    const edited =
+      pickerEdits?.agentId === effectiveAgentId && pickerEdits.harness === acpPermissionHarness
+        ? pickerEdits.options.mode
+        : undefined;
+    const stored = edited ?? readRememberedHarnessOptions(acpPermissionHarness).mode;
+    const offered = acpPermissionOptions(acpPermissionHarness).some((m) => m.value === stored);
+    setAcpPermissionMode(offered && stored != null ? stored : ACP_DEFAULT_PERMISSION_MODE);
+    // Reseed only on a harness switch, so an in-composer pick isn't clobbered.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [acpPermissionHarness, readRememberedHarnessOptions]);
   // Seed the harness's knobs from the user's last picks when the selected
   // harness changes (including the first mount), so a returning user starts a
   // new session on the options they used last for that harness instead of the
@@ -7569,6 +7600,13 @@ function NewChatLandingContent({
             ...(smartRoutingHarnessSelected ? {} : createLabels),
             [CLIENT_CREATE_TOKEN_LABEL]: createToken,
           },
+          // ACP harnesses take their session mode as `permission_mode`; the server
+          // validates it and keeps it on the session for the runner. Ask is sent too,
+          // so it overrides a spec that skips approval.
+          permission_mode:
+            !smartRoutingHarnessSelected && acpPermissionHarness !== null
+              ? acpPermissionMode
+              : undefined,
           ...(isGenieAgent &&
           !smartRoutingHarnessSelected &&
           genieCreatePermissionMode(approvalMode) !== undefined
@@ -8835,6 +8873,7 @@ function NewChatLandingContent({
                           planActive={
                             (supportsPermissionMode && permissionMode === "plan") ||
                             (supportsCursorMode && cursorExecMode === "plan") ||
+                            (acpPermissionHarness !== null && acpPermissionMode === "plan") ||
                             (codexPlanModeSelectable && codexPlanMode)
                           }
                           planLabel={codexPlanModeSelectable ? codexPlanToggleLabel : undefined}
@@ -9173,6 +9212,19 @@ function NewChatLandingContent({
                           disabled={homeProjectSaved}
                           options={permissionOptions}
                           onSelect={selectPermissionOption}
+                          testIdPrefix="new-chat-landing"
+                        />
+                      ) : acpPermissionHarness ? (
+                        <ComposerPermissionPicker
+                          label="Permission mode"
+                          value={
+                            directModeOptions.find((mode) => mode.value === acpPermissionMode)
+                              ?.label ?? acpPermissionMode
+                          }
+                          harness={acpPermissionHarness}
+                          selectedValue={acpPermissionMode}
+                          options={directModeOptions}
+                          onSelect={selectDirectMode}
                           testIdPrefix="new-chat-landing"
                         />
                       ) : null}
