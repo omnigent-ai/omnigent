@@ -6601,6 +6601,18 @@ async def _handle_compact_summary_item(
     return True
 
 
+def _task_notification_text(item: ClaudeTranscriptItem) -> str | None:
+    """Return the text of the ``<task-notification>`` Claude writes when a background task ends."""
+    if item.item_type != "message" or not item.data.get("is_meta"):
+        return None
+    content = item.data.get("content")
+    first = content[0] if isinstance(content, list) and content else None
+    text = first.get("text") if isinstance(first, dict) else None
+    if isinstance(text, str) and text.lstrip().startswith("<task-notification>"):
+        return text
+    return None
+
+
 async def _forward_available_items(
     *,
     client: httpx.AsyncClient,
@@ -6662,6 +6674,10 @@ async def _forward_available_items(
         end_offset,
     )
     items = result.items
+    for notification in filter(None, map(_task_notification_text, items)):
+        from omnigent.runner.pr_observer import observe_task_notification
+
+        observe_task_notification(session_id, notification)
     if not items:
         if result.line_cursor == state.line_cursor and result.byte_offset == (
             state.byte_offset or 0

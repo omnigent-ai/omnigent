@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -740,6 +741,57 @@ def test_hook_uses_bound_omnigent_session(tmp_path: Path, monkeypatch: pytest.Mo
     )
     assert [entry.url for entry in SessionPrRegistry("conv_owned").list()] == [A]
     assert SessionPrRegistry("provider-session").list() == []
+
+
+@pytest.mark.parametrize(
+    "status,exit_code,output_name,tool_use_id,fifo,urls",
+    [
+        ("completed", 0, "job-1.output", "tool_bg", False, [A]),
+        ("failed", 1, "job-1.output", "tool_bg", False, []),
+        ("completed", 0, "other-job.output", "tool_bg", False, []),
+        ("completed", 0, "job-1.output", "tool_never_backgrounded", False, []),
+        ("completed", 0, "job-1.output", "tool_bg", True, []),
+    ],
+)
+def test_a_background_shell_call_is_observed_once_claude_reports_it_finished(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: str,
+    exit_code: int,
+    output_name: str,
+    tool_use_id: str,
+    fifo: bool,
+    urls: list[str],
+) -> None:
+    """The PR is in the task's output file, which Claude names when the task ends."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    output = tmp_path / output_name
+    if fifo:
+        os.mkfifo(output)
+    else:
+        output.write_text(f"{A}\n")
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(pr_observer, "_lookup_pool", pool)
+        observe_hook(
+            "conv_bg",
+            {
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "gh pr create --fill", "run_in_background": True},
+                "tool_response": {"stdout": "", "interrupted": False, "backgroundTaskId": "job-1"},
+                "tool_use_id": "tool_bg",
+            },
+        )
+        assert SessionPrRegistry("conv_bg").list() == []
+        pr_observer.observe_task_notification(
+            "conv_bg",
+            f"<task-notification>\n<task-id>job-1</task-id>\n<tool-use-id>{tool_use_id}</tool-use-id>\n"
+            f"<output-file>{output}</output-file>\n<status>{status}</status>\n"
+            f'<summary>Background command "Open PR" {status} (exit code {exit_code})</summary>\n'
+            "</task-notification>",
+        )
+        pool.submit(lambda: None).result(timeout=budget(5))
+    assert [entry.url for entry in SessionPrRegistry("conv_bg").list()] == urls
 
 
 @pytest.mark.parametrize(
@@ -2139,6 +2191,38 @@ def test_quoted_operator_characters_do_not_split_a_simple_command(
             {},
             ["/w/topic"],
             id="pipeline-after-a-redirect-keeps-the-cd",
+        ),
+        pytest.param(
+            "Bash",
+            {"command": "M=/w/topic; cd $M && git pp 2>&1 | tail -15"},
+            "/repo",
+            {},
+            ["/w/topic"],
+            id="cd-to-a-variable-assigned-a-literal-path",
+        ),
+        pytest.param(
+            "Bash",
+            {"command": 'export M="/w/topic"; cd "${M}" && git pp'},
+            "/repo",
+            {},
+            ["/w/topic"],
+            id="cd-to-an-exported-quoted-variable",
+        ),
+        pytest.param(
+            "Bash",
+            {"command": "M=/w/one; M=/w/two; cd $M && git pp"},
+            "/repo",
+            {},
+            [],
+            id="variable-given-two-values-is-unknown",
+        ),
+        pytest.param(
+            "Bash",
+            {"command": "M=/w/topic git -C $M pp"},
+            "/repo",
+            {},
+            [],
+            id="assignment-prefix-does-not-expand-in-its-own-command",
         ),
     ],
 )
