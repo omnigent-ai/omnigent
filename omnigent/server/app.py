@@ -584,6 +584,7 @@ class ServerInfoResponse(BaseModel):
     # GET/PUT /v1/settings/session-title-instructions; absent on older servers,
     # which clients treat as unsupported.
     session_title_instructions: bool = False
+    coding_agent_mode: bool = False
     # Smart Routing creates start in automatic review, and the create field
     # ``automatic_approval`` opts one out; absent on older servers, which ignore it.
     smart_routing_automatic_approval: bool = True
@@ -5718,6 +5719,7 @@ def create_app(
                     )
                 ),
                 "session_title_instructions": user_settings_store is not None,
+                "coding_agent_mode": user_settings_store is not None,
                 "admin_view": admin_view_supported,
                 "filesystem_attachments": {
                     "extensions": sorted(filesystem_attachment_policy.extensions),

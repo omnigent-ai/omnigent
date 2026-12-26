@@ -9201,6 +9201,11 @@
             "title": "Codex Nonblocking Decline",
             "type": "boolean"
           },
+          "coding_agent_mode": {
+            "default": false,
+            "title": "Coding Agent Mode",
+            "type": "boolean"
+          },
           "comment_anchor_metadata": {
             "default": true,
             "title": "Comment Anchor Metadata",

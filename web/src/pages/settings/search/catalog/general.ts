@@ -56,6 +56,18 @@ export const SESSION_TITLE_INSTRUCTIONS_ENTRY = settingsEntry({
   },
 });
 
+export const CODING_AGENT_MODE_ENTRY = settingsEntry({
+  id: "coding-agent-mode",
+  section: "general",
+  label: "Run Claude Code and Codex in a terminal",
+  description:
+    "On: new sessions open the Claude Code or Codex terminal app. Off: they run through the SDK in the chat view. Existing sessions keep how they started.",
+  keywords: ["claude code", "codex", "terminal", "tmux", "sdk", "harness", "native"],
+  parts: { retry: "Retry loading the coding agent mode" },
+  presence: { retry: { states: ["load failed"] } },
+  available: (availability) => availability.codingAgentMode,
+});
+
 export const OPEN_SUBAGENTS_IN_PANEL_ENTRY = settingsEntry({
   id: "open-subagents-in-panel",
   section: "general",
@@ -380,6 +392,7 @@ export const GENERAL_SETTINGS = [
   ALWAYS_STEER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   SESSION_TITLE_INSTRUCTIONS_ENTRY,
+  CODING_AGENT_MODE_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,

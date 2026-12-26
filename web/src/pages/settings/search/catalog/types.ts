@@ -196,6 +196,8 @@ export interface SettingsAvailability {
   projectKanban: boolean;
   /** The server lets people write their own session title instructions. */
   sessionTitleInstructions: boolean;
+  /** The server stores each user's coding agent mode. */
+  codingAgentMode: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
   /** The server offers the current user managed memory. */
