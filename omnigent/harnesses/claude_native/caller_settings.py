@@ -70,6 +70,35 @@ def claude_settings_args_start(
     return configured_count
 
 
+def capture_claude_user_settings_path(instance: TerminalInstance) -> None:
+    """Capture the global settings file from the prepared terminal's launch context."""
+    from omnigent.host.harness_startup import env_wrapper_launch
+    from omnigent.inner.terminal import terminal_pane_environment
+    from omnigent.onboarding.ambient import claude_user_settings_path
+
+    if instance.os_env is None:
+        return
+    env = terminal_pane_environment(
+        inherit_env=instance.inherit_env,
+        env=instance.env,
+        env_unset=instance.env_unset,
+        sandbox_policy=instance.sandbox_policy,
+    )
+    cwd = instance.os_env.cwd
+    wrapper = env_wrapper_launch(instance.command, instance.args, env)
+    if wrapper is not None:
+        if not wrapper.environment.inherit:
+            env = {}
+        for name in wrapper.environment.unset:
+            env.pop(name, None)
+        env.update(wrapper.environment.variables)
+        if wrapper.chdir is not None:
+            cwd = cwd / wrapper.chdir
+    elif Path(instance.command).name == "env":
+        return
+    instance.claude_user_settings_path = claude_user_settings_path(cwd, env)
+
+
 async def prepare_claude_caller_settings(
     instance: TerminalInstance,
     *,

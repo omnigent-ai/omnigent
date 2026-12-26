@@ -153,6 +153,9 @@ _logger = logging.getLogger(__name__)
 _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
     "claude_native_injection_cancel_event", default=None
 )
+_INJECTION_SUBMIT_EVENT: ContextVar[threading.Event | None] = ContextVar(
+    "claude_native_injection_submit_event", default=None
+)
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
@@ -892,12 +895,16 @@ class ClaudeSubmitBlockedUnconfirmed(RuntimeError):
 
 
 @contextlib.contextmanager
-def cancellable_injection(cancel_event: threading.Event) -> Iterator[None]:
-    """Bind a cancellation flag inherited by this delivery's ``asyncio.to_thread`` worker."""
+def cancellable_injection(
+    cancel_event: threading.Event, *, submit_started: threading.Event | None = None
+) -> Iterator[None]:
+    """Bind worker cancellation and optionally track the first slash-submit attempt."""
     token = _INJECTION_CANCEL_EVENT.set(cancel_event)
+    submit_token = _INJECTION_SUBMIT_EVENT.set(submit_started)
     try:
         yield
     finally:
+        _INJECTION_SUBMIT_EVENT.reset(submit_token)
         _INJECTION_CANCEL_EVENT.reset(token)
 
 
@@ -2405,7 +2412,7 @@ def _claude_trust_update(config_path: Path, directories: Sequence[Path]) -> _Jso
     return data if changed else None
 
 
-def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
+def _atomic_write_user_json(path: Path, payload: _JsonObject, *, mode: int = 0o600) -> None:
     """
     Atomically rewrite a user-owned JSON config file in place.
 
@@ -2413,13 +2420,14 @@ def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
     tree under ``/tmp`` and enforces secure-directory ownership on the
     parent), this writes the user's own Claude global config in their home
     directory: it must not re-permission the home directory, but it does
-    pin the result to owner-only ``0o600`` because the file holds the
-    Claude OAuth account block.
+    default to owner-only ``0o600`` because the file holds the Claude OAuth
+    account block. Callers restoring user settings can preserve their mode.
 
     :param path: Destination file, e.g. ``Path("~/.claude.json")``.
     :param payload: JSON-serializable config object to write. Rendered
         with two-space indentation to match Claude's own formatting and
         keep diffs readable.
+    :param mode: Permissions for the replacement file; defaults to ``0o600``.
     :returns: None.
     :raises OSError: If the temp file cannot be written, ``chmod``-ed,
         or atomically replaced into place — e.g. the home directory is
@@ -2439,7 +2447,7 @@ def _atomic_write_user_json(path: Path, payload: _JsonObject) -> None:
             json.dump(payload, handle, indent=2)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_path, 0o600)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -8112,6 +8120,9 @@ def inject_slash_command(
         raise ClaudeUserPromptPending(
             "Claude is waiting for an explicit answer; settings command not sent."
         )
+    _check_injection_cancelled()
+    if (submit_started := _INJECTION_SUBMIT_EVENT.get()) is not None:
+        submit_started.set()
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     if draft_seen:
         # Retry only while the command remains drafted and no user decision
