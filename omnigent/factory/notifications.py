@@ -1829,8 +1829,27 @@ class FactoryNotifications:
         event: TicketEvent,
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
+        # Without a session resolver, the outer retry guard is inactive.
+        retry_key = None
+        if (
+            self._resolve_sessions is None
+            and self._retry_at
+            and event.kind == "comment"
+            and _agent_authored(event)
+            and AGENT_MENTIONS_KEY not in event.payload.get(BATCH_PAYLOAD_KEY, {})
+        ):
+            retry_key = self._singleton_retry_key(event)
+            if self._waiting_for_retry(
+                retry_key, event.created_at, {}
+            ) and await asyncio.to_thread(self._mentions_enabled):
+                return None
         result = await self._primary_event(project, event, load_roles)
-        return await self._agent_mentions(project, event, load_roles, result)
+        result = await self._agent_mentions(project, event, load_roles, result)
+        if retry_key is not None and (
+            result is not None or not self._waiting_for_retry(retry_key, event.created_at, {})
+        ):
+            self._forget_batch(retry_key)
+        return result
 
     async def _primary_event(
         self,
@@ -2984,22 +3003,29 @@ class FactoryNotifications:
         metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
         if AGENT_MENTIONS_KEY in metadata:
             return None
-        # The primary transport may have awaited a reply while the ticket moved or access changed.
+        # A held review will be polled again. Consume invalidated mentions once.
+        invalidated = (event, False, []) if state is None else None
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if (
             ticket is None
             or turn_level(self._runtime, project, TurnActor(event.actor.user_id)) is None
         ):
-            return None
+            return invalidated
         stages = project_stages(settings)
         stage = stages.get(ticket.stage_id)
         if stage is None or stage.is_complete:
-            return None
+            return invalidated
         # Comments carry no stage snapshot. A later edit can invalidate the routing context.
         if ticket.next_event_position > event.position + 1:
             latest = self._runtime.tickets.latest_event(project.id, ticket.id, "updated")
             if latest and latest.position > event.position:
-                return None
+                _logger.info(
+                    "Skipping mentions on ticket %s at position %d after update at %d",
+                    ticket.id,
+                    event.position,
+                    latest.position,
+                )
+                return invalidated
 
         review = review_stage(settings, stages)
         if review is None or review.id != stage.id:
@@ -3097,6 +3123,8 @@ class FactoryNotifications:
             )
         except Exception:  # noqa: BLE001 - Optional routing must preserve the primary result.
             _logger.warning("Optional routing unavailable for event %s", event.id)
+            if result is None:
+                self._defer_batch(self._singleton_retry_key(event))
             return result
         if prepared is None:
             return result
@@ -3113,9 +3141,17 @@ class FactoryNotifications:
                 SessionLookupUnavailableError,
                 SQLAlchemyError,
                 EnvelopeCipherUnavailableError,
-            ):
+            ) as error:
                 if standalone:
-                    raise
+                    if isinstance(
+                        error, (_SessionLookupBudgetError, SessionLookupUnavailableError)
+                    ):
+                        raise
+                    _logger.warning(
+                        "Optional lookup unavailable for event %s, identity %s", event.id, role.id
+                    )
+                    self._defer_batch(self._singleton_retry_key(event))
+                    return None
                 _logger.warning(
                     "Lost optional delivery for project %s, ticket %s, event %s, identity %s",
                     project.id,
@@ -3126,8 +3162,10 @@ class FactoryNotifications:
                 lost = True
                 deliveries.clear()
                 break
-            except Exception:  # noqa: BLE001 - Only transient standalone failures can retry.
+            except Exception:  # noqa: BLE001 - Lookup errors may contain private input.
                 _logger.warning("Optional lookup failed for event %s", event.id)
+                if result is None:
+                    self._defer_batch(self._singleton_retry_key(event))
                 return result
             if session is not None:
                 deliveries[mention_delivery_id(event, session.id)] = _Delivery(session, text)
