@@ -5,7 +5,11 @@
  * two surfaces group and order agents identically.
  */
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
-import { isNativeCodingAgent, nativeAgentSortRank } from "@/lib/nativeCodingAgents";
+import {
+  isNativeCodingAgent,
+  nativeAgentHasCapability,
+  nativeAgentSortRank,
+} from "@/lib/nativeCodingAgents";
 
 // Built-in agents (by name slug) — the long-lived agents the server ships
 // out of the box. Pickers group these first, then a divider, then custom
@@ -198,4 +202,26 @@ export function partitionPickerEntries<T extends AvailableAgent>(
     harnesses: agents.filter(harnessBacked),
     agents: agents.filter((a) => !harnessBacked(a)),
   };
+}
+
+/**
+ * Whether the composer offers an Agent Harness choice for *agent*: it runs on
+ * a brain harness and has no native permission or approval controls.
+ *
+ * @param agent - The picked agent, if any.
+ * @param brainHarnessLabels - Harness id to label, the choices the picker offers.
+ */
+export function agentHasAdvancedSettings(
+  agent: AvailableAgent | undefined,
+  brainHarnessLabels: Readonly<Record<string, string>>,
+): boolean {
+  return (
+    agent?.harness != null &&
+    agent.harness in brainHarnessLabels &&
+    !nativeAgentHasCapability(agent, "permissionMode") &&
+    !nativeAgentHasCapability(agent, "approvalMode") &&
+    !nativeAgentHasCapability(agent, "cursorMode") &&
+    !nativeAgentHasCapability(agent, "skipPermissions") &&
+    !nativeAgentHasCapability(agent, "devinPermission")
+  );
 }

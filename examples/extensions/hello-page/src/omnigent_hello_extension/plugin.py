@@ -26,7 +26,14 @@ def get_manifest() -> ExtensionManifest:
             browser="dist/extension.js",
             browser_css="dist/extension.css",
         ),
-        permissions=frozenset({ExtensionPermission.NAVIGATION, ExtensionPermission.STORAGE_USER}),
+        permissions=frozenset(
+            {
+                ExtensionPermission.AGENTS_READ,
+                ExtensionPermission.NAVIGATION,
+                ExtensionPermission.SANDBOXES_READ,
+                ExtensionPermission.STORAGE_USER,
+            }
+        ),
         activation_events=(f"onPage:{_PAGE_ID}",),
         pages=(
             PageContribution(

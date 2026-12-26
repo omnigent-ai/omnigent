@@ -55,6 +55,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { newSessionLocation } from "@/lib/newSessionHandoff";
+import { readLastAgentId } from "@/lib/agentPreferences";
 import { setPendingInitialPrompt } from "@/store/chatStore";
 import { NewChatLandingScreen, resetLandingDraft } from "./NewChatDialog";
 
@@ -753,5 +754,139 @@ describe("typed draft", () => {
     });
     reloadPage();
     expect(composer()).toHaveValue("Request B");
+  });
+});
+
+// An extension's `navigation.openNewSession` lands here with an agent, harness and sandbox provider.
+describe("linked agent, harness and sandbox provider", () => {
+  beforeEach(() => {
+    serverInfo.managed_sandboxes_enabled = true;
+    serverInfo.sandbox_provider = "modal";
+    serverInfo.sandbox_providers = ["modal", "daytona"];
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: ["hello_world", "triager"].map(
+        (name) =>
+          ({
+            id: `ag_${name}`,
+            name,
+            display_name: name === "triager" ? "Triager" : "Hello World",
+            description: null,
+            harness: null,
+            skills: [],
+          }) as AvailableAgent,
+      ),
+    } as ReturnType<typeof useAvailableAgents>);
+  });
+
+  afterEach(() => {
+    serverInfo.managed_sandboxes_enabled = false;
+    serverInfo.sandbox_provider = null;
+    delete serverInfo.sandbox_providers;
+  });
+
+  it("prefills the draft, agent and sandbox without submitting or remembering them", async () => {
+    searchParams = new URLSearchParams({
+      o: "123",
+      prompt: "Triage bug 7\nSteps attached",
+      agent: "triager",
+      harness: "claude-sdk",
+      sandbox_provider: "daytona",
+    });
+    replaceSearchParamsMock.mockClear();
+    renderLanding();
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Triager/),
+    );
+    expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(
+      expect.stringContaining("Daytona Sandbox"),
+    );
+    expect(composer()).toHaveValue("Triage bug 7\nSteps attached");
+    expect(replaceSearchParamsMock).toHaveBeenCalledTimes(1);
+    expect(searchParams.toString()).toBe("o=123");
+    expect(readLastAgentId()).toBeNull();
+    expect(setPendingInitialPrompt).not.toHaveBeenCalled();
+    expect(authenticatedFetch).not.toHaveBeenCalled();
+  });
+
+  it("waits for the merged list to apply a linked agent found only in recent sessions", async () => {
+    const helloWorld = vi.mocked(useAvailableAgents)().data![0];
+    const reviewer = {
+      ...helloWorld,
+      id: "ag_reviewer",
+      name: "reviewer",
+      display_name: "Reviewer",
+    } as AvailableAgent;
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [helloWorld],
+      isPlaceholderData: true,
+      pinnedAgentsResolved: true,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    searchParams = new URLSearchParams({ prompt: "Review it", agent: "reviewer" });
+    const { rerender } = renderLanding();
+
+    await waitFor(() => expect(composer()).toHaveValue("Review it"));
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Hello World/);
+
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [helloWorld, reviewer],
+      isPlaceholderData: false,
+      pinnedAgentsResolved: true,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    rerender(<Landing visit={1} />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Reviewer/),
+    );
+    expect(searchParams.toString()).toBe("");
+  });
+
+  it("discards a pending linked pick when the user switches projects before agents load", async () => {
+    const helloWorld = vi.mocked(useAvailableAgents)().data![0];
+    const reviewer = {
+      ...helloWorld,
+      id: "ag_reviewer",
+      name: "reviewer",
+      display_name: "Reviewer",
+    } as AvailableAgent;
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [helloWorld],
+      isPlaceholderData: true,
+      pinnedAgentsResolved: true,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    searchParams = new URLSearchParams({ project: "Alpha", agent: "reviewer" });
+    const { rerender } = renderLanding();
+
+    await waitFor(() => expect(searchParams.toString()).toBe("project=Alpha"));
+    searchParams = new URLSearchParams({ project: "Beta" });
+    rerender(<Landing visit={1} />);
+
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [helloWorld, reviewer],
+      isPlaceholderData: false,
+      pinnedAgentsResolved: true,
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    rerender(<Landing visit={1} />);
+
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(
+        /Hello World/,
+      ),
+    );
+  });
+
+  it("keeps the defaults for an agent or provider the server does not offer", async () => {
+    searchParams = new URLSearchParams({
+      agent: "missing",
+      harness: "missing",
+      sandbox_provider: "unknown",
+    });
+    renderLanding();
+
+    await waitFor(() => expect(searchParams.toString()).toBe(""));
+    expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Hello World/);
+    expect(screen.getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(
+      expect.stringContaining("Modal Sandbox"),
+    );
   });
 });

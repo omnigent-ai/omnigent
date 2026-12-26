@@ -16,9 +16,11 @@ EXTENSION_API_VERSION = 1
 class ExtensionPermission(StrEnum):
     """Host capabilities an extension may request."""
 
+    AGENTS_READ = "agents.read"
     NAVIGATION = "navigation"
     PROJECTS_READ = "projects.read"
     PROJECTS_WRITE = "projects.write"
+    SANDBOXES_READ = "sandboxes.read"
     SESSIONS_READ = "sessions.read"
     STORAGE_USER = "storage.user"
 

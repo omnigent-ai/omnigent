@@ -1,4 +1,4 @@
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { resolveIdentity } from "@/lib/identity";
@@ -11,6 +11,7 @@ import {
   type StoredPullRequests,
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useOptionalSessionAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { RunnerOfflineError } from "@/hooks/useWorkspaceChangedFiles";
 import { useNavigate } from "@/lib/routing";
 import type { ExtensionCatalogItem, ExtensionPullRequest } from "../types";
@@ -22,6 +23,7 @@ import {
   listProjectSummaries,
   parseCreateProjectParams,
 } from "./projects";
+import { listNewSessionAgents, listSandboxProviders } from "./newSessionOptions";
 import { cachedSessionSummaries, listSessionPage, SessionReadLimiter } from "./sessions";
 import {
   ExtensionStorageError,
@@ -65,6 +67,24 @@ async function storageFor(extensionId: string): Promise<ExtensionUserStorage> {
   return new ExtensionUserStorage(serverIdentity, userId, extensionId);
 }
 
+// Long enough for a templated playbook prompt while keeping the composer URL bounded.
+const MAX_NEW_SESSION_PROMPT_LENGTH = 16_000;
+const MAX_NEW_SESSION_ID_LENGTH = 256;
+
+/** An optional non-blank string param, or `undefined` when it is absent. */
+function optionalText(
+  params: Record<string, unknown>,
+  key: string,
+  maxLength: number,
+): string | undefined {
+  const value = params[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !value.trim() || value.length > maxLength) {
+    throw new ExtensionHostServiceError("InvalidParams", `${key} is invalid`);
+  }
+  return value;
+}
+
 function pageSearch(value: unknown): string {
   if (value === undefined) return "";
   const params = objectParams(value);
@@ -84,7 +104,20 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
   const navigate = useNavigate();
   const theme = useResolvedThemeMode();
   const queryClient = useQueryClient();
-  const storedPullRequests = storesSessionPullRequests(useServerInfo());
+  const info = useServerInfo();
+  const sessionAgents = useOptionalSessionAgents();
+  // agents.list waits here for the first Mine load, as New Chat's picker does.
+  const [sessionAgentsLoaded] = useState(() => {
+    let resolve: (agents: AvailableAgent[]) => void = () => {};
+    const promise = new Promise<AvailableAgent[]>((settle) => {
+      resolve = settle;
+    });
+    return { promise, resolve };
+  });
+  useEffect(() => {
+    if (sessionAgents !== undefined) sessionAgentsLoaded.resolve(sessionAgents);
+  }, [sessionAgents, sessionAgentsLoaded]);
+  const storedPullRequests = storesSessionPullRequests(info);
   const writeLimiter = useMemo(() => new ExtensionStorageWriteLimiter(), []);
   const sessionListLimiter = useMemo(() => new SessionReadLimiter(), []);
   const pullRequestLimiter = useMemo(() => new SessionReadLimiter(), []);
@@ -133,19 +166,27 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
       },
       "navigation.openNewSession": async (params: unknown, signal: AbortSignal) => {
         throwIfAborted(signal);
-        const projectId = params === undefined ? undefined : objectParams(params).projectId;
-        if (projectId === undefined || projectId === null) {
-          navigate("/");
-          return null;
+        const input = params === undefined ? {} : objectParams(params);
+        const projectId = optionalText(input, "projectId", MAX_NEW_SESSION_ID_LENGTH);
+        const prompt = optionalText(input, "prompt", MAX_NEW_SESSION_PROMPT_LENGTH);
+        const agent = optionalText(input, "agent", MAX_NEW_SESSION_ID_LENGTH);
+        const harness = optionalText(input, "harness", MAX_NEW_SESSION_ID_LENGTH);
+        const sandboxProvider = optionalText(input, "sandboxProvider", MAX_NEW_SESSION_ID_LENGTH);
+        // The composer reads these as a draft and never submits on its own.
+        const search = new URLSearchParams();
+        if (projectId !== undefined) {
+          // The composer takes the project by name (`?project=`), so resolve it here.
+          const project = (await listProjectSummaries()).find((item) => item.id === projectId);
+          throwIfAborted(signal);
+          if (!project) throw new ExtensionHostServiceError("InvalidParams", "Project not found");
+          search.set("project", project.name);
         }
-        if (typeof projectId !== "string" || !projectId || projectId.length > 256) {
-          throw new ExtensionHostServiceError("InvalidParams", "projectId is invalid");
-        }
-        // The composer takes the project by name (`?project=`), so resolve it here.
-        const project = (await listProjectSummaries()).find((item) => item.id === projectId);
-        throwIfAborted(signal);
-        if (!project) throw new ExtensionHostServiceError("InvalidParams", "Project not found");
-        navigate({ pathname: "/", search: `?project=${encodeURIComponent(project.name)}` });
+        if (prompt !== undefined) search.set("prompt", prompt);
+        if (agent !== undefined) search.set("agent", agent);
+        if (harness !== undefined) search.set("harness", harness);
+        if (sandboxProvider !== undefined) search.set("sandbox_provider", sandboxProvider);
+        const serialized = search.toString();
+        navigate(serialized ? { pathname: "/", search: `?${serialized}` } : "/");
         return null;
       },
       "theme.getCurrent": (_params: unknown, signal: AbortSignal) => {
@@ -189,12 +230,12 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
           let pr: Pick<PullRequest, "number" | "title" | "state" | "url"> | null | undefined;
           try {
             // Shares the GitHub panel's cache so the runner is asked at most every 30s per session.
-            const info = await queryClient.fetchQuery({
+            const githubInfo = await queryClient.fetchQuery({
               queryKey: ["github-info", sessionId],
               queryFn: () => fetchPullRequestInfo(sessionId),
               staleTime: 30_000,
             });
-            pr = info.available ? info.pr : null;
+            pr = githubInfo.available ? githubInfo.pr : null;
           } catch (error) {
             // The host is offline; answer with the state the server last stored, if it does.
             if (!(error instanceof RunnerOfflineError) || !storedPullRequests) throw error;
@@ -237,13 +278,26 @@ export function useExtensionHostServices(extension: ExtensionCatalogItem) {
         void queryClient.invalidateQueries({ queryKey: ["projects"] });
         return project;
       },
+      "agents.list": async (_params: unknown, signal: AbortSignal) => {
+        throwIfAborted(signal);
+        const agents = sessionAgents ?? (await sessionAgentsLoaded.promise);
+        throwIfAborted(signal);
+        return listNewSessionAgents(queryClient, info, agents);
+      },
+      "sandboxes.listProviders": (_params: unknown, signal: AbortSignal) => {
+        throwIfAborted(signal);
+        return listSandboxProviders(info);
+      },
     };
     return grantedHostMethods(extension, implementations);
   }, [
     extension,
+    info,
     navigate,
     pullRequestLimiter,
     queryClient,
+    sessionAgents,
+    sessionAgentsLoaded,
     sessionListLimiter,
     storedPullRequests,
     theme,
