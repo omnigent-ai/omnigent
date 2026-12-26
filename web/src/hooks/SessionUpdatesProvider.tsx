@@ -652,6 +652,36 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       }
     });
 
+    const removeSessions = (ids: string[]) => {
+      forgetStreamLiveness(ids);
+      setStreamedIds((previous) => new Set([...previous].filter((id) => !ids.includes(id))));
+      for (const id of ids) {
+        commentsFingerprintsRef.current.delete(id);
+        childRowFingerprintsRef.current.delete(id);
+        snapshotArchivedRef.current.delete(id);
+        // A revoked share or a deletion must not be re-injected by the
+        // keep-alive once the refetch correctly leaves it out.
+        unmarkRecentlyCreated(id);
+      }
+      queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, (previous) =>
+        previous
+          ? {
+              ...previous,
+              conversations: previous.conversations.filter((row) => !ids.includes(row.id)),
+            }
+          : previous,
+      );
+      // The open session's fetched sidebar row sits outside every list. Cancel
+      // its request first so a late response can't bring the row back.
+      for (const id of ids) {
+        const backfillKey = ["conversation-backfill", id];
+        if (queryClient.getQueryState(backfillKey) === undefined) continue;
+        void queryClient.cancelQueries({ queryKey: backfillKey, exact: true });
+        queryClient.setQueryData<Conversation | null>(backfillKey, null);
+      }
+      reconciler.schedule(removeIdsFromCache(queryClient, ids));
+    };
+
     const unsubscribeFrames = sessionUpdatesSocket.subscribe((frame, discovered = []) => {
       switch (frame.type) {
         case "heartbeat":
@@ -674,39 +704,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
-          forgetStreamLiveness(frame.ids);
-          setStreamedIds(
-            (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
-          );
-          for (const id of frame.ids) {
-            commentsFingerprintsRef.current.delete(id);
-            childRowFingerprintsRef.current.delete(id);
-            snapshotArchivedRef.current.delete(id);
-            // A revoked share or a deletion must not be re-injected by the
-            // keep-alive once the refetch correctly leaves it out.
-            unmarkRecentlyCreated(id);
-          }
-          queryClient.setQueryData<PinnedConversationsResult>(
-            PINNED_CONVERSATIONS_KEY,
-            (previous) =>
-              previous
-                ? {
-                    ...previous,
-                    conversations: previous.conversations.filter(
-                      (row) => !frame.ids.includes(row.id),
-                    ),
-                  }
-                : previous,
-          );
-          // The open session's fetched sidebar row sits outside every list. Cancel
-          // its request first so a late response can't bring the row back.
-          for (const id of frame.ids) {
-            const backfillKey = ["conversation-backfill", id];
-            if (queryClient.getQueryState(backfillKey) === undefined) continue;
-            void queryClient.cancelQueries({ queryKey: backfillKey, exact: true });
-            queryClient.setQueryData<Conversation | null>(backfillKey, null);
-          }
-          reconciler.schedule(removeIdsFromCache(queryClient, frame.ids));
+          removeSessions(frame.ids);
           return;
         case "snapshot":
         case "changed": {
@@ -715,6 +713,13 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
                 (item) => !summaryOnlyIdsRef.current.has(item.id) || discovered.includes(item.id),
               )
             : frame.items;
+          if (frame.type === "snapshot" && frame.watched !== undefined) {
+            const present = new Set(frame.items.map((item) => item.id));
+            const gone = frame.watched.filter(
+              (id) => !present.has(id) && id !== activeIdRef.current,
+            );
+            if (gone.length > 0) removeSessions(gone);
+          }
           noteStreamPendingState(items);
           noteStreamLiveness(items);
           syncCommentsFingerprints(items);

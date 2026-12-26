@@ -57,6 +57,7 @@ import {
   settleOpenSessionRow,
   unmarkRecentlyCreated,
   type ConversationsInfiniteData,
+  nullsToUndefined,
   type SessionListWireItem,
 } from "@/lib/sessionListCache";
 import { showToast } from "@/components/ui/toast";
@@ -311,6 +312,7 @@ export interface Conversation {
    * (`undefined`) in focused test routers or older servers.
    */
   runner_online?: boolean | null;
+  runner_observed_at?: number | null;
   /**
    * Whether the host that launched this session's runner is reachable —
    * the host tunnel is live even if the runner itself isn't. Distinct
@@ -878,8 +880,8 @@ export function keepNewerPendingState(
 
 /**
  * Fill omitted `runner_online` / `host_online` fields from the updates stream's
- * liveness ledger, and let reports arriving after the read started win over
- * fields an HTTP response did include.
+ * liveness ledger, and let a row the stream pushed after the read started win over
+ * the response, keeping the later `runner_observed_at` reading when both carry one.
  */
 export function keepStreamedLiveness(
   page: ConversationsPage,
@@ -890,30 +892,66 @@ export function keepStreamedLiveness(
     const streamed = streamLiveness(row.id);
     if (streamed === undefined) return row;
     const newerThanRead = streamed.order > sinceOrder;
+    const base = newerThanRead ? { ...row, ...streamedRowFields(streamed.row) } : row;
+    const observedAt = row.runner_observed_at;
+    const streamedObservedAt = streamed.runnerObservedAt;
+    const runnerNewer =
+      typeof observedAt === "number" && typeof streamedObservedAt === "number"
+        ? streamedObservedAt > observedAt
+        : newerThanRead;
     let nextRunner = row.runner_online;
+    let nextObservedAt = observedAt;
+    let nextRunnerId = row.runner_id;
     if (streamed.runnerOnline !== undefined) {
       const sameRunner =
         streamed.runnerId === undefined || (row.runner_id ?? null) === streamed.runnerId;
-      if (newerThanRead || (row.runner_online === undefined && sameRunner)) {
+      if (runnerNewer || (row.runner_online === undefined && sameRunner)) {
         nextRunner = streamed.runnerOnline;
+        nextObservedAt = streamedObservedAt ?? undefined;
+        nextRunnerId = streamed.runnerId ?? row.runner_id;
       }
     }
     let nextHost = row.host_online;
     if (streamed.hasHostOnline) {
-      const sameHost = streamed.hostId === undefined || (row.host_id ?? null) === streamed.hostId;
+      const sameHost = streamed.hostId === undefined || (base.host_id ?? null) === streamed.hostId;
       if (newerThanRead || (row.host_online === undefined && sameHost)) {
         nextHost = streamed.hostOnline;
       }
     }
-    if (nextRunner === row.runner_online && nextHost === row.host_online) return row;
+    if (
+      base === row &&
+      nextRunner === row.runner_online &&
+      nextObservedAt === observedAt &&
+      nextRunnerId === row.runner_id &&
+      nextHost === row.host_online
+    ) {
+      return row;
+    }
     changed = true;
+    const { runner_observed_at: _staleObservedAt, ...rest } = base;
     return {
-      ...row,
+      ...rest,
+      ...(nextRunnerId !== undefined ? { runner_id: nextRunnerId } : {}),
       ...(nextRunner !== undefined ? { runner_online: nextRunner } : {}),
+      ...(nextObservedAt !== undefined ? { runner_observed_at: nextObservedAt } : {}),
       ...(nextHost !== undefined ? { host_online: nextHost } : {}),
     };
   });
   return changed ? { ...page, data } : page;
+}
+
+function streamedRowFields(wire: SessionListWireItem): Partial<Conversation> {
+  const {
+    id: _id,
+    pending_elicitations_count: _count,
+    pending_elicitations_revision: _revision,
+    runner_online: _runnerOnline,
+    runner_observed_at: _runnerObservedAt,
+    runner_id: _runnerId,
+    host_online: _hostOnline,
+    ...fields
+  } = nullsToUndefined(wire);
+  return fields;
 }
 
 /** Reconcile an HTTP list page with streamed pending and liveness state. */
@@ -2171,6 +2209,21 @@ async function fetchPinnedScope(
     expand_families: "true",
   });
   const byId = new Map<string, Conversation>();
+  // Honored iff the server returned nothing, or everything it returned is
+  // actually pinned. An old server returns unfiltered rows (none pinned), so a
+  // non-empty raw page with fewer pinned rows means the filter was ignored.
+  //
+  // Ambiguity: an EMPTY page is treated as honored, but "new server, no pins"
+  // and "old server, zero sessions" are indistinguishable here — we infer
+  // honored-ness from row contents rather than an explicit capability marker.
+  // This is safe in practice: an old server returns an empty page only when the
+  // account has no sessions at all, so any leftover localStorage pin ids point
+  // at sessions that no longer exist. The migration's PATCH to those ids 404s,
+  // the write is recorded as failed, and the id is RETAINED in localStorage
+  // (not cleared) — so no pin is lost even in this corner. Closing the window
+  // fully would need a server capability flag; deferred since pins haven't
+  // shipped yet.
+  let filterHonored = true;
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
@@ -2195,39 +2248,20 @@ async function fetchPinnedScope(
       rethrowListTimeout(error, true);
       throw error;
     }
+    const serverRowsPinned = wirePage.data.every(
+      (row) => row.labels?.[PINNED_LABEL_KEY] != null || !!row.family,
+    );
+    if (!serverRowsPinned) filterHonored = false;
     const reconciled = applyStreamedListState(wirePage, sincePendingOrder, sinceLivenessOrder);
     const page = applySessionTombstones(reconciled, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
-    if (
-      !page.has_more ||
-      !page.last_id ||
-      page.last_id === after ||
-      page.data.some((row) => row.labels?.[PINNED_LABEL_KEY] == null && !row.family)
-    )
-      break;
+    if (!page.has_more || !page.last_id || page.last_id === after || !serverRowsPinned) break;
     after = page.last_id;
   }
   const rows = [...byId.values()];
   const conversations = rows.filter(
     (c) => c.labels?.[PINNED_LABEL_KEY] != null || c.family?.pinned,
   );
-  // Honored iff the server returned nothing, or everything it returned is
-  // actually pinned. An old server returns unfiltered rows (none pinned), so a
-  // non-empty raw page with fewer pinned rows means the filter was ignored.
-  //
-  // Ambiguity: an EMPTY page is treated as honored, but "new server, no pins"
-  // and "old server, zero sessions" are indistinguishable here — we infer
-  // honored-ness from row contents rather than an explicit capability marker.
-  // This is safe in practice: an old server returns an empty page only when the
-  // account has no sessions at all, so any leftover localStorage pin ids point
-  // at sessions that no longer exist. The migration's PATCH to those ids 404s,
-  // the write is recorded as failed, and the id is RETAINED in localStorage
-  // (not cleared) — so no pin is lost even in this corner. Closing the window
-  // fully would need a server capability flag; deferred since pins haven't
-  // shipped yet.
-  const filterHonored =
-    rows.length === 0 ||
-    rows.every((row) => row.labels?.[PINNED_LABEL_KEY] != null || !!row.family);
   // Keep ownership-dependent filtering in the reactive query selector.
   return { conversations, filterHonored };
 }

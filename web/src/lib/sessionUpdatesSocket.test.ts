@@ -504,6 +504,23 @@ describe("sessionUpdatesSocket visibility-aware reconnect", () => {
     expect(FakeWebSocket.instances.length).toBe(1);
   });
 
+  it("replaces an open socket that went silent while the page was hidden", () => {
+    sessionUpdatesSocket.start();
+    latestWs().open();
+    fireVisibilityChange(true);
+    vi.advanceTimersByTime(HEARTBEAT_WATCHDOG_MS - 1);
+    latestWs().emit({ type: "heartbeat" });
+    fireVisibilityChange(false);
+    expect(FakeWebSocket.instances.length).toBe(1);
+
+    fireVisibilityChange(true);
+    vi.advanceTimersByTime(HEARTBEAT_WATCHDOG_MS - 1);
+    const silent = latestWs();
+    fireVisibilityChange(false);
+    expect(silent.closeCount).toBe(1);
+    expect(FakeWebSocket.instances.length).toBe(2);
+  });
+
   it("keeps backing off when every socket is dropped right after it opens", () => {
     // An overloaded or crash-looping server can accept each socket and drop it
     // at once. Opening alone must not reset the ramp, or the client redials

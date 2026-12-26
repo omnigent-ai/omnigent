@@ -110,6 +110,7 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   // Servers also report statuses this client doesn't name, such as "waiting".
   status: optional(isString),
   runner_online: nullable(isBoolean),
+  runner_observed_at: nullable(isNumber),
   host_online: nullable(isBoolean),
   git_branch: nullable(isString),
   archived: optional(isBoolean),

@@ -1250,6 +1250,25 @@ describe("SessionUpdatesProvider open-session row", () => {
     expect(client.getQueryData(key)).toBeNull();
   });
 
+  it("drops watched rows a snapshot no longer includes", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_a", "conv_gone", "conv_unwatched"]);
+    renderProvider(client, ["/"]);
+
+    act(() =>
+      frameHandler()({
+        type: "snapshot",
+        items: [conv("conv_a")],
+        watched: ["conv_a", "conv_gone"],
+      }),
+    );
+
+    const ids = client
+      .getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages.flatMap((page) => page.data.map((row) => row.id));
+    expect(ids).toEqual(["conv_a", "conv_unwatched"]);
+  });
+
   it("keeps a removed session's row gone when its outstanding fetch answers late", async () => {
     const client = new QueryClient();
     seedConversations(client, ["conv_a"]);
