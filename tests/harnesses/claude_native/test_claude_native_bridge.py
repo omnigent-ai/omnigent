@@ -5220,7 +5220,7 @@ _OMNIGENT_ALLOW_RULES = (
     ],
     ids=["none", "default", "auto", "plan", "dont-ask"],
 )
-def test_augment_claude_args_allows_reading_session_attachments(
+def test_unprompted_attachment_read_keeps_delete_prompt(
     launch_args: tuple[str, ...],
     default_mode: str | None,
     tmp_path: Path,
@@ -5247,6 +5247,8 @@ def test_augment_claude_args_allows_reading_session_attachments(
 
     permissions = settings.get("permissions", {})
     assert permissions.get("defaultMode") == default_mode
+    # No server signal proves delete review is available on an older server.
+    assert "mcp__omnigent__sys_scheduled_task_delete" not in permissions.get("allow", [])
     assert permissions.get("allow") == [
         f"Read(/{attachment.parent.as_posix()}/**)",
         *_OMNIGENT_ALLOW_RULES,
@@ -9594,6 +9596,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -17291,6 +17294,18 @@ def _hook_relay(tmp_path, monkeypatch, client):
     return relay, bridge_dir
 
 
+def _name_hook_relay_session(bridge_dir: Path) -> None:
+    """
+    Name the hook relay's session in ``bridge.json``, as a Claude launch does.
+
+    The autouse fixture makes ``tmp_path`` the Claude-native root, where a relay
+    refuses tool calls from a bridge that names no session.
+    """
+    (bridge_dir / claude_native_bridge._CONFIG_FILE).write_text(
+        json.dumps({"active_session_id": "conv_hook_eval"}), encoding="utf-8"
+    )
+
+
 def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
     """POST to the relay and return the raw response body text."""
     import urllib.request
@@ -17316,6 +17331,7 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
     policy_client = _ScriptedPolicyClient(verdict)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    _name_hook_relay_session(bridge_dir)
     relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
     initial = json.loads(relay_file.read_text())
     calls: list[str] = []
@@ -17422,6 +17438,45 @@ async def test_tool_relay_runs_only_advertised_tools(
 
 
 @pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
+
+
+@pytest.mark.asyncio
 async def test_hook_evaluate_endpoint_allows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -17482,6 +17537,7 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
     """
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         args = augment_claude_args((), bridge_dir=bridge_dir, ap_server_url="http://127.0.0.1:9")
         settings = _load_invocation_settings(args)
@@ -17560,6 +17616,7 @@ async def test_late_no_policy_allow_cannot_reopen_window_after_sys_add_policy(
     """
     client = _HeldPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         pending = asyncio.ensure_future(
             asyncio.to_thread(
@@ -19469,6 +19526,95 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
         with claude_native_bridge._usable_composer_height("/tmp/sock", "main"):
             pytest.fail("delivery continued after a failed resize")
     assert run.call_count == 3, "restore even if the timed-out resize may have taken effect"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.automation_review import automation_delete_task
+
+    approved = False
+    tool = "sys_scheduled_task_delete"
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+
+    class ApprovalServer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            body = json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": {"behavior": "allow" if approved else "deny"},
+                    }
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
+
+    async def executor(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+
+    bridge_dir = prepare_bridge_dir(task.session_id, workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=executor,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge_dir,
+                ap_server_url=f"http://127.0.0.1:{server.server_port}",
+            )
+        )
+        assert not any(
+            tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
+        )
+        assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
+        permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        payload = {
+            "hook_event_name": "PermissionRequest",
+            "tool_name": f"mcp__omnigent__{tool}",
+            "tool_input": arguments,
+            "permission_mode": "default",
+        }
+        call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
+        for approved in (False, True):
+            output = json.loads(await _run_shell_hook(permission_command, payload))
+            decision = output["hookSpecificOutput"]["decision"]["behavior"]
+            if decision == "allow":
+                result = json.loads(
+                    await _run_shell_hook(
+                        call_command,
+                        {
+                            "name": tool,
+                            "arguments": arguments,
+                        },
+                    )
+                )
+                assert json.loads(result["content"][0]["text"]) == {"deleted": True}
+            else:
+                assert decision == "deny"
+            assert tasks.get(task.id) == (None if approved else task)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        relay.close()
 
 
 @pytest.mark.asyncio
