@@ -362,6 +362,7 @@ import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
   AUTO_PERMISSION_MODE,
   nativePermissionOptions,
+  agyToggleMode,
   CODEX_NATIVE_APPROVAL_MODES,
   GENIE_DEFAULT_PERMISSION_MODE,
   GENIE_PERMISSION_MODES,
@@ -3401,15 +3402,11 @@ function NewChatLandingContent({
   const [cursorExecMode, setCursorExecMode] = useState<string>(
     () => restoredDraft?.cursorExecMode ?? CURSOR_NATIVE_DEFAULT_EXEC_MODE,
   );
-  // agy's Ask every time / Skip permissions toggle. Only meaningful for the
-  // antigravity-native wrapper; ignored otherwise.
-  const [agySkipMode, setAgySkipMode] = useState<string>(() => {
-    // A draft saved before Ask every time pinned Request review holds "default".
-    const restored = restoredDraft?.agySkipMode;
-    return restored !== undefined && AGY_NATIVE_SKIP_MODES.some((m) => m.value === restored)
-      ? restored
-      : AGY_NATIVE_DEFAULT_SKIP_MODE;
-  });
+  // agy's Ask every time / Skip permissions toggle, for the antigravity-native wrapper only.
+  // A draft saved before Ask every time pinned Request review holds "default".
+  const [agySkipMode, setAgySkipMode] = useState<string>(() =>
+    agyToggleMode(restoredDraft?.agySkipMode),
+  );
   // Devin's `--permission-mode`. Only meaningful for the devin-native wrapper.
   const [devinPermissionMode, setDevinPermissionMode] = useState<string>(
     () => restoredDraft?.devinPermissionMode ?? DEVIN_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -5256,10 +5253,7 @@ function NewChatLandingContent({
     ? smartRoutingApprovalSupported
       ? SMART_ROUTING_APPROVAL_OPTIONS
       : []
-    : // agy's own default is an automation choice; New Chat asks every time or skips.
-      permissionHarness === "antigravity-native"
-      ? AGY_NATIVE_SKIP_MODES
-      : nativePermissionOptions(permissionHarness);
+    : nativePermissionOptions(permissionHarness);
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
@@ -5300,7 +5294,8 @@ function NewChatLandingContent({
       setApprovalMode(mode);
       setBypassSandbox(false);
     } else if (supportsCursorMode) setCursorExecMode(mode);
-    else if (supportsAgySkipPermissions) setAgySkipMode(mode);
+    // A project's fallback can be a mode the toggle lacks, e.g. agy's default; that asks.
+    else if (supportsAgySkipPermissions) setAgySkipMode(agyToggleMode(mode));
     else if (supportsDevinPermission) setDevinPermissionMode(mode);
     if (remember && permissionHarness) rememberPickerOptions(permissionHarness, { mode });
   };

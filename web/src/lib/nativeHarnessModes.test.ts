@@ -8,6 +8,8 @@ import {
   nativeDefaultPermissionMode,
   nativePermissionOptions,
   permissionModeConcept,
+  agyToggleMode,
+  scheduledPermissionOptions,
 } from "./nativeHarnessModes";
 
 describe("genieCreatePermissionMode", () => {
@@ -20,6 +22,30 @@ describe("genieCreatePermissionMode", () => {
     ["read-only", "ask-for-approval"],
   ])("maps %s to %s", (mode, expected) => {
     expect(genieCreatePermissionMode(mode)).toBe(expected);
+  });
+});
+
+describe("Antigravity's New Chat toggle", () => {
+  it("lists agy's own mode only for automations, where Default names it", () => {
+    expect(scheduledPermissionOptions("antigravity-native").map(({ value }) => value)).toEqual([
+      "default",
+      "request-review",
+      "skip",
+    ]);
+    expect(scheduledPermissionOptions("codex-native")).toEqual(
+      nativePermissionOptions("codex-native"),
+    );
+  });
+
+  it.each([
+    ["skip", "skip"],
+    ["request-review", "request-review"],
+    // A draft from before Ask every time pinned Request review, or a project's fallback.
+    ["default", "request-review"],
+    ["auto", "request-review"],
+    [undefined, "request-review"],
+  ])("holds %s as %s", (mode, expected) => {
+    expect(agyToggleMode(mode)).toBe(expected);
   });
 });
 
@@ -36,7 +62,7 @@ describe("nativePermissionOptions", () => {
       "default",
     ],
     ["cursor-native", ["default", "auto-review", "plan", "ask", "yolo"], "default"],
-    ["antigravity-native", ["default", "request-review", "skip"], "default"],
+    ["antigravity-native", ["request-review", "skip"], "default"],
     ["devin-native", ["normal", "accept-edits", "smart", "dangerous"], "normal"],
     [
       "genie",
