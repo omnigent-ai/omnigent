@@ -8,6 +8,7 @@ import dataclasses
 import functools
 import hashlib
 import json
+import math
 import re
 import secrets
 import time
@@ -1069,6 +1070,38 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+def _session_updates_rescan_interval_s(app_state: object) -> float:
+    """The ``WS /sessions/updates`` rescan cadence, from the optional hook.
+
+    A deployment may set ``app.state.session_updates_rescan_interval_s`` to a
+    callable returning seconds. Each open stream reads it before every rescan, so
+    it must be cheap and must not block, and a change applies without a restart.
+    A hook that raises, or returns a value that is not a positive finite number,
+    logs a warning and uses ``_SESSION_UPDATES_RESCAN_INTERVAL_S``.
+
+    :param app_state: The app's ``state``, e.g. ``websocket.app.state``.
+    :returns: The interval in seconds, e.g. ``4.0``.
+    """
+    from omnigent.server.routes import sessions as _sf
+
+    interval_fn = getattr(app_state, "session_updates_rescan_interval_s", None)
+    if interval_fn is None:
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    try:
+        interval_s = float(interval_fn())
+    except Exception:  # A deployment hook must not stop the stream.
+        _logger.warning(
+            "session_updates_rescan_interval_s raised; using the default", exc_info=True
+        )
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _logger.warning(
+            "session_updates_rescan_interval_s returned %r; using the default", interval_s
+        )
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    return interval_s
 
 
 def register_core_routes(
@@ -4925,11 +4958,9 @@ def register_core_routes(
                             await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
-            """Emit deltas / heartbeats on a fixed interval."""
+            """Emit deltas / heartbeats each rescan interval."""
             while True:
-                from omnigent.server.routes import sessions as _sf
-
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+                await asyncio.sleep(_session_updates_rescan_interval_s(websocket.app.state))
                 async with emit_lock:
                     try:
                         await _emit_deltas()

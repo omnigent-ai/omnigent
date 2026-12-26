@@ -16,10 +16,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -43,6 +46,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
+from omnigent.server.routes.sessions.routes_core import _session_updates_rescan_interval_s
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -693,6 +697,88 @@ def test_transient_store_error_does_not_kill_stream(
     assert calls["n"] >= 3, (
         f"expected the ticker to keep rescanning after a failed tick, "
         f"but get_conversations was called only {calls['n']} time(s)"
+    )
+
+
+def test_rescan_follows_the_app_state_hook_on_an_open_stream(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deployment's ``app.state.session_updates_rescan_interval_s`` sets the rescan
+    cadence, and the open stream reads it again before each rescan."""
+    conversation_store = stores[0]
+    s1 = _seed_session(stores, owner=ALICE, title="before")
+    # The default would not rescan within this test, so only the hook can push the change.
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    cadence = {"s": 0.05}
+    returned: list[float] = []
+
+    def hook() -> float:
+        returned.append(cadence["s"])
+        return cadence["s"]
+
+    app.state.session_updates_rescan_interval_s = hook
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        conversation_store.update_conversation(s1, title="after")
+        changed = _recv_until(ws, {"changed"}, deadline=time.monotonic() + 5)
+        items = {item["id"]: item for item in changed["items"]}  # type: ignore[index]
+        assert items[s1]["title"] == "after"
+        # A new value takes effect on the same connection, with no reconnect.
+        cadence["s"] = 0.07
+        deadline = time.monotonic() + 5
+        while 0.07 not in returned and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert 0.07 in returned
+
+
+def _failing_rescan_hook() -> float:
+    raise RuntimeError("rescan hook failed")
+
+
+@pytest.mark.parametrize(
+    ("hook", "expected"),
+    [(None, 7.0), (lambda: 10, 10.0), (lambda: 0.5, 0.5)],
+    ids=["unset", "slower", "faster"],
+)
+def test_rescan_interval_is_the_hook_value_or_the_default(
+    monkeypatch: pytest.MonkeyPatch, hook: Callable[[], Any] | None, expected: float
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 7.0)
+    state = (
+        SimpleNamespace()
+        if hook is None
+        else SimpleNamespace(session_updates_rescan_interval_s=hook)
+    )
+    assert _session_updates_rescan_interval_s(state) == expected
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        lambda: 0,
+        lambda: -1.0,
+        lambda: math.nan,
+        lambda: math.inf,
+        lambda: "soon",
+        _failing_rescan_hook,
+    ],
+    ids=["zero", "negative", "nan", "infinite", "not-a-number", "raises"],
+)
+def test_rescan_interval_falls_back_to_the_default_on_a_broken_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    hook: Callable[[], Any],
+) -> None:
+    """A broken hook logs a warning and keeps the default, so it can't stop the stream."""
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 7.0)
+    state = SimpleNamespace(session_updates_rescan_interval_s=hook)
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.sessions"):
+        assert _session_updates_rescan_interval_s(state) == 7.0
+    assert any(
+        "session_updates_rescan_interval_s" in record.getMessage() for record in caplog.records
     )
 
 
