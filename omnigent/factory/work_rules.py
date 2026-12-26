@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Annotated, Any, Literal
@@ -239,6 +239,170 @@ class KindRule(_Rule):
         return value
 
 
+class RoleKind(_Rule):
+    """A retained kind or a new kind awaiting its server-assigned identity."""
+
+    id: str | None = None
+    name: str = Field(min_length=1, max_length=80)
+    start: StartRules = Field(default_factory=StartRules)
+
+
+class RoleWorkRules(_Rule):
+    """The complete registry submitted by the Lead."""
+
+    format: Literal[3]
+    kinds: list[RoleKind] = Field(max_length=WORK_RULES_MAX_KINDS)
+    approvals: ApprovalList
+
+
+@dataclass(frozen=True)
+class RoleWorkRulesEdit:
+    rules: RoleWorkRules
+    allow_loosening: bool = False
+
+
+class WorkRulesNeedOwner(OmnigentError):
+    """A valid edit that needs the owner's acceptance before it can be saved."""
+
+    def __init__(self, reasons: list[str], *, changes: list[str] | None = None) -> None:
+        self.reasons = reasons
+        self.changes = changes or []
+        super().__init__(" ".join(reasons), code=ErrorCode.FORBIDDEN)
+
+
+def _approver_choices(rule: ApprovalRule) -> tuple[set[str], set[str]] | None:
+    if rule.approvers is None:
+        return None
+    return set(rule.approvers.roles), set(rule.approvers.members)
+
+
+def _approval_change_parts(
+    old: ApprovalRule, new: ApprovalRule, *, include_additions: bool = False
+) -> list[str]:
+    parts = []
+    if old.name.strip() != new.name.strip():
+        parts.append(f"renames it to “{new.name.strip()}”")
+    previous = [condition.model_dump(mode="json") for condition in old.when]
+    conditions = [condition.model_dump(mode="json") for condition in new.when]
+    if any(condition not in conditions for condition in previous):
+        parts.append("removes or edits a condition")
+    elif include_additions and any(condition not in previous for condition in conditions):
+        parts.append("adds a condition")
+    if _approver_choices(old) != _approver_choices(new):
+        parts.append(f"changes who approves to {_approver_names(new.approvers)}")
+    if old.ask_at != new.ask_at:
+        parts.append("changes when it's asked")
+    return parts
+
+
+def _approver_names(approvers: Approvers | None) -> str:
+    choices = [*approvers.roles, *approvers.members] if approvers else []
+    return ", ".join(choices) if choices else "the owner only"
+
+
+def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -> list[str]:
+    """Keep existing requirements and leave sign-off authority changes to the owner."""
+    previous = {rule.id: rule for rule in before}
+    submitted = {rule.id: rule for rule in after if rule.id}
+    reasons = []
+    for old in before:
+        new = submitted.get(old.id)
+        if new is None:
+            reasons.append(f"Removes the approval “{old.name}”.")
+            continue
+        parts = _approval_change_parts(old, new)
+        if parts:
+            reasons.append(f"Changes the approval “{old.name}”: {'; '.join(parts)}.")
+    for new in after:
+        if new.id and new.id in previous:
+            continue
+        if new.id in APPROVAL_NAMES:
+            reasons.append(f"Adds the built-in approval “{new.name.strip()}”.")
+        if new.approvers is not None:
+            reasons.append(
+                f"Adds the approval “{new.name.strip()}” with chosen approvers: "
+                f"{_approver_names(new.approvers)}."
+            )
+    return reasons
+
+
+def _gated_kinds(rules: WorkRules) -> set[str]:
+    """Kinds a condition singles out, by its kind list or a ``kind`` label filter's value."""
+    from omnigent.factory.signoffs import KIND_LABEL
+
+    registered = {kind.id for kind in rules.kinds}
+    gated: set[str] = set()
+    for rule in rules.approvals:
+        for condition in rule.when:
+            gated.update(condition.kinds)
+            for item in condition.labels or ():
+                if item.key == KIND_LABEL and item.value is not None:
+                    gated.update(registered - {item.value} if item.exclude else {item.value})
+    return gated
+
+
+def kind_loosenings(before: WorkRules, kinds: Collection[KindRule | RoleKind]) -> list[str]:
+    """Preserve names people use to file tickets subject to kind-specific approvals."""
+    gated = _gated_kinds(before)
+    submitted = {kind.id: kind for kind in kinds if kind.id is not None}
+    names = {kind.name.strip().casefold(): kind.id for kind in kinds}
+    reasons = []
+    for old in before.kinds:
+        if old.id not in gated:
+            continue
+        name = old.name.strip()
+        new = submitted.get(old.id)
+        if new is None:
+            # A later edit could re-add the name under a new id the approval doesn't match.
+            reasons.append(f"Removes the kind “{name}”, which an approval names.")
+        elif new.name.strip() != name:
+            reasons.append(
+                f"Renames the kind “{name}”, which an approval names, to “{new.name.strip()}”."
+            )
+        if name.casefold() in names and names[name.casefold()] != old.id:
+            reasons.append(
+                f"Gives “{name}”, the name of a kind an approval names, to a different kind."
+            )
+    return reasons
+
+
+def work_rules_changes(before: WorkRules, after: RoleWorkRules) -> list[str]:
+    """Describe an edit against its locked base, with at most forty display lines."""
+    changes = []
+    previous_kinds = {kind.id: kind for kind in before.kinds}
+    submitted_kinds = {kind.id for kind in after.kinds if kind.id is not None}
+    for kind in after.kinds:
+        old = previous_kinds.get(kind.id) if kind.id is not None else None
+        name = kind.name.strip()
+        if old is None:
+            changes.append(f"Adds the kind “{name}”.")
+            continue
+        if old.name.strip() != name:
+            changes.append(f"Renames the kind “{old.name.strip()}” to “{name}”.")
+        if old.start != kind.start:
+            changes.append(f"Edits “{name}”'s start instructions.")
+    for kind in before.kinds:
+        if kind.id not in submitted_kinds:
+            changes.append(f"Removes the kind “{kind.name.strip()}”.")
+    previous_approvals = {rule.id: rule for rule in before.approvals}
+    submitted_approvals = {rule.id for rule in after.approvals if rule.id}
+    for rule in after.approvals:
+        old = previous_approvals.get(rule.id) if rule.id else None
+        if old is None:
+            approved_by = (
+                f", approved by {_approver_names(rule.approvers)}" if rule.approvers else ""
+            )
+            changes.append(f"Adds the approval “{rule.name.strip()}”{approved_by}.")
+        elif parts := _approval_change_parts(old, rule, include_additions=True):
+            changes.append(f"Changes the approval “{old.name}”: {'; '.join(parts)}.")
+    for rule in before.approvals:
+        if rule.id not in submitted_approvals:
+            changes.append(f"Removes the approval “{rule.name}”.")
+    if len(changes) > 40:
+        return [*changes[:39], f"{len(changes) - 39} more changes."]
+    return changes
+
+
 class WorkRules(_Rule):
     """One complete registry; unknown versions and fields never fall back to defaults."""
 
@@ -333,6 +497,16 @@ def _approvals_too_large(rules: list[ApprovalRule] | list[_LegacyApprovalRule]) 
     return _exceeds_storage_limit(regular)
 
 
+def _check_work_rules_size(rules: WorkRules | RoleWorkRules) -> None:
+    registry = rules.model_dump(exclude={"approvals"})
+    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
+        raise OmnigentError(
+            f"Invalid work_rules: shorten the registry or approval list to fit "
+            f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     if draft:
@@ -353,13 +527,7 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         rule.approvers and not rule.approvers.revision for rule in rules.approvals
     ):
         raise OmnigentError("Missing approver revision", code=ErrorCode.INVALID_INPUT)
-    registry = rules.model_dump(exclude={"approvals"})
-    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
-        raise OmnigentError(
-            f"Invalid work_rules: shorten the registry or approval list to fit "
-            f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    _check_work_rules_size(rules)
     return rules
 
 
@@ -543,7 +711,11 @@ def project_work_rules(settings: Mapping[str, Any]) -> WorkRules | InvalidWorkRu
 
 
 def check_work_rules_change(
-    settings: Mapping[str, Any], document: object, *, owner: bool = True
+    settings: Mapping[str, Any],
+    document: object,
+    *,
+    owner: bool = True,
+    added_kinds: Collection[str] = (),
 ) -> dict[str, Any]:
     before = project_work_rules(settings)
     after = validate_work_rules(document, draft=True)
@@ -567,7 +739,9 @@ def check_work_rules_change(
                 if isinstance(kind, dict) and isinstance(kind.get("id"), str)
             )
     if any(
-        kind.id not in existing and (not owner or kind.id not in SOFTWARE_KINDS)
+        kind.id not in existing
+        and kind.id not in added_kinds
+        and (not owner or kind.id not in SOFTWARE_KINDS)
         for kind in after.kinds
     ):
         raise OmnigentError("Add a ticket kind by name", code=ErrorCode.INVALID_INPUT)
@@ -685,10 +859,53 @@ def _change_kind(settings: dict[str, Any], change: KindEdit) -> dict[str, Any]:
     return document
 
 
+def _role_change(settings: dict[str, Any], edit: RoleWorkRulesEdit) -> dict[str, Any]:
+    before = project_work_rules(settings)
+    if isinstance(before, InvalidWorkRules):
+        raise OmnigentError(before.error, code=ErrorCode.CONFLICT)
+    current = {kind.id for kind in before.kinds}
+    added = []
+    kinds = []
+    names: set[str] = set()
+    for kind in edit.rules.kinds:
+        if kind.id is not None and kind.id not in current:
+            raise OmnigentError(
+                f"Kind id {kind.id} isn't a current kind; add a kind by name, without an id",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        name = kind.name.strip()
+        if not name or name.casefold() in names:
+            raise OmnigentError("Choose a distinct ticket kind name", code=ErrorCode.INVALID_INPUT)
+        names.add(name.casefold())
+        kind_id = kind.id
+        if kind_id is None:
+            kind_id = f"kind-{uuid4().hex}"
+            added.append(kind_id)
+        kinds.append(KindRule(id=kind_id, name=name, start=kind.start).model_dump(mode="json"))
+    known_approvals = {rule.id for rule in before.approvals}
+    if any(
+        rule.id and rule.id not in known_approvals and rule.id not in APPROVAL_NAMES
+        for rule in edit.rules.approvals
+    ):
+        raise OmnigentError("Leave id empty for a new approval", code=ErrorCode.INVALID_INPUT)
+    _check_work_rules_size(edit.rules)
+    document = {**edit.rules.model_dump(mode="json"), "kinds": kinds}
+    saved = check_work_rules_change(settings, document, owner=True, added_kinds=added)
+    reasons = [
+        *approval_loosenings(before.approvals, edit.rules.approvals),
+        *kind_loosenings(before, edit.rules.kinds),
+    ]
+    if reasons and not edit.allow_loosening:
+        raise WorkRulesNeedOwner(reasons, changes=work_rules_changes(before, edit.rules))
+    return saved
+
+
 def store_work_rules(settings: dict[str, Any], document: object, *, owner: bool = True) -> None:
     """Persist a validated edit under the project lock."""
     saved = (
-        _change_kind(settings, document)
+        _role_change(settings, document)
+        if isinstance(document, RoleWorkRulesEdit)
+        else _change_kind(settings, document)
         if isinstance(document, KindEdit)
         else check_work_rules_change(settings, document, owner=owner)
     )

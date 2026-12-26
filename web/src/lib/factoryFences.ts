@@ -5,6 +5,12 @@ import { LEAD_IDENTITY_ID } from "@/lib/factoryApi";
 
 /** The info string of a block that shows one mandate proposal as its card. */
 export const MANDATE_PROPOSAL_FENCE = "factory-mandate-proposal";
+export const WORK_RULES_PROPOSAL_FENCE = "factory-work-rules-proposal";
+
+export interface WorkRulesProposalFence {
+  kind: "work-rules-proposal";
+  proposalId: string;
+}
 
 /** A block asking for a mandate proposal's card; the card loads the proposal by id. */
 export interface MandateProposalFence {
@@ -38,7 +44,8 @@ export interface QuestionFence {
 }
 
 /** Every card a fenced block can ask for. */
-export type FactoryFence = MandateProposalFence | TeamFence | QuestionFence;
+export type FactoryFence =
+  MandateProposalFence | WorkRulesProposalFence | TeamFence | QuestionFence;
 
 // Proposal and role ids are 32 lowercase hex digits, as the server mints them.
 const PROPOSAL_ID = /^[0-9a-f]{32}$/;
@@ -54,13 +61,21 @@ const ROLE_ID = PROPOSAL_ID;
  */
 export function parseFactoryFence(language: string, body: string): FactoryFence | null {
   if (language === QUESTION_FENCE) return questionFence(body);
-  if (language !== MANDATE_PROPOSAL_FENCE && language !== TEAM_FENCE) return null;
+  if (
+    language !== MANDATE_PROPOSAL_FENCE &&
+    language !== WORK_RULES_PROPOSAL_FENCE &&
+    language !== TEAM_FENCE
+  )
+    return null;
   const value = jsonObject(body);
   if (value === null) return null;
   if (language === TEAM_FENCE) return teamFence(value);
   const { id } = value;
   if (typeof id !== "string" || !PROPOSAL_ID.test(id)) return null;
-  return { kind: "mandate-proposal", proposalId: id };
+  return {
+    kind: language === WORK_RULES_PROPOSAL_FENCE ? "work-rules-proposal" : "mandate-proposal",
+    proposalId: id,
+  };
 }
 
 function jsonObject(body: string): Record<string, unknown> | null {

@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.proposal_order import replaced_among
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaCapError, BetaStoreError, Doc
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
@@ -68,35 +69,6 @@ def proposal_view(doc: Doc) -> dict[str, Any]:
     }
 
 
-def _order(doc: Doc) -> tuple[int, str]:
-    """Where a proposal falls among its session's: when it was proposed, in nanoseconds,
-    then its id, so two proposed at the same moment still have one order. One an older
-    server made has only the second it was proposed, kept if that server marked it."""
-    proposed_ns, proposed_at = doc.payload.get("proposed_ns"), doc.payload.get("proposed_at")
-    if isinstance(proposed_ns, int):
-        return proposed_ns, doc.key
-    seconds = proposed_at if isinstance(proposed_at, int) else doc.updated_at
-    return seconds * 1_000_000_000, doc.key
-
-
-def _replaced_among(docs: list[Doc]) -> set[str]:
-    """Keys of *docs* that a newer proposal from their session replaced: one waits among
-    them, or an older server marked it so."""
-    latest: dict[str, tuple[int, str]] = {}
-    for doc in docs:
-        if isinstance(session := doc.payload.get("source_session_id"), str):
-            latest[session] = max(latest.get(session, _order(doc)), _order(doc))
-    return {
-        doc.key
-        for doc in docs
-        if isinstance(doc.payload.get("replaced_by"), str)
-        or (
-            isinstance(session := doc.payload.get("source_session_id"), str)
-            and latest[session] > _order(doc)
-        )
-    }
-
-
 def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]:
     # The cap is below a page, so this reads every waiting proposal.
     page = runtime.beta.list_docs(project_id, "mandate_proposal", limit=PAGE_MAX)
@@ -111,7 +83,7 @@ def _replaced(runtime: "FactoryRuntime", doc: Doc) -> bool:
         return True
     if not isinstance(doc.payload.get("source_session_id"), str):
         return False
-    return doc.key in _replaced_among(_readable_proposals(runtime, doc.project_id))
+    return doc.key in replaced_among(_readable_proposals(runtime, doc.project_id))
 
 
 def _resolve_replaced(runtime: "FactoryRuntime", project_id: str, newer: Doc | None) -> int:
@@ -124,9 +96,9 @@ def _resolve_replaced(runtime: "FactoryRuntime", project_id: str, newer: Doc | N
     try:
         docs = _readable_proposals(runtime, project_id)
         if newer is not None and all(doc.key != newer.key for doc in docs):
-            replaced = _replaced_among([*docs, newer])
+            replaced = replaced_among([*docs, newer])
         else:
-            replaced = _replaced_among(docs)
+            replaced = replaced_among(docs)
         for doc in docs:
             text = _proposal_text(doc)
             if doc.key not in replaced or text is None:
@@ -285,7 +257,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
         items = [doc for doc in page.items if _proposal_text(doc) is not None]
         # One still stored after it was replaced isn't waiting; the next proposal resolves it.
-        replaced = _replaced_among(items)
+        replaced = replaced_among(items)
         return {
             "items": [proposal_view(doc) for doc in items if doc.key not in replaced],
             "next_cursor": page.next_cursor,
