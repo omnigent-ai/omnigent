@@ -16547,7 +16547,9 @@ async def test_shared_agent_selections_are_isolated_and_revision_recovers_missed
 
     async def schemas(self, spec):
         schemas_seen.append([s.name for s in spec.mcp_servers])
-        return SimpleNamespace(schemas=[], tool_names=set(), failures={})
+        return SimpleNamespace(
+            schemas=[], tool_names=set(), failures={}, server_instructions={}, server_labels={}
+        )
 
     class SnapshotClient(NullServerClient):
         async def get(self, url, **kwargs):
@@ -16706,6 +16708,8 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
             ],
             tool_names={"mcp__tracker__ping"},
             failures={},
+            server_instructions={},
+            server_labels={},
         )
 
     def tool_names(body):
@@ -16829,6 +16833,8 @@ async def test_routing_flip_during_another_sessions_mcp_discovery_keeps_both_ses
             ],
             tool_names={"mcp__tracker__ping"},
             failures={},
+            server_instructions={},
+            server_labels={},
         )
 
     def tool_names(body):
@@ -16899,7 +16905,9 @@ async def test_eager_mcp_cache_keeps_named_child_scope_after_revision_change(mon
         return spec
 
     async def schemas(self, spec):
-        return SimpleNamespace(schemas=[], tool_names=set(), failures={})
+        return SimpleNamespace(
+            schemas=[], tool_names=set(), failures={}, server_instructions={}, server_labels={}
+        )
 
     monkeypatch.setattr(ProxyMcpManager, "schemas_for", schemas)
     recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
