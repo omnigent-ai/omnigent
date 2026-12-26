@@ -255,6 +255,25 @@ def _startup_resource_unavailable(recent_stderr: Sequence[str]) -> bool:
 _MISSING_MODEL_PROVIDER_LINE = re.compile(r"Error: Model provider `([^`]+)` not found")
 
 
+class CodexCliNotInstalledError(OmnigentError, ImportError):
+    """The host has no Codex CLI for a native Codex terminal to run.
+
+    Coded ``HARNESS_NOT_CONFIGURED``: only the person who runs the host can
+    install Codex there, and the message says how, so a terminal start failure
+    shows it verbatim instead of pointing at the runner log. Subclasses
+    :class:`ImportError`, the error a missing CLI has always raised here.
+    """
+
+    def __init__(self) -> None:
+        # Kept under 208 characters so the persisted error label keeps the retry line and error ID.
+        super().__init__(
+            "Native Codex needs the Codex CLI, but no `codex` is on this host's PATH. "
+            "Install the Codex CLI, or set OMNIGENT_CODEX_PATH=/path/to/codex if it is "
+            "on another PATH. Then send your message again.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
+        )
+
+
 class CodexModelProviderMissingError(OmnigentError, RuntimeError):
     """Codex's config selects a model provider that it does not define.
 
@@ -4614,11 +4633,7 @@ def build_codex_native_server(
     reject_reserved_codex_transport_args(terminal_launch_args)
     resolved_codex = codex_path or _find_codex_cli()
     if not resolved_codex:
-        raise ImportError(
-            "Native Codex requires the 'codex' CLI on PATH. If codex is "
-            "installed on a PATH the host daemon didn't inherit (e.g. an "
-            "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex."
-        )
+        raise CodexCliNotInstalledError()
     env = _clean_codex_env()
     config_overrides: list[str] = []
     pinned_model = model
