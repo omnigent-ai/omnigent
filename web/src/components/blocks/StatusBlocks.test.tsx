@@ -124,6 +124,18 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
+  it("offers to resume a session whose terminal the host's process limit killed", () => {
+    render(
+      <ErrorBanner
+        message="The host ran out of processes"
+        source="execution"
+        code="host_process_limit"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  });
+
   it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
     const { unmount } = render(
       <ErrorBanner
