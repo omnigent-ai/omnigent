@@ -283,6 +283,10 @@ export const NewProjectButton = memo(function NewProjectButton({
     repositoryCreation && serverInfo.managed_sandboxes_enabled === true
       ? sandboxProviderOptions(serverInfo)
       : [];
+  // Start on the first online host; once hosts have loaded without one, on the first sandbox.
+  const firstSandboxChoice =
+    sandboxProviders.length > 0 ? sandboxHostChoice(sandboxProviders[0]) : null;
+  const defaultRunOn = hostId ?? (hostsLoading ? null : firstSandboxChoice);
   const { data: projects = [] } = useProjects();
   const createFactoryProject = useCreateFactoryProject();
   const createDirectory = useCreateHostDirectory();
@@ -357,10 +361,13 @@ export const NewProjectButton = memo(function NewProjectButton({
   }, [open, workingDirectoryRequired]);
 
   useEffect(() => {
-    if (open && runOn === null && hostId !== null) {
-      setRunOn(hostId);
+    if (!open || runOnPicked.current || runOn === defaultRunOn) return;
+    // A sandbox chosen by default gives way to a host that comes online, unless a save is running.
+    const defaultSandbox = runOn !== null && sandboxHostChoiceProvider(runOn) !== undefined;
+    if (runOn === null || (defaultSandbox && !isPending && !configurationDisabled)) {
+      setRunOn(defaultRunOn);
     }
-  }, [runOn, hostId, open]);
+  }, [runOn, defaultRunOn, open, isPending, configurationDisabled]);
 
   useEffect(() => {
     // Only replaces the Factory project-named default; plain projects stay folder-free.
@@ -690,7 +697,7 @@ export const NewProjectButton = memo(function NewProjectButton({
     agentPickerOpen.current = false;
     agentPickerClosedAt.current = 0;
     setIcon(undefined);
-    setRunOn(hostId);
+    setRunOn(defaultRunOn);
     runOnPicked.current = false;
     setSourceMode("folder");
     setWorkspace(null);

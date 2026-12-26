@@ -971,7 +971,7 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it("offers no repository source when there is no host to run on", () => {
-    mocks.serverInfo = projectServerInfo;
+    mocks.serverInfo = { ...projectServerInfo, managed_sandboxes_enabled: false };
     render(projectButton(null, []));
     fireEvent.click(screen.getByRole("button", { name: "New project" }));
 
@@ -979,6 +979,48 @@ describe("NewProjectButton project repositories", () => {
     expect(screen.queryByRole("radio", { name: "Repository" })).toBeNull();
     expect(screen.queryByLabelText("Repository URL")).toBeNull();
   });
+
+  it.each([
+    {
+      label: "no host is online",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: null, hosts: [] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal" },
+    },
+    {
+      label: "a host is online",
+      opened: { hostId: "host_1", hosts: [laptop] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+    {
+      label: "a host comes online after the dialog opens",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+  ])(
+    "starts Run on on the default target when $label",
+    async ({ opened, loaded, shown, config }) => {
+      mocks.serverInfo = projectServerInfo;
+      const view = render(projectButton(opened.hostId, opened.hosts));
+      fireEvent.click(screen.getByRole("button", { name: "New project" }));
+      view.rerender(projectButton(loaded.hostId, loaded.hosts));
+
+      expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent(shown);
+      nameProject("Garden");
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+      expect(mocks.createProject).toHaveBeenCalledWith(
+        { name: "Garden", config },
+        expect.any(Object),
+      );
+    },
+  );
 
   it.each([
     ["an older server omits the feature", {}],
