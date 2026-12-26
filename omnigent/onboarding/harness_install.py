@@ -1063,16 +1063,26 @@ def harness_install_spec(key: str) -> HarnessInstallSpec | None:
 
 
 def harness_cli_binary(key: str) -> str | None:
-    """Resolve the CLI selected for an install key, including Pi's and Genie's path overrides."""
+    """Resolve the CLI selected for an install key, including its path override.
+
+    Codex's override must be honored here too: readiness and the version gate
+    probe this resolver, so a binary the launch selects via the override would
+    otherwise be reported as missing.
+    """
     spec = harness_install_spec(key)
     if spec is None:
         return None
     command = spec.binary
+    env_var: str | None = None
     if key in (PI_KEY, GENIE_KEY):
         from omnigent.harness_startup_config import resolve_harness_path
 
         command = resolve_harness_path("pi" if key == PI_KEY else "genie") or command
-    return resolve_cli_binary(command)
+    elif key == OPENAI_FAMILY:
+        from omnigent.inner.codex_executor import _CODEX_PATH_ENV
+
+        env_var = _CODEX_PATH_ENV
+    return resolve_cli_binary(command, env_var=env_var)
 
 
 def harness_cli_version_satisfies(key: str) -> bool:
