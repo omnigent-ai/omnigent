@@ -1790,6 +1790,303 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
     assert page.data[1].data.role == "assistant"
 
 
+def _extract_sql_limits(sql: str, params: Any) -> list[int]:
+    """Return every numeric LIMIT value bound in *sql* across pyformat, format, and qmark."""
+    if isinstance(params, dict):
+        return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+    values: list[int] = []
+    for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+        if match.group(1) is not None:
+            values.append(int(match.group(1)))
+        elif match.group(2) is not None:
+            values.append(int(params[sql[: match.start()].count("?")]))
+        else:
+            values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+    return values
+
+
+@contextmanager
+def _capture_sql_with_params(engine: Any) -> Iterator[list[tuple[str, Any]]]:
+    """Capture ``(sql, params)`` tuples executed against *engine*."""
+    captured: list[tuple[str, Any]] = []
+
+    def _on_exec(_conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        captured.append((stmt, params))
+
+    event.listen(engine, "before_cursor_execute", _on_exec)
+    try:
+        yield captured
+    finally:
+        event.remove(engine, "before_cursor_execute", _on_exec)
+
+
+def test_bounded_append_stable_id_probe_pages_multi_timestamp_ids(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded append probes newest-first via UNION ALL and bounds pending-replacement walks."""
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.enum_codecs import encode_item_status, encode_item_type
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    assert store_mod._APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL <= 10_001
+
+    conv = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+
+    # Deterministic fixed UUIDs so sort order and batch splits never vary across runs.
+    multi_id_a = "00000000000040008000000000000001"
+    multi_id_b = "00000000000040008000000000000002"
+    single_id = "00000000000040008000000000000003"
+    unseen_id = "00000000000040008000000000000004"
+    pending_collision_id = "00000000000040008000000000000005"
+
+    def _encoded_text(label: str) -> Any:
+        return conversation_store._encode_item_data(
+            f'{{"role":"user","content":[{{"type":"input_text","text":"{label}"}}]}}'
+        )
+
+    # Seed multi_id_a in non-chronological insertion order with distinct payloads so the test
+    # proves O(1) newest-first max(created_at) selection regardless of heap insertion order.
+    rows: list[SqlConversationItem] = []
+    pos = 0
+    for ts in (5, 2, 0, 4, 1, 3):
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=multi_id_a,
+                created_at=1_700_000_000 + ts,
+                response_id=f"resp_a_{ts}",
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(f"saved_a_{ts}"),
+                search_text="",
+            )
+        )
+        pos += 1
+    for ts in (2, 0, 1):
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=multi_id_b,
+                created_at=1_700_000_100 + ts,
+                response_id=f"resp_b_{ts}",
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(f"saved_b_{ts}"),
+                search_text="",
+            )
+        )
+        pos += 1
+    rows.append(
+        SqlConversationItem(
+            workspace_id=0,
+            conversation_id=conv.id,
+            id=single_id,
+            created_at=1_700_000_200,
+            response_id="resp_3",
+            status=encode_item_status("completed"),
+            position=pos,
+            type=encode_item_type("message"),
+            data=_encoded_text("saved_single"),
+            search_text="",
+        )
+    )
+    pos += 1
+    # Collision + pending-row exclusion: 6 newer pending_input timestamps over 1 older eligible
+    # row (ts=1_700_000_400) plus an even older row (ts=1_700_000_399) to test descending walk
+    # stopping at the first eligible row and candidate-budget exhaustion.
+    for ts, resp, label in [
+        (1_700_000_399, "resp_older", "older_eligible"),
+        (1_700_000_400, "resp_eligible", "newest_eligible"),
+        *((1_700_000_401 + idx, PENDING_INPUT_RESPONSE_ID, f"pending_{idx}") for idx in range(6)),
+    ]:
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=pending_collision_id,
+                created_at=ts,
+                response_id=resp,
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(label),
+                search_text="",
+            )
+        )
+        pos += 1
+    rows.append(
+        SqlConversationItem(
+            workspace_id=0,
+            conversation_id=other.id,
+            id=multi_id_a,
+            created_at=1_700_000_900,
+            response_id="resp_other",
+            status=encode_item_status("completed"),
+            position=0,
+            type=encode_item_type("message"),
+            data=_encoded_text("saved_other"),
+            search_text="",
+        )
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(rows)
+        sess.execute(
+            text("UPDATE conversations SET next_position = :p WHERE id = :cid"),
+            {"p": pos + 1, "cid": uuid.UUID(conv.id).bytes},
+        )
+
+    monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_PROBE_BATCH", 3)
+
+    # Dashed/uppercase UUID inputs still match bare hex rows and return only newest row per ID.
+    query_ids = [
+        str(uuid.UUID(multi_id_a)).upper(),
+        multi_id_b,
+        single_id,
+        unseen_id,
+    ]
+    with conversation_store._conv_session("test_probe") as sess:
+        found_pairs = [
+            (r.id, r.created_at)
+            for r in store_mod._latest_eligible_stored_items_by_id(sess, conv.id, query_ids)
+        ]
+    assert found_pairs == [
+        (multi_id_a, 1_700_000_005),
+        (multi_id_b, 1_700_000_102),
+        (single_id, 1_700_000_200),
+    ]
+
+    def _retry_items() -> list[NewConversationItem]:
+        return [
+            NewConversationItem(
+                type="message",
+                response_id="resp_retry",
+                stable_id=sid,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "retry"}]),
+            )
+            for sid in (multi_id_a, multi_id_b, single_id)
+        ]
+
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    with serving_features(set()) as active:
+        with _capture_sql_with_params(conversation_store._conv_engine) as off_stmts:
+            off_res = conversation_store.append(conv.id, _retry_items())
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params(conversation_store._conv_engine) as on_stmts:
+            on_res = conversation_store.append(conv.id, _retry_items())
+
+        assert [r.id for r in on_res] == [r.id for r in off_res]
+        assert all(r.deduplicated for r in on_res)
+        # Newest-first probe deterministically selects max(created_at) in O(1) (no continuation).
+        assert (on_res[0].created_at, on_res[0].response_id) == (1_700_000_005, "resp_a_5")
+        assert on_res[0].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "saved_a_5"}]
+        )
+        assert (on_res[1].created_at, on_res[1].response_id) == (1_700_000_102, "resp_b_2")
+        assert on_res[1].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "saved_b_2"}]
+        )
+        assert (on_res[2].created_at, on_res[2].response_id) == (1_700_000_200, "resp_3")
+
+        # Collision + pending-row exclusion: skips 6 newer pending_input timestamps in bounded
+        # descending chunks and selects the newest eligible row (ts=1_700_000_400), stopping
+        # before reading older history.
+        replace_item = NewConversationItem(
+            type="message",
+            response_id="resp_replace",
+            stable_id=pending_collision_id,
+            replaces_pending_id=pending_collision_id,
+            data=MessageData(role="user", content=[{"type": "input_text", "text": "replace"}]),
+        )
+        with _capture_sql_with_params(conversation_store._conv_engine) as repl_stmts:
+            repl_res = conversation_store.append(conv.id, [replace_item])
+        assert len(repl_res) == 1 and repl_res[0].deduplicated is True
+        assert (repl_res[0].created_at, repl_res[0].response_id) == (
+            1_700_000_400,
+            "resp_eligible",
+        )
+        assert repl_res[0].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "newest_eligible"}]
+        )
+        repl_probes = [(s, p) for s, p in repl_stmts if "FROM conversation_items" in s]
+        # 1 LIMIT 1 probe (ts=406 pending) + 2 LIMIT 3 tails (405..403, 402..400).
+        assert len(repl_probes) == 3
+        assert _extract_sql_limits(*repl_probes[0]) == [1]
+        assert all(_extract_sql_limits(s, p) == [3] for s, p in repl_probes[1:])
+        assert all("ORDER BY conversation_items.created_at DESC" in s for s, _ in repl_probes)
+        if dialect_name == "mysql":
+            assert all("FORCE INDEX (PRIMARY)" in s for s, _ in repl_probes)
+
+        # Exhausting the aggregate candidate budget fails explicitly with CONFLICT rather than
+        # silently truncating and inserting a duplicate row.
+        monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL", 5)
+        with _capture_sql_with_params(conversation_store._conv_engine) as budget_stmts:
+            with pytest.raises(OmnigentError) as exc_info:
+                conversation_store.append(conv.id, [replace_item])
+        assert exc_info.value.code == ErrorCode.CONFLICT
+        budget_probes = [(s, p) for s, p in budget_stmts if "FROM conversation_items" in s]
+        budget_limits = [lim for s, p in budget_probes for lim in _extract_sql_limits(s, p)]
+        # Probe (1) + tail 1 (3) + tail 2 clamped to remaining budget (1) = 5 <= 5.
+        assert sum(budget_limits) <= 5
+        monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL", 10_000)
+
+        # Appending a fresh stable_id alongside existing ones inserts only the new item.
+        fresh_res = conversation_store.append(
+            conv.id,
+            [
+                *_retry_items()[:1],
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_new",
+                    stable_id=unseen_id,
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": "new"}]),
+                ),
+            ],
+        )
+        assert [r.deduplicated for r in fresh_res] == [True, False]
+        assert fresh_res[1].id == unseen_id
+
+    off_probes = [s for s, _ in off_stmts if "FROM conversation_items" in s]
+    assert len(off_probes) == 1 and "LIMIT" not in off_probes[0]
+
+    # Ordinary multi-timestamp collisions resolve in a single subquery-wrapped UNION ALL
+    # statement with LIMIT 1 per branch across every engine (including SQLite & Cloudflare D1).
+    on_probes = [(s, p) for s, p in on_stmts if "FROM conversation_items" in s]
+    assert len(on_probes) == 1
+    assert "UNION ALL" in on_probes[0][0]
+    assert _extract_sql_limits(*on_probes[0]) == [1, 1, 1]
+    assert "conversation_items.id IN" not in on_probes[0][0]
+    assert "ORDER BY conversation_items.created_at DESC" in on_probes[0][0]
+    if dialect_name == "mysql":
+        assert "FORCE INDEX (PRIMARY)" in on_probes[0][0]
+
+    # Verify Cloudflare D1 (SQLite compiler subclass reporting dialect name "cloudflare_d1")
+    # stays within its 100-bind ceiling and executes without SQLite parenthesized-UNION errors.
+    monkeypatch.undo()
+    assert store_mod._append_stable_id_batch_size("cloudflare_d1", True) == 20
+    assert store_mod._append_stable_id_batch_size("sqlite", True) == 199
+    assert store_mod._append_stable_id_batch_size("mysql", False) == 200
+    if dialect_name == "sqlite":
+        d1_ids = [f"000000000000400080000000000001{idx:02x}" for idx in range(25)]
+        monkeypatch.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+        with _capture_sql_with_params(conversation_store._conv_engine) as d1_stmts:
+            with conversation_store._conv_session("test_d1_probe") as sess:
+                assert store_mod._latest_eligible_stored_items_by_id(sess, conv.id, d1_ids) == []
+        d1_probes = [(s, p) for s, p in d1_stmts if "FROM conversation_items" in s]
+        # 25 IDs split into 20 + 5 batches, each strictly <= 100 bound parameters on D1.
+        assert len(d1_probes) == 2
+        assert all(len(p) <= store_mod._D1_MAX_BOUND_PARAMETERS for _, p in d1_probes)
+
+
 @pytest.mark.parametrize("scheduled_run", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_agent_output_append_reads_conversation_and_run_labels_with_the_lock(
@@ -10240,32 +10537,79 @@ def test_append_persists_batch_in_single_insert(
     assert [row.created_by for row in persisted] == [item.created_by for item in items]
 
 
-@pytest.mark.parametrize("preexisting", [0, 1, 3])
+@pytest.mark.parametrize(
+    ("preexisting", "bounded"),
+    [(0, False), (1, False), (3, False), (0, True), (3, True)],
+)
 def test_append_falls_back_to_scan_when_counter_null(
     conversation_store: SqlAlchemyConversationStore,
     preexisting: int,
+    bounded: bool,
 ) -> None:
     """A conversation written before the counter existed has
     next_position = NULL. The next append falls back to a one-time
-    MAX(position) scan to place items correctly, then persists the advanced
-    counter so subsequent appends are scan-free.
+    position read (MAX(position) when bounded_store_reads is off, or
+    ORDER BY position DESC LIMIT 1 when on) to place items correctly,
+    then persists the advanced counter so subsequent appends are scan-free.
     """
-    from omnigent.db.db_models import SqlConversation
+    from sqlalchemy import update as sa_update
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationItem
+    from omnigent.server.feature_flags import Feature
 
     conv = conversation_store.create_conversation()
+    expected_existing: list[int] = []
     if preexisting:
-        conversation_store.append(conv.id, [_user_message(f"pre{i}") for i in range(preexisting)])
+        persisted = conversation_store.append(
+            conv.id, [_user_message(f"pre{i}") for i in range(preexisting)]
+        )
+        # Introduce a position gap on multi-row cases so tests distinguish max(position)
+        # from row count.
+        if preexisting == 3:
+            gapped = [0, 5, 10]
+            with conversation_store._conv_session("test_setup") as session:
+                for item, new_pos in zip(persisted, gapped, strict=True):
+                    session.execute(
+                        sa_update(SqlConversationItem)
+                        .where(
+                            SqlConversationItem.workspace_id == 0,
+                            SqlConversationItem.conversation_id == conv.id,
+                            SqlConversationItem.id == item.id,
+                        )
+                        .values(position=new_pos)
+                    )
+            expected_existing = gapped
+        else:
+            expected_existing = list(range(preexisting))
     # Simulate a pre-counter row: clear the maintained counter.
-    with conversation_store._session("test_setup") as session:
+    with conversation_store._conv_session("test_setup") as session:
         session.get(SqlConversation, (0, conv.id)).next_position = None
     assert _stored_next_position(conversation_store, conv.id) is None
 
-    conversation_store.append(conv.id, [_user_message("new")])
+    features = {Feature.BOUNDED_STORE_READS} if bounded else set()
+    with (
+        serving_features(features),
+        _capture_sql_with_params(conversation_store._conv_engine) as stmts,
+    ):
+        conversation_store.append(conv.id, [_user_message("new")])
 
-    # The fallback scan placed the new item right after the existing max...
-    assert _stored_positions(conversation_store, conv.id) == list(range(preexisting + 1))
+    next_expected = (expected_existing[-1] + 1) if expected_existing else 0
+    # The fallback read placed the new item right after the existing max...
+    assert _stored_positions(conversation_store, conv.id) == [*expected_existing, next_expected]
     # ...and the counter is now backfilled, so the next append won't scan.
-    assert _stored_next_position(conversation_store, conv.id) == preexisting + 1
+    assert _stored_next_position(conversation_store, conv.id) == next_expected + 1
+
+    pos_sql = [(s, p) for s, p in stmts if "FROM conversation_items" in s]
+    assert len(pos_sql) == 1
+    if bounded:
+        assert "ORDER BY conversation_items.position DESC" in pos_sql[0][0]
+        assert _extract_sql_limits(*pos_sql[0]) == [1]
+        assert "max(" not in pos_sql[0][0].lower()
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert "FORCE INDEX (ix_conversation_items_conversation_id_position)" in pos_sql[0][0]
+    else:
+        assert "max(" in pos_sql[0][0].lower()
+        assert "FORCE INDEX" not in pos_sql[0][0]
 
 
 def test_fork_seeds_next_position_from_copied_items(
