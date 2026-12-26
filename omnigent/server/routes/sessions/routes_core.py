@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import functools
+import hashlib
 import json
 import re
 import secrets
@@ -13,7 +14,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, TypedDict
 
 import httpx
 from fastapi import (
@@ -70,6 +71,7 @@ from omnigent.errors import (
     ErrorImpact,
     ErrorPhase,
     OmnigentError,
+    StaleCursorError,
     WrongReplicaError,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
@@ -125,6 +127,7 @@ from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
+    RESERVED_USER_PUBLIC,
     AuthProvider,
     level_satisfies,
 )
@@ -140,7 +143,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, factory_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
@@ -378,7 +381,9 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    BoundedSessionOwner,
     ConversationNotFoundError,
+    SessionListCursor,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -404,6 +409,7 @@ from omnigent.util.reasoning_effort import (
 from omnigent.util.session_lifecycle import (
     labels_with_closed_status,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 from omnigent.util.uuid import normalize_uuid, uuid_to_bytes
 from omnigent.version import VERSION
 
@@ -440,12 +446,24 @@ RoleSessionReplace = Callable[
     Awaitable[tuple[str, bool]],
 ]
 _SESSION_LIST_BATCH_SIZE = 1000
+_SESSION_GRANT_BATCH_SIZE = 500
+# Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
+_CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _cursor_filter_digest(value: str | None) -> str | None:
+    if value is None:
+        return None
+    digest = hashlib.sha256()
+    for offset in range(0, len(value), _CURSOR_FILTER_CHUNK_CHARS):
+        digest.update(value[offset : offset + _CURSOR_FILTER_CHUNK_CHARS].encode())
+    return digest.hexdigest()
 
 
 def _project_levels(
@@ -941,6 +959,11 @@ def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None
     return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
 
 
+class _SessionListCursorOptions(TypedDict, total=False):
+    cursor_positions: Mapping[str, SessionListCursor]
+    cursor_grants: Mapping[str, BoundedSessionOwner]
+
+
 @dataclasses.dataclass(frozen=True)
 class _SessionBatchReads:
     """Per-batch enrichment reads behind one ``GET /sessions`` page."""
@@ -967,6 +990,8 @@ class _SessionPageReads:
     family_info: dict[str, SessionFamily] = dataclasses.field(default_factory=dict)
     user_is_admin: bool = False
     batches: list[_SessionBatchReads] = dataclasses.field(default_factory=list)
+    side_boundaries: list[Conversation] = dataclasses.field(default_factory=list)
+    denied_side_boundaries: set[str] = dataclasses.field(default_factory=set)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3864,10 +3889,15 @@ def register_core_routes(
 
         :param limit: Maximum number of sessions to return
             (1-1000, default 20).
-        :param after: Cursor — return sessions after this
-            session ID in sort order, e.g. ``"conv_abc123"``.
-        :param before: Cursor — return sessions before this
-            session ID.
+        :param after: Forward cursor, from a prior page's ``last_id``.
+        :param before: Backward cursor, from a prior page's ``first_id``.
+            Cursors may be opaque and expire; restart when one is stale.
+            After Factory is disabled, previously issued private cursors get
+            unmarked stale errors and require a cursor-free restart.
+            Pages may be empty while ``has_more`` is true. For a private
+            ``before`` cursor, ``has_more`` means more pages further back.
+            Raw ``before`` cursors keep prefix semantics: return the start
+            of the matching prefix, with ``has_more`` for a longer prefix.
         :param agent_id: When set, only return sessions bound
             to this agent, e.g. ``"ag_abc123"``. ``None``
             returns sessions across all agents.
@@ -3939,6 +3969,9 @@ def register_core_routes(
         after = after or None
         before = before or None
         normalized_query = search_query if search_query else None
+        cursor_query: str | None = None
+        cursor_store = getattr(request.app.state, "user_settings_store", None)
+        private_cursors: dict[str, str] = {}
         # Map the visibility filter to store-level ACL params.
         # "mine": only sessions the caller owns — no accessible_by needed
         #   because owner-level implies access.
@@ -3989,11 +4022,93 @@ def register_core_routes(
             include_archived_param = include_archived
             archived_only_param = False
 
+        factory = getattr(request.app.state, "factory", None)
+        scope_can_filter = (
+            agent_scope_enabled(request)
+            and factory_enabled(request.app.state.feature_flags)
+            and factory is not None
+            and cursor_store is not None
+        )
+        policy_can_filter = False
+        backwards = False
+
+        def _cursor_fingerprint() -> str:
+            nonlocal cursor_query
+            if policy_can_filter and cursor_query is None:
+                cursor_query = hashlib.sha256(
+                    json.dumps(
+                        [
+                            _cursor_filter_digest(agent_id),
+                            _cursor_filter_digest(agent_name),
+                            order,
+                            sort_by,
+                            _cursor_filter_digest(normalized_query),
+                            search_scope,
+                            include_archived,
+                            kind,
+                            _cursor_filter_digest(project),
+                            pinned,
+                            expand_families,
+                            visibility,
+                        ],
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest()
+            return cursor_query or ""
+
+        raw_pages: list[list[Conversation]] = []
+        raw_rows: dict[str, Conversation] = {}
+        owners: dict[str, BoundedSessionOwner] = {}
+        cursor_positions: dict[str, SessionListCursor] = {}
+        live_boundary_ids: set[str] = set()
+
+        def _cached_root_grants(session_ids: Sequence[str]) -> dict[str, list[SessionPermission]]:
+            return {
+                session_id: list(owner.grants)
+                for session_id in session_ids
+                if (owner := owners.get(session_id)) is not None
+                and owner.complete
+                and owner.grants is not None
+            }
+
+        def _owner_policy_enabled(row: Conversation | SessionListCursor) -> bool:
+            if not scope_can_filter:
+                return False
+            if permission_store is None:
+                return factory.enabled_for(None)
+            root_id = row.root_conversation_id
+            if root_id not in owners:
+                owners[root_id] = conversation_store.get_session_owner_bounded(
+                    root_id, include_grants=True, cursor_viewer=user_id
+                )
+            owner = owners[root_id]
+            return (
+                not owner.complete or owner.user_id is None or factory.enabled_for(owner.user_id)
+            )
+
+        def _private_cursor_query(position: str) -> str | None:
+            nonlocal policy_can_filter
+            row = conversation_store.get_session_list_cursor(position)
+            if row is None or not _owner_policy_enabled(row):
+                return None
+            cursor_positions[position] = row
+            policy_can_filter = True
+            return _cursor_fingerprint()
+
         def _list_store_page(page_limit: int) -> PagedList[Conversation]:
-            return conversation_store.list_conversations(
+            cursor_options: _SessionListCursorOptions = {}
+            if scope_can_filter:
+                cursor_options["cursor_positions"] = cursor_positions
+                for cursor_id in (after, before):
+                    if cursor_id is not None and cursor_id not in owners:
+                        owners[cursor_id] = conversation_store.get_session_owner_bounded(
+                            cursor_id, include_grants=True, cursor_viewer=user_id
+                        )
+                cursor_options["cursor_grants"] = owners
+            page = conversation_store.list_conversations(
                 limit=page_limit,
-                after=after,
-                before=before,
+                after=before if backwards else after,
+                before=None if backwards else before,
                 agent_id=agent_id,
                 agent_name=agent_name,
                 accessible_by=accessible_by_param,
@@ -4004,7 +4119,7 @@ def register_core_routes(
                 # spells that ``kind=any`` to keep the param required-ish
                 # and pattern-validated.
                 kind=None if kind == "any" else kind,
-                order=order,
+                order=("asc" if order == "desc" else "desc") if backwards else order,
                 sort_by=sort_by,
                 search_query=normalized_query,
                 search_scope=search_scope,
@@ -4014,16 +4129,50 @@ def register_core_routes(
                 pinned=pinned,
                 # Pins are per-user: filter to the caller's own pin key.
                 pinned_owner=user_id,
+                **cursor_options,
             )
+            if backwards:
+                page.data.reverse()
+                page.first_id, page.last_id = page.last_id, page.first_id
+            if scope_can_filter:
+                raw_pages.append(page.data)
+            return page
 
         def _read_page() -> _SessionPageReads:
+            nonlocal policy_can_filter
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
             with shared_read_scope():
+                raw_pages.clear()
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
                 )
+                live_boundary_ids.clear()
+                if scope_can_filter:
+                    boundary_ids = {page.first_id, page.last_id}
+                    if page.data:
+                        boundary_ids.add(page.data[-1].id)
+                    boundary_rows = {
+                        row.id: row
+                        for raw_page in raw_pages
+                        for row in raw_page
+                        if row.id in boundary_ids
+                    }
+                    live_boundary_ids.update(
+                        row.id for row in boundary_rows.values() if _owner_policy_enabled(row)
+                    )
+                    policy_can_filter = bool(live_boundary_ids)
+                    if policy_can_filter:
+                        raw_rows.update(boundary_rows)
+                # Presentation-hidden side chats need a cursor only if policy denies them.
+                side_boundaries = [
+                    raw_rows[row_id]
+                    for row_id in {page.first_id, page.last_id}
+                    if row_id in live_boundary_ids
+                    and row_id in raw_rows
+                    and SIDE_CHAT_LABEL_KEY in (raw_rows[row_id].labels or {})
+                ]
                 boundary_row = page.data[-1] if page.data else None
                 page_boundary = (
                     {
@@ -4047,9 +4196,44 @@ def register_core_routes(
                 )
                 user_is_admin = (
                     permission_store.is_admin(user_id)
-                    if page.data and permission_store is not None and user_id is not None
+                    if (page.data or side_boundaries)
+                    and permission_store is not None
+                    and user_id is not None
                     else False
                 )
+                denied_side_boundaries: set[str] = set()
+                if side_boundaries and permission_store is not None and policy_can_filter:
+                    boundary_grants = _cached_root_grants(
+                        [row.id for row in side_boundaries if row.id == row.root_conversation_id]
+                    )
+                    uncached_boundaries = [
+                        row for row in side_boundaries if row.id not in boundary_grants
+                    ]
+                    boundary_ids = [row.id for row in uncached_boundaries]
+                    grantees = {user_id, RESERVED_USER_PUBLIC}
+                    for row in uncached_boundaries:
+                        owner = owners[row.root_conversation_id]
+                        if owner.complete and owner.user_id is not None:
+                            grantees.add(owner.user_id)
+                    boundary_grants.update({row_id: [] for row_id in boundary_ids})
+                    if boundary_ids:
+                        for grantee in grantees - {None}:
+                            for row_id, grants in permission_store.list_for_sessions(
+                                boundary_ids, user_id=grantee
+                            ).items():
+                                boundary_grants[row_id].extend(grants)
+                    levels = _project_levels(
+                        user_id, side_boundaries, boundary_grants, user_is_admin
+                    )
+                    denied_side_boundaries = {
+                        row.id
+                        for row in side_boundaries
+                        if row.id not in levels
+                        and _permission_level_from_grants(
+                            user_id, boundary_grants.get(row.id, []), user_is_admin
+                        )
+                        is None
+                    }
                 batches: list[_SessionBatchReads] = []
                 # Expanded families can contain many more rows than the source page.
                 for list_batch in batched(page.data, _SESSION_LIST_BATCH_SIZE):
@@ -4058,11 +4242,38 @@ def register_core_routes(
                     conv_ids = [conv.id for conv in list_batch if conv.agent_id is not None]
                     if not conv_ids:
                         continue
-                    perms_by_conv = (
-                        permission_store.list_for_sessions(conv_ids)
-                        if permission_store is not None
-                        else {}
-                    )
+                    perms_by_conv: dict[str, list[SessionPermission]] = {}
+                    if permission_store is not None:
+                        if scope_can_filter:
+                            perms_by_conv = _cached_root_grants(conv_ids)
+                            partial_owners = {
+                                row_id: owner
+                                for row_id in conv_ids
+                                if row_id not in perms_by_conv
+                                and (owner := owners.get(row_id)) is not None
+                                and owner.grants
+                            }
+                            uncached_ids = [
+                                row_id for row_id in conv_ids if row_id not in perms_by_conv
+                            ]
+                            for permission_batch in batched(
+                                uncached_ids, _SESSION_GRANT_BATCH_SIZE
+                            ):
+                                permission_ids = set(permission_batch)
+                                perms_by_conv.update(
+                                    permission_store.list_for_sessions(
+                                        list(permission_batch),
+                                        after_user_ids={
+                                            row_id: owner.grants[-1].user_id
+                                            for row_id, owner in partial_owners.items()
+                                            if row_id in permission_ids and owner.grants
+                                        },
+                                    )
+                                )
+                            for row_id, owner in partial_owners.items():
+                                perms_by_conv[row_id].extend(owner.grants or ())
+                        else:
+                            perms_by_conv = permission_store.list_for_sessions(conv_ids)
                     batches.append(
                         _SessionBatchReads(
                             conversations=list(list_batch),
@@ -4094,9 +4305,50 @@ def register_core_routes(
                 family_info=family_info,
                 user_is_admin=user_is_admin,
                 batches=batches,
+                side_boundaries=side_boundaries,
+                denied_side_boundaries=denied_side_boundaries,
             )
 
-        reads = await asyncio.to_thread(_read_page)
+        while True:
+            try:
+                reads = await asyncio.to_thread(_read_page)
+                break
+            except StaleCursorError as error:
+                if error.cursor_id in private_cursors:
+                    private_error = StaleCursorError(private_cursors[error.cursor_id])
+                    private_error.details = {"private_cursor": True}
+                    raise private_error from None
+                direction = "after" if error.cursor_id == after else "before"
+                if (
+                    not scope_can_filter
+                    or cursor_store is None
+                    or error.cursor_id not in (after, before)
+                ):
+                    raise
+                private_cursor_matched = is_private_session_list_cursor(error.cursor_id)
+
+                def _mark_private_cursor() -> None:
+                    nonlocal private_cursor_matched
+                    private_cursor_matched = True
+
+                position = await asyncio.to_thread(
+                    cursor_store.resolve_session_list_cursor,
+                    error.cursor_id,
+                    user_id=user_id,
+                    query=_private_cursor_query,
+                    direction=direction,
+                    on_match=_mark_private_cursor,
+                )
+                if position is None:
+                    if private_cursor_matched:
+                        error.details = {"private_cursor": True}
+                    raise
+                private_cursors[position] = error.cursor_id
+                if direction == "after":
+                    after = position
+                else:
+                    before = position
+                    backwards = after is None
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
@@ -4161,13 +4413,52 @@ def register_core_routes(
         # Skip per-item liveness (runner_online / host_online) to keep connectivity
         # and host queries off GET /v1/sessions; web clients get liveness from WS
         # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
+        hidden: set[str] = set()
         if agent_scope_enabled(request):
             # An agent lists only its own project's sessions, ones it started, and unfiled ones.
-            listed = [conv for batch in reads.batches for conv in batch.conversations]
+            listed = [
+                conv for batch in reads.batches for conv in batch.conversations
+            ] + reads.side_boundaries
             hidden = await asyncio.to_thread(
                 request.app.state.agent_session_scope.hidden_ids, request, listed
             )
             items = [item for item in items if item.id not in hidden]
+        visible_ids = {item.id for item in items}
+        side_ids = {row.id for row in reads.side_boundaries}
+        denied_ids = reads.denied_side_boundaries | hidden
+
+        def boundary_is_hidden(row_id: str | None) -> bool:
+            return bool(
+                row_id
+                and row_id in live_boundary_ids
+                and (
+                    row_id in denied_ids or (row_id not in side_ids and row_id not in visible_ids)
+                )
+            )
+
+        hidden_first = page.first_id if boundary_is_hidden(page.first_id) else None
+        hidden_last = page.last_id if boundary_is_hidden(page.last_id) else None
+        first_id, last_id = page.first_id, page.last_id
+        if cursor_store is not None and (hidden_first is not None or hidden_last is not None):
+
+            def _save_private_cursors() -> tuple[str | None, str | None]:
+                return cursor_store.save_session_list_cursors(
+                    user_id=user_id,
+                    query=_cursor_fingerprint(),
+                    before=hidden_first,
+                    after=hidden_last,
+                )
+
+            private_first, private_last = await asyncio.to_thread(_save_private_cursors)
+            first_id = private_first if hidden_first is not None else first_id
+            last_id = private_last if hidden_last is not None else last_id
+        page_boundary = reads.page_boundary
+        if (
+            page_boundary
+            and page_boundary["id"] in live_boundary_ids
+            and page_boundary["id"] not in visible_ids
+        ):
+            page_boundary = None
         result = PaginatedList(
             # Preserve FastAPI's SQLAlchemy-prefix label filtering without
             # recursively re-encoding every field of these JSON-ready rows.
@@ -4178,11 +4469,11 @@ def register_core_routes(
                 )
                 for item in items
             ],
-            first_id=page.first_id,
-            last_id=page.last_id,
+            first_id=first_id,
+            last_id=last_id,
             has_more=page.has_more,
         ).model_dump()
-        result["page_boundary"] = reads.page_boundary
+        result["page_boundary"] = page_boundary
         return JSONResponse(content=result)
 
     def _comments_fingerprints_sync(
