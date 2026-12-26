@@ -261,8 +261,9 @@ function applyItemsToCache(
     noteChanges(listChanges);
     // Insert sessions newly filed under this folder (a create, a fork, a remote
     // move) at their sort positions now instead of on its next refetch; the
-    // archived slice takes none, and one below the loaded rows waits for its
-    // page. The keep-alive holds each one while the folder's fetch lags the write.
+    // archived slice takes none. The keep-alive holds each one while the folder's
+    // fetch lags the write. It covers only the first page, so one sorting below
+    // that page stays missing and the folder refetches.
     const { project: folderName, sortBy } = parseProjectSessionsQueryKey(key);
     const folder = {
       id: projects?.find((p) => p.name === folderName)?.id ?? null,

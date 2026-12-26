@@ -774,39 +774,31 @@ describe("insertNewRowsIntoPages", () => {
 
   it.each([
     [
-      "between the rows of a later page",
+      "between the rows of the first page",
+      35,
+      2,
+      [
+        ["p40", "new", "p30"],
+        ["p20", "p10"],
+      ],
+    ],
+    [
+      "nowhere when it sorts onto a later page",
       15,
-      false,
-      [
-        ["p40", "p30"],
-        ["p20", "new", "p10"],
-      ],
-    ],
-    [
-      "last on the last page when nothing follows",
-      5,
-      false,
-      [
-        ["p40", "p30"],
-        ["p20", "p10", "new"],
-      ],
-    ],
-    [
-      "nowhere when it sorts below a last page more follow",
-      5,
-      true,
+      2,
       [
         ["p40", "p30"],
         ["p20", "p10"],
       ],
     ],
-  ])("with a sort order, places a row %s", (_case, updatedAt, lastHasMore, expected) => {
-    const before = data(
+    ["last on the only page when nothing follows", 5, 1, [["p40", "p30", "new"]]],
+  ])("with a sort order, places a row %s", (_case, updatedAt, pageCount, expected) => {
+    const pages = [
       [conv("p40", { updated_at: 40 }), conv("p30", { updated_at: 30 })],
       [conv("p20", { updated_at: 20 }), conv("p10", { updated_at: 10 })],
-    );
-    before.pages[0].has_more = true;
-    before.pages[1].has_more = lastHasMore;
+    ];
+    const before = data(...pages.slice(0, pageCount));
+    before.pages[0].has_more = pageCount > 1;
     const { data: after, inserted } = insertNewRowsIntoPages(
       before,
       candidate("new", { updated_at: updatedAt }),
@@ -816,7 +808,7 @@ describe("insertNewRowsIntoPages", () => {
       (a, b) => b.updated_at - a.updated_at,
     );
     expect(after!.pages.map((page) => page.data.map((c) => c.id))).toEqual(expected);
-    expect(inserted.map((c) => c.id)).toEqual(lastHasMore ? [] : ["new"]);
+    expect(inserted.map((c) => c.id)).toEqual(expected.flat().includes("new") ? ["new"] : []);
   });
 });
 

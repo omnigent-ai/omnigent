@@ -498,8 +498,10 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
  * rows, sub-agent children (`parent_session_id` — they live off the sidebar),
  * and ids the caller excludes via `skip` (e.g. an optimistic delete in flight).
  * `candidates` should already exclude rows the list holds. With `compare`, the
- * list's sort order, rows go to their sort positions instead (see
+ * list's sort order, rows go to their sort positions on page 0 instead (see
  * {@link placeRowsInOrder}), for lists whose new members aren't all new sessions.
+ * The fetch keep-alive holds only page 0, so a row sorting below it is left out
+ * for the list's refetch to bring.
  */
 export function insertNewRowsIntoPages(
   data: ConversationsInfiniteData | undefined,
@@ -537,9 +539,9 @@ export function insertNewRowsIntoPages(
   }
   if (rows.length === 0) return { data, inserted: [] };
   if (compare) {
-    const { pages, placed } = placeRowsInOrder(data.pages, rows, compare);
+    const { pages, placed } = placeRowsInOrder(data.pages.slice(0, 1), rows, compare);
     return placed.length > 0
-      ? { data: { ...data, pages }, inserted: placed }
+      ? { data: { ...data, pages: [...pages, ...data.pages.slice(1)] }, inserted: placed }
       : { data, inserted: [] };
   }
   const [first, ...rest] = data.pages;

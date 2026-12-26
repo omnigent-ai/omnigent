@@ -1736,6 +1736,57 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
+  it("leaves a moved session that sorts onto a folder's second page to its refetch", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_s"]);
+      seedProjects(client);
+      seedFolder(client, "Sprint 42", ["conv_s"], true);
+      const otherKey = ["project-sessions", "Other", "updated_at", false];
+      const page = (ids: string[], top: number, hasMore: boolean): ConversationsPage => ({
+        data: ids.map((id, i) => ({ ...conv(id), project_id: "proj_other", updated_at: top - i })),
+        first_id: ids[0],
+        last_id: ids.at(-1)!,
+        has_more: hasMore,
+      });
+      client.setQueryData(otherKey, {
+        pages: [page(["conv_o1", "conv_o2"], 10, true), page(["conv_o3", "conv_o4"], 8, false)],
+        pageParams: [undefined, "conv_o2"],
+      } satisfies ConversationsInfiniteData);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      // Older than Other's first page: it sorts between that folder's rows 8 and 7.
+      act(() =>
+        frameHandler()({
+          type: "changed",
+          items: [{ ...conv("conv_s"), project_id: "proj_other", updated_at: 7.5 }],
+        }),
+      );
+      act(() => vi.advanceTimersByTime(300));
+
+      // The fetch keep-alive holds only the first page, so the row isn't shown
+      // there to be dropped later; both folders refetch.
+      expect(
+        client
+          .getQueryData<ConversationsInfiniteData>(otherKey)!
+          .pages.map((p) => p.data.map((c) => c.id)),
+      ).toEqual([
+        ["conv_o1", "conv_o2"],
+        ["conv_o3", "conv_o4"],
+      ]);
+      expect(recentlyCreatedSessions.has("conv_s")).toBe(false);
+      expect(invalidatedKeys(client, invalidate)).toEqual([
+        JSON.stringify(otherKey),
+        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
+      ]);
+    } finally {
+      vi.useRealTimers();
+      clearRecentlyCreated();
+    }
+  });
+
   it("leaves a watched session that sorts below a folder's loaded rows for its page", () => {
     vi.useFakeTimers();
     try {
