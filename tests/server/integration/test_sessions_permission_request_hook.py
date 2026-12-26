@@ -55,6 +55,7 @@ from omnigent.server.routes import sessions as sessions_route
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
+from tests.server.helpers import policy_tool_call_request as _policy_tool_call_request
 
 pytestmark = pytest.mark.asyncio
 
@@ -2490,6 +2491,9 @@ async def test_permission_request_hook_clears_index_on_client_disconnect(
 
 
 _REATTACH_ELICITATION_ID = f"elicit_claude_{'ab' * 16}"
+_GAP_TWIN_ELICITATION_ID = f"elicit_claude_{'cd' * 16}"
+_LIVE_ANSWERED_ELICITATION_ID = f"elicit_claude_{'ef' * 16}"
+_LIVE_TWIN_ELICITATION_ID = f"elicit_claude_{'12' * 16}"
 
 
 async def test_permission_hook_repark_within_grace_keeps_card_pending(
@@ -2624,31 +2628,44 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     is handed to the retry via the pre-resolved tombstone.
 
     Without it the retry would re-publish and fail-ask later — the
-    user's click silently dropped, the sub-agent still blocked.
+    user's click silently dropped, the sub-agent still blocked. The
+    identical twin parked afterwards must not be settled by the answered
+    question's late tool result: the retry that recovered the verdict
+    has to record its web-answer credit.
     """
     from omnigent.runtime import pending_elicitations
 
-    async def _disconnect_immediately(_request: Any) -> None:
+    disconnect_calls = 0
+
+    async def _sever_first_poll_only(_request: Any) -> None:
         """
-        Sever every hook long-poll straight away.
+        Sever the first hook long-poll; keep every later one connected.
 
         :param _request: Ignored FastAPI request.
-        :returns: None.
+        :returns: None for the first poll; blocks forever for later polls.
         """
-        return
+        nonlocal disconnect_calls
+        disconnect_calls += 1
+        if disconnect_calls == 1:
+            return
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(
         sessions_route,
         "_poll_request_disconnect",
-        _disconnect_immediately,
+        _sever_first_poll_only,
     )
     pending_elicitations.reset_for_tests()
     agent = await create_test_agent(client, "test-permission-gap-verdict")
     session_id = await _create_session(client, agent["id"])
     payload = {
-        **(await _claude_permission_payload()),
+        **(await _claude_permission_payload("AskUserQuestion")),
+        "tool_input": _IDENTICAL_QUESTION,
         "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
     }
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- subscriber registers
 
     first = await client.post(
         f"/v1/sessions/{session_id}/hooks/permission-request",
@@ -2678,7 +2695,176 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     # "allow" proves the gap verdict was honored; an empty body here
     # would mean the tombstone was dropped and the click lost.
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # The identical question is asked again and parks before Claude's call
+    # for the answered one is mirrored.
+    hook_twin = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json={**payload, "_omnigent_elicitation_id": _GAP_TWIN_ELICITATION_ID},
+        )
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") == _GAP_TWIN_ELICITATION_ID
+        ),
+    )
+    answered_call = {
+        "agent": "Claude",
+        "name": "AskUserQuestion",
+        "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+        "call_id": "toolu_question_gap",
+    }
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        answered_call,
+        source_id="src_fc_gap",
+        response_id="resp_gap",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_gap", "output": "answered"},
+        source_id="src_fco_gap",
+        response_id="resp_gap",
+    )
+    # The twin must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_twin.done(), "the answered question's late result settled its identical twin"
+    assert not [
+        e
+        for e in captured
+        if e.get("type") == "response.elicitation_resolved"
+        and e.get("elicitation_id") == _GAP_TWIN_ELICITATION_ID
+    ]
+
+    verdict = await _post_approval(client, session_id, _GAP_TWIN_ELICITATION_ID, "accept")
+    assert verdict.status_code == 202, verdict.text
+    twin = await asyncio.wait_for(hook_twin, timeout=budget(5.0))
+    assert twin.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    assert twin.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") is None
+    capture_task.cancel()
     pending_elicitations.reset_for_tests()
+
+
+async def test_live_verdict_then_tombstone_retry_credits_its_result_once(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A verdict its live waiter already credited earns no second credit on retry.
+
+    The answered waiter is still parked when the web verdict lands, so it
+    records the web-answer credit itself. Its retry then returns the verdict
+    from the tombstone. A second credit would absorb a later identical result
+    that must settle the still-parked twin.
+    """
+    agent = await create_test_agent(client, "test-live-verdict-single-credit")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)  # custom-lint: disable=sleep-then-assert -- subscriber registers
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+        "_omnigent_elicitation_id": _LIVE_ANSWERED_ELICITATION_ID,
+    }
+    hook_answered = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") == _LIVE_ANSWERED_ELICITATION_ID
+        ),
+    )
+    hook_twin = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request",
+            json={**payload, "_omnigent_elicitation_id": _LIVE_TWIN_ELICITATION_ID},
+        )
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") == _LIVE_TWIN_ELICITATION_ID
+        ),
+    )
+
+    verdict = await _post_approval(client, session_id, _LIVE_ANSWERED_ELICITATION_ID, "accept")
+    assert verdict.status_code == 202, verdict.text
+    answered = await asyncio.wait_for(hook_answered, timeout=budget(5.0))
+    assert answered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # Claude's hook retries the answered prompt; the tombstone returns its verdict again.
+    retried = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request",
+        json=payload,
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # The answered question's own call and result spend its one credit.
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question_live_answered",
+        },
+        source_id="src_fc_live_answered",
+        response_id="resp_live_answered",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_live_answered", "output": "answered"},
+        source_id="src_fco_live_answered",
+        response_id="resp_live_answered",
+    )
+    # The twin must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_twin.done(), "the answered question's result settled its identical twin"
+
+    # A terminal answer to a later identical question must still settle the twin.
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question_terminal",
+        },
+        source_id="src_fc_terminal",
+        response_id="resp_terminal",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_terminal", "output": "answered"},
+        source_id="src_fco_terminal",
+        response_id="resp_terminal",
+    )
+    done, _pending = await asyncio.wait({hook_twin}, timeout=budget(5.0))
+    if hook_twin not in done:
+        hook_twin.cancel()
+        raise AssertionError("a leftover credit absorbed the terminal answer for the twin")
+    twin = hook_twin.result()
+    assert twin.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
 
 
 async def test_permission_hook_rejects_malformed_reattach_id(
@@ -3833,9 +4019,9 @@ async def _post_external_conversation_item(
         ``{"call_id": "...", "output": "..."}``.
     :param source_id: Producer-stable dedup key.
     :param response_id: Turn-scoped response id the item belongs to.
-    :returns: The HTTP response from the session event route.
+    :returns: The HTTP response from the session event route, which accepted the item.
     """
-    return await client.post(
+    response = await client.post(
         f"/v1/sessions/{session_id}/events",
         json={
             "type": "external_conversation_item",
@@ -3847,6 +4033,9 @@ async def _post_external_conversation_item(
             },
         },
     )
+    # A rejected mirror would leave a prompt parked without exercising correlation.
+    assert response.status_code < 300, response.text
+    return response
 
 
 async def test_non_gated_tool_output_does_not_resolve_pending_elicitation(
@@ -4172,6 +4361,604 @@ async def test_tool_output_resolves_only_the_matching_same_name_prompt(
     await hook_a
     capture_task.cancel()
     pending_elicitations.reset_for_tests()
+
+
+_IDENTICAL_QUESTION = {
+    "questions": [
+        {
+            "question": "Which bridge?",
+            "header": "Bridge",
+            "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+            "multiSelect": False,
+        }
+    ]
+}
+
+
+async def test_result_of_another_identical_question_keeps_the_wait_parked(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A result for the other copy of a repeated question must not end this wait.
+
+    Claude can ask the same AskUserQuestion twice. Its PermissionRequest has no
+    tool_use_id, so the other copy's result matches this prompt by tool and
+    input. Only this prompt's own result settles it, and the hook learns the
+    terminal settled it from the response header, with an empty body.
+    """
+    agent = await create_test_agent(client, "test-identical-question-result")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_id = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+
+    for call_id in ("toolu_question_own", "toolu_question_other"):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "AskUserQuestion",
+                "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+                "call_id": call_id,
+            },
+            source_id=f"src_fc_{call_id}",
+            response_id="resp_question",
+        )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_other", "output": "answered"},
+        source_id="src_fco_other",
+        response_id="resp_question",
+    )
+    # The hook must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook.done(), "the other identical call's result ended this question's wait"
+    assert not [
+        e
+        for e in captured
+        if e.get("type") == "response.elicitation_resolved"
+        and e.get("elicitation_id") == elicitation_id
+    ]
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_own", "output": "answered"},
+        source_id="src_fco_own",
+        response_id="resp_question",
+    )
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.content == b""
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+async def test_re_mirrored_earlier_question_result_does_not_end_a_new_wait(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    An earlier identical question's call and result, mirrored again, must not end a new wait.
+
+    The earlier question was answered before the new one parked, so its call
+    and result were already mirrored. Mirroring them again is a re-delivery,
+    and it must not settle the prompt parked afterwards.
+    """
+    agent = await create_test_agent(client, "test-re-mirrored-question-result")
+    session_id = await _create_session(client, agent["id"])
+    earlier_call = {
+        "agent": "Claude",
+        "name": "AskUserQuestion",
+        "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+        "call_id": "toolu_question_earlier",
+    }
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        earlier_call,
+        source_id="src_fc_earlier",
+        response_id="resp_earlier",
+    )
+    earlier_output = {"call_id": "toolu_question_earlier", "output": "answered before"}
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        earlier_output,
+        source_id="src_fco_earlier",
+        response_id="resp_earlier",
+    )
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_id = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        earlier_call,
+        source_id="src_fc_earlier_again",
+        response_id="resp_earlier",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        earlier_output,
+        source_id="src_fco_earlier_again",
+        response_id="resp_earlier",
+    )
+    # The hook must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook.done(), "a re-mirrored earlier call and result ended the new question's wait"
+
+    verdict = await _post_approval(client, session_id, elicitation_id, "accept")
+    assert verdict.status_code == 202, verdict.text
+    response = await asyncio.wait_for(hook, timeout=budget(5.0))
+    assert response.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    capture_task.cancel()
+
+
+async def test_web_answer_to_one_identical_question_does_not_clear_its_twin(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A web answer to one of two identical questions must not settle the other.
+
+    The answered question's tool result is mirrored with no mirrored call for
+    the twin. That result belongs to the web answer, so it must not clear the
+    twin, which the terminal answer for the twin's own call still settles.
+    """
+    agent = await create_test_agent(client, "test-web-answered-twin-question")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+    hook_one = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_one = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_two = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") != elicitation_one
+        ),
+    )
+
+    verdict = await _post_approval(client, session_id, elicitation_one, "accept")
+    assert verdict.status_code == 202, verdict.text
+    answered = await asyncio.wait_for(hook_one, timeout=budget(5.0))
+    assert answered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # Claude runs the answered question's call. Its twin's call is never mirrored.
+    question_call = {
+        "agent": "Claude",
+        "name": "AskUserQuestion",
+        "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+        "call_id": "toolu_question_answered",
+    }
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        question_call,
+        source_id="src_fc_answered",
+        response_id="resp_answered",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_answered", "output": "answered"},
+        source_id="src_fco_answered",
+        response_id="resp_answered",
+    )
+    # The twin's wait must stay open through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_two.done(), "the web-answered question's result settled its identical twin"
+
+    # The twin's own call, mirrored later, still settles it in the terminal.
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call",
+        {**question_call, "call_id": "toolu_question_twin"},
+        source_id="src_fc_twin",
+        response_id="resp_twin",
+    )
+    await _post_external_conversation_item(
+        client,
+        session_id,
+        "function_call_output",
+        {"call_id": "toolu_question_twin", "output": "answered"},
+        source_id="src_fco_twin",
+        response_id="resp_twin",
+    )
+    response = await asyncio.wait_for(hook_two, timeout=budget(5.0))
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+async def test_policy_approval_does_not_absorb_the_terminal_answer_to_claudes_own_prompt(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A web-approved policy ASK must not keep Claude's own prompt for the same call parked.
+
+    A policy ALLOW leaves Claude's own permission gate to ask, so the same Bash
+    call then parks a PermissionRequest. Answered in the terminal, its result
+    clears that card; the earlier policy approval settled a different gate.
+    """
+    from tests.server.integration.test_sessions_policy_evaluate import (
+        _patch_default_policies,
+    )
+
+    _patch_default_policies(
+        monkeypatch, "tests.server.integration.test_sessions_policy_evaluate._ask_for_bash"
+    )
+    agent = await create_test_agent(client, "test-policy-then-permission")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = await _claude_permission_payload("Bash")
+
+    evaluate = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_policy_tool_call_request("Bash", payload["tool_input"]),
+        )
+    )
+    policy_elicitation = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, session_id, policy_elicitation, "accept")
+    assert verdict.status_code == 202, verdict.text
+    policy_response = await asyncio.wait_for(evaluate, timeout=budget(5.0))
+    assert policy_response.json()["result"] == "POLICY_ACTION_ALLOW"
+
+    hook = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured,
+        lambda e: (
+            e.get("type") == "response.elicitation_request"
+            and e.get("elicitation_id") != policy_elicitation
+        ),
+    )
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "Bash",
+                "arguments": json.dumps(payload["tool_input"], separators=(",", ":")),
+                "call_id": "toolu_policy_bash",
+            },
+        ),
+        ("function_call_output", {"call_id": "toolu_policy_bash", "output": "listed"}),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_policy_bash",
+            response_id="resp_policy_bash",
+        )
+    done, _pending = await asyncio.wait({hook}, timeout=budget(5.0))
+    if hook not in done:
+        hook.cancel()
+        raise AssertionError("the policy approval kept Claude's own prompt parked")
+    response = hook.result()
+    assert response.status_code == 200
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_task.cancel()
+
+
+@pytest.mark.parametrize(
+    ("filler", "command_length"),
+    [("x", 16), ("\x7f", 60 * 1024), ("x", 70 * 1024)],
+    ids=[
+        "small-input-keeps-twin",
+        "escape-heavy-input-under-the-cap-keeps-twin",
+        "oversized-input-records-no-credit",
+    ],
+)
+async def test_web_answer_credit_covers_only_inputs_within_the_size_cap(
+    client: httpx.AsyncClient, filler: str, command_length: int
+) -> None:
+    """
+    Only a prompt within the size cap gets a credit; an oversized one keeps its twin parked.
+
+    With two identical Bash prompts parked, the web-answered one's result is
+    absorbed by its credit, so the twin stays parked. That holds for an input
+    whose mirrored arguments escape to six times its body size (DEL becomes
+    ``\u007f``). An oversized input gets no credit, but its uncertain verdict
+    still declines the terminal shortcut, so the twin stays parked too.
+    """
+    agent = await create_test_agent(client, "test-web-answer-credit-size-cap")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    tool_input = {"command": "echo " + filler * command_length}
+    payload = {**await _claude_permission_payload("Bash"), "tool_input": tool_input}
+    hook_one = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_one = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_two = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_two = (
+        await _wait_for_event(
+            captured,
+            lambda e: (
+                e.get("type") == "response.elicitation_request"
+                and e.get("elicitation_id") != elicitation_one
+            ),
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, session_id, elicitation_one, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_one, timeout=budget(5.0))
+
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "Bash",
+                "arguments": json.dumps(tool_input, separators=(",", ":")),
+                "call_id": "toolu_answered_bash",
+            },
+        ),
+        ("function_call_output", {"call_id": "toolu_answered_bash", "output": "done"}),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_answered_bash",
+            response_id="resp_answered_bash",
+        )
+    # The twin must stay parked through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_two.done(), "the web-answered prompt's result cleared its twin"
+    verdict = await _post_approval(client, session_id, elicitation_two, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_two, timeout=budget(5.0))
+    capture_task.cancel()
+
+
+async def test_oversized_question_answered_on_web_leaves_its_identical_twin_its_card(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    An oversized web-answered question must leave its identical twin's card up.
+
+    The answered question's result is mirrored before the twin's call, and its
+    input is too large to credit. Settling the twin as resolved elsewhere would
+    drop its card and skip the chat-text fallback, leaving Claude's picker waiting.
+    """
+    oversized_question = {
+        "questions": [
+            {
+                "question": "Which bridge? " + "x" * (70 * 1024),
+                "header": "Bridge",
+                "options": [{"label": "Keep overlay"}, {"label": "Try PYTHONPATH"}],
+                "multiSelect": False,
+            }
+        ]
+    }
+    agent = await create_test_agent(client, "test-oversized-question-web-answer")
+    session_id = await _create_session(client, agent["id"])
+    captured: list[dict[str, Any]] = []
+    capture_task = asyncio.create_task(_subscribe_into(session_id, captured))
+    await asyncio.sleep(0.05)
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": oversized_question,
+    }
+    hook_answered = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_answered = (
+        await _wait_for_event(
+            captured,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    hook_twin = asyncio.create_task(
+        client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    )
+    elicitation_twin = (
+        await _wait_for_event(
+            captured,
+            lambda e: (
+                e.get("type") == "response.elicitation_request"
+                and e.get("elicitation_id") != elicitation_answered
+            ),
+        )
+    )["elicitation_id"]
+
+    verdict = await _post_approval(client, session_id, elicitation_answered, "accept")
+    assert verdict.status_code == 202, verdict.text
+    answered = await asyncio.wait_for(hook_answered, timeout=budget(5.0))
+    assert answered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+
+    # Claude runs the answered question's call. The twin's call is not mirrored yet.
+    question_arguments = json.dumps(oversized_question, separators=(",", ":"))
+    for item_type, item_data in (
+        (
+            "function_call",
+            {
+                "agent": "Claude",
+                "name": "AskUserQuestion",
+                "arguments": question_arguments,
+                "call_id": "toolu_question_oversized_answered",
+            },
+        ),
+        (
+            "function_call_output",
+            {"call_id": "toolu_question_oversized_answered", "output": "answered"},
+        ),
+    ):
+        await _post_external_conversation_item(
+            client,
+            session_id,
+            item_type,
+            item_data,
+            source_id=f"src_{item_type}_oversized_answered",
+            response_id="resp_oversized_answered",
+        )
+    # The twin must keep its card through this window; there is no condition to poll for.
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- negative wait window
+    assert not hook_twin.done(), "the oversized answered question's result settled its twin"
+    assert not [
+        e
+        for e in captured
+        if e.get("type") == "response.elicitation_resolved"
+        and e.get("elicitation_id") == elicitation_twin
+    ]
+
+    verdict = await _post_approval(client, session_id, elicitation_twin, "accept")
+    assert verdict.status_code == 202, verdict.text
+    response = await asyncio.wait_for(hook_twin, timeout=budget(5.0))
+    assert response.headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") is None
+    assert response.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    capture_task.cancel()
+
+
+async def test_web_answer_credit_in_one_session_does_not_absorb_another_sessions_result(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A web answer in one session must not absorb an identical result in another.
+
+    Each session's credits stand alone, so a prompt parked in the second
+    session settles from its own terminal answer.
+    """
+    agent = await create_test_agent(client, "test-cross-session-web-answer-credit")
+    answered_session = await _create_session(client, agent["id"])
+    waiting_session = await _create_session(client, agent["id"])
+    payload = {
+        **await _claude_permission_payload("AskUserQuestion"),
+        "tool_input": _IDENTICAL_QUESTION,
+    }
+
+    captured_answered: list[dict[str, Any]] = []
+    capture_answered = asyncio.create_task(_subscribe_into(answered_session, captured_answered))
+    await asyncio.sleep(0.05)
+    hook_answered = asyncio.create_task(
+        client.post(f"/v1/sessions/{answered_session}/hooks/permission-request", json=payload)
+    )
+    elicitation_answered = (
+        await _wait_for_event(
+            captured_answered,
+            lambda e: e.get("type") == "response.elicitation_request",
+        )
+    )["elicitation_id"]
+    verdict = await _post_approval(client, answered_session, elicitation_answered, "accept")
+    assert verdict.status_code == 202, verdict.text
+    await asyncio.wait_for(hook_answered, timeout=budget(5.0))
+    capture_answered.cancel()
+
+    captured_waiting: list[dict[str, Any]] = []
+    capture_waiting = asyncio.create_task(_subscribe_into(waiting_session, captured_waiting))
+    await asyncio.sleep(0.05)
+    hook_waiting = asyncio.create_task(
+        client.post(f"/v1/sessions/{waiting_session}/hooks/permission-request", json=payload)
+    )
+    await _wait_for_event(
+        captured_waiting,
+        lambda e: e.get("type") == "response.elicitation_request",
+    )
+    await _post_external_conversation_item(
+        client,
+        waiting_session,
+        "function_call",
+        {
+            "agent": "Claude",
+            "name": "AskUserQuestion",
+            "arguments": json.dumps(_IDENTICAL_QUESTION, separators=(",", ":")),
+            "call_id": "toolu_question_waiting",
+        },
+        source_id="src_fc_waiting",
+        response_id="resp_waiting",
+    )
+    await _post_external_conversation_item(
+        client,
+        waiting_session,
+        "function_call_output",
+        {"call_id": "toolu_question_waiting", "output": "answered"},
+        source_id="src_fco_waiting",
+        response_id="resp_waiting",
+    )
+    done, _pending = await asyncio.wait({hook_waiting}, timeout=budget(5.0))
+    if hook_waiting not in done:
+        hook_waiting.cancel()
+        raise AssertionError("a web answer in another session absorbed this session's result")
+    assert hook_waiting.result().headers.get("X-Omnigent-Elicitation-Resolved-Elsewhere") == "1"
+    capture_waiting.cancel()
 
 
 async def test_pre_permission_tool_call_does_not_deny_permission_hook(

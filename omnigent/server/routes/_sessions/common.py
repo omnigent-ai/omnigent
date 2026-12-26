@@ -897,7 +897,7 @@ class _MirroredToolCall:
     """
     Tool identity of a forwarder-mirrored ``function_call``.
 
-    Cached by ``call_id`` so a later ``function_call_output`` (which
+    Cached by ``(session_id, call_id)`` so a later ``function_call_output`` (which
     carries only ``call_id`` + ``output``) can recover the tool it
     belongs to and correlate it to a parked permission prompt. See
     :data:`_recent_mirrored_tool_calls`.
@@ -906,17 +906,61 @@ class _MirroredToolCall:
     :param tool_input: Parsed tool arguments, e.g.
         ``{"command": "ls"}``; ``{}`` when the arguments were absent or
         not a JSON object.
+    :param session_id: Session the call was mirrored into, e.g.
+        ``"conv_abc123"``.
+    :param answered: ``True`` once the call's ``function_call_output`` has
+        been seen, so a repeated result cannot resolve a prompt again.
+    :param arguments_length: Length of the call's JSON ``arguments`` string, e.g.
+        ``18``, so a large input is recognised without encoding it again.
     """
 
     tool_name: str
     tool_input: dict[str, Any]
+    session_id: str = ""
+    answered: bool = False
+    arguments_length: int = 0
 
 
 # Workspace-scoped: a native call_id can be derived from the conversation id
 # (e.g. Antigravity's ``agy_call_<conversation_id>_<step>``), which collides
 # across workspaces for an imported session.
-_recent_mirrored_tool_calls: WorkspaceScopedCache[str, _MirroredToolCall] = WorkspaceScopedCache(
-    lambda: cachetools.LRUCache(maxsize=2048)
+_recent_mirrored_tool_calls: WorkspaceScopedCache[tuple[str, str], _MirroredToolCall] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=2048))
+)
+
+# Most digested credits kept per session and tool. Past it the oldest is dropped, and
+# since its result may still come, the tool is uncertain for the rest of the session.
+_WEB_ANSWER_CREDITS_PER_TOOL = 16
+
+# Largest permission hook body whose web verdict records a digested credit, so digests
+# stay small on the event loop. Larger prompts record an uncertain credit instead.
+_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES = 64 * 1024
+
+# Mirrored arguments are ASCII-escaped JSON: up to 6 characters per body byte, since
+# the hook body leaves DEL (U+007F) as 1 byte and the mirror writes it as ``\u007f``.
+_ESCAPED_ARGUMENTS_GROWTH = 6
+
+
+@dataclass(frozen=True)
+class _WebAnswerCredit:
+    """
+    One web verdict whose tool result has not been mirrored yet.
+
+    :param tool_input_digest: SHA-256 hex of the canonical gated tool input, so
+        the credit holds no file contents or commands, e.g. ``"9f86d081..."``.
+        ``None`` marks a result that can't be matched (an input too large to
+        digest, or a credit dropped at the cap): never spent, it declines the
+        terminal shortcut for the tool for the rest of the session.
+    """
+
+    tool_input_digest: str | None
+
+
+# Web-answer credits by ``(session_id, tool_name)``. Each absorbs one mirrored result with
+# the same input, so a web-answered prompt's own result, however late, can't settle a twin.
+# At most ``_WEB_ANSWER_CREDITS_PER_TOOL`` digested credits plus one uncertain marker per key.
+_web_answered_prompt_credits: WorkspaceScopedCache[tuple[str, str], list[_WebAnswerCredit]] = (
+    WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
 )
 
 
@@ -1487,6 +1531,7 @@ __all__ = [
     "_session_turn_end_notifications",
     "_shutdown_cancelled_managed_launch_tasks",
     "_unbound_managed_launch_tasks",
+    "_web_answered_prompt_credits",
     "deny_sentinel",
     "get_server_host_registry",
     "get_server_runner_router",

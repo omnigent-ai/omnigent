@@ -30,6 +30,7 @@ from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from omnigent.native.elicitation_reattach import RESOLVED_ELSEWHERE_HEADER
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
@@ -883,6 +884,8 @@ def register_hooks_routes(
             question_source="claude-native"
             if is_claude and tool_name == "AskUserQuestion"
             else None,
+            # This settles the agent's own permission gate; ``json()`` cached the body.
+            permission_gate_body_bytes=len(await request.body()),
         )
         if config_edit and result is not None and elicitation_id is not None:
             _forget_config_edit_card_deadline(session_id, elicitation_id)
@@ -896,8 +899,15 @@ def register_hooks_routes(
         if result is None:
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
-            # defers to its built-in TUI prompt (fail-ask).
-            return Response(status_code=status.HTTP_200_OK)
+            # defers to its built-in TUI prompt (fail-ask). A prompt a
+            # mirrored result settled in the TUI is flagged by header, so
+            # the hook can tell it apart without a body old hooks would parse.
+            headers = (
+                {RESOLVED_ELSEWHERE_HEADER: "1"}
+                if getattr(request.state, "elicitation_resolved_elsewhere", False)
+                else None
+            )
+            return Response(status_code=status.HTTP_200_OK, headers=headers)
 
         behavior = "allow" if result.action == "accept" else "deny"
         decision: dict[str, Any] = {"behavior": behavior}

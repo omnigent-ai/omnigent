@@ -49,6 +49,8 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _MirroredToolCall
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 SESSION = "conv_test"
@@ -103,10 +105,12 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
 
 @pytest.fixture(autouse=True)
 def _clear_mirrored_tool_calls() -> Iterator[None]:
-    """Clear the call-id cache so call_ids don't leak across tests."""
+    """Clear the call-id cache and web-answer credits so neither leaks across tests."""
     sessions_route._recent_mirrored_tool_calls.clear()
+    orchestration._web_answered_prompt_credits.clear()
     yield
     sessions_route._recent_mirrored_tool_calls.clear()
+    orchestration._web_answered_prompt_credits.clear()
 
 
 def _park(
@@ -284,24 +288,37 @@ def test_already_resolved_candidate_is_skipped() -> None:
     assert b.resolved_elsewhere.is_set()
 
 
-def test_drive_mirrored_output_resolves_matching_parked_prompt() -> None:
+def test_drive_mirrored_output_resolves_matching_parked_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """
     End-to-end server path: a mirrored ``function_call`` caches the tool
     identity by ``call_id`` and the matching ``function_call_output``
-    resolves the exact-input prompt, leaving the sibling pending.
+    resolves the exact-input prompt, leaving the sibling pending. The result
+    copies the workspace's parked-prompt registry only once.
     """
     a = _park("e_a", "Bash", {"command": "ls"})
     b = _park("e_b", "Bash", {"command": "pwd"})
-
     sessions_route._drive_terminal_resolved_elicitation(
         SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
     )
+    registry_copies = 0
+    copy_registry = _harness_parked_elicitations.values
+
+    def counting_copy() -> list[_ParkedHarnessElicitation]:
+        nonlocal registry_copies
+        registry_copies += 1
+        return copy_registry()
+
+    monkeypatch.setattr(_harness_parked_elicitations, "values", counting_copy)
+
     sessions_route._drive_terminal_resolved_elicitation(
         SESSION, _function_call_output_item("toolu_a")
     )
 
     assert a.resolved_elsewhere.is_set()
     assert not b.resolved_elsewhere.is_set()
+    assert registry_copies == 1
 
 
 def test_drive_output_without_known_call_id_is_noop() -> None:
@@ -316,6 +333,26 @@ def test_drive_output_without_known_call_id_is_noop() -> None:
     )
 
     assert not a.resolved_elsewhere.is_set()
+
+
+def test_result_with_identical_parked_prompts_clears_neither() -> None:
+    """
+    With two identical prompts parked, one result cannot say which one it answers.
+
+    Both stay pending for their own result, web verdict or timeout.
+    """
+    a = _park("e_a", "Bash", {"command": "ls"})
+    b = _park("e_b", "Bash", {"command": "ls"})
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_a", "Bash", {"command": "ls"})
+    )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_a")
+    )
+
+    assert not a.resolved_elsewhere.is_set()
+    assert not b.resolved_elsewhere.is_set()
 
 
 def _store_with_mirrored_call(
@@ -419,3 +456,174 @@ async def test_store_fallback_ignores_unknown_call_id(db_uri: str) -> None:
     )
 
     assert not parked.resolved_elsewhere.is_set()
+
+
+def test_call_answered_in_another_session_does_not_claim_this_sessions_call() -> None:
+    """
+    Two sessions can mirror the same ``call_id``; each session's result is its own.
+
+    A call answered in another session must neither block nor claim this
+    session's call with the same id, so this session's prompt still resolves.
+    """
+    other_session = "conv_other"
+    sessions_route._drive_terminal_resolved_elicitation(
+        other_session, _function_call_item("toolu_shared", "Bash", {"command": "ls"})
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        other_session, _function_call_output_item("toolu_shared")
+    )
+    parked = _park("e_a", "Bash", {"command": "ls"})
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_shared", "Bash", {"command": "ls"})
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_shared")
+    )
+
+    assert parked.resolved_elsewhere.is_set()
+
+
+def test_web_answer_credits_past_the_cap_drop_the_oldest_and_keep_the_tool_uncertain() -> None:
+    """
+    A web answer beyond the per-tool cap drops the oldest credit and leaves the tool uncertain.
+
+    The dropped credit's result may still be mirrored, so an identical prompt's
+    result must not clear it; the newest credit is still there to spend.
+    """
+    session = "conv_credit_cap"
+    for index in range(17):
+        orchestration._record_web_answer_credit(
+            session, "Bash", {"command": f"cmd {index}"}, body_bytes=64
+        )
+    parked = _park("e_oldest_twin", "Bash", {"command": "cmd 0"}, session_id=session)
+
+    newest = _MirroredToolCall(
+        tool_name="Bash", tool_input={"command": "cmd 16"}, session_id=session
+    )
+    assert orchestration._consume_web_answer_credit(session, newest) is True
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_oldest", "Bash", {"command": "cmd 0"})
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_oldest")
+    )
+    assert not parked.resolved_elsewhere.is_set()
+
+
+def test_oversized_web_answer_declines_the_terminal_shortcut_for_the_session() -> None:
+    """
+    After an oversized web answer, no result for the tool clears a prompt in the session.
+
+    Its input is too large to digest, so no credit can absorb its result, and a
+    later result for the same tool could still be that one.
+    """
+    session = "conv_uncertain_session"
+    large_input = {"command": "echo " + "x" * (70 * 1024)}
+    oversized_body_bytes = orchestration._WEB_ANSWER_CREDIT_MAX_INPUT_BYTES + 1
+    orchestration._record_web_answer_credit(
+        session, "Bash", large_input, body_bytes=oversized_body_bytes
+    )
+    parked = _park("e_twin", "Bash", large_input, session_id=session)
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_twin", "Bash", large_input)
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_twin")
+    )
+    assert not parked.resolved_elsewhere.is_set()
+
+
+def test_late_result_of_a_web_answered_prompt_leaves_its_identical_twin_waiting() -> None:
+    """
+    A web-answered call's result spends its credit however late it is mirrored.
+
+    An identical prompt parks while the approved call still runs, before its own
+    call is mirrored. The old result must not clear it; its own result does.
+    """
+    session = "conv_late_result"
+    tool_input = {"command": "make test"}
+    orchestration._record_web_answer_credit(session, "Bash", tool_input, body_bytes=64)
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_web_answered", "Bash", tool_input)
+    )
+    parked = _park("e_twin", "Bash", tool_input, session_id=session)
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_web_answered")
+    )
+    assert not parked.resolved_elsewhere.is_set()
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_item("toolu_twin", "Bash", tool_input)
+    )
+    sessions_route._drive_terminal_resolved_elicitation(
+        session, _function_call_output_item("toolu_twin")
+    )
+    assert parked.resolved_elsewhere.is_set()
+
+
+@pytest.mark.parametrize(
+    ("other_calls", "settles"),
+    [pytest.param(13, True, id="within-budget"), pytest.param(14, False, id="over-budget")],
+)
+def test_twin_check_over_its_comparison_budget_settles_nothing(
+    other_calls: int, settles: bool
+) -> None:
+    """
+    Large unanswered calls that share a long prefix cost a full compare each.
+
+    Past the budget the twin check stops and the result clears nothing, leaving the
+    prompt to its web verdict or timeout.
+    """
+    # Each call's arguments are 300,000 characters: 13 compares fit the 4 MiB budget, 14 don't.
+    body = "x" * (300_000 - len('{"content":""}') - 1)
+    answered = {"content": body + "z"}
+    parked = _park("e_large", "Write", answered)
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_answered", "Write", answered)
+    )
+    for index in range(other_calls):
+        other = {"content": body + chr(ord("a") + index)}
+        sessions_route._drive_terminal_resolved_elicitation(
+            SESSION, _function_call_item(f"toolu_other_{index}", "Write", other)
+        )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_answered")
+    )
+
+    assert parked.resolved_elsewhere.is_set() is settles
+
+
+@pytest.mark.parametrize(
+    ("other_prompts", "settles"),
+    [pytest.param(12, True, id="within-budget"), pytest.param(13, False, id="over-budget")],
+)
+def test_parked_prompt_matching_over_its_comparison_budget_settles_nothing(
+    other_prompts: int, settles: bool
+) -> None:
+    """
+    Large parked prompts with no mirrored calls yet still cost a full compare each.
+
+    Past the budget the result clears nothing, leaving every prompt pending.
+    """
+    # Each input's arguments are 300,000 characters: 13 compares fit the 4 MiB budget, 14 don't.
+    body = "x" * (300_000 - len('{"content":""}') - 1)
+    answered = {"content": body + "z"}
+    parked = _park("e_large", "Write", answered)
+    others = [
+        _park(f"e_other_{index}", "Write", {"content": body + chr(ord("a") + index)})
+        for index in range(other_prompts)
+    ]
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_item("toolu_answered", "Write", answered)
+    )
+
+    sessions_route._drive_terminal_resolved_elicitation(
+        SESSION, _function_call_output_item("toolu_answered")
+    )
+
+    assert parked.resolved_elsewhere.is_set() is settles
+    assert not any(other.resolved_elsewhere.is_set() for other in others)

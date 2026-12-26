@@ -133,6 +133,8 @@ class _PreResolvedHarnessElicitation:
     :param expired_on_runner_crash: Reject late user verdicts for an MCP
         prompt cancelled when its runner crashed.
     :param question_claim: Parent reservation that wrote an undelivered verdict.
+    :param web_answer_credited: Whether the verdict's web-answer credit is already recorded,
+        by its live waiter or by the first tombstone delivery, so retries record none.
     """
 
     session_id: str
@@ -141,6 +143,7 @@ class _PreResolvedHarnessElicitation:
     request_fingerprint: str | None = None
     expired_on_runner_crash: bool = False
     question_claim: str | None = None
+    web_answer_credited: bool = False
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated

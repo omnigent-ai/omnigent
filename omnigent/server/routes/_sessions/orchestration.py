@@ -267,6 +267,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE,
     _CODEX_NATIVE_MODEL,
     _CURSOR_NATIVE_WRAPPER_LABEL_VALUE,
+    _ESCAPED_ARGUMENTS_GROWTH,
     _EXTERNAL_SESSION_STATUS_TYPE,
     _FENCE_EXEMPT_EVENT_TYPES,
     _LAST_CONTEXT_TOKENS_LABEL_KEY,
@@ -282,6 +283,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
     _TURN_LEVEL_CAP_LABEL,
+    _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES,
+    _WEB_ANSWER_CREDITS_PER_TOOL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -326,6 +329,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_terminal_pending_cache,
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
+    _web_answered_prompt_credits,
+    _WebAnswerCredit,
     genie_permission_turn_fields,
     get_caps,
     get_server_runner_router,
@@ -337,6 +342,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
+    MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -345,6 +351,7 @@ from omnigent.server.routes._sessions.helpers import (
     _blocked_on_for,
     _build_new_item,
     _build_policy_engine_from_spec,
+    _canonical_tool_input,
     _child_session_summary_from_conversation,
     _claude_native_owner_mode_from_args,
     _clear_model_options_hold,
@@ -639,6 +646,7 @@ async def _publish_and_wait_for_harness_elicitation(
     tool_input: dict[str, Any] | None = None,
     effects: _HarnessElicitationEffects | None = None,
     question_source: str | None = None,
+    permission_gate_body_bytes: int | None = None,
 ) -> ElicitationResult | None:
     """
     Publish one harness-originated elicitation and wait for web verdict.
@@ -685,6 +693,12 @@ async def _publish_and_wait_for_harness_elicitation(
     :param effects: Where the caller records how it handled the verdict, so a
         joined retry answers only after that. ``None`` lets joined retries
         answer when the wait ends.
+    :param permission_gate_body_bytes: Byte length of the hook body, e.g.
+        ``412``, passed only by the route settling the native agent's own
+        permission or question gate. Its web verdict then records a
+        web-answer credit (see :func:`_record_web_answer_credit`). ``None``,
+        as from a policy ASK gate that leaves the agent's own gate to ask,
+        records none.
     :returns: Web verdict, or ``None`` on terminal-side resolution,
         timeout, or disconnect.
     """
@@ -728,6 +742,19 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         if tombstone is not None:
             # Verdict from the un-parked gap; None = terminal answered (fail-ask).
+            # The first delivery of a web verdict earns its credit; retries earn none.
+            if (
+                tombstone.result is not None
+                and not tombstone.web_answer_credited
+                and tool_name is not None
+                and permission_gate_body_bytes is not None
+            ):
+                _record_web_answer_credit(
+                    session_id, tool_name, tool_input, permission_gate_body_bytes
+                )
+                _mark_pre_resolved_web_answer_credited(
+                    session_id, elicitation_id, tombstone.result
+                )
             return tombstone.result
         event = ElicitationRequestEvent(
             type="response.elicitation_request",
@@ -782,8 +809,15 @@ async def _publish_and_wait_for_harness_elicitation(
             verdict = future.result()
             settled_action = getattr(verdict, "action", None)
             parked.verdict = verdict
+            if tool_name is not None and permission_gate_body_bytes is not None:
+                _record_web_answer_credit(
+                    session_id, tool_name, tool_input, permission_gate_body_bytes
+                )
+                _mark_pre_resolved_web_answer_credited(session_id, elicitation_id, verdict)
             return verdict
         settled = parked.resolved_elsewhere.is_set()
+        if settled:
+            request.state.elicitation_resolved_elsewhere = True
         return None
     finally:
         if registration_task is not None:
@@ -5622,21 +5656,215 @@ def _drive_terminal_resolved_elicitation(session_id: str, persisted: Conversatio
     """
     data = persisted.data
     if persisted.type == "function_call" and isinstance(data, FunctionCallData):
-        _recent_mirrored_tool_calls[data.call_id] = _mirrored_tool_call(data)
+        _remember_mirrored_tool_call(session_id, data)
     elif persisted.type == "function_call_output" and isinstance(data, FunctionCallOutputData):
-        identity = _recent_mirrored_tool_calls.get(data.call_id)
-        if identity is not None:
-            _signal_terminal_resolved_harness_elicitation(
-                session_id, identity.tool_name, identity.tool_input
-            )
+        _resolve_parked_prompt_for_mirrored_result(session_id, data.call_id)
 
 
-def _mirrored_tool_call(data: FunctionCallData) -> _MirroredToolCall:
+def _remember_mirrored_tool_call(session_id: str, data: FunctionCallData) -> None:
+    """
+    Cache a mirrored ``function_call``'s identity by ``call_id``.
+
+    A call whose result was already seen stays answered, so a re-mirrored
+    ``function_call`` cannot make it claimable again.
+
+    :param session_id: Session the call was mirrored into, e.g. ``"conv_abc123"``.
+    :param data: The mirrored call, e.g. ``name="Bash"`` with
+        ``arguments='{"command": "ls"}'``.
+    """
+    key = (session_id, data.call_id)
+    cached = _recent_mirrored_tool_calls.get(key)
+    if cached is not None and cached.answered:
+        return
+    _recent_mirrored_tool_calls[key] = _mirrored_tool_call(data, session_id)
+
+
+def _resolve_parked_prompt_for_mirrored_result(session_id: str, call_id: str) -> None:
+    """
+    Clear the parked prompt a mirrored tool result belongs to, when it is unambiguous.
+
+    Claude's ``PermissionRequest`` carries no ``tool_use_id``, so two calls
+    with the same tool and input cannot be told apart by identity alone.
+    The steps, in order:
+
+    1. The call must be known to this session and unanswered; each call is
+       claimed once, so a repeated result is a no-op.
+    2. A live web-answer credit with the same identity is spent and the
+       result clears nothing. The credit belongs to a prompt the web already
+       settled, whose own result this is. While the tool has an uncertain
+       credit the result clears nothing either, since it may be that prompt's.
+    3. Exactly one unresolved prompt in the session has the identity, and no
+       other unanswered call in the session has it; otherwise the result is
+       left to its prompt's web verdict or timeout.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param call_id: The ``function_call_output``'s call id, e.g. ``"toolu_abc"``.
+    """
+    identity = _recent_mirrored_tool_calls.get((session_id, call_id))
+    if identity is None or identity.answered or identity.session_id != session_id:
+        return
+    identity.answered = True
+    if _consume_web_answer_credit(session_id, identity):
+        return
+    if _web_answer_is_uncertain(session_id, identity.tool_name):
+        return
+    _signal_terminal_resolved_harness_elicitation(
+        session_id,
+        identity.tool_name,
+        identity.tool_input,
+        arguments_length=identity.arguments_length,
+        may_resolve=lambda: not _has_unanswered_twin(session_id, identity),
+    )
+
+
+def _has_unanswered_twin(session_id: str, identity: _MirroredToolCall) -> bool:
+    """
+    Whether another unanswered call in the session might have the same tool input.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param identity: The answered call's tool identity.
+    :returns: ``True`` when a twin exists, or when checking would compare more than
+        ``MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH`` characters, so the caller settles nothing.
+    """
+    compared = 0
+    for other in _recent_mirrored_tool_calls.values():
+        if (
+            other is identity
+            or other.session_id != session_id
+            or other.answered
+            or other.tool_name != identity.tool_name
+        ):
+            continue
+        compared += min(other.arguments_length, identity.arguments_length)
+        if compared > MIRRORED_MATCH_MAX_ARGUMENTS_LENGTH:
+            return True
+        if other.tool_input == identity.tool_input:
+            return True
+    return False
+
+
+def _web_answer_credits(session_id: str, tool_name: str) -> list[_WebAnswerCredit]:
+    """
+    Return the session's web-answer credits for one tool.
+
+    :param session_id: Session the credits belong to, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"Bash"``.
+    :returns: The credits, possibly empty.
+    """
+    return _web_answered_prompt_credits.get((session_id, tool_name), [])
+
+
+def _tool_input_digest(tool_input: dict[str, Any] | None) -> str:
+    """
+    Digest a gated tool input's canonical form, so credits and matches compare equal.
+
+    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
+    :returns: SHA-256 hex of the canonical input's sorted JSON.
+    """
+    canonical = _canonical_tool_input(tool_input)
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _record_web_answer_credit(
+    session_id: str, tool_name: str, tool_input: dict[str, Any] | None, body_bytes: int
+) -> None:
+    """
+    Record that a web verdict settled a prompt whose tool result is still to come.
+
+    A body over ``_WEB_ANSWER_CREDIT_MAX_INPUT_BYTES`` records an uncertain credit
+    with no digest, so its input is never encoded here. So does a verdict that
+    pushes the tool past ``_WEB_ANSWER_CREDITS_PER_TOOL``; the oldest digest is dropped.
+
+    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"Bash"``.
+    :param tool_input: Gated tool input, or ``None`` when the prompt had none.
+    :param body_bytes: Byte length of the hook body carrying the input, e.g. ``412``.
+    """
+    digest = (
+        None if body_bytes > _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES else _tool_input_digest(tool_input)
+    )
+    credits = [*_web_answer_credits(session_id, tool_name), _WebAnswerCredit(digest)]
+    digested = [credit for credit in credits if credit.tool_input_digest is not None]
+    # A credit dropped at the cap may still see its result, so the tool stays uncertain.
+    uncertain = len(digested) < len(credits) or len(digested) > _WEB_ANSWER_CREDITS_PER_TOOL
+    _web_answered_prompt_credits[(session_id, tool_name)] = [
+        *([_WebAnswerCredit(None)] if uncertain else []),
+        *digested[-_WEB_ANSWER_CREDITS_PER_TOOL:],
+    ]
+
+
+def _mark_pre_resolved_web_answer_credited(
+    session_id: str, elicitation_id: str, verdict: ElicitationResult
+) -> None:
+    """
+    Flag a verdict's tombstone as credited, so its later retries record no second credit.
+
+    :param session_id: Session the prompt belongs to, e.g. ``"conv_abc123"``.
+    :param elicitation_id: Harness elicitation id, e.g. ``"elicit_claude_abc123"``.
+    :param verdict: The web verdict the credit was recorded for. Matched by identity,
+        so a tombstone written for a different verdict is left alone.
+    """
+    tombstone = _harness_pre_resolved_elicitations.get(elicitation_id)
+    if tombstone is None or tombstone.session_id != session_id or tombstone.result is not verdict:
+        return
+    _harness_pre_resolved_elicitations[elicitation_id] = replace(
+        tombstone, web_answer_credited=True
+    )
+
+
+def _web_answer_is_uncertain(session_id: str, tool_name: str) -> bool:
+    """
+    Whether a web verdict's result that no credit can match may still be to come.
+
+    The verdict's input was too large to digest, or its credit was dropped at the
+    cap. Its result cannot be told apart, so the terminal shortcut settles nothing
+    for the tool for the rest of the session.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param tool_name: Gated tool name, e.g. ``"AskUserQuestion"``.
+    :returns: ``True`` when the tool has an uncertain credit.
+    """
+    return any(
+        credit.tool_input_digest is None for credit in _web_answer_credits(session_id, tool_name)
+    )
+
+
+def _consume_web_answer_credit(session_id: str, identity: _MirroredToolCall) -> bool:
+    """
+    Spend one web-answer credit on a mirrored result with the same tool input.
+
+    :param session_id: Session the result was mirrored into, e.g. ``"conv_abc123"``.
+    :param identity: The mirrored call's tool identity.
+    :returns: ``True`` when a credit was spent, so the result clears nothing.
+    """
+    live = _web_answer_credits(session_id, identity.tool_name)
+    if not live:
+        return False
+    # Too large to have recorded a credit, so skip encoding it.
+    max_arguments_length = _WEB_ANSWER_CREDIT_MAX_INPUT_BYTES * _ESCAPED_ARGUMENTS_GROWTH
+    if identity.arguments_length > max_arguments_length:
+        return False
+    digest = _tool_input_digest(identity.tool_input)
+    for index, credit in enumerate(live):
+        if credit.tool_input_digest == digest:
+            key = (session_id, identity.tool_name)
+            remaining = live[:index] + live[index + 1 :]
+            if remaining:
+                _web_answered_prompt_credits[key] = remaining
+            else:
+                del _web_answered_prompt_credits[key]
+            return True
+    return False
+
+
+def _mirrored_tool_call(data: FunctionCallData, session_id: str) -> _MirroredToolCall:
     """
     Tool identity of a mirrored ``function_call``, as cached by ``call_id``.
 
     :param data: The mirrored call, e.g. ``name="Bash"`` with
         ``arguments='{"command": "ls"}'``.
+    :param session_id: Session the call was mirrored into, e.g. ``"conv_abc123"``.
     :returns: Its name and parsed arguments; ``{}`` when the arguments
         are absent or not a JSON object.
     """
@@ -5647,6 +5875,8 @@ def _mirrored_tool_call(data: FunctionCallData) -> _MirroredToolCall:
     return _MirroredToolCall(
         tool_name=data.name,
         tool_input=parsed if isinstance(parsed, dict) else {},
+        session_id=session_id,
+        arguments_length=len(data.arguments) if data.arguments else 0,
     )
 
 
@@ -5679,7 +5909,7 @@ async def _drive_terminal_resolved_elicitation_from_store(
     data = persisted.data
     if persisted.type != "function_call_output" or not isinstance(data, FunctionCallOutputData):
         return
-    if data.call_id in _recent_mirrored_tool_calls:
+    if (session_id, data.call_id) in _recent_mirrored_tool_calls:
         return
     if not any(
         parked.session_id == session_id and not parked.resolved_elsewhere.is_set()
@@ -5702,11 +5932,8 @@ async def _drive_terminal_resolved_elicitation_from_store(
     for item in page.data:
         call = item.data
         if isinstance(call, FunctionCallData) and call.call_id == data.call_id:
-            identity = _mirrored_tool_call(call)
-            _recent_mirrored_tool_calls[data.call_id] = identity
-            _signal_terminal_resolved_harness_elicitation(
-                session_id, identity.tool_name, identity.tool_input
-            )
+            _remember_mirrored_tool_call(session_id, call)
+            _resolve_parked_prompt_for_mirrored_result(session_id, data.call_id)
             return
 
 

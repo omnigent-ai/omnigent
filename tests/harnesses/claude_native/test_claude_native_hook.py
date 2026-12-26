@@ -41,7 +41,11 @@ from omnigent.native.elicitation_reattach import PRE_RESOLVED_ELICITATION_TTL_S
 from omnigent.server_rejection import BAN_DETAIL
 from omnigent.telemetry.request_headers import client_user_agent
 from tests._helpers.child_questions import question_family
-from tests.native_hook_helpers import make_failing_client, make_verdict_client
+from tests.native_hook_helpers import (
+    make_failing_client,
+    make_verdict_client,
+    route_policy_client_to,
+)
 
 # Hook commands run with a pinned PATH export whose directories may contain
 # "python" in their names; interpreter checks apply to the command body.
@@ -1332,6 +1336,41 @@ def test_permission_request_hook_moves_unforwarded_question_to_chat_text(
     assert windows == [
         PRE_RESOLVED_ELICITATION_TTL_S - claude_native_hook._QUESTION_ANSWER_WINDOW_MARGIN_S
     ], "a lost question poll keeps retrying only while the server holds its answer"
+
+
+def test_permission_request_hook_leaves_a_question_settled_in_the_terminal_to_claude(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    An empty 200 flagged as resolved elsewhere means the terminal answered first.
+
+    Claude has already moved past that question, so the hook gives no decision
+    instead of the "could not show this question" denial a timeout gets.
+    """
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
+    sent: list[str] = []
+
+    def _settled_in_terminal(request: httpx.Request) -> httpx.Response:
+        sent.append(request.url.path)
+        return httpx.Response(200, headers={"X-Omnigent-Elicitation-Resolved-Elsewhere": "1"})
+
+    route_policy_client_to(monkeypatch, _settled_in_terminal)
+    bridge_dir = _prepare_permission_bridge(tmp_path, "conv_ask_terminal")
+    payload = {
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "AskUserQuestion",
+        "tool_input": {"questions": [{"question": "Which fix?", "options": []}]},
+    }
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    exit_code = claude_native_hook.main(["permission-request", "--bridge-dir", str(bridge_dir)])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == ""
+    assert sent == ["/v1/sessions/conv_ask_terminal/hooks/permission-request"]
 
 
 @pytest.mark.parametrize("empty_response", [False, True], ids=["transport-failed", "timed-out"])
