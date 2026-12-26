@@ -138,14 +138,25 @@ async def _recorded_completion_status(
     return None
 
 
-def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
-    """Find the request preceding this response, skipping native context turns."""
+def _native_completion_key(child_id: str, turn_id: str, store: ConversationStore) -> str | None:
+    """Key a native completion by request, or suppress a subagent hand-back turn."""
     after: str | None = None
     found_response = False
     while True:
         page = store.list_items(child_id, order="desc", limit=100, after=after)
         for row in page.data:
-            found_response = found_response or row.response_id == turn_id
+            same_response = row.response_id == turn_id
+            found_response = found_response or same_response
+            if (
+                same_response
+                and isinstance(row.data, MessageData)
+                and row.data.role == "user"
+                and row.data.is_meta
+                and row.data.subagent_return_id is not None
+            ):
+                # Claude gives a peer wake marker and the hand-back that woke it
+                # the same response id. Only the worker owes a completion notice.
+                return None
             if found_response and (
                 isinstance(row.data, SlashCommandData)
                 or (
@@ -156,7 +167,7 @@ def _native_request_id(child_id: str, turn_id: str, store: ConversationStore) ->
             ):
                 return row.id
         if not page.has_more or page.last_id is None:
-            return None
+            return turn_id
         after = page.last_id
 
 
@@ -223,9 +234,9 @@ async def record_subagent_activity(
                 turn_id = child.id
         if native_completion and turn_id is not None:
             # Native notifications can finish new responses for the same request.
-            request_id = await asyncio.to_thread(_native_request_id, child.id, turn_id, store)
-            if request_id is not None:
-                turn_id = request_id
+            turn_id = await asyncio.to_thread(_native_completion_key, child.id, turn_id, store)
+            if turn_id is None:
+                return
         key = f"{child.id}:{phase}:{turn_id or ''}"
         stable_id = hashlib.sha256(key.encode()).hexdigest()[:32]
         item = NewConversationItem(
