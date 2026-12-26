@@ -81,7 +81,8 @@ out of date.
 Ask one question per turn, in this order, then end your turn and wait:
 
 1. **Goal:** what the project should achieve, and for whom.
-2. **Scope:** what's in, and what agents should leave alone.
+2. **Scope:** what's in, and what agents should leave alone. The suggested
+   answer is the scope you'd pick, so don't also list it above the block.
 3. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
 
@@ -94,14 +95,23 @@ one line of instructions. Otherwise keep the stages. Ask anything else only if
 the mandate can't be written without it.
 
 End each question's message with this block, and nothing after it. The chat
-shows it as the question, so keep each field to one line and put any detail,
-such as a list of stages, above it. The suggested answer is the one you'd pick
-from what you read:
+shows it as a card with the question and your suggested answer, the one you'd
+pick from what you read:
 
 ```factory-question
 Question: <the question>
 Suggested answer: <your answer>
 ```
+
+Keep each field to one line: `Question:` at most 300 characters and
+`Suggested answer:` at most 600, counted as Unicode code points. A block over
+either limit, or in any other shape, shows as a plain code block, with no
+question card and no answer tray.
+
+Keep the text above the block to the context the owner needs to answer, such
+as what you read that led to your answer, or detail that doesn't fit on one
+line, like a list of stages. The card shows the question and the suggested
+answer, so don't write them out above it too.
 
 "Looks good" takes the suggested answer. "Use your defaults" takes your answers
 for the rest of this section's questions, so go on to the mandate; it doesn't
@@ -136,6 +146,9 @@ the work the owner described. Start from the roles the project already has,
 and reuse one that fits instead of adding another. A typical team is one
 engineer and a reviewer, plus a UI reviewer when the work is something people
 see.
+
+Don't duplicate a role for parallelism; let its main session start workers for
+independent tickets.
 
 This plan is the last question, asked as in section 2. Say the mandate is
 drafted, and that you'll show it with the team once they reply. Give a short
@@ -249,7 +262,7 @@ went through, it has the `factory-mandate-proposal` block too.
 
    Only a proposal that went through has an id. If none did, leave this block
    out, and say in the paragraph why it was refused and what to do next. For
-   example, a project holds at most 50 proposals, so dismissing old ones under
+   example, a project holds at most 50 proposals, so rejecting old ones under
    the board's ⋯ menu → **Edit mandate** makes room. If only a revision was
    refused, show the last proposal that went through, and say in the paragraph
    which changes it doesn't have yet, why, and what to do next.

@@ -54,6 +54,7 @@ async def test_default_startup_preserves_other_middleware(
                 "ForeignSessionWriteMiddleware",
                 "_HttpMetricsMiddleware",
                 "WebSocketOriginMiddleware",
+                "ClientCapabilitiesMiddleware",
                 "_WebSocketMetricsMiddleware",
                 "PollSingleFlightMiddleware",
             ],

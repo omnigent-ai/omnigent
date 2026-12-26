@@ -778,7 +778,7 @@ describe("Factory Home Space", () => {
     expect(patchRequests()[3]).toEqual({
       method: "PATCH",
       path: `${PROJECT}/factory/settings`,
-      body: { home_space_id: null },
+      body: { home_space_id: null, expected_home_space_id: "ops_2" },
     });
     releaseSave();
     await waitFor(() => {
