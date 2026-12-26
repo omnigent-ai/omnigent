@@ -6,7 +6,9 @@ description: Run independent subtasks in parallel — one git worktree and one i
 # fanout — safe parallel execution
 
 Use ONLY for subtasks that are parallel-safe (no shared files, no ordering
-dependency).
+dependency). Each task here is new work with its own branch and PR;
+follow-up work on an existing PR goes onto that PR's branch instead (polly's
+"Updating an existing PR" rule).
 
 ## Procedure
 1. Per task, create an isolated worktree:
