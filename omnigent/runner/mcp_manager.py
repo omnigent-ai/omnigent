@@ -5,29 +5,52 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import httpx
-from mcp.types import INTERNAL_ERROR, ElicitRequestParams, ElicitResult, ErrorData
-from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.server.feature_flags import host_tool_isolation_enabled, host_tools_isolated_for_spec
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
-from omnigent.tools.mcp import McpServerConnection
 from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
+if TYPE_CHECKING:
+    from mcp.types import ElicitRequestParams, ElicitResult, ErrorData
+    from mcp.types import Tool as McpToolDef
+
+    from omnigent.tools.mcp import McpServerConnection
+
 _logger = logging.getLogger(__name__)
+
+_MCP_CONNECTION_MODULE = "omnigent.tools.mcp"
+
+
+_mcp_connection_module_ready = False
+
+
+async def _server_connection_class() -> type[McpServerConnection]:
+    """Return :class:`McpServerConnection`, importing the MCP SDK off the loop if needed."""
+    global _mcp_connection_module_ready
+    if not _mcp_connection_module_ready:
+        await asyncio.to_thread(importlib.import_module, _MCP_CONNECTION_MODULE)
+        _mcp_connection_module_ready = True
+    connection_class: type[McpServerConnection] = sys.modules[
+        _MCP_CONNECTION_MODULE
+    ].McpServerConnection
+    return connection_class
 
 
 _SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".sh")
@@ -415,6 +438,8 @@ def _unreachable(reason: str) -> ErrorData:
 
     :param reason: Why it didn't reach them, e.g. ``"rate limited"``.
     """
+    from mcp.types import INTERNAL_ERROR, ErrorData
+
     return ErrorData(
         code=INTERNAL_ERROR,
         message=f"Couldn't reach the user: {reason}. The question was not asked; try again later.",
@@ -488,6 +513,8 @@ class RunnerMcpManager:
         :returns: Async callback ``(session_id, params) →
             ElicitResult``.
         """
+        from mcp.types import ElicitResult
+
         server_client = self._server_client
 
         async def _elicit(
@@ -1131,7 +1158,7 @@ class RunnerMcpManager:
                         extra={"session_id": runner_primary_session_id()},
                     )
                     return
-                conn = McpServerConnection(
+                conn = (await _server_connection_class())(
                     config=server.config,
                     cwd=server.cwd,
                     elicitation_callback=self._build_elicitation_callback(),
