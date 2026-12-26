@@ -245,6 +245,9 @@ _CODEX_HOME_COPY_FILES = ("config.toml",)
 # shared cache exactly as they would without the private home.
 _CODEX_HOME_SYMLINK_DIRS = (
     Path("plugins") / "cache",
+    # Codex replaces the curated checkout under .tmp while holding a sibling
+    # lock and writing a sibling revision file; all three must share a parent.
+    Path(".tmp"),
     # Cross-process lock guarding ``.credentials.json``; shared so a token
     # refresh in one session cannot race another into a stale refresh token.
     Path("mcp-oauth-locks"),
@@ -1422,9 +1425,20 @@ def _populate_codex_home_config(
     if not minimal_config:
         for reldir in _CODEX_HOME_SYMLINK_DIRS:
             source_subdir = source_dir / reldir
-            if not source_subdir.is_dir():
-                continue
             link_path = target_dir / reldir
+            if reldir == Path(".tmp") and not (link_path.exists() or link_path.is_symlink()):
+                try:
+                    source_subdir.mkdir(mode=0o700, exist_ok=True)
+                except OSError as exc:
+                    logger.warning(
+                        "could not prepare shared Codex plugin directory %s (%s)",
+                        source_subdir,
+                        exc,
+                    )
+            if not source_subdir.is_dir() or (
+                reldir == Path(".tmp") and not os.access(source_subdir, os.W_OK | os.X_OK)
+            ):
+                continue
             if link_path.exists() or link_path.is_symlink():
                 continue
             link_path.parent.mkdir(parents=True, exist_ok=True)
