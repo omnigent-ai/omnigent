@@ -36,7 +36,6 @@ from anyio.streams.memory import (
 from cachetools import TTLCache
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
-from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
@@ -58,6 +57,7 @@ from mcp.types import Tool as McpToolDef
 from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.spec.types import MCPServerConfig, RetryPolicy
+from omnigent.tools.mcp_stdio import stdio_client
 
 _T = TypeVar("_T")
 
