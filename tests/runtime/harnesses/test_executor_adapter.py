@@ -966,6 +966,61 @@ async def test_claude_disk_hold_keeps_only_the_idle_watchdog_alive(
         await adapter.on_shutdown()
 
 
+@pytest.mark.parametrize(
+    ("message", "expected_code"),
+    [
+        ("tmux command timed out after 10.0s", "executor_error"),
+        ("Codex native executor error: [Errno 28] No space left on device", "host_disk_full"),
+        ("DISK QUOTA EXCEEDED", "host_disk_full"),
+        ("can't start new thread", "executor_error"),
+    ],
+)
+@pytest.mark.parametrize("undelivered", [False, True])
+def test_uncoded_inner_executor_error_detail(
+    message: str, expected_code: str, undelivered: bool
+) -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
+
+    adapter = ExecutorAdapter(executor_factory=lambda: _StubExecutor())
+    error = InnerExecutorError(message, code=None, undelivered=undelivered)
+    detail = adapter._build_error_detail(error)
+    assert detail.code == expected_code
+    assert detail.message == message
+    assert detail.undelivered is (True if undelivered else None)
+
+
+async def test_uncoded_executor_event_uses_semantic_error() -> None:
+    from omnigent.inner.executor import ExecutorError, MockExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executor = MockExecutor()
+    executor.enqueue_events([ExecutorError(message="tmux command timed out after 10.0s")])
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    ctx = TurnContext(
+        response_id="resp_failed", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+    )
+    try:
+        with pytest.raises(RuntimeError) as raised:
+            await adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
+        detail = adapter._build_error_detail(raised.value)
+        assert detail.code == "executor_error"
+        assert detail.message == "inner executor error: tmux command timed out after 10.0s"
+    finally:
+        await adapter.on_shutdown()
+
+
+def test_unknown_non_inner_exception_keeps_class_name() -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    detail = ExecutorAdapter(executor_factory=lambda: _StubExecutor())._build_error_detail(
+        ValueError("unclassified error")
+    )
+    assert detail.code == "ValueError"
+    assert detail.message == "unclassified error"
+
+
 def test_build_error_detail_keeps_inner_executor_error_fields() -> None:
     """
     An executor that names its failure (``ExecutorError.code``) is raised as
@@ -1071,7 +1126,7 @@ async def test_executor_delivery_evidence_survives_without_an_error_code(
             await adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
         detail = adapter._build_error_detail(raised.value)
         assert detail.undelivered is (True if undelivered else None)
-        assert detail.code == (code or "RuntimeError")
+        assert detail.code == (code or "executor_error")
         assert detail.message == (
             "Terminal is not ready" if code else "inner executor error: Terminal is not ready"
         )
@@ -1125,6 +1180,19 @@ _OLD_CLI_REFUSAL = (
     "version 2.1.280 or newer is required. Run 'claude update', or update the Claude "
     'desktop app, then try again."}'
 )
+
+
+def test_disk_full_takes_priority_over_old_cli_diagnosis() -> None:
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
+
+    message = f"{_OLD_CLI_REFUSAL} No space left on device"
+    detail = ExecutorAdapter(executor_factory=lambda: _StubExecutor())._build_error_detail(
+        InnerExecutorError(message, code=None, undelivered=True)
+    )
+    assert detail.code == "host_disk_full"
+    assert detail.message == message
+    assert detail.undelivered is True
+    assert detail.remediation is None
 
 
 @pytest.mark.parametrize("undelivered", [False, True])
@@ -1198,9 +1266,8 @@ _MODEL_NOT_FOUND = (
 def test_build_error_detail_adds_model_unavailable_recovery_hint(undelivered: bool) -> None:
     """
     A claude-sdk turn ending on a model-not-found refusal reaches the adapter as
-    a bare ``RuntimeError``; the detail gains a recovery hint while keeping the
-    generic ``RuntimeError`` code (so the web shows the agent-turn-error
-    headline) and the original message with its model id.
+    a bare ``RuntimeError`` or an uncoded inner error. The detail keeps the
+    original message and gains a recovery hint in either case.
     """
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter, InnerExecutorError
 
@@ -1214,7 +1281,7 @@ def test_build_error_detail_adds_model_unavailable_recovery_hint(undelivered: bo
 
     detail = adapter._build_error_detail(error)
 
-    assert detail.code == "RuntimeError"
+    assert detail.code == ("executor_error" if undelivered else "RuntimeError")
     assert detail.undelivered is (True if undelivered else None)
     assert detail.message == str(error)
     # No title/cause so the web keeps the agent-named turn-error headline and the
