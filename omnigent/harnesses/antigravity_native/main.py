@@ -625,6 +625,7 @@ async def _prepare_antigravity_terminal(
         conversation_id: str
         resume = False
         failure_baseline_at: str | None = None
+        labels: object = None
         if session_id is None:
             if session_bundle is None:
                 raise click.ClickException(
@@ -713,6 +714,7 @@ async def _prepare_antigravity_terminal(
                     tmux_target=autocreated.tmux_target,
                     reattached=True,
                 )
+        _refuse_role_cli_launch(labels)
         launched = await _launch_and_record(
             client,
             session_id=session_id,
@@ -903,6 +905,7 @@ async def _prepare_antigravity_terminal_via_daemon(
         conversation_id: str
         resume = False
         failure_baseline_at: str | None = None
+        labels: object = None
         fresh_session = session_id is None
         if session_id is None:
             if session_bundle is None:
@@ -1013,6 +1016,7 @@ async def _prepare_antigravity_terminal_via_daemon(
                 tmux_target=autocreated.tmux_target,
                 reattached=True,
             )
+        _refuse_role_cli_launch(labels)
         launched = await _launch_and_record(
             client,
             session_id=session_id,
@@ -1948,6 +1952,25 @@ def _preflight_local_tools() -> None:
         raise click.ClickException(
             "tmux was not found on local PATH. The native Antigravity wrapper "
             "attaches to the runner-owned agy tmux terminal."
+        )
+
+
+def _refuse_role_cli_launch(labels: object) -> None:
+    """
+    Refuse to start a Factory role's agy from this CLI's own launch args.
+
+    Only the runner starts a role's terminal, with its validated launch args, as
+    the Claude Code and Codex daemon paths do.
+
+    :param labels: The resumed session's labels, or ``None`` for a new session.
+    :raises click.ClickException: When the session is a role or a role's descendant.
+    """
+    from omnigent.factory.role_launch import role_requires_approval
+
+    if isinstance(labels, dict) and role_requires_approval(labels):
+        raise click.ClickException(
+            "This Factory role's Antigravity terminal starts on its runner, which didn't "
+            "start it in time. Try again, or restart the session's terminal from the web."
         )
 
 
