@@ -29,8 +29,11 @@ from omnigent.factory.access import (
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
     FactorySettingsSnapshot,
     factory_turned_on,
+    home_space_id_or_none,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
@@ -100,6 +103,8 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     expected_home_space_id: str | None = Field(default=None, max_length=64)
+    # Only true is accepted; the settings store checks it.
+    home_space_suggestion_dismissed: StrictBool | None = None
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
@@ -163,6 +168,12 @@ def settings_view(
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
+        view[HOME_SPACE_SUGGESTION_SETTING] = home_space_id_or_none(
+            settings.get(HOME_SPACE_SUGGESTION_SETTING)
+        )
+        view[HOME_SPACE_SUGGESTION_DISMISSED_SETTING] = (
+            settings.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING) is True
+        )
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)

@@ -121,6 +121,10 @@ export interface FactorySettings {
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
+  /** The Space the Lead built for Home, offered to the owner; owner only, and older servers omit it. */
+  home_space_suggestion_id?: string | null;
+  /** Whether the owner hid the Home space suggestion for good; owner only, and older servers omit it. */
+  home_space_suggestion_dismissed?: boolean;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -1803,6 +1807,13 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Hide the project's Home space suggestion for good (the owner, in person). */
+export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_suggestion_dismissed: true,
+  });
 }
 
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */

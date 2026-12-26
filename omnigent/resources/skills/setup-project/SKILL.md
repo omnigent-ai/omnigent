@@ -214,7 +214,8 @@ page and data.
 Reuse the linked Home if one exists. Otherwise look for an overview you already
 made before creating one; build and publish it, then link it yourself with
 `omnigent_factory__home_space_set`. Keep the returned Space id for this session.
-Don't ask the owner to create or link it for you.
+If that tool refuses, record the Space with `omnigent_factory__home_space_suggest`
+so the board offers it to the owner. Don't ask the owner to create or link it for you.
 
 The overview must show this project's progress, with real milestones, results
 or other project-specific data. Show the illustrated empty state until real

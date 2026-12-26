@@ -17,15 +17,9 @@ import { factoryKeys, setHomeSpace, writeErrorMessage } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
-import type { Space } from "@/spaces/api/spaceApi";
 import { useSpaces } from "@/spaces/ui/spaceQueries";
 import { readFactorySettings } from "./useFactoryProject";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
-
-/** Templates are blueprints, not runnable project Home pages. */
-export function homeSpaceCandidates(spaces: readonly Space[]) {
-  return spaces.filter((space) => space.share_mode !== "template");
-}
 
 export function FactoryHomeSpaceDialog({
   projectId,
@@ -87,7 +81,8 @@ export function FactoryHomeSpaceDialog({
     setRemoveHomeSpaceFor(null);
   }
 
-  const candidates = homeSpaceCandidates(spaces.data ?? []);
+  // Templates are blueprints for creating spaces, not runnable project Home pages.
+  const candidates = (spaces.data ?? []).filter((space) => space.share_mode !== "template");
   const canSave =
     supported &&
     !save.isPending &&

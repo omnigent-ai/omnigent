@@ -147,6 +147,11 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
 )
 #: Setting naming the Space shown in the project's Home tab (owner-only).
 HOME_SPACE_SETTING = "home_space_id"
+#: The Space the project's Lead built for Home and offers the owner while none is linked
+#: (owner-only; linking any Home clears it).
+HOME_SPACE_SUGGESTION_SETTING = "home_space_suggestion_id"
+#: Set once the owner hides the Home suggestion, so no later one shows (owner-only).
+HOME_SPACE_SUGGESTION_DISMISSED_SETTING = "home_space_suggestion_dismissed"
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -157,6 +162,8 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "board_readers",
         "landing",
         HOME_SPACE_SETTING,
+        HOME_SPACE_SUGGESTION_SETTING,
+        HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
         WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
@@ -353,8 +360,12 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
-        raise _invalid("home_space_id must be a space id")
+    if key in (HOME_SPACE_SETTING, HOME_SPACE_SUGGESTION_SETTING) and (
+        home_space_id_or_none(value) is None
+    ):
+        raise _invalid(f"{key} must be a space id")
+    if key == HOME_SPACE_SUGGESTION_DISMISSED_SETTING and value is not True:
+        raise _invalid(f"{key} can only be set to true")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
     return value
@@ -785,6 +796,9 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if checked.get(HOME_SPACE_SETTING) is not None:
+                # A linked Home answers the suggestion, so unlinking later doesn't revive it.
+                settings.pop(HOME_SPACE_SUGGESTION_SETTING, None)
             if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
                 proposed = checked[EXTRA_REVIEWERS_SETTING]
                 if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):

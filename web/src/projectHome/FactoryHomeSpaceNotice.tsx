@@ -1,13 +1,17 @@
-import { useMemo } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { HouseIcon, XIcon } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { factoryKeys, setHomeSpace, writeErrorMessage } from "@/lib/factoryApi";
+import {
+  dismissHomeSpaceSuggestion,
+  factoryKeys,
+  setHomeSpace,
+  writeErrorMessage,
+  type FactorySettings,
+} from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { createStoredPreference } from "@/lib/storedChoicePreference";
 import type { Space } from "@/spaces/api/spaceApi";
 
 /** A conflict over the Home space names the current one; other 409s are shown inline. */
@@ -20,38 +24,29 @@ function homeSpaceTaken(error: unknown): boolean {
   );
 }
 
-/** Whether the owner hid this project's Home space suggestion in this browser, and how to hide it. */
-export function useHomeSpaceNoticeDismissal(projectId: string) {
-  const dismissal = useMemo(
-    () =>
-      createStoredPreference<boolean>(
-        `omnigent.factoryBoard.homeSpaceDismissed.${projectId}`,
-        (stored) => stored === "true",
-        false,
-      ),
-    [projectId],
-  );
-  return { dismissed: dismissal.use(), dismiss: () => dismissal.write(true) };
+/** The suggested Space while the owner may still link it: it exists, they own it, it isn't a template. */
+export function suggestableHomeSpace(space: Space | undefined): Space | null {
+  if (!space || space.share_mode === "template" || space.owner_id !== space.viewer_id) return null;
+  return space;
 }
 
 export function FactoryHomeSpaceNotice({
   projectId,
-  candidates,
+  space,
   onChoose,
-  onDismiss,
 }: {
   projectId: string;
-  candidates: readonly Space[];
+  space: Space;
   onChoose: () => void;
-  onDismiss: () => void;
 }) {
   const queryClient = useQueryClient();
+  const showSettings = (updated: FactorySettings) => {
+    queryClient.setQueryData(factoryKeys.settings(projectId), updated);
+    void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+  };
   const save = useMutation({
-    mutationFn: (spaceId: string) => setHomeSpace(projectId, spaceId, null),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(factoryKeys.settings(projectId), updated);
-      void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
-    },
+    mutationFn: () => setHomeSpace(projectId, space.id, null),
+    onSuccess: showSettings,
     onError: (error) => {
       if (homeSpaceTaken(error)) {
         void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
@@ -59,8 +54,11 @@ export function FactoryHomeSpaceNotice({
       }
     },
   });
-  if (candidates.length === 0) return null;
-  const onlyCandidate = candidates.length === 1 ? candidates[0] : null;
+  const dismiss = useMutation({
+    mutationFn: () => dismissHomeSpaceSuggestion(projectId),
+    onSuccess: showSettings,
+  });
+  const busy = save.isPending || dismiss.isPending;
   return (
     <div className="mx-4 mb-3">
       <Alert
@@ -70,41 +68,33 @@ export function FactoryHomeSpaceNotice({
       >
         <HouseIcon aria-hidden className="size-4 shrink-0" />
         <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
-          {onlyCandidate
-            ? `${onlyCandidate.name} is ready for this project's Home tab.`
-            : "Choose a space for this project's Home tab."}
+          {`${space.name} is ready for this project's Home tab.`}
         </AlertDescription>
-        {onlyCandidate ? (
-          <>
-            <Button
-              size="sm"
-              disabled={save.isPending}
-              onClick={() => save.mutate(onlyCandidate.id)}
-            >
-              {save.isPending && <Spinner className="size-4" aria-label="Saving Home space" />}
-              Set as Home
-            </Button>
-            <Button variant="outline" size="sm" disabled={save.isPending} onClick={onChoose}>
-              Choose…
-            </Button>
-          </>
-        ) : (
-          <Button size="sm" onClick={onChoose}>
-            Choose Home space…
-          </Button>
-        )}
+        <Button size="sm" disabled={busy} onClick={() => save.mutate()}>
+          {save.isPending && <Spinner className="size-4" aria-label="Saving Home space" />}
+          Set as Home
+        </Button>
+        <Button variant="outline" size="sm" disabled={busy} onClick={onChoose}>
+          Choose…
+        </Button>
         <Button
           variant="ghost"
           size="icon-sm"
           aria-label="Dismiss Home space suggestion"
-          title="Hide for this project in this browser"
-          onClick={onDismiss}
+          title="Don't suggest a Home space for this project again"
+          disabled={busy}
+          onClick={() => dismiss.mutate()}
         >
           <XIcon aria-hidden className="size-4" />
         </Button>
         {save.isError && !homeSpaceTaken(save.error) && (
           <p role="alert" className="w-full text-sm text-destructive">
             Couldn’t set the Home space: {writeErrorMessage(save.error)}
+          </p>
+        )}
+        {dismiss.isError && (
+          <p role="alert" className="w-full text-sm text-destructive">
+            Couldn’t hide the suggestion: {writeErrorMessage(dismiss.error)}
           </p>
         )}
       </Alert>

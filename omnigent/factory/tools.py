@@ -41,7 +41,7 @@ from omnigent.factory.access import FactoryCaller, agent_caller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
 from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
-from omnigent.factory.home_space import link_home_space
+from omnigent.factory.home_space import link_home_space, suggest_home_space
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import replace_identity_session, start_identity_session
 from omnigent.factory.identity_store import (
@@ -620,6 +620,48 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
 async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     """Link a Space to the project's Home tab from the Lead's own session, for the owner."""
     assert isinstance(arguments, _HomeSpaceSet)
+    if call.request is not None and (
+        call.opener is None or call.opener != call.caller.project.user_id
+    ):
+        raise OmnigentError(
+            "The Home space can only be linked from a turn the owner opened, and this call "
+            "can't show that. Record it with omnigent_factory__home_space_suggest so the "
+            "board offers it to the owner.",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return await _lead_home_space_write(
+        call,
+        arguments.space_id,
+        tool="home_space_set",
+        action="Linking the project's Home space",
+        write=link_home_space,
+        previous_key="previous_home_space_id",
+    )
+
+
+async def _suggest_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
+    """Record the Space the board offers the owner for Home, from the Lead's own session."""
+    assert isinstance(arguments, _HomeSpaceSet)
+    return await _lead_home_space_write(
+        call,
+        arguments.space_id,
+        tool="home_space_suggest",
+        action="Suggesting the project's Home space",
+        write=suggest_home_space,
+        previous_key="previous_home_space_suggestion_id",
+    )
+
+
+async def _lead_home_space_write(
+    call: _Call,
+    space_id: str,
+    *,
+    tool: str,
+    action: str,
+    write: Callable[..., dict[str, Any]],
+    previous_key: str,
+) -> dict[str, Any]:
+    """Run a Home space *write* for the owner once the call is shown to be the Lead's own."""
     refusal = OmnigentError(
         "Only the project's Lead, in its own session, can link its Home space",
         code=ErrorCode.FORBIDDEN,
@@ -627,19 +669,13 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
     request = call.request
     if request is None:
         raise refusal
-    if call.opener is None or call.opener != call.caller.project.user_id:
-        raise OmnigentError(
-            "The Home space can only be linked from a turn the owner opened, and this call "
-            "can't show that. Ask the owner to link it from the project's ⋯ menu → Home space.",
-            code=ErrorCode.FORBIDDEN,
-        )
 
-    def link() -> dict[str, Any]:
+    def run() -> dict[str, Any]:
         source, project = require_router_source(
             request,
             call.factory,
             call.caller,
-            action="Linking the project's Home space",
+            action=action,
             refusal=refusal,
             lead_only=True,
             # The call's caller loaded this project and checked it active.
@@ -664,24 +700,24 @@ async def _set_home_space(call: _Call, arguments: BaseModel) -> dict[str, Any]:
                     "The project owner's account is gone, so its Home space is left",
                     code=ErrorCode.FORBIDDEN,
                 ) from exc
-        result = link_home_space(
+        result = write(
             call.factory,
             call.caller,
             project,
-            space_id=arguments.space_id,
+            space_id=space_id,
             space_store=space_store,
             spaces_on=spaces_on,
             registration=registration,
         )
         add_audit_attrs(
-            factory_tool="home_space_set",
+            factory_tool=tool,
             source_session_id=source.id,
-            space_id=arguments.space_id,
-            previous_space_id=result["previous_home_space_id"] or "",
+            space_id=space_id,
+            previous_space_id=result[previous_key] or "",
         )
         return result
 
-    return await to_thread_joined(link)
+    return await to_thread_joined(run)
 
 
 async def _interrupt(call: _Call, arguments: BaseModel) -> dict[str, Any]:
@@ -1120,6 +1156,16 @@ TOOLS: tuple[_Tool, ...] = (
         "owner's to choose." + _SCOPE,
         _HomeSpaceSet,
         _set_home_space,
+    ),
+    _Tool(
+        "home_space_suggest",
+        "Record a Space as the project's suggested Home, which the board offers the owner "
+        "with Set as Home while no Home space is linked. Use it when home_space_set "
+        "refuses, or for an overview Space built earlier. The same Space rules as "
+        "home_space_set apply. It links nothing, replaces an earlier suggestion, and "
+        "refuses once a Home space is linked or the owner has hidden the suggestion." + _SCOPE,
+        _HomeSpaceSet,
+        _suggest_home_space,
     ),
     _Tool(
         "session_interrupt",

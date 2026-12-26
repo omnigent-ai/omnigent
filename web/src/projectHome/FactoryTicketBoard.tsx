@@ -111,13 +111,13 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
-import { FactoryHomeSpaceNotice, useHomeSpaceNoticeDismissal } from "./FactoryHomeSpaceNotice";
-import { homeSpaceCandidates, FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { FactoryHomeSpaceNotice, suggestableHomeSpace } from "./FactoryHomeSpaceNotice";
+import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { useSpaces, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { useSpace, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
@@ -969,10 +969,9 @@ function FactoryProjectHome({
     canManageMandate &&
     mandateProposals.known &&
     (proposalWaiting || (setupVisible === false && mandateEmpty));
-  const homeSpaceDismissal = useHomeSpaceNoticeDismissal(projectId);
-  // Suggest a Home space only once setup and mandate proposals are known, so one prompt shows at a time.
-  const homeSpaceNotice =
-    !homeSpaceDismissal.dismissed &&
+  // Offer the Space the Lead recorded for Home once setup and mandate proposals are known, so one
+  // prompt shows at a time. Older servers send no suggestion, so they show none.
+  const homeSpaceSuggestionId =
     setupVisible === false &&
     mandateProposals.known &&
     !mandateNotice &&
@@ -980,8 +979,11 @@ function FactoryProjectHome({
     spacesEnabled &&
     settings.data?.beta_available === true &&
     "home_space_id" in settings.data &&
-    !settings.data.home_space_id;
-  const homeSpaces = useSpaces(homeSpaceNotice);
+    !settings.data.home_space_id &&
+    settings.data.home_space_suggestion_dismissed !== true
+      ? (settings.data.home_space_suggestion_id ?? null)
+      : null;
+  const suggestedHomeSpace = suggestableHomeSpace(useSpace(homeSpaceSuggestionId).data);
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -1139,13 +1141,12 @@ function FactoryProjectHome({
                   </div>
                 ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
-                ) : homeSpaceNotice ? (
+                ) : homeSpaceSuggestionId && suggestedHomeSpace ? (
                   <FactoryHomeSpaceNotice
-                    key={projectId}
+                    key={`${projectId}:${suggestedHomeSpace.id}`}
                     projectId={projectId}
-                    candidates={homeSpaceCandidates(homeSpaces.data ?? [])}
+                    space={suggestedHomeSpace}
                     onChoose={() => setHomeSpaceDialogOpen(true)}
-                    onDismiss={homeSpaceDismissal.dismiss}
                   />
                 ) : null
               }

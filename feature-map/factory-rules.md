@@ -146,11 +146,13 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
-While no Home space is linked, the owner also sees a suggestion above the board lanes once
-neither the mandate notice nor the team setup prompt shows. With one non-template Space it offers
-**Set as Home** (links it only if Home is still empty; servers from before this check link it
-anyway) and **Choose…**; with several, **Choose
-Home space…** opens the same picker. **✕** hides it for that project in this browser.
+While no Home space is linked and the Lead has recorded a suggested Home Space
+(`home_space_suggestion_id`), the owner sees it above the board lanes once neither the mandate
+notice nor the team setup prompt shows, if the Space still exists, is theirs and isn't a template.
+It offers **Set as Home** (links it only if Home is still empty; servers from before this check
+link it anyway) and **Choose…**, which opens the same picker. **✕** saves
+`home_space_suggestion_dismissed` on the project, so no later suggestion shows; the ⋯ menu still
+links one. The board reads one Space for it and no Space list; older servers send no suggestion.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
@@ -176,7 +178,10 @@ Space when none is linked, declares `tickets.read` only on an unshared project i
 it, and links it itself with `home_space_set`, then tells the owner in one sentence that the
 overview is on the Home tab. The tool is the Lead's own session only (whichever role routes
 events), for the project's owner: the Space must be the owner's, published and not a template,
-and it can't unlink. If the tool refuses, the Lead points the owner to **⋯ → Home space**. Once
+and it can't unlink. The tool needs a turn the owner opened; otherwise the Lead records the
+Space with `home_space_suggest` (same Space checks, no owner turn needed; refused once Home is
+linked or the owner hid the suggestion) and tells the owner the board offers it. If that refuses
+too, the Lead points the owner to **⋯ → Home space**. Linking a Home space clears the suggestion. Once
 `home_space_id` is set, the Lead keeps that Space current with new revisions and replaces it
 with another of the owner's Spaces only when the owner asks or it rebuilds the page as a new
 Space; it never deletes it. An open board without a Home space re-reads the project's settings on
