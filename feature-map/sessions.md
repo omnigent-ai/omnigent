@@ -100,6 +100,9 @@ the header menu), and each place is a separate entry point.
   panes and terminal-styled shell output the active theme's colors, custom themes
   included, following theme changes without reconnecting; Off keeps the fixed
   terminal palette.
+  **Swipe down to close the keyboard** (`swipe_dismiss_keyboard`) lets a phone user
+  drag the chat transcript down to close the on-screen keyboard; in the iOS app the
+  keyboard follows the finger. Off, a drag only scrolls.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.

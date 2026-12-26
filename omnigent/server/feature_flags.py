@@ -122,6 +122,7 @@ class Feature(StrEnum):
     TRANSIENT_ERROR_RETRIES = "transient_error_retries"
     SCHEDULED_RUN_SANDBOX_CLEANUP = "scheduled_run_sandbox_cleanup"
     INBOX_SUBAGENT_READ_ONLY = "inbox_subagent_read_only"
+    SWIPE_DISMISS_KEYBOARD = "swipe_dismiss_keyboard"
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
@@ -919,6 +920,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="web",
         review_by_release="0.33.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SWIPE_DISMISS_KEYBOARD,
+        description="Close the on-screen keyboard by dragging the chat transcript down",
+        owner="web",
+        review_by_release="0.35.0",
     ),
     FeatureDefinition(
         feature=Feature.IMPORT_PROGRESS,

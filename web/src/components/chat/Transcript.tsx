@@ -54,6 +54,7 @@ import { onFindOpened } from "@/lib/nativeBridge";
 import { useMessageDeepLink } from "@/hooks/useMessageDeepLink";
 import { useMessageNavHotkeys } from "@/hooks/useMessageNavHotkeys";
 import { useUserMessageNav } from "@/hooks/useUserMessageNav";
+import { useSwipeDownDismissesKeyboard } from "@/hooks/useSwipeDownDismissesKeyboard";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
@@ -476,6 +477,7 @@ function TranscriptImpl({
         .map((bubble) => bubble.itemId),
     [display.bubbles, hideSessionMessages],
   );
+  useSwipeDownDismissesKeyboard(scroller?.el ?? null);
   const nav = useUserMessageNav(userMessageIds, ensureItemVisible, scroller?.el);
   useMessageDeepLink(conversationId ?? null, {
     root: scroller?.el,

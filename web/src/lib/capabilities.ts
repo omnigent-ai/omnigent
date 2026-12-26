@@ -107,7 +107,8 @@ export type FeatureKey =
   | "comparison_patch_diffs"
   | "github_read_budget"
   | "inbox_subagent_read_only"
-  | "main_session";
+  | "main_session"
+  | "swipe_dismiss_keyboard";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;

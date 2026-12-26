@@ -368,6 +368,12 @@ struct OmnigentWebView: UIViewRepresentable {
           });
         },
         getKeyboardViewport() { return keyboardViewport; },
+        setInteractiveKeyboardDismiss(padding) {
+          const enabled = typeof padding === "number" && Number.isFinite(padding);
+          window.webkit.messageHandlers.omnigentNative.postMessage({
+            method: "setInteractiveKeyboardDismiss", enabled, padding: enabled ? padding : 0,
+          });
+        },
         onKeyboardViewportChanged(callback) {
           if (typeof callback !== "function") return () => {};
           keyboardViewportCallbacks.add(callback);
@@ -690,6 +696,8 @@ struct OmnigentWebView: UIViewRepresentable {
       oidcLoginManager = OidcLoginManager()
       stopOidcSession()
       (webView as? AccessoryFreeWebView)?.onWindowAvailable = nil
+      // A server switch commits nothing until its page loads; stop the old page's dismissal now.
+      (webView as? AccessoryFreeWebView)?.resetInteractiveKeyboardDismiss()
       webView.stopLoading()
       // Another server's page must not stay usable while this one's manifest is read.
       let coversPreviousPage =
@@ -1344,6 +1352,16 @@ struct OmnigentWebView: UIViewRepresentable {
       // stand down the liveness watchdog — the page owns the switcher from here.
       parent.model.cancelServerSwitcherWatchdog()
       switch method {
+      case "setInteractiveKeyboardDismiss":
+        guard let webView = webView as? AccessoryFreeWebView else { return }
+        let enabled = (body["enabled"] as? NSNumber)?.boolValue ?? false
+        let padding = AccessoryFreeWebView.keyboardDismissPadding(
+          (body["padding"] as? NSNumber)?.doubleValue, maxHeight: webView.bounds.height)
+        if enabled, let padding {
+          webView.setInteractiveKeyboardDismiss(enabled: true, padding: padding)
+        } else {
+          webView.resetInteractiveKeyboardDismiss()
+        }
       case "setDocumentScrollEnabled":
         guard let enabled = body["enabled"] as? Bool else { return }
         webView?.scrollView.isScrollEnabled = enabled
@@ -1459,6 +1477,7 @@ struct OmnigentWebView: UIViewRepresentable {
       guard isCurrent(webView) else { return }
       // Failed or cancelled provisional loads leave the old document's lock intact.
       webView.scrollView.isScrollEnabled = true
+      (webView as? AccessoryFreeWebView)?.resetInteractiveKeyboardDismiss()
       guard webStore == nil || workspaceSession != nil else { return }
       if let url = webView.url, !acceptWorkspaceNavigation(url, in: webView) { return }
       deferredRootObservation = false
@@ -1956,6 +1975,79 @@ final class AccessoryFreeWebView: WKWebView {
       NotificationCenter.default.addObserver(
         self, selector: #selector(hardwareKeyboardChanged), name: name, object: nil)
     }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(keyboardWillShow),
+      name: UIResponder.keyboardWillShowNotification, object: nil)
+  }
+
+  private var interactiveKeyboardDismissEnabled = false
+  private var requestedKeyboardDismissPadding: CGFloat = 0
+  private var keyboardDismissPaddingRetryScheduled = false
+  // Bumped on reset, so a retry scheduled for an earlier request does nothing.
+  private var keyboardDismissGeneration = 0
+
+  /// A page's requested padding: finite, clamped to the view's height. Anything else is off.
+  static func keyboardDismissPadding(_ requested: Double?, maxHeight: CGFloat) -> CGFloat? {
+    guard let requested, requested.isFinite else { return nil }
+    return min(max(0, CGFloat(requested)), max(0, maxHeight))
+  }
+
+  /// WebKit's native scroll views, including those backing overflow scrollers such as the transcript.
+  private func webScrollViews() -> [UIScrollView] {
+    var found: [UIScrollView] = []
+    var pending: [UIView] = [scrollView]
+    while let view = pending.popLast() {
+      if let nested = view as? UIScrollView { found.append(nested) }
+      pending.append(contentsOf: view.subviews)
+    }
+    return found
+  }
+
+  /// While the page asks for it, a downward drag pulls the keyboard down with the finger,
+  /// and back up before release. WebKit adds scroll views as the page changes, so each show rechecks.
+  @objc private func keyboardWillShow() {
+    // Off, WebKit's own scroll view modes stay untouched.
+    guard interactiveKeyboardDismissEnabled else { return }
+    for view in webScrollViews() { view.keyboardDismissMode = .interactive }
+    applyKeyboardDismissPadding()
+  }
+
+  /// Changing the padding mid-drag retargets UIKit's tracking, so a drag applies it once it ends.
+  func setInteractiveKeyboardDismiss(enabled: Bool, padding: CGFloat) {
+    guard enabled else { return resetInteractiveKeyboardDismiss() }
+    interactiveKeyboardDismissEnabled = true
+    requestedKeyboardDismissPadding = padding
+    keyboardWillShow()
+  }
+
+  /// Off with no padding and no pending retry. Each new document starts here and must ask again.
+  func resetInteractiveKeyboardDismiss() {
+    keyboardDismissGeneration += 1
+    keyboardDismissPaddingRetryScheduled = false
+    requestedKeyboardDismissPadding = 0
+    if keyboardLayoutGuide.keyboardDismissPadding != 0 {
+      keyboardLayoutGuide.keyboardDismissPadding = 0
+    }
+    guard interactiveKeyboardDismissEnabled else { return }
+    interactiveKeyboardDismissEnabled = false
+    for view in webScrollViews() { view.keyboardDismissMode = .none }
+  }
+
+  private func applyKeyboardDismissPadding() {
+    let padding = requestedKeyboardDismissPadding
+    guard keyboardLayoutGuide.keyboardDismissPadding != padding else { return }
+    if webScrollViews().contains(where: { $0.isTracking || $0.isDragging }) {
+      guard !keyboardDismissPaddingRetryScheduled else { return }
+      keyboardDismissPaddingRetryScheduled = true
+      let generation = keyboardDismissGeneration
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        guard let self, self.keyboardDismissGeneration == generation else { return }
+        self.keyboardDismissPaddingRetryScheduled = false
+        self.applyKeyboardDismissPadding()
+      }
+      return
+    }
+    keyboardLayoutGuide.keyboardDismissPadding = padding
   }
 
   required init?(coder: NSCoder) {

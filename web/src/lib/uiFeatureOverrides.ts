@@ -98,6 +98,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
     label: "Terminal theme colors",
     description: "Color terminal panes from the active theme, including custom themes.",
   },
+  {
+    feature: "swipe_dismiss_keyboard",
+    label: "Swipe down to close the keyboard",
+    description: "On phones, drag the chat transcript down to close the on-screen keyboard.",
+  },
 ];
 
 /**
