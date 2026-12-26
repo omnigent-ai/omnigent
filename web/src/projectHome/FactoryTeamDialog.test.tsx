@@ -1065,38 +1065,9 @@ describe("a role's session settings", () => {
       effective_permission_mode: null,
       available_permission_modes: ["plan", "read-only"],
     });
-    function servePermissionModes() {
-      return serve({
-        owned: true,
-        identities: [cold, incompatible, unreadable, unknown],
-        override: (_method, path, _body, _headers, search) => {
-          if (path === "/v1/agents" && !search.has("scope")) {
-            return [
-              200,
-              {
-                object: "list",
-                data: [
-                  ...AGENTS,
-                  {
-                    ...AGENTS[1],
-                    id: "ag_custom",
-                    name: "custom-agent",
-                    display_name: "Custom agent",
-                    harness: null,
-                    builtin: false,
-                  },
-                ],
-                next_cursor: null,
-              },
-            ];
-          }
-          return undefined;
-        },
-      });
-    }
 
     it("offers compatible modes and resets to inherit without dropping other overrides", async () => {
-      const recorded = servePermissionModes();
+      const recorded = serve({ owned: true, identities: [LEAD, incompatible] });
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Designer");
@@ -1126,7 +1097,7 @@ describe("a role's session settings", () => {
     });
 
     it("offers the Lead its harness modes before that harness is known", async () => {
-      const recorded = servePermissionModes();
+      const recorded = serve({ owned: true, identities: [cold] });
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Lead");
@@ -1149,11 +1120,41 @@ describe("a role's session settings", () => {
       await within(dialog).findByTestId("factory-team-saved");
     });
 
-    it("removes stored modes when the agent is unreadable or its harness is unknown", async () => {
-      const recorded = servePermissionModes();
+    it.each([
+      { name: "Reviewer", role: unreadable },
+      { name: "Writer", role: unknown },
+    ])("clears an unresolvable permission mode for $name", async ({ name, role }) => {
+      const recorded = serve({
+        owned: true,
+        identities: [LEAD, role],
+        override: (_method, path, _body, _headers, search) => {
+          if (path === "/v1/agents" && !search.has("scope")) {
+            return [
+              200,
+              {
+                object: "list",
+                data: [
+                  ...AGENTS,
+                  {
+                    ...AGENTS[1],
+                    id: "ag_custom",
+                    name: "custom-agent",
+                    display_name: "Custom agent",
+                    harness: null,
+                    builtin: false,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ];
+          }
+          return undefined;
+        },
+      });
       renderHome();
       const dialog = await openTeam();
-      pick(dialog, "Reviewer");
+      pick(dialog, name);
+      await enabledSelect(dialog, "Agent");
       expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
       fireEvent.click(
         await within(dialog).findByRole("button", { name: "Remove permission_mode" }),
@@ -1162,14 +1163,6 @@ describe("a role's session settings", () => {
       await waitFor(() => expect(writes(recorded)).toHaveLength(1));
       expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ session_overrides: {} });
       await within(dialog).findByTestId("factory-team-saved");
-
-      pick(dialog, "Writer");
-      await enabledSelect(dialog, "Agent");
-      expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
-      fireEvent.click(within(dialog).getByRole("button", { name: "Remove permission_mode" }));
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
-      await waitFor(() => expect(writes(recorded)).toHaveLength(2));
-      expect(JSON.parse(writes(recorded)[1].body!)).toEqual({ session_overrides: {} });
     });
   });
 
