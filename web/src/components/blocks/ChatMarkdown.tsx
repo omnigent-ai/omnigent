@@ -12,7 +12,7 @@
 
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate, useRebasePath } from "@/lib/routing";
 import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -47,6 +47,11 @@ import {
   WORKSPACE_IMAGE_ATTR,
 } from "@/components/ai-elements/streamdown-security";
 import { WorkspaceMarkdownImage } from "./WorkspaceMarkdownImage";
+import { FactoryTicketLink, useFactoryTicketLinks } from "./FactoryTicketLink";
+import {
+  remarkFactoryTicketReferences,
+  ticketReferenceFromHref,
+} from "@/lib/factoryTicketReferences";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { ZoomableImage } from "@/components/ImageLightbox";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -61,6 +66,8 @@ import {
 } from "@/lib/projectUrl";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
+import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import {
   isPinned,
@@ -418,6 +425,36 @@ function ServerSessionLink({
   );
 }
 
+/** A space link to this server: a plain click opens the space in the app, others follow the link. */
+function ServerSpaceLink({
+  path,
+  conversationId,
+  className,
+  children,
+  onClick,
+  ...props
+}: React.ComponentPropsWithoutRef<"a"> & { path: string; conversationId: string | undefined }) {
+  const navigate = useNavigate();
+  return (
+    <a
+      className={cn(STREAMDOWN_LINK_CLASS, className)}
+      data-streamdown="link"
+      {...props}
+      onClick={(event) => {
+        onClick?.(event);
+        if (isPlainSpaceClick(event)) {
+          event.preventDefault();
+          navigate(path, { state: IN_APP_SPACE_OPEN });
+        } else if (props.target === "_blank" && props.href) {
+          followLinkWithPopupFallback(event, props.href, conversationId);
+        }
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
 function ChatLinkPin({
   href,
   conversationId,
@@ -507,6 +544,8 @@ export function WorkspaceFileLink({
   } = useWorkspaceFileOpener(path, true);
   // Scopes the desktop in-app browser route to this conversation's view.
   const conversationId = useFileViewerConversationId();
+  const rebasePath = useRebasePath();
+  const inRouter = useInRouterContext();
   const { root, home } = useChatLinkWorkspacePaths();
 
   if (!path) {
@@ -538,6 +577,26 @@ export function WorkspaceFileLink({
     const destination = projectHref ?? href;
     const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
     const download = props.download != null && props.download !== false;
+    const spacePath =
+      inRouter && !download && typeof rebased === "string"
+        ? sameServerSpacePath(rebased, rebasePath)
+        : null;
+    if (spacePath) {
+      return (
+        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
+          <ServerSpaceLink
+            href={rebased}
+            path={spacePath}
+            conversationId={conversationId}
+            className={className}
+            title={title}
+            {...props}
+          >
+            {children}
+          </ServerSpaceLink>
+        </ChatLinkPin>
+      );
+    }
     // Streamdown renders external links with target="_blank"; those need the
     // popup fallback so a click still works where new tabs can't open.
     const blankHref =
@@ -1054,6 +1113,8 @@ export function MarkdownLink(props: WithHastNode<React.ComponentPropsWithoutRef<
 }
 
 function MarkdownLinkContent(props: WithHastNode<React.ComponentPropsWithoutRef<"a">>) {
+  const ticketReference = ticketReferenceFromHref(props.href);
+  if (ticketReference) return <FactoryTicketLink reference={ticketReference} />;
   const personName = trustedPersonMentionName(props);
   if (personName !== null) {
     const node = props.node as { properties?: Record<string, unknown> } | undefined;
@@ -1351,20 +1412,29 @@ export function ticketMentionMatcher(forms: readonly TicketMentionForm[]) {
     mention,
     pattern: new RegExp(`^${escapeRegExp(mention.form)}$`, "iu"),
   }));
+  const invalidPrefix = /[\p{L}\p{N}_@]/iu;
   const pattern = new RegExp(
-    `(?<![\\p{L}\\p{N}_@])@(${orderedForms
+    `@(${orderedForms
       .map(({ form }) => escapeRegExp(form))
       .join("|")})(?![\\p{L}\\p{N}_]|[.+@-]+[\\p{L}\\p{N}_])`,
     "giu",
   );
   return (value: string) => {
     const result: { start: number; end: number; mention: TicketMentionForm }[] = [];
-    for (const match of value.matchAll(pattern)) {
+    pattern.lastIndex = 0;
+    for (let match = pattern.exec(value); match; match = pattern.exec(value)) {
       const index = match.index;
+      // Two code units keep a preceding Unicode pair intact.
+      const precedingCharacter = [...value.slice(Math.max(0, index - 2), index)].pop() ?? "";
+      if (invalidPrefix.test(precedingCharacter)) {
+        // A rejected longer form can contain another mention with a valid boundary.
+        pattern.lastIndex = index + 1;
+        continue;
+      }
       const form = match[1];
       const candidates = form ? labels.filter((candidate) => candidate.pattern.test(form)) : [];
       const roles = candidates.filter(({ mention }) => mention.roleId !== undefined);
-      if (index === undefined || roles.length > 1) continue;
+      if (roles.length > 1) continue;
       const mention = (roles[0] ?? candidates[0])?.mention;
       if (!mention) continue;
       if (mention.roleId === null) continue;
@@ -1497,6 +1567,7 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  linkFactoryTicketRefs = false,
   personMentions = NO_PERSON_MENTIONS,
   roleMentions = NO_ROLE_MENTIONS,
   components: componentOverrides,
@@ -1506,11 +1577,14 @@ export function FilePathAwareMessageResponse({
   breaks?: boolean;
   literalHtml?: boolean;
   linkPullRequestRefs?: boolean | PullRequestRefOptions;
+  linkFactoryTicketRefs?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   leadingCommand?: string;
 }) {
   const outputPathMenu = useOutputFilePathMenu();
+  const ticketScope = useFactoryTicketLinks();
+  const ticketProjectId = linkFactoryTicketRefs ? ticketScope?.projectId : undefined;
   const mentionForms = useMemo(
     () => [...roleMentions, ...personMentions.map(({ form, label }) => ({ form, label }))],
     [roleMentions, personMentions],
@@ -1530,6 +1604,7 @@ export function FilePathAwareMessageResponse({
       breaks ||
       literalHtml ||
       linkPullRequestRefs ||
+      ticketProjectId ||
       mentionForms.length > 0 ||
       leadingCommand !== undefined
         ? [
@@ -1558,6 +1633,7 @@ export function FilePathAwareMessageResponse({
                   ],
                 ]
               : []),
+            ...(ticketProjectId ? [remarkFactoryTicketReferences] : []),
             ...(literalHtml ? [remarkHtmlAsText] : []),
             ...(leadingCommand !== undefined
               ? [[remarkLeadingCommand, leadingCommand] as [typeof remarkLeadingCommand, string]]
@@ -1565,7 +1641,15 @@ export function FilePathAwareMessageResponse({
             ...(breaks ? [remarkBreaks] : []),
           ]
         : undefined,
-    [breaks, literalHtml, linkPullRequestRefs, mentionForms, personMentionMarker, leadingCommand],
+    [
+      breaks,
+      literalHtml,
+      linkPullRequestRefs,
+      ticketProjectId,
+      mentionForms,
+      personMentionMarker,
+      leadingCommand,
+    ],
   );
   const finalRehypePlugins = useMemo(
     () => [
@@ -1617,7 +1701,7 @@ export function FilePathAwareMessageResponse({
         <MessageResponse
           // Streamdown's memo ignores plugin changes, so a command published after
           // the first render needs a fresh tree.
-          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}`}
+          key={`${leadingCommand ?? ""}:${mentionForms.map((mention) => JSON.stringify(mention)).join("|")}${ticketProjectId ? `:${ticketProjectId}` : ""}`}
           {...props}
           components={components}
           remarkPlugins={remarkPlugins}

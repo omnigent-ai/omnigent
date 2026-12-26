@@ -1,5 +1,5 @@
 // A mandate proposal a Factory role pointed to in its reply, as a card the owner or a Manager
-// can review, edit and accept or dismiss in place. Everyone else reads it. The card loads
+// can review, edit and accept or reject in place. Everyone else reads it. The card loads
 // the proposal from the session's own project by id; it never trusts text in the reply.
 
 import {
@@ -64,7 +64,7 @@ const STATUS_LABEL: Record<CardState, string> = {
   replaced: "Replaced by a newer proposal",
   accepted: "Accepted",
   edited: "Accepted with edits",
-  dismissed: "Dismissed",
+  dismissed: "Rejected",
   gone: "No longer waiting",
 };
 
@@ -490,7 +490,7 @@ export function MandateProposalCard({
                 disabled={resolving}
                 onClick={() => resolve.mutate({ accept: false })}
               >
-                Dismiss
+                Reject
               </Button>
               <Button
                 type="button"

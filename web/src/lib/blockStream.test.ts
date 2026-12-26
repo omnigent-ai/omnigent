@@ -46,6 +46,28 @@ function blockTypes(blocks: AnyBlock[]): string[] {
   return blocks.map((b) => b.type);
 }
 
+describe("cancelled tool result", () => {
+  it("preserves cancellation through live events and history", () => {
+    const item = {
+      id: "output_1",
+      type: "function_call_output" as const,
+      status: "completed",
+      response_id: "resp_1",
+      call_id: "call_1",
+      output: "Interrupted",
+      cancelled: true,
+    };
+    const event = parseEvent("response.output_item.done", { item });
+    expect(event?.type).toBe("tool_result");
+    const live = reduce([event!]);
+    const history = itemsToBlocks([item]);
+    expect(live.find((block) => block.type === "tool_result")).toMatchObject({ cancelled: true });
+    expect(history.find((block) => block.type === "tool_result")).toMatchObject({
+      cancelled: true,
+    });
+  });
+});
+
 describe("BlockStream — response_start", () => {
   it("populates conversationId from response.created", () => {
     const blocks = reduce([

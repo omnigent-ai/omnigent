@@ -100,7 +100,6 @@ function renderRules(
           active={visibility.active}
           viewActive={visibility.viewActive}
           owner={owner}
-          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
         />
@@ -645,6 +644,25 @@ function serveDefaultsWithoutCatalog(extra: Record<string, unknown>) {
   });
   return writes;
 }
+
+it.each([
+  ["claude-native-ui", "Claude Code", "claude"],
+  ["codex-native-ui", "Codex", "codex"],
+  ["claude-native-ui (fork first) (switch second)", "Claude Code", "claude"],
+  ["custom_agent", "custom_agent", null],
+  ["custom_agent (fork first)", "custom_agent (fork first)", null],
+  [null, "Not configured", null],
+] as const)("shows the saved agent's name and product icon for %s", async (name, label, icon) => {
+  serveDefaultsWithoutCatalog({ agent_name: name, harness: "claude-native" });
+  renderRules("rules_section=advanced", LEVEL_MANAGE);
+  const agent = await screen.findByText(label);
+  const field = agent.closest("dd")!;
+  expect(field).toHaveTextContent(label);
+  expect(
+    field.querySelector("[data-harness-icon]")?.getAttribute("data-harness-icon") ?? null,
+  ).toBe(icon);
+  if (name && name !== label) expect(field).not.toHaveTextContent(name);
+});
 
 it("offers the owner's agent's choices to a Manager whose catalog doesn't list it", async () => {
   serveDefaultsWithoutCatalog({ harness: "claude-native" });

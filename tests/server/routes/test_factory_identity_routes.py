@@ -50,7 +50,8 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
+from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -59,6 +60,7 @@ from omnigent.stores.conversation_store import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    STARTUP_LABEL,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -105,6 +107,17 @@ def _router_url(project_id: str) -> str:
     return f"/v1/projects/{project_id}/factory/router"
 
 
+def _offer_sandbox(app: Any) -> None:
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from tests.server.helpers import FakeSandboxLauncher
+
+    app.state.sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            "https://sandbox.example.test", lambda: FakeSandboxLauncher(), 3600, provider="modal"
+        )
+    )
+
+
 #: Overrides that pick where and how a session runs with the owner's credentials, which
 #: joined the owner-only set, each with two values it accepts.
 LAUNCH_OVERRIDES: dict[str, tuple[Any, Any]] = {
@@ -143,7 +156,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Project readers see prompt waits without per-session grants, with batched reads
-    # and no extra labels.
+    # and bounded label reads.
     client, app, project_id = board
     url = _url(project_id)
     assert (await client.get(url, headers=AS_ALICE)).status_code == 200
@@ -154,17 +167,31 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     identities = app.state.factory.identities
     conversations = SqlAlchemyConversationStore(db_uri)
 
-    def bind(identity_id: str, home: str = project_id) -> str:
-        session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    def bind(
+        identity_id: str, home: str = project_id, *, snapshot: dict[str, str] | None = None
+    ) -> str:
+        session_id = (
+            conversations.create_conversation(
+                harness_override="auto", inference_snapshot=snapshot
+            ).id
+            if snapshot
+            else _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+        )
+        if snapshot:
+            app.state.permission_store.grant(ALICE, session_id, LEVEL_OWNER)
         conversations.set_conversation_project(session_id, home)
         conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
         assert identities.set_active_session(project_id, identity_id, session_id)
         return session_id
 
-    lead_session = bind(LEAD_IDENTITY_UUID)
+    lead_session = bind(LEAD_IDENTITY_UUID, snapshot={"harness": "goose"})
     conversations.set_labels(lead_session, {LATEST_ACTIVITY_ERROR_LABEL_KEY: "error"})
     role = identities.create_identity(project_id, actor_user_id=ALICE, name="Builder")
     role_session = bind(role.id)
+    host_id = uuid.uuid4().hex
+    HostStore(db_uri).upsert_on_connect(host_id, "Build host", ALICE)
+    conversations.set_host_id(role_session, host_id, workspace="/work/project")
+    conversations.update_conversation_with_changes(role_session, harness_override="codex")
     conversations.set_pending_elicitation_count(role_session, 2)
     conversations.set_blocked_on(role_session, "permission prompt")
     conversations.set_session_live_status(role_session, "waiting")
@@ -208,7 +235,12 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
                 "pending_elicitations_count": 2,
                 "blocked_on": "permission prompt",
                 "updated_at": session.updated_at,
+                "host_id": host_id,
+                "harness": "codex",
+                "sandbox_status": None,
+                "is_sandbox": False,
             }
+            assert rows[LEAD]["active_session"]["harness"] == "goose"
             assert rows[LEAD]["active_session"]["id"] == lead_session
             assert rows[LEAD]["active_session"]["pending_elicitations_count"] == 0
             assert rows[LEAD]["active_session"]["state"] == "error"
@@ -225,6 +257,7 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     assert extra_counts[1] == extra_counts[3]
 
     # Restricted sharing keeps the project visible but hides sessions in unknown directories.
+    conversations.clear_host_binding(role_session)
     app.state.factory_sharing_mode = lambda: SharingMode.RESTRICTED_READ_ONLY
     restricted = await client.get(url, params={"include_sessions": True}, headers=AS_BOB)
     assert restricted.status_code == 200, restricted.text
@@ -253,6 +286,131 @@ async def test_roster_sessions_are_opt_in_readable_and_batched(
     aged = await client.get(url, params={"include_sessions": True}, headers=AS_ALICE)
     assert aged.status_code == 200, aged.text
     assert {row["id"]: row for row in aged.json()["data"]}[stalled.id]["active_session"] is None
+
+
+@pytest.mark.parametrize(
+    ("startup", "requested_host", "sandbox_placement", "providers"),
+    [
+        ("pending", False, True, True),
+        ("failed", False, True, True),
+        ("pending", True, False, False),
+        ("pending", False, False, True),
+        ("pending", False, True, False),
+    ],
+)
+async def test_roster_identifies_a_sandbox_before_its_host_binds(
+    board: Any,
+    db_uri: str,
+    startup: str,
+    requested_host: bool,
+    sandbox_placement: bool,
+    providers: bool,
+) -> None:
+    client, app, project_id = board
+    if providers:
+        _offer_sandbox(app)
+    role = app.state.factory.identities.create_identity(
+        project_id,
+        actor_user_id=ALICE,
+        name="Builder",
+        session_overrides={} if sandbox_placement else {"host_id": uuid.uuid4().hex},
+    )
+    session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(session_id, project_id)
+    conversations.clear_host_binding(session_id)
+    labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, STARTUP_LABEL: startup}
+    if requested_host:
+        labels[REQUESTED_HOST_ID_LABEL_KEY] = uuid.uuid4().hex
+    conversations.set_labels(session_id, labels)
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    response = await client.get(
+        _url(project_id), params={"include_sessions": True}, headers=AS_ALICE
+    )
+    assert response.status_code == 200, response.text
+    summary = next(row for row in response.json()["data"] if row["id"] == role.id)[
+        "active_session"
+    ]
+    assert summary["host_id"] is None
+    expected_sandbox = (sandbox_placement and providers) or requested_host
+    assert summary["is_sandbox"] is expected_sandbox
+    assert summary["sandbox_status"] == (
+        ("failed" if startup == "failed" else "starting") if expected_sandbox else None
+    )
+
+
+@pytest.mark.parametrize("sandbox", [False, True])
+async def test_shared_roster_reports_the_owner_session_environment(
+    board: Any, db_uri: str, sandbox: bool
+) -> None:
+    client, app, project_id = board
+    _offer_sandbox(app)
+    _share(db_uri, project_id, LEVEL_READ)
+    host_id = uuid.uuid4().hex
+    hosts = HostStore(db_uri)
+    app.state.host_store = hosts
+    if sandbox:
+        hosts.register_managed_host(
+            host_id=host_id,
+            name="Build sandbox",
+            user_id=ALICE,
+            token="test-token",
+            provider="modal",
+            sandbox_id="sandbox-1",
+            token_expires_at=2**31 - 1,
+        )
+    else:
+        hosts.upsert_on_connect(host_id, "Build host", ALICE)
+    role = app.state.factory.identities.create_identity(
+        project_id,
+        actor_user_id=ALICE,
+        name="Builder",
+        session_overrides={} if sandbox else {"host_id": host_id},
+    )
+    session_id = _from_agent(db_uri, ALICE)[ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(session_id, project_id)
+    conversations.set_host_id(session_id, host_id, workspace="/work/project")
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+    assert app.state.factory.identities.set_active_session(project_id, role.id, session_id)
+    peer = app.state.factory.identities.create_identity(
+        project_id, actor_user_id=ALICE, name="Reviewer"
+    )
+    peer_session = conversations.create_conversation(
+        project_id=project_id,
+        host_id=host_id,
+        workspace="/work/review",
+        labels={PROJECT_IDENTITY_LABEL_KEY: peer.id},
+    )
+    assert app.state.factory.identities.set_active_session(project_id, peer.id, peer_session.id)
+    for placement_changed in (False, True):
+        if placement_changed:
+            app.state.factory.identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=ALICE,
+                session_overrides={"host_id": uuid.uuid4().hex} if sandbox else {},
+            )
+        with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as plain_sql:
+            plain = await client.get(_url(project_id), headers=AS_BOB)
+        assert plain.status_code == 200, plain.text
+        with recorded_statements(engines=[sa.engine.Engine], own_work_only=True) as rich_sql:
+            response = await client.get(
+                _url(project_id), params={"include_sessions": True}, headers=AS_BOB
+            )
+        assert response.status_code == 200, response.text
+        plain_hosts = [sql for sql in plain_sql if "FROM hosts" in sql]
+        rich_hosts = [sql for sql in rich_sql if "FROM hosts" in sql]
+        missing_host_read = sandbox or placement_changed
+        assert len(rich_hosts) == len(plain_hosts) + int(missing_host_read)
+        assert any(re.search(r'hosts\.["`]?host_id["`]? IN \(', sql) for sql in rich_hosts)
+        peer_row = next(row for row in response.json()["data"] if row["id"] == peer.id)
+        assert peer_row["active_session"]["is_sandbox"] is sandbox
+        row = next(row for row in response.json()["data"] if row["id"] == role.id)
+        assert "host_id" not in row["session_overrides"]
+        assert row["active_session"]["host_id"] == host_id
+        assert row["active_session"]["is_sandbox"] is sandbox
+        assert row["active_session"]["sandbox_status"] is None
 
 
 @pytest.mark.parametrize("level", [None, LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE])
@@ -1052,7 +1210,7 @@ async def test_an_owner_or_manager_lists_up_to_five_current_identities_as_review
     assert _stored_reviewers(db_uri, project_id) is None
 
 
-async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
+async def test_people_choose_agent_created_reviewers_and_keep_live_access(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, app, project_id = board
@@ -1067,14 +1225,39 @@ async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
     agent_created = created.json()["id"]
     _share(db_uri, project_id, LEVEL_MANAGE)
 
-    refused = await client.put(
+    chosen = await client.put(
         url,
         json={"identity_ids": [person_created, agent_created]},
-        headers=AS_BOB,
+        headers=AS_ALICE,
     )
-    assert refused.status_code == 400, refused.text
-    assert "Extra reviewers must be identities created by a person" in refused.text
-    assert _stored_reviewers(db_uri, project_id) is None
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["identity_ids"] == [person_created, agent_created]
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_ids"] == [person_created, agent_created]
+    listed_extra = next(entry for entry in listing["data"] if entry["id"] == agent_created)
+    assert listed_extra["created_by_session_id"] == agent_headers[ORCHESTRATION_SOURCE_HEADER]
+    refused = await client.patch(
+        _url(project_id, f"/{agent_created}"),
+        json={"instructions": "Changed"},
+        headers=agent_headers,
+    )
+    assert refused.status_code == 403, refused.text
+    assert "Only a Manager in person can edit one of the project's reviewers" in refused.text
+
+    unrelated = await _create(client, project_id, "Unrelated role")
+    routed = await client.put(
+        _router_url(project_id), json={"identity_id": person_created}, headers=AS_ALICE
+    )
+    assert routed.status_code == 200, routed.text
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_ids"] == [person_created, agent_created]
+    for action, payload in (("retire", {"reason": "Done"}), ("restore", {})):
+        changed = await client.post(
+            _url(project_id, f"/{unrelated}/{action}"), json=payload, headers=AS_ALICE
+        )
+        assert changed.status_code == 200, changed.text
+        listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+        assert listing["reviewer_identity_ids"] == [person_created, agent_created]
 
     chosen = await client.put(
         url,
@@ -1440,8 +1623,8 @@ async def test_listing_roles_reads_agents_once(
     assert len([statement for statement in captured if "FROM agents" in statement]) == 1
     assert not any("conversations.agent_id =" in sql for sql in captured)
     assert all(role["effective_harness"] == "claude-native" for role in roles)
-    # Starting the copies leaves the Lead's project agent cold.
-    assert lead["effective_harness"] == (None if own_copies else "claude-native")
+    # The Lead follows the same project default as the roles.
+    assert lead["effective_harness"] == "claude-native"
 
 
 async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
