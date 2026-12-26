@@ -924,7 +924,7 @@ async def answer_child_question(
                 and _handoffs.get((child_id, elicitation_id)) is handoff
                 and handoff.state == "answering"
             ):
-                # No verdict left this call; let the router's existing claim finish.
+                # No verdict left this call; let the competing answer finish.
                 handoff.state = "active"
             return {"error": "stale"}
         return {"status": "answered"}

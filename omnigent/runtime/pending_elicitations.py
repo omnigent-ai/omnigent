@@ -46,6 +46,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -63,7 +64,15 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
 _answer_generations: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
-_answer_claims: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache()
+
+
+@dataclass(frozen=True)
+class _AnswerClaim:
+    router: bool
+    released: threading.Event = field(default_factory=threading.Event)
+
+
+_answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
 _answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
 _published_at: WorkspaceScopedCache[tuple[str, str], int] = WorkspaceScopedCache()
 # Each pending session's root conversation, recorded by the ancestor mirror so a
@@ -513,34 +522,55 @@ def snapshot_for(
 
 
 @contextmanager
-def claim_answer(session_id: str, elicitation_id: str, generation: str | None = None):
+def claim_answer(
+    session_id: str,
+    elicitation_id: str,
+    generation: str | None = None,
+    *,
+    wait_timeout: float = 0,
+):
     """Serialize UI and Factory answers; strict callers can only claim a known opening."""
     # A lost router receipt fences router retries only. A human can still answer;
     # the live claim serializes delivery and the runner retains its first verdict.
     key = (session_id, elicitation_id)
-    with _lock:
-        claimed = key not in _answer_claims and (
-            generation is None
-            or (
-                _answer_generations.get(key) == generation
-                and _answer_attempts.get(key) != generation
-                and elicitation_id in _pending.get(session_id, {})
-            )
-        )
-        if claimed:
-            _answer_claims[key] = generation is not None
+    owned_claim = None
+
+    def acquire() -> _AnswerClaim | None:
+        nonlocal owned_claim
+        with _lock:
+            previous = _answer_claims.get(key)
+            if previous is None and (
+                generation is None
+                or (
+                    _answer_generations.get(key) == generation
+                    and _answer_attempts.get(key) != generation
+                    and elicitation_id in _pending.get(session_id, {})
+                )
+            ):
+                owned_claim = _AnswerClaim(router=generation is not None)
+                _answer_claims[key] = owned_claim
+            return previous
+
+    previous = acquire()
+    if owned_claim is None and wait_timeout > 0 and previous is not None and not previous.router:
+        # Parent handoffs can win before a UI holder observes its conflict.
+        previous.released.wait(wait_timeout)
+        acquire()
     try:
-        yield claimed
+        yield owned_claim is not None
     finally:
-        if claimed:
+        if owned_claim is not None:
             with _lock:
-                _answer_claims.pop(key, None)
+                if _answer_claims.get(key) is owned_claim:
+                    _answer_claims.pop(key)
+                owned_claim.released.set()
 
 
 def router_answer_in_flight(session_id: str, elicitation_id: str) -> bool:
     """Distinguish a competing strict router claim from an ordinary UI retry."""
     with _lock:
-        return _answer_claims.get((session_id, elicitation_id), False)
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim is not None and claim.router
 
 
 def begin_answer_attempt(session_id: str, elicitation_id: str, generation: str) -> bool:

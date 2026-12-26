@@ -1,21 +1,15 @@
-"""
-Unit tests for :mod:`omnigent.runtime.subagent_block_notifier`.
-
-The notifier observes elicitation publish events and wakes a blocked
-sub-agent's *immediate parent* once per distinct block, then re-arms
-when the block resolves. The wake delivery itself is an injected
-``WakeDispatch`` callback so this module stays free of HTTP / runner
-knowledge — these tests exercise every branch of the observer logic
-against a real :class:`SqlAlchemyConversationStore` (no mocks for the
-parent-resolve lookup) and a controllable async wake callback.
-"""
+"""Guard parent notifications, answer claims and child-question handoffs."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1981,3 +1975,272 @@ def test_parent_assignment_preserves_repark_fingerprint() -> None:
         )
         == fingerprint
     )
+
+
+@asynccontextmanager
+async def _held_claim_hop(*, exit_hop: bool = False):
+    """Gate real executor work at the thread boundary, retaining cancellation and lock behavior."""
+    entered, resume = threading.Event(), threading.Event()
+    selection = threading.Lock()
+    selected = False
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+
+    class HeldExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            def hold() -> None:
+                nonlocal selected
+                operation = fn.args[0] if isinstance(fn, partial) else fn
+                eligible = (
+                    getattr(operation, "__name__", "") == "__exit__"
+                    if exit_hop
+                    else bool(pending_elicitations._answer_claims)
+                )
+                with selection:
+                    if selected or not eligible:
+                        return
+                    selected = True
+                entered.set()
+                assert resume.wait(15), "The test must release its executor job"
+
+            def run():
+                if exit_hop:
+                    hold()
+                result = fn(*args, **kwargs)
+                if not exit_hop:
+                    hold()
+                return result
+
+            return super().submit(run)
+
+    executor = HeldExecutor(max_workers=4)
+    loop.set_default_executor(executor)
+    try:
+        yield entered, resume
+    finally:
+        resume.set()
+        loop.set_default_executor(previous_executor)
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+async def test_parent_wins_when_ui_acquires_answer_claim_first(db_uri: str, source: str) -> None:
+    from omnigent.server.child_questions import _handoffs
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, source) as family:
+        await family.offer(question_event(source, "Color?", ["Blue"]), source)
+        handoff = _handoffs[(family.child_id, "question")]
+        async with _held_claim_hop() as (entered, resume):
+            human = asyncio.create_task(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+            )
+            parent = None
+            try:
+                await poll_until_async(entered.is_set)
+                claim = pending_elicitations._answer_claims[(family.child_id, "question")]
+                parent = asyncio.create_task(family.answer())
+                # The real release-event wait proves the parent lost the first acquisition.
+                await poll_until_async(lambda: bool(claim.released._cond._waiters))
+                resume.set()
+                response = await human
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["code"] == "parent_answer_in_flight"
+                assert await parent == {"status": "answered"}
+                assert handoff.state == "answered"
+                assert len(family.answer_deliveries) == 1
+                assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
+                assert (
+                    pending_elicitations.lookup("question", conversation_id=family.child_id)
+                    is None
+                )
+                assert not pending_elicitations._answer_claims
+            finally:
+                resume.set()
+                await asyncio.gather(human, *([parent] if parent else []), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_parent_claim_wait_is_bounded_and_releases_its_handoff(db_uri: str) -> None:
+    from omnigent.server.child_questions import _handoffs
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        async with _held_claim_hop() as (entered, resume):
+            human = asyncio.create_task(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+            )
+            try:
+                await poll_until_async(entered.is_set)
+                assert await asyncio.wait_for(family.answer(), 5) == {"error": "stale"}
+                assert _handoffs[(family.child_id, "question")].state == "active"
+                assert family.answer_deliveries == []
+            finally:
+                human.cancel()
+                resume.set()
+                await asyncio.gather(human, return_exceptions=True)
+        assert not pending_elicitations._answer_claims
+        assert await family.answer() == {"status": "answered"}
+        assert len(family.answer_deliveries) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hop", ["enter", "exit"])
+async def test_cancelled_answer_claim_hop_is_joined(db_uri: str, hop: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        async with _held_claim_hop(exit_hop=hop == "exit") as (entered, resume):
+            answering = asyncio.create_task(
+                _resolve_elicitation(
+                    family.child_id,
+                    {
+                        "elicitation_id": "question",
+                        "action": "accept",
+                        "content": {"Color?": "Blue"},
+                    },
+                    None,
+                    family.store,
+                )
+            )
+            try:
+                await poll_until_async(entered.is_set)
+                answering.cancel()
+            finally:
+                resume.set()
+                result = await asyncio.gather(answering, return_exceptions=True)
+            assert isinstance(result[0], asyncio.CancelledError)
+        assert not pending_elicitations._answer_claims
+        assert len(family.answer_deliveries) == (1 if hop == "exit" else 0)
+        assert (
+            pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        ) == (hop == "exit")
+
+
+@pytest.mark.asyncio
+async def test_executor_shutdown_does_not_start_an_answer_claim(db_uri: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        loop = asyncio.get_running_loop()
+        previous_executor = loop._default_executor
+        executor = ThreadPoolExecutor(max_workers=1)
+        executor.shutdown(wait=True)
+        loop.set_default_executor(executor)
+        try:
+            with pytest.raises(RuntimeError, match="cannot schedule new futures after shutdown"):
+                await _resolve_elicitation(
+                    family.child_id, {"elicitation_id": "question", "action": "decline"}, None
+                )
+        finally:
+            loop.set_default_executor(previous_executor)
+        assert not pending_elicitations._answer_claims
+        assert family.answer_deliveries == []
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["accepted", "delivery_unknown", "exception", "stale"])
+async def test_strict_answer_lookup_and_claim_cleanup(db_uri: str, outcome: str) -> None:
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+
+    owner_thread = threading.get_ident()
+    index_lock = pending_elicitations._lock
+
+    class WorkerLock:
+        def __enter__(self):
+            assert threading.get_ident() != owner_thread, (
+                "Index locking must not block the event loop"
+            )
+            return index_lock.__enter__()
+
+        def __exit__(self, *args):
+            return index_lock.__exit__(*args)
+
+    received = []
+
+    async def runner_peer(request):
+        received.append(request)
+        if outcome == "exception":
+            raise RuntimeError("external peer failed")
+        return httpx.Response(200, json={"outcome": outcome})
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner_peer), base_url="http://example.test"
+        ) as runner:
+            pending_elicitations._lock = WorkerLock()
+            try:
+                resolution = _resolve_elicitation(
+                    family.child_id,
+                    {
+                        "elicitation_id": "question",
+                        "action": "accept",
+                        "content": {"Color?": "Blue"},
+                    },
+                    None,
+                    family.store,
+                    generation="unknown-opening" if outcome == "stale" else generation,
+                    runner_client=runner,
+                )
+                if outcome == "exception":
+                    with pytest.raises(RuntimeError, match="external peer failed"):
+                        await resolution
+                else:
+                    assert await resolution == outcome
+            finally:
+                pending_elicitations._lock = index_lock
+        assert not pending_elicitations._answer_claims
+        assert len(received) == (0 if outcome == "stale" else 1)
+        assert (
+            pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        ) == (outcome == "accepted")
+
+
+@pytest.mark.asyncio
+async def test_double_ui_submit_delivers_only_the_winner(db_uri: str) -> None:
+    from tests._helpers.child_questions import question_event, question_family
+
+    release = asyncio.Event()
+    async with question_family(db_uri, "claude-native", answer_gate=release) as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        path = f"/v1/sessions/{family.child_id}/elicitations/question/resolve"
+        winner = asyncio.create_task(
+            family.client.post(path, json={"action": "accept", "content": {"Color?": "Blue"}})
+        )
+        try:
+            await asyncio.wait_for(family.answer_started.wait(), 5)
+            loser = await family.client.post(
+                path, json={"action": "accept", "content": {"Color?": "Green"}}
+            )
+            assert loser.status_code == 202 and loser.json() == {"queued": False}, loser.text
+            assert len(family.answer_deliveries) == 1
+        finally:
+            release.set()
+            response = await winner
+        assert response.status_code == 202, response.text
+        assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        assert not pending_elicitations._answer_claims
