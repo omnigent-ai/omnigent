@@ -1091,6 +1091,29 @@ def _row_columns(model: type[Any]) -> list[Any]:
     return [prop.columns[0] for prop in inspect(model).column_attrs if not prop.deferred]
 
 
+def _append_conversation_query(label_keys: Sequence[str]) -> Select[Any]:
+    """Prepare append state and labels without capturing a request's identity."""
+    label_columns = [
+        select(SqlConversationLabel.value)
+        .where(
+            SqlConversationLabel.workspace_id == bindparam("workspace_id"),
+            SqlConversationLabel.conversation_id == bindparam("conversation_id"),
+            SqlConversationLabel.key == key,
+        )
+        .scalar_subquery()
+        for key in label_keys
+    ]
+    return (
+        select(SqlConversation, *label_columns)
+        .options(load_only(SqlConversation.updated_at, SqlConversation.next_position))
+        .where(
+            SqlConversation.workspace_id == bindparam("workspace_id"),
+            SqlConversation.id == bindparam("conversation_id"),
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
 _CONVERSATIONS = SqlConversation.__table__
 _CONVERSATION_METADATA = SqlConversationMetadata.__table__
 _CONVERSATION_LABELS = SqlConversationLabel.__table__
@@ -1107,6 +1130,9 @@ _SELECT_CONVERSATION_ROWS = select(*_row_columns(SqlConversation)).where(
     _CONVERSATIONS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATIONS.c.id.in_(bindparam("conversation_ids", expanding=True)),
 )
+_SELECT_APPEND_CONVERSATION_ROWS_BY_LABEL_KEYS: dict[tuple[str, ...], Select[Any]] = {
+    keys: _append_conversation_query(keys) for keys in ((), _AGENT_OUTPUT_LABEL_KEYS)
+}
 _SELECT_METADATA_ROW = select(*_row_columns(SqlConversationMetadata)).where(
     _CONVERSATION_METADATA.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_METADATA.c.id == bindparam("conversation_id"),
@@ -2241,8 +2267,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         allow_key_share: bool = False,
     ) -> tuple[SqlConversation | None, dict[str, str]]:
         """
-        Lock the conversation like :meth:`_lock_conversation` and load its row
-        and the requested labels in the same read.
+        Lock the conversation like :meth:`_lock_conversation` and load its append
+        state and the requested labels in the same read.
 
         Where ``FOR UPDATE`` is supported this is one statement; the label
         scalar subqueries are not locked. On SQLite the no-op ``UPDATE`` lock
@@ -2258,29 +2284,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             requested labels that are set, keyed by label key.
         """
         workspace_id = current_workspace_id()
-        label_columns = [
-            select(SqlConversationLabel.value)
-            .where(
-                SqlConversationLabel.workspace_id == workspace_id,
-                SqlConversationLabel.conversation_id == conversation_id,
-                SqlConversationLabel.key == key,
-            )
-            .scalar_subquery()
-            for key in label_keys
-        ]
-        stmt = (
-            select(SqlConversation, *label_columns)
-            .where(
-                SqlConversation.workspace_id == workspace_id,
-                SqlConversation.id == conversation_id,
-            )
-            .execution_options(populate_existing=True)
-        )
+        stmt = _SELECT_APPEND_CONVERSATION_ROWS_BY_LABEL_KEYS.get(tuple(label_keys))
+        if stmt is None:
+            stmt = _append_conversation_query(label_keys)
         if self._supports_for_update:
             stmt = stmt.with_for_update(key_share=allow_key_share)
         else:
             self._lock_conversation(session, conversation_id)
-        row = session.execute(stmt).first()
+        row = session.execute(
+            stmt, {"workspace_id": workspace_id, "conversation_id": conversation_id}
+        ).first()
         if row is None:
             return None, {}
         labels = {
