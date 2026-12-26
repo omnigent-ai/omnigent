@@ -6,7 +6,10 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ProjectIdentity,
+)
 from omnigent.factory.runtime import (
     COORDINATION_LABEL_KEYS,
     LIVE_IDENTITY_LABEL_KEYS,
@@ -35,6 +38,7 @@ def require_router_source(
     lead_only: bool = False,
     project: Project | None = None,
     conversation: Conversation | None = None,
+    identities: dict[str, ProjectIdentity | None] | None = None,
 ) -> tuple[Conversation, Project]:
     """The session *request* verifiably comes from, and its project, when that session is
     the project's live router and not a side chat of it. Raises *refusal* otherwise, or
@@ -78,6 +82,29 @@ def require_router_source(
         project = factory.project(caller.project.id)
         if project is None or not factory.project_active(project):
             raise refusal
+    return require_router_binding(
+        factory,
+        source,
+        project,
+        action=action,
+        refusal=refusal,
+        lead_only=lead_only,
+        identities=identities,
+    )
+
+
+def require_router_binding(
+    factory: FactoryRuntime,
+    source: Conversation,
+    project: Project,
+    *,
+    action: str,
+    refusal: OmnigentError,
+    lead_only: bool = False,
+    identities: dict[str, ProjectIdentity | None] | None = None,
+) -> tuple[Conversation, Project]:
+    """Recheck live role authority after the source's transport identity was verified."""
+    source_id = source.id
     if lead_only:
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         router = (
@@ -91,7 +118,9 @@ def require_router_source(
             else None
         )
     else:
-        router = factory.live_router_session(project, conversation=source)
+        router = factory.live_router_session(
+            project, conversation=source, identities=identities, expected_session_id=source_id
+        )
     if router is None or router.id != source_id:
         raise refusal
     factory.require_coordination(

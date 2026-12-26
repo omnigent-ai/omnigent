@@ -34,6 +34,8 @@ from omnigent.planes.api import (
     SessionEventsRequest,
     SessionInterruptReply,
     SessionInterruptRequest,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -422,6 +424,29 @@ class InProcessTurnDelivery:
     def __init__(self, app: Any, inputs: ManagedStartupInputs | None) -> None:
         self._app = app
         self._inputs = inputs
+
+    async def answer_prompt(self, request: SessionPromptAnswerRequest) -> SessionPromptAnswerReply:
+        from omnigent.factory.session_prompts import receive_prompt_answer
+        from omnigent.server.routes._sessions.helpers import _apply_pending_policy_ask_writes
+        from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+        from omnigent.server.session_live_state import settle_pending_count_writes
+
+        async def post_accept(target: Conversation, data: dict[str, Any]) -> None:
+            try:
+                await settle_pending_count_writes()
+            finally:
+                # Only a taken verdict applies/drops the stash; an uncertain send leaves it for UI.
+                await _apply_pending_policy_ask_writes(
+                    target.id,
+                    target,
+                    self._app.state.factory.conversation_store,
+                    self._app.state.agent_store,
+                    data,
+                )
+
+        return await receive_prompt_answer(
+            self._app, request, resolve=_resolve_elicitation, post_accept=post_accept
+        )
 
     async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
         from omnigent.server.feature_flags import factory_may_be_enabled

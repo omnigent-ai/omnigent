@@ -461,6 +461,7 @@ from omnigent.server.routes._sessions.helpers import (
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
     _set_usage_and_record_daily_cost,
+    _signal_harness_elicitation_resolved_by_id,
     _signal_terminal_resolved_harness_elicitation,
     _spec_harness,
     _stable_id_reuse_is_exact_retry,
@@ -714,6 +715,13 @@ async def _publish_and_wait_for_harness_elicitation(
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
     _harness_parked_elicitations[elicitation_id] = parked
+
+    def unregister_waiter() -> None:
+        # A retry may already own this id while an older wait unwinds.
+        if _harness_elicitation_registry.get(elicitation_id) is future:
+            _harness_elicitation_registry.pop(elicitation_id, None)
+            _harness_elicitation_owners.pop(elicitation_id, None)
+
     # settled = verdict / terminal-resolved (clear the card now); a
     # severed wait instead defers the clear so a hook retry can re-park.
     published_request = False
@@ -764,6 +772,7 @@ async def _publish_and_wait_for_harness_elicitation(
         )
         resolved_elsewhere_task = asyncio.create_task(parked.resolved_elsewhere.wait())
         race_tasks = (disconnect_task, resolved_elsewhere_task)
+        done: set[asyncio.Future[Any]] = set()
         try:
             waiters: set[asyncio.Future[Any]] = {future, *race_tasks}
             done, _pending = await asyncio.wait(
@@ -772,6 +781,8 @@ async def _publish_and_wait_for_harness_elicitation(
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
+            if future not in done:
+                unregister_waiter()
             await _reap_race_tasks(race_tasks, elicitation_id)
         # Only an actual web verdict yields a result; a terminal-side
         # resolution, disconnect, or timeout returns None (fail-ask).
@@ -786,15 +797,13 @@ async def _publish_and_wait_for_harness_elicitation(
         settled = parked.resolved_elsewhere.is_set()
         return None
     finally:
+        if not future.done():
+            unregister_waiter()
         if registration_task is not None:
             from omnigent.server.child_questions import cancel_child_question_tasks
 
             await cancel_child_question_tasks((registration_task,))
-        # Pop only our own entries — a hook retry may have re-parked
-        # this id with a new future while this wait was unwinding.
-        if _harness_elicitation_registry.get(elicitation_id) is future:
-            _harness_elicitation_registry.pop(elicitation_id, None)
-            _harness_elicitation_owners.pop(elicitation_id, None)
+        unregister_waiter()
         if _harness_parked_elicitations.get(elicitation_id) is parked:
             _harness_parked_elicitations.pop(elicitation_id, None)
         # Joined retries read ``parked.verdict`` once this is set.
@@ -3312,13 +3321,19 @@ async def _resolve_native_delivery(
     conversation_store: ConversationStore | None,
     *,
     pending_event: dict[str, Any] | None = None,
+    on_accepted: Callable[[], None] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
-    entry = (
-        (session_id, pending_event)
-        if pending_event is not None
-        else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-    )
+    if pending_event is None and on_accepted is not None:
+        entry = await to_thread_joined(
+            pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+        )
+    else:
+        entry = (
+            (session_id, pending_event)
+            if pending_event is not None
+            else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        )
     if entry is None:
         return False
     event = entry[1]
@@ -3355,6 +3370,8 @@ async def _resolve_native_delivery(
         if _harness_elicitation_owners.get(elicitation_id) != session_id or future.done():
             return True
         future.set_result(result)
+        if on_accepted is not None:
+            on_accepted()
     fingerprint = _harness_elicitation_request_fingerprint(
         ElicitationRequestParams.model_validate(params)
     )
@@ -3365,6 +3382,8 @@ async def _resolve_native_delivery(
         result=result,
         request_fingerprint=fingerprint,
     )
+    if on_accepted is not None:
+        on_accepted()
     waiting = {
         **event,
         "params": {
@@ -3372,7 +3391,7 @@ async def _resolve_native_delivery(
             "native_delivery": {**delivery, "state": "sending", "action": result.action},
         },
     }
-    if pending_event is None:
+    if pending_event is None and on_accepted is None:
         session_stream.publish(session_id, waiting)
     else:
         from omnigent.server.child_questions import question_publication_condition
@@ -3381,16 +3400,233 @@ async def _resolve_native_delivery(
             session_stream.publish,
             session_id,
             waiting,
-            pending_condition=question_publication_condition(session_id, elicitation_id),
+            pending_condition=(
+                question_publication_condition(session_id, elicitation_id)
+                if pending_event is not None
+                else None
+            ),
         )
     if conversation_store is not None:
-        await asyncio.to_thread(
+        publication = asyncio.to_thread(
             _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
         )
+        if on_accepted is None:
+            await publication
+        else:
+            await await_joined(publication)
     return True
 
 
 async def _resolve_elicitation(
+    session_id: str,
+    data: dict[str, Any],
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore | None = None,
+    *,
+    generation: str | None = None,
+    before_resolve: Callable[[], Awaitable[None]] | None = None,
+    before_send: Callable[[], Awaitable[str | None]] | None = None,
+    deadline_epoch: float | None = None,
+    runner_client: httpx.AsyncClient | None = None,
+    on_accepted: Callable[[], None] | None = None,
+    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """Share one answer claim between the UI, child questions and strict Factory answers."""
+    from omnigent.server.child_questions import (
+        claim_question_resolution,
+        release_question_claim,
+        require_no_parent_answer_in_flight,
+    )
+
+    elicitation_id = data.get("elicitation_id", "")
+    question_claim = kwargs.get("question_claim")
+    if (
+        question_claim is not None
+        and claim_question_resolution(
+            session_id, elicitation_id, question_claim, data, commit=False
+        )
+        is False
+    ):
+        # A rejected parent verdict sends nothing; humans need not wait for its cleanup.
+        await release_question_claim(session_id, elicitation_id, question_claim)
+        raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
+    claim = pending_elicitations.claim_answer(
+        session_id,
+        elicitation_id,
+        generation,
+        wait_timeout=1.0 if question_claim is not None else 0,
+    )
+    entered = False
+
+    def enter() -> bool:
+        nonlocal entered
+        claimed = claim.__enter__()
+        entered = True
+        return claimed
+
+    try:
+        # Index publication can hold this lock while copying a question on another thread.
+        claimed = await to_thread_joined(enter)
+        if not claimed:
+            if generation is None:
+                if await to_thread_joined(
+                    pending_elicitations.router_answer_in_flight, session_id, elicitation_id
+                ):
+                    return "in_flight"
+                if question_claim is not None:
+                    return "in_flight"
+                # Only a UI caller competes with the parent's own handoff reservation.
+                require_no_parent_answer_in_flight(session_id, elicitation_id)
+            return (
+                "expired"
+                if await to_thread_joined(
+                    pending_elicitations.native_resolution_for, session_id, elicitation_id
+                )
+                == "unanswered"
+                else "stale"
+            )
+        if generation is None:
+            return await _resolve_elicitation_impl(
+                session_id,
+                data,
+                runner_router,
+                conversation_store,
+                on_accepted=on_accepted,
+                forward_parent_answer=forward_parent_answer,
+                **kwargs,
+            )
+        future = _harness_elicitation_registry.get(elicitation_id)
+        if future is not None and (
+            future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
+        ):
+            return "stale"
+        if before_resolve is not None:
+            await before_resolve()
+        if not await to_thread_joined(
+            pending_elicitations.generation_is_current, session_id, elicitation_id, generation
+        ):
+            return "stale"
+        # The hook can lose its last waiter while the audit transaction is suspended.
+        future = _harness_elicitation_registry.get(elicitation_id)
+        if future is not None and (
+            future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
+        ):
+            return "stale"
+        accepted = False
+
+        def committed() -> None:
+            nonlocal accepted
+            accepted = True
+            if on_accepted is not None:
+                on_accepted()
+
+        if future is None:
+            from omnigent.server.routes._sessions.helpers import (
+                _forward_pending_approval_to_runner,
+            )
+
+            sending = False
+            pending_before_send = await to_thread_joined(
+                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+            )
+
+            if runner_client is None and runner_router is not None:
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=kwargs.get("conversation"),
+                    for_control=data.get("action") in ("decline", "cancel"),
+                )
+
+            async def admit_send() -> str | None:
+                nonlocal sending
+                refusal = await before_send() if before_send is not None else None
+                sending = refusal is None
+                return refusal
+
+            try:
+                outcome = await _forward_pending_approval_to_runner(
+                    session_id,
+                    data,
+                    resolved_by=kwargs.get("resolved_by"),
+                    before_send=admit_send,
+                    deadline_epoch=deadline_epoch,
+                    client=runner_client,
+                )
+            except BaseException:
+                if sending:
+                    await to_thread_joined(
+                        pending_elicitations.begin_answer_attempt,
+                        session_id,
+                        elicitation_id,
+                        generation,
+                    )
+                raise
+            if outcome == "delivery_unknown":
+                await to_thread_joined(
+                    pending_elicitations.begin_answer_attempt,
+                    session_id,
+                    elicitation_id,
+                    generation,
+                )
+            if outcome != "accepted":
+                return outcome
+            # Delivery is committed before any projection or notification can suspend.
+            committed()
+            # Defensive: no built-in path gives a hook the id of a runner waiter. Ids can recur
+            # for a different question, so the fingerprint gates adoption.
+            retry = _harness_parked_elicitations.get(elicitation_id)
+            retry_future = _harness_elicitation_registry.get(elicitation_id)
+            if (
+                retry is not None
+                and retry.session_id == session_id
+                and _harness_elicitation_owners.get(elicitation_id) == session_id
+                and retry_future is not None
+                and not retry_future.done()
+            ):
+                try:
+                    fingerprint = (
+                        _harness_elicitation_request_fingerprint(
+                            ElicitationRequestParams.model_validate(
+                                pending_before_send[1].get("params")
+                            )
+                        )
+                        if pending_before_send is not None
+                        else None
+                    )
+                except ValidationError:
+                    fingerprint = None
+                if fingerprint is None or fingerprint != retry.request_fingerprint:
+                    return "accepted"  # A different opening must not inherit the old verdict.
+                # The runner took this verdict; a reattached hook only learns it is settled.
+                _harness_elicitation_registry.pop(elicitation_id, None)
+                _harness_elicitation_owners.pop(elicitation_id, None)
+                _harness_parked_elicitations.pop(elicitation_id, None)
+                retry.resolved_elsewhere.set()
+                _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
+        elif before_send is not None and (refusal := await before_send()) is not None:
+            return refusal
+        # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
+        kwargs["runner_forwarded"] = True
+        result = await _resolve_elicitation_impl(
+            session_id,
+            data,
+            runner_router,
+            conversation_store,
+            allow_pre_resolution=False,
+            on_accepted=committed,
+            **kwargs,
+        )
+        # A positive runner receipt survives a stale local projection/child-question claim.
+        return "accepted" if accepted else result or "stale"
+    finally:
+        # Join acquisition and release even when the request is cancelled between them.
+        if entered:
+            await to_thread_joined(claim.__exit__, None, None, None)
+
+
+async def _resolve_elicitation_impl(
     session_id: str,
     data: dict[str, Any],
     runner_router: RunnerRouter | None,
@@ -3402,7 +3638,10 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
-) -> Literal["stale"] | None:
+    allow_pre_resolution: bool = True,
+    on_accepted: Callable[[], None] | None = None,
+    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
 
@@ -3475,12 +3714,17 @@ async def _resolve_elicitation(
         if question_claim is not None:
             await release_question_claim(session_id, elicitation_id, question_claim)
             raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
-        return None
+        return "stale"
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
     verdict_delivered_to_hook = False
     question_resolution_complete = False
     written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
+        # The shared answer claim remains owned through delivery and finalization.
+        if forward_parent_answer is not None:
+            if not await forward_parent_answer():
+                return "not_delivered"
+            runner_forwarded = True
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
         content = data.get("content")
@@ -3528,7 +3772,12 @@ async def _resolve_elicitation(
                         code=ErrorCode.INVALID_INPUT,
                     )
         if isinstance(elicitation_id, str) and await _resolve_native_delivery(
-            session_id, elicitation_id, data, conversation_store, pending_event=question_event
+            session_id,
+            elicitation_id,
+            data,
+            conversation_store,
+            pending_event=question_event,
+            on_accepted=on_accepted,
         ):
             question_resolution_complete = True
             return None
@@ -3545,7 +3794,7 @@ async def _resolve_elicitation(
                         "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
                     )
                 question_resolution_complete = True
-                return None
+                return "stale" if on_accepted is not None else None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -3564,6 +3813,8 @@ async def _resolve_elicitation(
                     )
                 else:
                     harness_future.set_result(verdict_result)
+                    if on_accepted is not None:
+                        on_accepted()
                     verdict_delivered_to_hook = True
                     # The waiter may be a zombie: a proxy can sever the
                     # long-poll client-side while holding the backend
@@ -3589,7 +3840,12 @@ async def _resolve_elicitation(
                         )
                     )
                     _prune_pre_resolved_harness_elicitations()
-        elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+        elif (
+            allow_pre_resolution
+            and harness_future is None
+            and isinstance(elicitation_id, str)
+            and elicitation_id
+        ):
             # Nothing parked (severed long-poll mid-retry, or a runner-side
             # id that just ages out) — tombstone the verdict so a re-park
             # returns it; consume is session-checked, so no cross-session use.
@@ -3675,6 +3931,8 @@ async def _resolve_elicitation(
                     and retry_parked.request_fingerprint == written_tombstone.request_fingerprint
                 ):
                     retry_future.set_result(written_tombstone.result)
+                    if on_accepted is not None:
+                        on_accepted()
                     verdict_delivered_to_hook = True
                     harness_parked = retry_parked
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
@@ -3695,7 +3953,7 @@ async def _resolve_elicitation(
         # The verdict rides along so the parent-side resolution notice
         # states how the gate was answered instead of a bare "resolved".
         if isinstance(elicitation_id, str) and elicitation_id:
-            if question_event is None:
+            if question_event is None and on_accepted is None:
                 _publish_elicitation_resolved(
                     session_id, elicitation_id, action=data.get("action")
                 )
@@ -3705,10 +3963,12 @@ async def _resolve_elicitation(
                     session_id,
                     elicitation_id,
                     action=data.get("action"),
-                    pending_condition=publication_condition,
+                    pending_condition=publication_condition
+                    if question_event is not None
+                    else None,
                 )
             if conversation_store is not None:
-                await asyncio.to_thread(
+                publication = asyncio.to_thread(
                     _publish_elicitation_resolved_to_ancestors,
                     conversation_store,
                     session_id,
@@ -3716,6 +3976,11 @@ async def _resolve_elicitation(
                     data.get("action"),
                     ancestor_ids=question_ancestor_ids,
                 )
+                if on_accepted is None:
+                    await publication
+                else:
+                    # Router attribution must follow fan-out even when its request is cancelled.
+                    await await_joined(publication)
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded:
@@ -19091,7 +19356,16 @@ async def _get_session_snapshot(
             if host_store is not None and sandbox_config is not None and conv.host_id is not None
             else None
         )
-        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
+        factory = getattr(request.app.state, "factory", None) if request is not None else None
+        pending = _pending_elicitation_snapshot_for_session(
+            conv_store,
+            conv,
+            include_generation=(
+                factory is not None
+                and (conv.project_id is not None or conv.parent_conversation_id is not None)
+                and factory.may_be_enabled()
+            ),
+        )
         families = None
         if request is not None:
             from omnigent.server.session_families import project_families

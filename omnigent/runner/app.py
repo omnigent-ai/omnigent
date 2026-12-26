@@ -284,6 +284,7 @@ from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
     BackgroundSessionTitleResponse,
     ChildQuestionWake,
+    PendingElicitationAnswer,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
@@ -9762,6 +9763,21 @@ def create_runner_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
+
+    @app.post("/v1/sessions/{conversation_id}/elicitations/{elicitation_id}/resolve")
+    async def resolve_pending_elicitation(
+        conversation_id: str, elicitation_id: str, body: PendingElicitationAnswer
+    ) -> dict[str, str]:
+        if body.deadline_epoch is not None and time.time() >= body.deadline_epoch:
+            return {"outcome": "not_delivered"}
+        accepted = pending_approvals.resolve_pending(
+            conversation_id,
+            elicitation_id,
+            body.result.action == "accept",
+            body.result.content,
+            resolved_by=body.resolved_by,
+        )
+        return {"outcome": "accepted" if accepted else "stale"}
 
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(
