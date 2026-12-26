@@ -102,12 +102,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.native.permission_modes import (
-    SPEC_PERMISSION_MODE_KEYS,
-    created_session_launch_args,
-    inherited_permission_mode,
-    without_codex_permission_args,
-)
+from omnigent.native.permission_modes import without_codex_permission_args
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.planes.session_harness import resolve_session_harness
 from omnigent.policies.types import EvaluationContext
@@ -12448,29 +12443,30 @@ def _session_live_permission_mode(
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    Claude Code's reported mode wins over launch flags, while Codex's preset counts
-    only when launch settings agree. Genie names its mode in its launch flags.
+    A mode that skips approval must come from the launch settings. Genie names
+    its mode in its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :param agent: The session's already-loaded agent, when available.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
         when the session has no supported, known mode.
     """
-    from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
     from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
-    from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
-
-    claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-    if claude_mode == "unknown":
-        claude_mode = "default"
-    claude_mode = claude_mode or claude_launch_permission_mode(
-        list(conv.terminal_launch_args or [])
+    from omnigent.server.scheduled.harness_settings import (
+        codex_confirmed_permission_mode,
+        session_permission_mode,
     )
+
+    claude_mode = session_permission_mode(conv, _CLAUDE_NATIVE_HARNESS)
     codex_mode = codex_confirmed_permission_mode(conv)
     genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
     if not claude_mode and not codex_mode and genie_mode is None:
         return None
-    native_agent = _native_coding_agent_for_session(conv, agent=agent)
+    native_agent = (
+        native_coding_agent_for_harness(conv.harness_override)
+        if conv.harness_override
+        else _native_coding_agent_for_session(conv, agent=agent)
+    )
     if native_agent is None:
         # Genie isn't a native CLI; its flag names the harness, as only Genie reads it.
         return ("genie", genie_mode) if genie_mode is not None else None
@@ -12479,42 +12475,6 @@ def _session_live_permission_mode(
     if native_agent.harness == _CLAUDE_NATIVE_HARNESS and claude_mode:
         return _CLAUDE_NATIVE_HARNESS, claude_mode
     return None
-
-
-def _inherited_parent_permission_launch_args(
-    parent: Conversation | None,
-    harness: str | None,
-    spec: AgentSpec | None,
-    *,
-    parent_agent: Agent | None = None,
-) -> list[str] | None:
-    """
-    Launch args that start a sub-agent in the closest match to its parent's mode.
-
-    A child spec that declares its own stance keeps it. A parent mode that skips
-    approval isn't inherited, the same as one the creating agent requests.
-
-    :param parent: The child's parent session, or ``None``.
-    :param harness: The child's canonical harness, e.g. ``"codex-native"``.
-    :param spec: The child's own agent spec, when it loaded.
-    :param parent_agent: The parent's already-loaded agent, when available.
-    :returns: The CLI args, or ``None`` to keep the harness default.
-    """
-    if parent is None or harness is None:
-        return None
-    if spec is not None and _spec_harness(spec) == harness:
-        if any(spec.executor.config.get(key) is not None for key in SPEC_PERMISSION_MODE_KEYS):
-            return None
-    live = _session_live_permission_mode(parent, agent=parent_agent)
-    if live is None:
-        return None
-    mode = inherited_permission_mode(live[0], live[1], harness)
-    if mode is None:
-        return None
-    try:
-        return created_session_launch_args(harness, mode)
-    except ValueError:
-        return None
 
 
 def _native_subagent_wrapper_labels_from_spec(sub_spec: AgentSpec) -> dict[str, str]:
@@ -14693,7 +14653,6 @@ __all__ = [
     "_host_model_options_via_registry",
     "_if_none_match_matches",
     "_inheritable_parent_runner_id",
-    "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
     "_is_claude_native_subagent",

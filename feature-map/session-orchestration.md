@@ -100,18 +100,18 @@ MCP independent creation.
   asks unless its creator's mode does. An automation that sets a mode gives it to its run's workers first (see
   `scheduled`), and a worker whose agent sets a mode keeps it. Coverage:
   `tests/e2e/test_nested_agent_permission_mode_e2e.py`.
-  A child (`parent_session_id`, also one created by `POST /v1/sessions`) of a
-  Claude Code or Codex parent, or of a Genie parent in a mode that asks, starts in
-  the parent's mode, mapped to its own harness (Claude Code Auto ↔ Codex Approve
-  for me), unless its agent spec or an automation sets a mode. Approval-skipping,
-  plan, read-only and default parent modes aren't passed on, and flags after `--`
-  are prompt text, not options. A Codex parent's reported preset counts only while
-  its launch settings agree, but can remain stale after an unrecognized runtime
-  permission change. A child of another parent keeps its agent's default, except
-  a Genie child, which asks for approval.
-  A `config_path` child gets the same, except an undeclared Codex or Cursor child
-  keeps its headless full-bypass default. A named sub-agent (`sub_agent_name`) keeps
-  the launch settings its sub-spec declares.
+  A child created with `parent_session_id` takes its Claude Code, Codex or Genie
+  parent's mode at creation. A later switch affects only new children. Review
+  modes map between harnesses (Claude Code Auto ↔ Codex Approve for me).
+  Explicit request, automation, agent and Factory settings take precedence.
+  Named sub-agents and `config_path` uploads inherit before headless defaults.
+  Codex ignores stale presets that conflict with launch settings, except that
+  switching away from Full Access restores review immediately. Flags after
+  `--` count as prompt text.
+  Skipping approval requires the parent's launch settings, the same harness
+  and a request from the parent's runner for a child on that runner. Sharing
+  edit access or using an active Factory project prevents that inheritance.
+  An editable mode label or a parent link alone cannot grant Full Access.
   Covered by `tests/server/integration/test_session_orchestration.py::test_sub_agent_starts_in_its_parents_permission_mode`
   and `::test_uploaded_child_starts_in_its_parents_permission_mode`.
   An optional `workflow_id` (agent_id only) starts the session as a run of one

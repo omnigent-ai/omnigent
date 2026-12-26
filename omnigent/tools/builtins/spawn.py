@@ -1185,13 +1185,13 @@ class SysSessionCreateTool(Tool):
                                 "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
-                                "are refused. Omit it and a child of a Claude Code or "
-                                "Codex session starts in the closest match to that "
-                                "session's current mode, if the agent sets none; another "
-                                "session starts in your current mode when both run Claude "
-                                "Code or Codex and its agent sets none (a mode that skips "
-                                "approval only on your own host), else in the agent's "
-                                "default."
+                                "are refused. Omit it to let an unconfigured child "
+                                "inherit the current Claude Code, Codex or Genie mode, "
+                                "mapped to its harness when possible. A mode that skips "
+                                "approval can carry over only to the same harness on the "
+                                "private parent's runner. Independent sessions inherit "
+                                "the same harness's mode (approval skipping only on your "
+                                "host). Genie never passes on Full Access."
                             ),
                         },
                         "workflow_id": {

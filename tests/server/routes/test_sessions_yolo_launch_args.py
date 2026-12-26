@@ -32,8 +32,9 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.entities import Conversation
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
-from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
+from omnigent.server.routes._sessions.orchestration import _parent_permission_launch_options
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
+from omnigent.server.schemas import SessionCreateRequest
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
 
@@ -448,6 +449,18 @@ _CODEX_ASK_FOR_APPROVAL = {"omnigent.codex_native.approval_mode": "ask-for-appro
 _CODEX_APPROVE_ARGS = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
 
 
+def _child_launch_args(parent: Conversation, harness: str) -> list[str] | None:
+    options = _parent_permission_launch_options(
+        parent,
+        harness,
+        _spec_with_config({"harness": harness}),
+        request=None,
+        body=SessionCreateRequest(agent_id="worker", parent_session_id=parent.id),
+        runner_id=None,
+    )
+    return options[0] if options else None
+
+
 @pytest.mark.parametrize(
     ("parent_launch_args", "child_harness", "expected"),
     [
@@ -484,7 +497,7 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
         root_conversation_id="parent",
         terminal_launch_args=parent_launch_args,
     )
-    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+    assert _child_launch_args(parent, child_harness) == expected
 
 
 @pytest.mark.parametrize(
@@ -546,6 +559,22 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
             "codex-native",
             _CODEX_APPROVE_ARGS,
             id="codex-launch-args-before-report",
+        ),
+        pytest.param(
+            "codex-native",
+            _CODEX_ASK_FOR_APPROVAL,
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            id="codex-live-downgrade",
+        ),
+        pytest.param(
+            "codex-native",
+            {},
+            PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
+            "codex-native",
+            None,
+            id="no-inherited-runner",
         ),
         # The reported preset stays put when Codex switches to settings matching none.
         pytest.param(
@@ -648,7 +677,7 @@ def test_sub_agent_inherits_its_parents_current_permission_mode(
         labels={WRAPPER_LABEL_KEY: wrapper, **parent_labels},
         terminal_launch_args=parent_launch_args,
     )
-    assert _inherited_parent_permission_launch_args(parent, child_harness, None) == expected
+    assert _child_launch_args(parent, child_harness) == expected
 
 
 @pytest.mark.parametrize(

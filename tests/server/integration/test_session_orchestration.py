@@ -2973,6 +2973,19 @@ async def _codex_creator(
             PERMISSION_LAUNCH_ARGS["codex-native"]["full-access"],
             id="same-host",
         ),
+        *[
+            pytest.param(
+                mode,
+                "child",
+                None,
+                None,
+                PERMISSION_LAUNCH_ARGS["codex-native"][mode],
+                id=f"child-{mode}",
+            )
+            for mode in ("full-access", "approve-for-me", "ask-for-approval", "read-only")
+        ],
+        pytest.param("full-access", "child", "default", None, None, id="child-request-default"),
+        pytest.param("full-access", "child", None, {"yolo": False}, None, id="child-opt-out"),
         pytest.param(
             "full-access",
             "own-host",
@@ -3070,6 +3083,80 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
     assert worker.terminal_launch_args == expected
 
 
+# The launch memory a create writes for a Claude Code session.
+_CLAUDE_LAUNCH_MEMORY_LABEL = "omnigent.claude_native.launch_permission_mode"
+
+
+@pytest.mark.parametrize(
+    ("harness", "args", "label", "value"),
+    [
+        ("codex-native", None, CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY, "1"),
+        (
+            "claude-native",
+            ["--permission-mode", "bypassPermissions"],
+            _CLAUDE_LAUNCH_MEMORY_LABEL,
+            "bypassPermissions",
+        ),
+    ],
+)
+async def test_private_fanout_preserves_owner_launch_settings(
+    creator_client, db_uri, harness, args, label, value
+):
+    agent_id = await _upload_native_worker(creator_client, harness=harness)
+    labels = {label: value} if harness == "codex-native" else {}
+    parent = await creator_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, "terminal_launch_args": args, "labels": labels},
+    )
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    creator_client.headers.update(_bind_runner(db_uri, parent_id))
+    created = await creator_client.post(
+        "/v1/sessions", json={"agent_id": agent_id, "parent_session_id": parent_id}
+    )
+    assert created.status_code == 201, created.text
+    child = created.json()
+    assert child["terminal_launch_args"] == args
+    assert child["labels"][label] == value
+
+
+@pytest.mark.parametrize("scenario", ["wrong-runner", "shared", "other-harness", "unbound-upload"])
+async def test_child_cannot_take_full_access_outside_private_codex_fanout(
+    creator_client, auth_app, db_uri, monkeypatch, scenario
+):
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "full-access")
+    metadata = {"parent_session_id": creator["session_id"]}
+    if scenario == "unbound-upload":
+        from tests._helpers.session import post_session_bundle
+        from tests.server.helpers import build_agent_bundle
+
+        del creator_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
+        response = await post_session_bundle(
+            creator_client.post,
+            "/v1/sessions",
+            build_agent_bundle("helper", executor={"config": {"harness": "codex-native"}}),
+            metadata=metadata,
+        )
+    else:
+        worker = creator["agent_id"]
+        if scenario == "wrong-runner":
+            creator_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = "another-runner"
+        elif scenario == "shared":
+            permissions = SqlAlchemyPermissionStore(db_uri)
+            permissions.ensure_user("bob")
+            permissions.grant("bob", creator["session_id"], LEVEL_EDIT)
+        else:
+            worker = await _upload_native_worker(creator_client, harness="claude-native")
+        response = await creator_client.post("/v1/sessions", json={"agent_id": worker, **metadata})
+    assert response.status_code == 201, response.text
+    result = response.json()
+    child = SqlAlchemyConversationStore(db_uri).get_conversation(
+        result.get("session_id") or result["id"]
+    )
+    assert child.terminal_launch_args is None
+    assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in child.labels
+
+
 @pytest.mark.parametrize(
     ("creator_launch_args", "expected"),
     [
@@ -3090,8 +3177,9 @@ async def test_nested_agent_starts_in_its_creators_permission_mode(
         ),
     ],
 )
+@pytest.mark.parametrize("placement", ["same_host", "child"])
 async def test_an_agent_created_genie_session_never_starts_unflagged(
-    creator_client, auth_app, db_uri, monkeypatch, creator_launch_args, expected
+    creator_client, auth_app, db_uri, monkeypatch, creator_launch_args, expected, placement
 ):
     """A Genie session an agent starts names a mode, so it can't get full access by default."""
     from omnigent.server.routes.sessions import routes_core
@@ -3119,7 +3207,7 @@ async def test_an_agent_created_genie_session_never_starts_unflagged(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": placement}),
             server_client=creator_client,
             conversation_id=creator["session_id"],
         )
@@ -3343,8 +3431,9 @@ async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
     assert created is not None and created.terminal_launch_args == full_access
 
 
+@pytest.mark.parametrize("placement", ["child", "same_host"])
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
-    creator_client, auth_app, db_uri, monkeypatch
+    creator_client, auth_app, db_uri, monkeypatch, placement
 ):
     """An editor can write a session's reported-mode label but not its launch mode."""
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
@@ -3362,7 +3451,7 @@ async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",
-            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": "same_host"}),
+            arguments=json.dumps({"agent_id": creator["agent_id"], "placement": placement}),
             server_client=creator_client,
             conversation_id=session_id,
         )
@@ -3549,17 +3638,22 @@ async def test_named_sub_agent_remembers_the_mode_its_spec_pins(
     assert child.labels[_CLAUDE_LAUNCH_MEMORY_LABEL] == sub_agent_mode
 
 
-async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(auth_client, peers, db_uri):
-    """A sub-agent spec that pins no mode gets no owner memory from the parent pane."""
+@pytest.mark.parametrize(
+    ("harness", "mode"), [("claude-native", "auto"), ("codex-native", "approve-for-me")]
+)
+async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(
+    auth_client, peers, db_uri, harness, mode
+):
+    """An unconfigured worker inherits review without turning a pane report into owner memory."""
     source, _, _ = peers
     store = SqlAlchemyConversationStore(db_uri)
-    store.set_labels(source["id"], {"omnigent.claude_native.permission_mode": "auto"})
+    _set_native_parent(db_uri, source["id"], _CLAUDE_AUTO_PARENT)
     worker_agent_id = await _upload_native_worker(
         auth_client,
         sub_agents=[
             {
                 "name": "helper",
-                "executor": {"config": {"harness": "claude-native"}},
+                "executor": {"config": {"harness": harness}},
             }
         ],
     )
@@ -3573,6 +3667,7 @@ async def test_named_sub_agent_without_a_pinned_mode_remembers_nothing(auth_clie
     )
     assert response.status_code == 201, response.text
     child = store.get_conversation(response.json()["id"])
+    assert child.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][mode]
     assert _CLAUDE_LAUNCH_MEMORY_LABEL not in child.labels
 
 
@@ -3640,14 +3735,20 @@ async def test_custom_native_parent_passes_on_its_mode(
             ["--permission-mode", "plan"],
             id="spec-over-parent",
         ),
-        # A bundled Codex or Cursor child keeps its headless default over the parent's mode.
+        # The parent's reviewer takes precedence over implicit headless bypass.
         pytest.param(
             "codex-native",
             {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
-            id="codex-headless-default",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"],
+            id="codex-review",
         ),
-        pytest.param("cursor-native", {}, ["--yolo"], id="cursor-headless-default"),
+        pytest.param("cursor-native", {}, ["--auto-review"], id="cursor-review"),
+        pytest.param(
+            "codex-native",
+            {"yolo": True},
+            ["--dangerously-bypass-approvals-and-sandbox"],
+            id="codex-explicit-bypass",
+        ),
     ],
 )
 async def test_uploaded_child_starts_in_its_parents_permission_mode(
@@ -5628,10 +5729,6 @@ async def test_owner_moves_one_session_into_and_out_of_a_nest(auth_client, peers
     assert detached.status_code == 200, detached.text
     assert detached.json().get("family") is None
     assert {row.id for row in store.get_session_family(source["id"])} == {source["id"], peer.id}
-
-
-# The launch memory a create writes for a Claude Code session.
-_CLAUDE_LAUNCH_MEMORY_LABEL = "omnigent.claude_native.launch_permission_mode"
 
 
 @pytest.mark.parametrize("placement", ["managed", "child"])

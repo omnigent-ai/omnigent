@@ -337,8 +337,8 @@ def codex_confirmed_permission_mode(session: Conversation) -> str | None:
 
     The reported preset keeps its last value when Codex switches to settings that match
     none, such as a custom profile, while the launch args follow the switch. So it counts
-    only when every setting the args name agrees with it, and a mode that skips approval
-    comes only from the launch settings, as :func:`session_permission_mode` reads it.
+    only when the settings agree, except that a switch away from Full Access restores
+    review immediately. Only launch settings can authorize skipping approval.
 
     :param session: A Codex session, e.g. a sub-agent's parent.
     :returns: A mode of :data:`PERMISSION_LAUNCH_ARGS` for Codex, e.g. ``"approve-for-me"``,
@@ -349,9 +349,16 @@ def codex_confirmed_permission_mode(session: Conversation) -> str | None:
     presets = PERMISSION_LAUNCH_ARGS["codex-native"]
     reported = session.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
     launched = _launch_permission_mode(session, "codex-native")
-    if reported is None or not presets.get(reported):
+    if (
+        reported is None
+        or not presets.get(reported)
+        or reported in APPROVAL_SKIPPING_PERMISSION_MODES
+    ):
         return launched
-    if launched is not None or reported in APPROVAL_SKIPPING_PERMISSION_MODES:
+    # A switch away from Full Access can be reported before the launch args catch up.
+    if launched == "full-access":
+        return reported
+    if launched is not None:
         return reported if launched == reported else None
     options = _launch_options(session)
     try:
