@@ -20,11 +20,11 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, TypeVar
 
 from sqlalchemy import Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import Connection, make_url
-from sqlalchemy.exc import DBAPIError, NoSuchModuleError
+from sqlalchemy.exc import DBAPIError, DisconnectionError, NoSuchModuleError
 
 if TYPE_CHECKING:
     from alembic.config import Config
-    from sqlalchemy.engine.interfaces import DBAPICursor, ExecutionContext
+    from sqlalchemy.engine.interfaces import DBAPICursor, ExceptionContext, ExecutionContext
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import SingletonThreadPool, StaticPool
 
@@ -342,11 +342,12 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
     pool_recycle = (
         _LAKEBASE_POOL_RECYCLE_SECONDS if token_provider else _SERVER_POOL_RECYCLE_SECONDS
     )
+    ping_idle_seconds = _env_float("OMNIGENT_DB_PING_IDLE_SECONDS", 5.0, minimum=0.0)
     engine_kwargs: dict[str, Any] = {
         # Verify connections are alive before checking them out
         # from the pool. Prevents "server has gone away" errors
         # after idle periods.
-        "pool_pre_ping": True,
+        "pool_pre_ping": ping_idle_seconds == 0,
         # Recycle connections older than this window. Prevents stale
         # connections when the database server restarts or closes idle
         # connections; in Lakebase token mode the shorter window also keeps
@@ -398,7 +399,35 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
         raise
     if token_provider:
         _install_lakebase_token_refresh(engine, token_provider)
+    if ping_idle_seconds > 0:
+        _install_idle_ping(engine, ping_idle_seconds)
     return engine
+
+
+_LAST_USED_KEY = "omnigent.last_used"
+
+
+def _install_idle_ping(engine: Engine, idle_seconds: float) -> None:
+    """Ping a pooled connection at checkout only after it sat idle for *idle_seconds*."""
+
+    def _mark_used(_dbapi_connection: Any, record: Any, *_args: Any) -> None:
+        record.info[_LAST_USED_KEY] = time.monotonic()
+
+    def _ping_if_idle(dbapi_connection: Any, record: Any, _proxy: Any) -> None:
+        last_used = record.info.get(_LAST_USED_KEY)
+        if last_used is not None and time.monotonic() - last_used < idle_seconds:
+            return
+        try:
+            engine.dialect.do_ping(dbapi_connection)
+        except engine.dialect.loaded_dbapi.Error as exc:
+            if engine.dialect.is_disconnect(exc, dbapi_connection, None):
+                raise DisconnectionError() from exc
+            raise
+        record.info[_LAST_USED_KEY] = time.monotonic()
+
+    event.listen(engine, "connect", _mark_used)
+    event.listen(engine, "checkin", _mark_used)
+    event.listen(engine, "checkout", _ping_if_idle)
 
 
 def _translate_missing_driver_error(db_uri: str, exc: ModuleNotFoundError) -> ModuleNotFoundError:
@@ -1038,6 +1067,72 @@ def _record_transaction_write(
         info[_TRANSACTION_WROTE_KEY] = True
 
 
+_TRANSACTIONAL_READ_SQL = re.compile(
+    r"advisory|set_config|\bfor\s+(?:no\s+key\s+)?(?:update|share|key\s+share)\b",
+    re.IGNORECASE,
+)
+_AUTOCOMMIT_READ_KEY = "omnigent.autocommit_read"
+
+
+def _runs_outside_transaction(
+    connection: Connection, statement: str, context: ExecutionContext | None
+) -> bool:
+    if context is None or getattr(context, "_is_server_side", False):
+        return False
+    if context.execution_options.get("isolation_level") is not None:
+        return False
+    if connection.dialect.default_isolation_level != "READ COMMITTED":
+        return False
+    return _is_read_only_statement(statement) and not _TRANSACTIONAL_READ_SQL.search(statement)
+
+
+def _autocommit_leading_reads(
+    connection: Connection,
+    cursor: DBAPICursor,
+    statement: str,
+    _parameters: object,
+    context: ExecutionContext | None,
+    _executemany: bool,
+) -> None:
+    dbapi_connection = cursor.connection  # type: ignore[attr-defined]
+    if dbapi_connection.info.transaction_status != 0:
+        return
+    if _runs_outside_transaction(connection, statement, context):
+        dbapi_connection.autocommit = True
+        connection.info[_AUTOCOMMIT_READ_KEY] = True
+
+
+def _restore_transactional_mode(connection: Connection) -> None:
+    if connection.info.pop(_AUTOCOMMIT_READ_KEY, False):
+        dbapi_connection = connection.connection.dbapi_connection
+        if dbapi_connection is not None and not dbapi_connection.closed:
+            dbapi_connection.autocommit = False
+
+
+def _restore_after_execute(
+    connection: Connection,
+    _cursor: DBAPICursor,
+    _statement: str,
+    _parameters: object,
+    _context: ExecutionContext | None,
+    _executemany: bool,
+) -> None:
+    _restore_transactional_mode(connection)
+
+
+def _restore_after_error(context: ExceptionContext) -> None:
+    if context.connection is None:
+        return
+    try:
+        _restore_transactional_mode(context.connection)
+    except Exception:
+        _logger.debug("could not restore transactional mode after an error", exc_info=True)
+
+
+def _disable_auto_prepare(dbapi_connection: Any, _record: Any, _proxy: Any) -> None:
+    dbapi_connection.prepare_threshold = None
+
+
 def _install_write_tracking(engine: Engine) -> None:
     """Track per transaction whether any executed statement may have written."""
     with _write_tracking_lock:
@@ -1045,6 +1140,11 @@ def _install_write_tracking(engine: Engine) -> None:
             return
         event.listen(engine, "begin", _reset_transaction_wrote)
         event.listen(engine, "before_cursor_execute", _record_transaction_write)
+        if engine.dialect.name == "postgresql" and engine.dialect.driver == "psycopg":
+            event.listen(engine, "before_cursor_execute", _autocommit_leading_reads)
+            event.listen(engine, "after_cursor_execute", _restore_after_execute)
+            event.listen(engine, "handle_error", _restore_after_error)
+            event.listen(engine, "checkout", _disable_auto_prepare)
 
 
 class _ConnectionBoundSession(Session):
