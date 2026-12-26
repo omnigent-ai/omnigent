@@ -425,8 +425,7 @@ def create_projects_router(
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:
         """Delete one of the caller's projects.
 
-        Member sessions are not deleted; they are left for the caller to
-        unfile (clearing their ``project_id``). Factory tickets must first be
+        Member sessions are not deleted; they become unfiled. Factory tickets must first be
         explicitly removed through POST ``/projects/{project_id}/tickets:delete-all``
         until its ``remaining`` count is zero; this DELETE never removes tickets.
 

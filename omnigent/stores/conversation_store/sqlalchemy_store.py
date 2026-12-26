@@ -7602,10 +7602,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             if project is not None:
                 if project == "":
                     # Unfiled: probe each candidate's keys instead of building
-                    # exclusion lists for every filed session in the workspace.
+                    # exclusion lists for every filed session in the workspace. A
+                    # project_id whose project no longer exists (left by an older
+                    # project delete) counts as unfiled, so those sessions stay listed.
                     first_class_stmt = select(SqlConversationMetadata.id).where(
                         SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.project_id.is_not(None),
+                        SqlConversationMetadata.project_id.in_(
+                            select(SqlProject.id).where(
+                                SqlProject.workspace_id == current_workspace_id()
+                            )
+                        ),
                     )
                     if self._conv_engine is self._engine:
                         filed: ColumnElement[bool] = first_class_stmt.where(
