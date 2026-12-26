@@ -1048,6 +1048,21 @@ class CloneScheduledTaskRequest(BaseModel):
     host_id: str | None = None
 
 
+class RunScheduledTaskNowRequest(BaseModel):
+    """Optional body for ``POST /v1/scheduled-tasks/{id}/run``.
+
+    :param idempotency_key: Names this Run now request, so a resend of it records no second
+        run and gets the first one's ``run_id``. A browser can resend a POST on its own when
+        the connection drops before the reply arrives.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    idempotency_key: str | None = Field(
+        default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"
+    )
+
+
 # The scheduled_tasks.name column's length.
 _TASK_NAME_MAX_CHARS = 256
 _CLONE_NAME_SUFFIX = " (copy)"
@@ -3178,6 +3193,7 @@ def create_scheduled_tasks_router(
     async def run_scheduled_task_now(
         request: Request,
         scheduled_task_id: str,
+        body: RunScheduledTaskNowRequest | None = None,
     ) -> dict[str, Any]:
         """Trigger an immediate fire of one of the caller's scheduled tasks.
 
@@ -3200,6 +3216,8 @@ def create_scheduled_tasks_router(
         return ``409`` when a fire for this task is already in flight. Both return
         ``503`` when the scheduler subsystem is not running.
         The database scheduler also returns ``run_id`` to identify the queued run.
+        A request that repeats an ``idempotency_key`` records nothing and returns the
+        first request's ``run_id``.
         """
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
@@ -3215,11 +3233,12 @@ def create_scheduled_tasks_router(
                     "scheduled task scheduler is not running",
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
-            run = (
-                await scheduler.run_now(task, authorized_session_id=authorized_session)
-                if authorized_session
-                else await scheduler.run_now(task)
-            )
+            run_kwargs: dict[str, str] = {}
+            if authorized_session:
+                run_kwargs["authorized_session_id"] = authorized_session
+            if body is not None and body.idempotency_key is not None:
+                run_kwargs["request_key"] = body.idempotency_key
+            run = await scheduler.run_now(task, **run_kwargs)
             if run is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
             return {"triggered": True, "id": task.id, "run_id": run.id}
