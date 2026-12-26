@@ -478,6 +478,9 @@ class StartupLease:
                     "has changed or expired. Stop further startup actions and let recovery "
                     "check the run."
                 )
+            if previous.follows_hand_back and run.id == previous.id:
+                # The claim's mark isn't stored, so the reread run lacks it.
+                run = replace(run, follows_hand_back=True)
             self.run = run
             if run.status != "starting":
                 self.followers = []

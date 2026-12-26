@@ -3651,23 +3651,24 @@ async def test_a_live_unkeyed_sandboxs_timer_fires_where_its_tunnel_is(
     assert handed_back.next_run_at - claimed.task.next_run_at in range(delay, delay + 3)
 
 
-@pytest.mark.parametrize("between", ["nothing", "an_identity_deferral"])
+@pytest.mark.parametrize("shape", ["repeating", "one_shot", "one_shot_deferred"])
 @pytest.mark.parametrize(
     "saved_host", [_SANDBOX_HOST_ID, None], ids=["from_the_sandbox", "from_the_workspace"]
 )
 async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_then_skipped(
-    store, monkeypatch, saved_host, between
+    store, monkeypatch, saved_host, shape
 ) -> None:
     """A live sandbox's firing moves once; asked to move again, it waits for its next run.
 
-    A one-shot's identity deferral between the two legs keeps the cap.
+    Claims go through the scheduler, whose lease renewals replace the claimed run. A
+    one-shot's identity deferral between the two legs keeps the cap.
     """
     import omnigent.server.routes._host_launch as host_launch
 
     monkeypatch.setattr(host_launch, "_host_sharded", True)
-    deferral = between == "an_identity_deferral"
-    # Identity deferrals apply to one-shot timers only.
-    claimed = _claim_timer(store, repeat=not deferral, host_id=saved_host)
+    timer = _set_timer(store, repeat=shape == "repeating", host_id=saved_host)
+    assert timer.next_run_at is not None
+    clock = FakeClock(timer.next_run_at)
     sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
     hosts = FakeHostStore(
         {
@@ -3676,13 +3677,21 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
                 "local",
                 sandbox_provider="agent_sandbox",
                 status="online",
-                updated_at=int(time.time()),
+                updated_at=int(clock.now()),
             )
         }
     )
     # The tunnel is on a third replica, so neither route's replica holds it.
     registry = FakeHostRegistry(sandbox_hosts=set())
     dispatch = AsyncMock()
+    identity_fails = False
+
+    @contextlib.asynccontextmanager
+    async def identity(task: ScheduledTask) -> AsyncIterator[None]:
+        if identity_fails:
+            raise ConnectionError("token service unavailable")
+        yield
+
     deps = _timer_deps(
         store,
         conversation_store=sessions,
@@ -3690,55 +3699,54 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
         host_registry=registry,
         app_state=_timer_identity_retries(True),
     )
-    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
+    executor = ClaimedRunExecutor(
+        deps, launch_dispatch=dispatch, fire_identity=identity, now=clock.now
+    )
+    # One replica owns both routes, so each due firing is claimed at the next poll.
+    scheduler = PersistentTaskScheduler(store, executor.fire, executor.recover, now=clock.now)
 
-    async def claim_and_fire(task: ScheduledTask, *, identity_fails: bool = False) -> int | None:
-        """Claim *task*'s due firing on its saved route and fire it; return its next occurrence."""
-        assert task.next_run_at is not None
-        now = task.next_run_at
-        next_occurrence = next_scheduled_time(task, now)
-        run = store.claim_scheduled_run(
-            task,
-            now=now,
-            next_run_at=next_occurrence,
-            host_id=task.host_id,
-            lease_seconds=_LEASE_SECONDS,
-        )
-        assert run is not None
-        failing = _failing_identity(ConnectionError("token service unavailable"))
-        await ClaimedRunExecutor(
-            deps, launch_dispatch=dispatch, fire_identity=failing if identity_fails else None
-        ).fire(
-            task, StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
-        )
-        return next_occurrence
+    async def poll_when_due() -> ScheduledTask | None:
+        """Advance to the timer's next due time, poll once and return the timer after."""
+        task = store.get(timer.id)
+        assert task is not None and task.next_run_at is not None
+        clock.advance(task.next_run_at - clock.now())
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        return store.get(timer.id)
 
-    await executor.fire(claimed.task, claimed.lease)
-    handed_back = store.get(claimed.task.id)
     other_route = None if saved_host is not None else _SANDBOX_HOST_ID
-    assert handed_back.host_id == other_route
-    if deferral:
-        await claim_and_fire(handed_back, identity_fails=True)
-        handed_back = store.get(claimed.task.id)
-        [run] = _runs(store, handed_back)
-        assert (run.error_code, handed_back.host_id) == (
-            "owner_identity_unavailable_after_move",
+    try:
+        await scheduler.poll_once()
+        await _drain(scheduler)
+        handed_back = store.get(timer.id)
+        assert handed_back.host_id == other_route
+        if shape == "one_shot_deferred":
+            identity_fails = True
+            deferred = await poll_when_due()
+            identity_fails = False
+            [run] = _runs(store, deferred)
+            assert (run.error_code, deferred.host_id) == (
+                "owner_identity_unavailable_after_move",
+                other_route,
+            )
+        skipped = await poll_when_due()
+        dispatch.assert_not_awaited()
+        if shape != "repeating":
+            # A skipped one-shot ends, never moving back.
+            assert skipped is None
+            return
+        assert (skipped.host_id, skipped.next_run_at) == (
             other_route,
+            next_scheduled_time(timer, int(clock.now())),
         )
-    next_occurrence = await claim_and_fire(handed_back)
-    dispatch.assert_not_awaited()
-    skipped = store.get(claimed.task.id)
-    if deferral:
-        # A skipped one-shot ends, never moving back.
-        assert skipped is None
-        return
-    assert (skipped.host_id, skipped.next_run_at) == (other_route, next_occurrence)
-    [run] = _runs(store, skipped)
-    assert (run.status, run.error_code) == ("skipped", "timer_route_bounced")
-    # The next occurrence may move once again: the tunnel may have moved by then.
-    await claim_and_fire(skipped)
-    assert store.get(claimed.task.id).host_id == saved_host
-    assert [run.error_code for run in _runs(store, skipped)] == ["timer_host_moved"]
+        [run] = _runs(store, skipped)
+        assert (run.status, run.error_code) == ("skipped", "timer_route_bounced")
+        # The next occurrence may move once again: the tunnel may have moved by then.
+        moved_again = await poll_when_due()
+        assert moved_again.host_id == saved_host
+        assert [run.error_code for run in _runs(store, skipped)] == ["timer_host_moved"]
+    finally:
+        await scheduler.stop()
 
 
 class _RecoveryClaimingHostStore(FakeHostStore):

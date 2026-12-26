@@ -4285,7 +4285,6 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
-        # Read at the claim: later writes replace the lease's run.
         self.follows_hand_back = lease.run.follows_hand_back
 
     @property
