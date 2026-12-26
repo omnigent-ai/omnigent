@@ -71,6 +71,7 @@ import {
   ChevronRightIcon,
   CodeIcon,
   Columns2Icon,
+  CopyIcon,
   DownloadIcon,
   ExternalLinkIcon,
   EyeIcon,
@@ -2309,6 +2310,30 @@ function FileViewerBody({
       onSelect: copyFileLink,
     },
   ];
+  if (
+    fileQuery.data &&
+    !fileQuery.isError &&
+    !fileQuery.data.truncated &&
+    fileQuery.data.encoding !== "base64" &&
+    !isBinaryPath(path) &&
+    lang !== "markdown" &&
+    viewMode !== "diff" &&
+    !isDeletedFile
+  ) {
+    const contentToCopy = fileQuery.data.content;
+    settingsMenu.push({
+      key: "copy-contents",
+      label: "Copy file contents",
+      icon: <CopyIcon className="size-4" />,
+      active: false,
+      onSelect: () => {
+        void copyText(contentToCopy).then(
+          () => toast.success("File contents copied"),
+          () => toast.error("Failed to copy file contents"),
+        );
+      },
+    });
+  }
   if (onManageProjectFile && !projectReadDenied)
     settingsMenu.push({
       key: "manage-project-file",

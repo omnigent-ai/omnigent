@@ -2891,6 +2891,42 @@ describe("FileViewer view-settings menu", () => {
   const openSettingsMenu = () =>
     fireEvent.pointerDown(screen.getByRole("button", { name: "View settings" }), { button: 0 });
 
+  describe("Copy file contents", () => {
+    afterEach(() =>
+      vi.mocked(useFileContent).mockReturnValue({
+        data: { content: "", path: "file1.py" },
+      } as ReturnType<typeof useFileContent>),
+    );
+
+    it("copies a code file's complete text from the menu", async () => {
+      const content = "first line\n  second line\n";
+      vi.mocked(useFileContent).mockReturnValue({
+        data: { content, path: "file1.py", encoding: "utf-8", truncated: false },
+      } as ReturnType<typeof useFileContent>);
+      vi.mocked(copyText).mockResolvedValue(undefined);
+      render(viewerTree({ open: true }));
+
+      openSettingsMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy file contents" }));
+
+      expect(copyText).toHaveBeenCalledWith(content);
+      await waitFor(() => expect(toast.success).toHaveBeenCalledWith("File contents copied"));
+    });
+
+    it.each([
+      ["truncated", { content: "prefix", encoding: "utf-8", truncated: true }, "file1.py"],
+      ["binary", { content: "AAEC", encoding: "base64", truncated: false }, "file1.py"],
+    ] as const)("does not offer full-file copy for %s content", (_reason, data, path) => {
+      vi.mocked(useFileContent).mockReturnValue({
+        data: { ...data, path },
+      } as ReturnType<typeof useFileContent>);
+      render(viewerTree({ open: true, path }));
+
+      openSettingsMenu();
+      expect(screen.queryByRole("menuitem", { name: "Copy file contents" })).toBeNull();
+    });
+  });
+
   it("offers Find, Download and Wrap lines but no whitespace toggle in a code file", () => {
     render(viewerTree({ open: true }));
     openSettingsMenu();
