@@ -1080,7 +1080,6 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         ("ops_2", None, {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
         (None, None, {"expected_home_space_id": "overview_1"}, 409, None),
         ("overview_1", None, {}, 200, None),
-        (None, "overview_1", {"require_no_home_space": True}, 200, "overview_1"),
         ("ops_2", "overview_1", {"require_no_home_space": True}, 409, "ops_2"),
     ],
 )

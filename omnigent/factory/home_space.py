@@ -159,6 +159,14 @@ def link_home_space(
     }
 
 
+def _home_already_linked(home_space_id: str) -> OmnigentError:
+    return OmnigentError(
+        "The project already has a Home space",
+        code=ErrorCode.CONFLICT,
+        details={"home_space_id": home_space_id},
+    )
+
+
 def suggest_home_space(
     factory: FactoryRuntime,
     caller: FactoryCaller,
@@ -177,7 +185,7 @@ def suggest_home_space(
     :raises OmnigentError: as :func:`link_home_space` does, and ``CONFLICT`` once a Home
         space is linked or the owner has hidden the suggestion.
     """
-    owner, _, _ = _require_suggestable_space(
+    owner, _, current_home = _require_suggestable_space(
         factory,
         caller,
         project,
@@ -186,6 +194,10 @@ def suggest_home_space(
         spaces_on=spaces_on,
         registration=registration,
     )
+    # A suggestion needs an empty Home, so the check's current-Home exception never applies;
+    # under a stale read it would skip a shared project's candidate check.
+    if current_home is not None:
+        raise _home_already_linked(current_home)
     previous: str | None = None
 
     def authorize(locked: Project, session: Session) -> None:
@@ -202,11 +214,7 @@ def suggest_home_space(
             )
         home, _ = home_space_configuration(locked, None)
         if home is not None:
-            raise OmnigentError(
-                "The project already has a Home space",
-                code=ErrorCode.CONFLICT,
-                details={"home_space_id": home},
-            )
+            raise _home_already_linked(home)
         previous = home_space_id_or_none(settings.get(HOME_SPACE_SUGGESTION_SETTING))
 
     updated = factory.settings.update(
