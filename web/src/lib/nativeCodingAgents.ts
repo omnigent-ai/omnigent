@@ -81,6 +81,7 @@ export type NativeCodingAgentCapability =
   | "cursorMode"
   | "skipPermissions"
   | "modelPicker"
+  | "hostModels"
   | "devinMode"
   | "devinPermission";
 
@@ -226,8 +227,9 @@ export const NATIVE_CODING_AGENTS = [
     sortRank: 45,
     // agy's only pre-emptive control is the all-or-nothing
     // `--dangerously-skip-permissions`, so it gets a two-value toggle rather
-    // than Claude's graded permissionMode selector.
-    capabilities: ["skipPermissions"],
+    // than Claude's graded permissionMode selector. `hostModels` lists agy's
+    // own catalog from the host and pins the pick with `--model`.
+    capabilities: ["skipPermissions", "hostModels"],
   },
   {
     key: "goose",
@@ -549,4 +551,20 @@ export function nativeAgentHasModelSettings(
     nativeAgentHasCapability(agent, "devinMode") ||
     nativeCodingAgentForAvailableAgent(agent)?.harness === "codex-native"
   );
+}
+
+/**
+ * The harness whose Models list is the host's generic catalog for `agent`:
+ * a native agent with `hostModels`, or an ACP row the server marks model-capable.
+ *
+ * @returns The harness id to query, e.g. `"grok"`, or `null` for any other agent.
+ */
+export function hostCatalogModelHarness(
+  agent: Pick<AvailableAgent, "name" | "harness" | "acpModelPicker"> | null | undefined,
+): string | null {
+  if (agent == null) return null;
+  if (nativeAgentHasCapability(agent, "hostModels")) {
+    return nativeCodingAgentForAvailableAgent(agent)?.harness ?? null;
+  }
+  return agent.acpModelPicker === true && agent.harness ? agent.harness : null;
 }

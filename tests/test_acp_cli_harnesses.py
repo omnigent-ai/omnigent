@@ -53,6 +53,7 @@ def _spec(
     os_env: OSEnvSpec | None = None,
     *,
     permission_mode: str | None = None,
+    model: str | None = None,
 ) -> AgentSpec:
     config: dict[str, object] = {"harness": harness}
     if permission_mode is not None:
@@ -61,7 +62,7 @@ def _spec(
         spec_version=1,
         name=f"test-{harness}",
         instructions="Test agent.",
-        executor=ExecutorSpec(type="omnigent", config=config),
+        executor=ExecutorSpec(type="omnigent", config=config, model=model),
         os_env=os_env,
     )
 
@@ -109,7 +110,7 @@ def test_spawn_env_forwards_cwd_sandbox_and_quotes_command(
     expected_os_env = dataclasses.asdict(os_env)
     expected_os_env["sandbox"].pop("docker_build")
     assert json.loads(env["HARNESS_ACP_OS_ENV"]) == expected_os_env
-    # Rows own their model selection: no model var may ride along.
+    # A spec without a model sends no model var.
     assert "HARNESS_ACP_MODEL" not in env
 
 
@@ -408,6 +409,24 @@ def test_spawn_env_forwards_permission_mode(monkeypatch: pytest.MonkeyPatch) -> 
     assert "HARNESS_ACP_PERMISSION_MODE" not in _build_acp_cli_spawn_env(
         _spec("fakecli"), harness="fakecli"
     )
+
+
+def test_spawn_env_forwards_model_only_for_rows_that_select_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row whose CLI switches models over ACP gets the spec's model; others don't."""
+    monkeypatch.setitem(ACP_CLI_HARNESSES, "fakecli", _FAKE_ROW)
+    monkeypatch.setitem(
+        ACP_CLI_HARNESSES, "modelcli", dataclasses.replace(_FAKE_ROW, forwards_model=True)
+    )
+    monkeypatch.setattr(
+        "omnigent._platform.resolve_cli_binary", lambda _b, **k: "/usr/bin/fakecli"
+    )
+
+    selecting = _build_acp_cli_spawn_env(_spec("modelcli", model="m-1"), harness="modelcli")
+    assert selecting["HARNESS_ACP_MODEL"] == "m-1"
+    fixed = _build_acp_cli_spawn_env(_spec("fakecli", model="m-1"), harness="fakecli")
+    assert "HARNESS_ACP_MODEL" not in fixed
 
 
 # ---------------------------------------------------------------------------
