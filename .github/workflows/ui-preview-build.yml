@@ -94,11 +94,10 @@ jobs:
           cache: ""
 
       - name: Build wheels (no UI)
-        # Build the wheels WITHOUT the SPA so they stay small (Databricks Apps
-        # caps each source wheel at 10MB). The SPA ships separately as
+        # Build the wheels WITHOUT the SPA. The SPA ships separately as
         # build.tar.gz and is extracted at runtime by app.py. SKIP_WEB_UI skips
         # build.sh's own npm build; OMNIGENT_SKIP_WEB_UI makes setup.py skip the
-        # in-wheel UI build.
+        # in-wheel UI build. Prepare app files packs the omnigent wheel.
         env:
           SKIP_WEB_UI: "1"
           OMNIGENT_SKIP_WEB_UI: "true"
@@ -120,55 +119,18 @@ jobs:
       - name: Prepare app files
         run: |
           mkdir -p /tmp/app-deploy
-          cp .github/ui-preview/app.py /tmp/app-deploy/
-          cp .github/ui-preview/app.yaml /tmp/app-deploy/
+          cp .github/ui-preview/app.py .github/ui-preview/app.yaml \
+            .github/ui-preview/preview_bundle.py /tmp/app-deploy/
           cp /tmp/build.tar.gz /tmp/app-deploy/
-          cp dist/*.whl /tmp/app-deploy/
-          for whl in /tmp/app-deploy/*.whl; do
-            size=$(stat -c %s "$whl")
-            echo "Wheel $(basename "$whl"): $(numfmt --to=iec "$size")"
-            # Fail fast: an oversize wheel can't be installed from the app source
-            # snapshot and would otherwise fail later in the deploy with a far
-            # less obvious error. (deploy/databricks/deploy.py raises here too.)
-            if [ "$size" -gt 10485760 ]; then
-              echo "::error::$(basename "$whl") exceeds the 10MB Databricks Apps wheel limit"
-              exit 1
-            fi
-          done
+          # The omnigent wheel is over the 10MB cap, so it is packed as an xz
+          # archive that app.py unpacks at start. Only the SDK wheels are
+          # uploaded as wheels. uv installs the dependencies from uv.lock.
+          python .github/ui-preview/preview_bundle.py prepare dist /tmp/app-deploy
+          # Fail fast on any uploaded file over the 10MB Databricks Apps cap.
+          python .github/ui-preview/preview_bundle.py check-uploads /tmp/app-deploy
           # Databricks Apps must install via uv (pyproject.toml + uv.lock), NOT a
           # plain requirements.txt: the pip path uses the platform's Python 3.11,
-          # but omnigent requires >=3.12 -- uv provisions 3.12. The three wheels
-          # are wired as local path sources so they resolve from disk, not PyPI.
-          # Mirrors deploy/databricks/deploy.py (build_uv_pyproject + run_uv_lock).
-          python - <<'PY'
-          import glob, os
-          d = "/tmp/app-deploy"
-          def whl(prefix):
-              hits = [os.path.basename(p) for p in glob.glob(f"{d}/{prefix}*.whl")]
-              assert len(hits) == 1, (prefix, hits)
-              return hits[0]
-          sources = {
-              "omnigent": whl("omnigent-"),
-              "omnigent-client": whl("omnigent_client-"),
-              "omnigent-ui-sdk": whl("omnigent_ui_sdk-"),
-          }
-          lines = [
-              "[project]",
-              'name = "omnigent-ui-preview"',
-              'version = "0.0.0"',
-              'requires-python = ">=3.12,<3.13"',
-              "dependencies = [",
-              '  "omnigent",',
-              '  "omnigent-client",',
-              '  "omnigent-ui-sdk",',
-              "]",
-              "",
-              "[tool.uv.sources]",
-              *[f'{name} = {{ path = "./{fname}" }}' for name, fname in sources.items()],
-          ]
-          open(f"{d}/pyproject.toml", "w").write("\n".join(lines) + "\n")
-          print(open(f"{d}/pyproject.toml").read())
-          PY
+          # but omnigent requires >=3.12 -- uv provisions 3.12.
           ( cd /tmp/app-deploy && uv lock --python 3.12 --index-url https://pypi.org/simple )
           echo "app-deploy contents:"; ls -1 /tmp/app-deploy
 
