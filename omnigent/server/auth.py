@@ -415,9 +415,12 @@ def _auth_enabled() -> bool:
 
     :returns: ``True`` when multi-user auth should be enabled.
     """
-    if os.environ.get(_AUTH_ENABLED_ENV, "").strip():
-        return env_var_is_truthy(_AUTH_ENABLED_ENV, default=False)
-    return False
+    raw = os.environ.get(_AUTH_ENABLED_ENV, "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return False
+    if raw in (*_TRUTHY_STRINGS, "on"):
+        return True
+    raise ValueError(f"{_AUTH_ENABLED_ENV}={raw!r} is not a boolean; use 1 or 0")
 
 
 def resolve_auth_source() -> str:

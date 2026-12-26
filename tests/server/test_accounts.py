@@ -448,15 +448,25 @@ def test_resolve_auth_source_defaults_to_header(
     assert resolve_auth_source() == "header"
 
 
+@pytest.mark.parametrize("value", ["1", "on", "TRUE"])
 def test_resolve_auth_source_opt_in_selects_accounts(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     """``OMNIGENT_AUTH_ENABLED=1`` (no OIDC config) opts into accounts mode."""
     monkeypatch.delenv("OMNIGENT_AUTH_PROVIDER", raising=False)
-    monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+    monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", value)
     # _clear_ambient_oidc_issuer (autouse) guarantees no issuer is set,
     # so the enable switch resolves to the built-in accounts flow.
     assert resolve_auth_source() == "accounts"
+
+
+def test_resolve_auth_source_rejects_an_unrecognized_enable_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_AUTH_PROVIDER", raising=False)
+    monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "enabled")
+    with pytest.raises(ValueError, match="OMNIGENT_AUTH_ENABLED"):
+        resolve_auth_source()
 
 
 def test_resolve_auth_source_oidc_issuer_selects_oidc(
