@@ -7,9 +7,13 @@ Account deletion already removes a user's ``preferences`` rows.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import secrets
 import threading
+import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -31,6 +35,10 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
+from omnigent.util.session_list_cursor import SESSION_LIST_CURSOR_SLOTS
+from omnigent.util.session_list_cursor import (
+    is_private_session_list_cursor as is_private_session_list_cursor,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -42,6 +50,8 @@ _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
 MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
 # A stored session id is a short JSON string; readers stop past this.
 _MAX_MAIN_SESSION_VALUE_BYTES = 512
+_SESSION_LIST_CURSOR_PREFIX = "server.session_list_cursor.v1."
+_SESSION_LIST_CURSOR_TTL_SECONDS = 900
 
 
 def _decode_main_session_id(raw: bytes | str | memoryview | None) -> str | None:
@@ -74,6 +84,125 @@ class UserSettingsStore:
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.user_settings_store", immediate=True
         )
+
+    def save_session_list_cursors(
+        self, *, user_id: str | None, query: str, before: str | None, after: str | None
+    ) -> tuple[str | None, str | None]:
+        """Keep hidden list positions private in a bounded per-user slot."""
+        now = int(time.time())
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        keys = [
+            f"{_SESSION_LIST_CURSOR_PREFIX}{slot:02}" for slot in range(SESSION_LIST_CURSOR_SLOTS)
+        ]
+
+        def write(session: Session) -> tuple[str | None, str | None]:
+            require_active_account(session, user_id)
+            lock_key = _SESSION_LIST_CURSOR_PREFIX + "lock"
+            insert_preference_row_if_missing(
+                session, user_id=preference_user_id, key=lock_key, value="{}"
+            )
+            session.get(
+                SqlPreference,
+                (current_workspace_id(), preference_user_id, lock_key),
+                with_for_update=True,
+            )
+            rows = session.execute(
+                select(SqlPreference.key, type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key.in_(keys),
+                )
+            ).all()
+            expiries = {}
+            for key, raw in rows:
+                try:
+                    item = json.loads(decode(raw, max_decoded_bytes=4096) or "null")
+                    expiry = item.get("expires") if isinstance(item, dict) else None
+                    expiries[key] = expiry if type(expiry) is int else 0
+                except (ValueError, TypeError, zstandard.ZstdError):
+                    expiries[key] = 0
+            slot = min(
+                range(SESSION_LIST_CURSOR_SLOTS), key=lambda index: expiries.get(keys[index], 0)
+            )
+            tokens = {}
+            for direction, position in (("before", before), ("after", after)):
+                prefix = f"{slot:02x}{secrets.token_hex(9)}"
+                tokens[direction] = (
+                    prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12] if position else None
+                )
+            value = json.dumps(
+                {
+                    "digests": {
+                        direction: hashlib.sha256(token.encode()).hexdigest()
+                        for direction, token in tokens.items()
+                        if token is not None
+                    },
+                    "query": query,
+                    "before": before,
+                    "after": after,
+                    "expires": now + _SESSION_LIST_CURSOR_TTL_SECONDS,
+                },
+                separators=(",", ":"),
+            )
+            upsert_preference_row(session, user_id=preference_user_id, key=keys[slot], value=value)
+            return tokens["before"], tokens["after"]
+
+        return run_write_transaction(self._session_immediate, "save_session_list_cursor", write)
+
+    def resolve_session_list_cursor(
+        self,
+        token: str,
+        *,
+        user_id: str | None,
+        query: str | Callable[[str], str | None],
+        direction: str,
+        on_match: Callable[[], None] | None = None,
+    ) -> str | None:
+        """Notify a token digest match before checking its lifetime and gated query."""
+        try:
+            token = uuid.UUID(token).hex
+            slot = int(token[:2], 16)
+        except (ValueError, AttributeError):
+            return None
+        if slot >= SESSION_LIST_CURSOR_SLOTS or direction not in ("before", "after"):
+            return None
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("resolve_session_list_cursor") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == _SESSION_LIST_CURSOR_PREFIX + f"{slot:02}",
+                )
+            )
+        if raw is None:
+            return None
+        try:
+            value = json.loads(decode(raw, max_decoded_bytes=4096) or "null")
+            if (
+                not isinstance(value, dict)
+                or not isinstance(value.get("digests"), dict)
+                or not isinstance(value["digests"].get(direction), str)
+                or not secrets.compare_digest(
+                    value["digests"][direction], hashlib.sha256(token.encode()).hexdigest()
+                )
+            ):
+                return None
+            if on_match is not None:
+                on_match()
+            if type(value.get("expires")) is not int or value["expires"] <= int(time.time()):
+                return None
+            position = value.get(direction)
+            if not isinstance(position, str):
+                return None
+            expected_query = query(position) if callable(query) else query
+            return (
+                position
+                if isinstance(expected_query, str) and value.get("query") == expected_query
+                else None
+            )
+        except (ValueError, TypeError, zstandard.ZstdError):
+            return None
 
     def get_managed_memory_enabled(self, *, user_id: str | None, strict: bool = False) -> bool:
         """Return the workspace user's choice; an unset preference stays enabled."""

@@ -4,6 +4,11 @@ import { useAutoGrowTextarea } from "@/hooks/useAutoGrowTextarea";
 import type { ReplyQuote } from "@/lib/replyDraft";
 import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import { ComposerEngineInput } from "./ChatComposer";
+import {
+  REMOVE_QUOTE_BUTTON_CLASS,
+  REPLY_QUOTE_CARD_CLASS,
+  REPLY_QUOTE_TEXT_CLASS,
+} from "./replyQuoteCard";
 
 type TextInputProps = ComponentProps<typeof ComposerEngineInput>;
 
@@ -60,11 +65,8 @@ export function ReplyDraftBlocks({
               }}
             />
           )}
-          <div className="flex items-start gap-2" data-testid="composer-reply-quote">
-            <blockquote
-              className="min-w-0 flex-1 bg-muted/40 rounded-md border-l-2 border-l-primary/60 px-2 py-1.5 text-sm text-muted-foreground"
-              title={quote.text}
-            >
+          <div className={REPLY_QUOTE_CARD_CLASS} data-testid="composer-reply-quote">
+            <blockquote className={REPLY_QUOTE_TEXT_CLASS} title={quote.text}>
               <span className="block truncate">
                 {quote.text.length > 120 ? `${quote.text.slice(0, 120)}…` : quote.text}
               </span>
@@ -73,7 +75,7 @@ export function ReplyDraftBlocks({
               type="button"
               onClick={() => onRemove(quote.id)}
               disabled={disabled}
-              className="mt-0.5 shrink-0 rounded-full text-muted-foreground hover:text-foreground disabled:opacity-60"
+              className={REMOVE_QUOTE_BUTTON_CLASS}
               aria-label="Remove quote"
             >
               <XIcon className="size-3.5" />
