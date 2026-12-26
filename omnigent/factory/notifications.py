@@ -613,6 +613,9 @@ class FactoryNotifications:
         self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._mention_relays: OrderedDict[tuple[int, str, str], deque[float]] = OrderedDict()
+        self._mention_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
+            OrderedDict()
+        )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -1829,26 +1832,26 @@ class FactoryNotifications:
         event: TicketEvent,
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
-        # Without a session resolver, the outer retry guard is inactive.
+        # Standalone retries must not evict digest backoffs or delay a reserved review.
         retry_key = None
+        retry = None
         if (
-            self._resolve_sessions is None
-            and self._retry_at
+            self._mention_retry_at
             and event.kind == "comment"
             and _agent_authored(event)
+            and "@" in str(event.payload.get("text") or "")
             and AGENT_MENTIONS_KEY not in event.payload.get(BATCH_PAYLOAD_KEY, {})
+            and not event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route")
+            and await asyncio.to_thread(self._mentions_enabled)
         ):
             retry_key = self._singleton_retry_key(event)
-            if self._waiting_for_retry(
-                retry_key, event.created_at, {}
-            ) and await asyncio.to_thread(self._mentions_enabled):
+            retry = self._mention_retry_at.get(retry_key)
+            if retry and self._clock() < min(retry[1], event.created_at + PENDING_MAX_AGE_SECONDS):
                 return None
         result = await self._primary_event(project, event, load_roles)
         result = await self._agent_mentions(project, event, load_roles, result)
-        if retry_key is not None and (
-            result is not None or not self._waiting_for_retry(retry_key, event.created_at, {})
-        ):
-            self._forget_batch(retry_key)
+        if retry_key is not None and self._mention_retry_at.get(retry_key) == retry:
+            self._mention_retry_at.pop(retry_key, None)
         return result
 
     async def _primary_event(
@@ -2967,6 +2970,15 @@ class FactoryNotifications:
         # Every API reader must hide notification_batch before we can store claims.
         return self._agent_role_mentions_enabled() and self._batch_writes_enabled()
 
+    def _defer_mention(self, event: TicketEvent) -> None:
+        key = self._singleton_retry_key(event)
+        attempts = self._mention_retry_at.get(key, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._mention_retry_at[key] = (attempts, self._clock() + delay)
+        self._mention_retry_at.move_to_end(key)
+        if len(self._mention_retry_at) > CANDIDATE_CURSORS_MAX:
+            self._mention_retry_at.popitem(last=False)
+
     def _mention_candidates(
         self,
         project: Project,
@@ -3015,7 +3027,7 @@ class FactoryNotifications:
         stage = stages.get(ticket.stage_id)
         if stage is None or stage.is_complete:
             return invalidated
-        # Comments carry no stage snapshot. A later edit can invalidate the routing context.
+        # Comments carry no stage snapshot, so any later update invalidates optional routing.
         if ticket.next_event_position > event.position + 1:
             latest = self._runtime.tickets.latest_event(project.id, ticket.id, "updated")
             if latest and latest.position > event.position:
@@ -3122,10 +3134,15 @@ class FactoryNotifications:
                 load_roles or self._pass_roles_for(project),
             )
         except Exception:  # noqa: BLE001 - Optional routing must preserve the primary result.
-            _logger.warning("Optional routing unavailable for event %s", event.id)
-            if result is None:
-                self._defer_batch(self._singleton_retry_key(event))
-            return result
+            _logger.warning(
+                "Lost optional routing for project %s, ticket %s, event %s",
+                project.id,
+                event.ticket_id,
+                event.id,
+            )
+            if result is not None:
+                return result
+            prepared = observed, False, []
         if prepared is None:
             return result
         observed, standalone, candidates = prepared
@@ -3150,7 +3167,8 @@ class FactoryNotifications:
                     _logger.warning(
                         "Optional lookup unavailable for event %s, identity %s", event.id, role.id
                     )
-                    self._defer_batch(self._singleton_retry_key(event))
+                    if self._resolve_sessions is None:
+                        self._defer_mention(event)
                     return None
                 _logger.warning(
                     "Lost optional delivery for project %s, ticket %s, event %s, identity %s",
@@ -3163,10 +3181,17 @@ class FactoryNotifications:
                 deliveries.clear()
                 break
             except Exception:  # noqa: BLE001 - Lookup errors may contain private input.
-                _logger.warning("Optional lookup failed for event %s", event.id)
-                if result is None:
-                    self._defer_batch(self._singleton_retry_key(event))
-                return result
+                _logger.warning(
+                    "Lost optional lookup for project %s, ticket %s, event %s, identity %s",
+                    project.id,
+                    event.ticket_id,
+                    event.id,
+                    role.id,
+                )
+                if result is not None:
+                    return result
+                deliveries.clear()
+                break
             if session is not None:
                 deliveries[mention_delivery_id(event, session.id)] = _Delivery(session, text)
         if not deliveries and result is not None and not lost:

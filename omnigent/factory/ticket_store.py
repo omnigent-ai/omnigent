@@ -2831,8 +2831,10 @@ class SqlAlchemyProjectTicketStore:
                 return None
             metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
             route = metadata.get("immediate_route")
-            # Session lookups run outside the lock. Any change invalidates their exclusions.
-            if route != event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route"):
+            # A changed route invalidates recipient exclusions. An empty claim sends nothing.
+            if mention_ids and route != event.payload.get(BATCH_PAYLOAD_KEY, {}).get(
+                "immediate_route"
+            ):
                 return None
             if accepted:
                 saved = metadata.get(AGENT_MENTIONS_KEY, {})

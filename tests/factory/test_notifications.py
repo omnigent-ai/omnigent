@@ -2857,7 +2857,17 @@ async def test_worker_mentions_in_review(
 def _failed_specialist_read(
     board: _Board, session_id: str, *, fault: str = "driver"
 ) -> Iterator[None]:
+    failed_lookup = False
+
     def fail_read(_connection, _cursor, statement, _parameters, context, _many):
+        nonlocal failed_lookup
+        if (
+            fault == "claim"
+            and failed_lookup
+            and statement.startswith("UPDATE project_ticket_events")
+        ):
+            failed_lookup = False
+            raise OperationalError("UPDATE", {}, Exception("claim write failed"))
         if fault == "routing":
             if board.sent.attempts and "FROM project_tickets " in statement:
                 raise OperationalError("SELECT", {}, Exception("ticket read failed"))
@@ -2866,7 +2876,8 @@ def _failed_specialist_read(
             values.get("conversation_id") in (session_id, bytes.fromhex(session_id))
             for values in context.compiled_parameters or []
         ):
-            if fault == "lookup":
+            if fault in ("lookup", "claim"):
+                failed_lookup = True
                 raise ValueError("invalid session row")
             raise OperationalError("SELECT", {}, Exception("specialist read failed"))
 
@@ -3002,22 +3013,14 @@ async def test_standalone_mention_waits_for_lookup_backoff(board: _Board) -> Non
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
 
 
-@pytest.mark.parametrize("fault", ["driver", "routing", "lookup"])
+@pytest.mark.parametrize("fault", ["routing", "lookup", "claim"])
 @pytest.mark.asyncio
-async def test_mention_read_backoff_without_session_hook(board: _Board, fault: str) -> None:
-    """Even without a resolver, a failed optional read waits before another plan."""
-    held = fault != "driver"
-    if held:
-        project, ticket, author, reviewer = _legacy_review(board)
-        initial = [reviewer]
-    else:
-        project = board.project()
-        author = board.session(project)
-        ticket = board.ticket(project, author)
-        initial = []
+async def test_held_mention_failure_preserves_review_retry(board: _Board, fault: str) -> None:
+    """A refused session stays spent, but a replacement can take the very next poll."""
+    project, ticket, author, reviewer = _legacy_review(board)
     qa = board.role(project, "QA").active_session_id
     assert qa
-    start = now = time.time()
+    now = time.time()
     worker = FactoryNotifications(
         board.factory,
         board.sent,
@@ -3025,10 +3028,10 @@ async def test_mention_read_backoff_without_session_hook(board: _Board, fault: s
         batch_writes_enabled=lambda: True,
         agent_role_mentions_enabled=lambda: True,
     )
-    if held:
-        await worker.run_pass()
-        board.sent.attempts.clear()
-        board.sent.refused.update(initial)
+    await worker.run_pass()
+    board.sent.attempts.clear()
+    board.sent.turns.clear()
+    board.sent.refused.add(reviewer)
     [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
     event = change.events[0]
     with (
@@ -3038,29 +3041,94 @@ async def test_mention_read_backoff_without_session_hook(board: _Board, fault: s
         await worker.run_pass()
     saved = board.factory.tickets.notification_event(event)
     assert saved and saved.notification_state == NOTIFICATION_PENDING
-    assert ticket_store.AGENT_MENTIONS_KEY not in saved.payload.get(
-        ticket_store.BATCH_PAYLOAD_KEY, {}
+    metadata = saved.payload[ticket_store.BATCH_PAYLOAD_KEY]
+    assert metadata["immediate_route"] == {"current": None, "done": {reviewer: False}}
+    _assert_mention_budget(board, failure, 22 if fault == "routing" else 23, 3)
+    board.sent.refused.clear()
+    if fault == "claim":
+        assert ticket_store.AGENT_MENTIONS_KEY not in metadata
+        with _failed_specialist_read(board, qa, fault=fault):
+            for _ in range(2):
+                with recorded_statements(board.db_uri, own_work_only=True) as replay:
+                    await worker.run_pass()
+                _assert_mention_budget(board, replay, 22, 1)
+                assert board.factory.tickets.notification_event(event) == saved
+        with (
+            _failed_specialist_read(board, qa, fault="lookup"),
+            recorded_statements(board.db_uri, own_work_only=True) as recovered,
+        ):
+            await worker.run_pass()
+        _assert_mention_budget(board, recovered, 22, 1)
+        saved = board.factory.tickets.notification_event(event)
+        assert saved
+    assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY] == {}
+    with recorded_statements(board.db_uri, own_work_only=True) as replay:
+        await worker.run_pass()
+    _assert_mention_budget(board, replay, 18, 0)
+    assert board.sent.attempts == [reviewer] and not board.sent.turns
+    assert board.states(project, ticket) == [NOTIFICATION_PENDING]
+
+    roles = board.factory.identities.list_identities(project.id).items
+    replacement = board.session(project, next(r for r in roles if r.active_session_id == reviewer))
+    with recorded_statements(board.db_uri, own_work_only=True) as retry:
+        await worker.run_pass()
+    _assert_mention_budget(board, retry, 19, 3)
+    assert board.sent.attempts == [reviewer, replacement]
+    assert board.sent.to() == [replacement]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+@pytest.mark.asyncio
+async def test_mention_read_backoff_without_session_hook(board: _Board, rollback: bool) -> None:
+    """A standalone retry waits only while optional routing is enabled."""
+    project = board.project()
+    author = board.session(project)
+    ticket = board.ticket(project, author)
+    qa = board.role(project, "QA").active_session_id
+    assert qa
+    start = now = time.time()
+    enabled = True
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: enabled,
+        agent_role_mentions_enabled=lambda: enabled,
     )
-    assert board.sent.attempts == initial
-    for elapsed in (5, notifications.RETRY_SECONDS - 1):
+    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+    event = change.events[0]
+    with (
+        _failed_specialist_read(board, qa),
+        recorded_statements(board.db_uri, own_work_only=True) as failure,
+    ):
+        await worker.run_pass()
+    _assert_mention_budget(board, failure, 16, 0)
+    saved = board.factory.tickets.notification_event(event)
+    assert saved == event and not worker._retry_at
+    assert [
+        e.id for e in board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    ] == [event.id]
+    for elapsed in (5, 10, notifications.RETRY_SECONDS - 1):
         now = start + elapsed
         with recorded_statements(board.db_uri, own_work_only=True) as poll:
             await worker.run_pass()
         with recorded_statements(board.db_uri, own_work_only=True) as waiting:
-            assert await worker._event_or_backoff(project, saved) is None
-        assert not waiting and board.sent.attempts == initial
+            assert await worker._event_or_backoff(project, event) is None
+        assert not waiting and not board.sent.attempts
         _assert_mention_budget(board, poll, 12, 0)
-    now = start + notifications.RETRY_SECONDS
+    if rollback:
+        enabled = False
+    else:
+        now = start + notifications.RETRY_SECONDS
     with recorded_statements(board.db_uri, own_work_only=True) as retry:
         await worker.run_pass()
-    assert board.sent.attempts == [*initial, qa]
-    assert board.states(project, ticket) == [NOTIFICATION_PENDING if held else NOTIFICATION_QUEUED]
+    _assert_mention_budget(board, retry, 12 if rollback else 20, 1 if rollback else 3)
+    assert board.states(project, ticket) == [
+        NOTIFICATION_SKIPPED if rollback else NOTIFICATION_QUEUED
+    ]
     await worker.run_pass()
-    assert board.sent.attempts == [*initial, qa]
-    _assert_mention_budget(
-        board, failure, {"routing": 21, "lookup": 22, "driver": 16}[fault], 2 if held else 0
-    )
-    _assert_mention_budget(board, retry, 24 if held else 20, 1 if held else 3)
+    assert board.sent.attempts == ([] if rollback else [qa])
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["delivered", "held"])
@@ -3071,7 +3139,7 @@ async def test_mention_read_backoff_without_session_hook(board: _Board, fault: s
 async def test_review_context_change_during_delivery_skips_mentions(
     board: _Board, stage: str | None, held: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Ticket moves and revocations during primary delivery invalidate optional work."""
+    """Missing or complete stages, later updates and lost access invalidate optional work."""
     project, ticket, author, reviewer = _legacy_review(board)
     board.role(project, "QA")
     board.share(project, EDITOR, LEVEL_EDIT)
