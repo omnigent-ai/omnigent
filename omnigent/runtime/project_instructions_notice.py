@@ -6,19 +6,26 @@ from pathlib import Path
 CAP_PROJECT_INSTRUCTION_REFRESH = "project_instruction_refresh"
 
 SAVED_OUTPUT_PREVIEW_NOTICE = "If this is a saved-output preview, read the whole saved file now."
+_PRESERVED_CONTEXT_NOTICE = "in your system prompt and launch context; the rest still applies. "
+_SAVED_OUTPUT_PREVIEW_SUFFIX = SAVED_OUTPUT_PREVIEW_NOTICE + "\n\n"
 PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
-    "Omnigent: this session's project instructions changed after it launched. "
-    "The current versions below replace the earlier mandate, role charter or persona, "
-    "and related guidance. Follow them from now on. " + SAVED_OUTPUT_PREVIEW_NOTICE + "\n\n"
+    "Omnigent: this session's guidance changed after it launched. "
+    "The current text below replaces only the matching guidance Omnigent supplied earlier "
+    + _PRESERVED_CONTEXT_NOTICE
+    + "Follow it from now on. "
+    + _SAVED_OUTPUT_PREVIEW_SUFFIX
 )
 PROJECT_INSTRUCTIONS_REMOVED_NOTICE = (
-    PROJECT_INSTRUCTIONS_UPDATED_NOTICE + "The project instructions have been removed."
+    "Omnigent: the guidance Omnigent supplied earlier, at launch or in a later notice, "
+    "no longer applies " + _PRESERVED_CONTEXT_NOTICE + _SAVED_OUTPUT_PREVIEW_SUFFIX
 )
 PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. The current "
     "versions below replace the matching mandate, role charter or persona, and related "
-    "guidance in your system prompt and launch context; the rest still applies. Follow "
-    "them from now on. " + SAVED_OUTPUT_PREVIEW_NOTICE + "\n\n"
+    "guidance "
+    + _PRESERVED_CONTEXT_NOTICE
+    + "Follow them from now on. "
+    + _SAVED_OUTPUT_PREVIEW_SUFFIX
 )
 
 
@@ -38,8 +45,10 @@ def deliver_claude_instructions_update(bridge_dir: Path, text: str | None) -> No
 
     update = compose_project_instructions_update(text)
     write_instructions_update(bridge_dir, update)
-    startup = PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + update.removeprefix(
-        PROJECT_INSTRUCTIONS_UPDATED_NOTICE
+    startup = (
+        PROJECT_INSTRUCTIONS_SESSION_START_NOTICE + text
+        if text
+        else PROJECT_INSTRUCTIONS_REMOVED_NOTICE
     )
     # A failure here propagates, so delivery stays pending and the next turn retries.
     write_startup_instructions_update(bridge_dir, startup)

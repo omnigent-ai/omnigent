@@ -19,14 +19,83 @@ from omnigent.runner import session_instructions as instructions
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.runner.session_instructions_refresh import refresh_only
 from omnigent.runtime.project_instructions_notice import (
+    PROJECT_INSTRUCTIONS_REMOVED_NOTICE,
     PROJECT_INSTRUCTIONS_SESSION_START_NOTICE,
+    PROJECT_INSTRUCTIONS_UPDATED_NOTICE,
+    SAVED_OUTPUT_PREVIEW_NOTICE,
     compose_project_instructions_update,
+    deliver_claude_instructions_update,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.native_bridge import isolate_native_bridge_roots
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient, _sse
 from tests.runner.helpers import make_test_terminal_instance
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [PROJECT_INSTRUCTIONS_UPDATED_NOTICE, PROJECT_INSTRUCTIONS_REMOVED_NOTICE],
+    ids=["update", "removal"],
+)
+def test_instruction_notices_preserve_the_rest_of_the_context(notice: str) -> None:
+    assert "in your system prompt and launch context; the rest still applies." in notice
+    assert SAVED_OUTPUT_PREVIEW_NOTICE in notice
+
+
+def test_instruction_notices_only_change_previously_supplied_guidance() -> None:
+    notice = PROJECT_INSTRUCTIONS_REMOVED_NOTICE.lower()
+    assert "guidance omnigent supplied earlier, at launch or in a later notice" in notice
+    assert "no longer applies" in notice
+    for term in ("mandate", "charter", "persona", "project instructions"):
+        assert term not in notice
+    assert (
+        "replaces only the matching guidance Omnigent supplied earlier"
+        in PROJECT_INSTRUCTIONS_UPDATED_NOTICE
+    )
+
+
+def test_session_start_notice_keeps_its_exact_text() -> None:
+    assert PROJECT_INSTRUCTIONS_SESSION_START_NOTICE == (
+        "Omnigent: this session's project instructions changed after it launched. The current "
+        "versions below replace the matching mandate, role charter or persona, and related "
+        "guidance in your system prompt and launch context; the rest still applies. Follow "
+        "them from now on. If this is a saved-output preview, read the whole saved file now.\n\n"
+    )
+
+
+@pytest.mark.parametrize("text", [None, ""], ids=["missing", "empty"])
+def test_removal_delivery_stays_retryable_until_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str | None
+) -> None:
+    isolate_native_bridge_roots(tmp_path / "bridges", monkeypatch)
+    for state in ("_latest", "_given", "_pending"):
+        monkeypatch.setattr(instructions, state, {})
+    session_id = "conv_removal"
+    bridge_dir = bridge.prepare_bridge_dir(session_id, workspace=tmp_path)
+    instructions.remember_given_instructions(session_id, "Earlier guidance.")
+    instructions.remember_session_instructions(session_id, "")
+    for _ in range(2):
+        assert (
+            instructions.session_instructions_update(session_id)
+            == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        )
+        instructions.mark_delivery_unresolved(session_id)
+        deliver_claude_instructions_update(bridge_dir, text)
+        instructions.remember_pending_instructions(session_id, None)
+        pending_file = bridge_dir / bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE
+        assert pending_file.read_text() == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        assert (
+            bridge_dir / bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE
+        ).read_text() == PROJECT_INSTRUCTIONS_REMOVED_NOTICE
+        # A cancelled turn can consume the notice without accepting the removal.
+        pending_file.unlink()
+        assert instructions._given[session_id] == "Earlier guidance."
+        assert instructions._pending[session_id] is None
+    instructions.remember_given_instructions(session_id, None)
+    assert instructions._given[session_id] is None
+    assert session_id not in instructions._pending
+    assert instructions.session_instructions_update(session_id) is None
 
 
 @pytest.mark.parametrize(
