@@ -10,6 +10,14 @@ import {
   permissionModeConcept,
 } from "./nativeHarnessModes";
 
+it.each(["constructor", "__proto__", "toString"])(
+  "preserves an unregistered harness id %s",
+  (id) => {
+    expect(canonicalNativeHarness(id)).toBe(id);
+    expect(harnessAccountKey(id)).toBe(id);
+  },
+);
+
 describe("genieCreatePermissionMode", () => {
   it.each([
     ["ask-for-approval", "ask-for-approval"],
