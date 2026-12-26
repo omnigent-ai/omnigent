@@ -1671,12 +1671,12 @@ async def test_model_override_skipped_when_agent_has_no_model_option() -> None:
     **What breaks if this fails**: every turn sends a doomed request to agents
     that simply don't support switching (goose, kilocode, …).
     """
-    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex = AcpExecutor(AcpAgentConfig(command="x", model="some-model"))
     ex._handle_session_update(
         {"sessionUpdate": "config_option_update", "configOptions": [{"id": "mode"}]}
     )
     ex._rpc = AsyncMock()  # type: ignore[assignment]
-    await ex._apply_model_override("s1", "some-model")
+    await ex._apply_model_override("s1", None)
     ex._rpc.assert_not_awaited()
     assert ex._model_switch_supported is False
 
@@ -1684,31 +1684,31 @@ async def test_model_override_skipped_when_agent_has_no_model_option() -> None:
 @pytest.mark.asyncio
 async def test_model_override_rejection_latches_off_and_does_not_raise() -> None:
     """
-    A rejected switch is logged and disabled, never fatal.
+    A rejected optional default is logged and not retried, never fatal.
 
     **What breaks if this fails**: an agent that doesn't implement
     ``session/set_config_option`` fails the whole turn instead of answering on
     the model it already has.
     """
-    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex = AcpExecutor(AcpAgentConfig(command="x", model="m2"))
     ex._handle_session_update(_model_option("m1"))
     ex._rpc = AsyncMock(return_value={"error": {"code": -32601, "message": "unsupported"}})  # type: ignore[assignment]
 
-    await ex._apply_model_override("s1", "m2")
+    await ex._apply_model_override("s1", None)
     assert ex._model_switch_supported is False
     assert ex._active_model == "m1"  # unchanged
 
-    # Latched off: a later turn must not retry.
+    # Latched off: another default-only turn must not retry.
     ex._rpc.reset_mock()
-    await ex._apply_model_override("s1", "m3")
+    await ex._apply_model_override("s1", None)
     ex._rpc.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_model_override_trusts_echoed_value_over_request() -> None:
     """
-    When the agent echoes a ``currentValue`` that differs from the request, we
-    record the echo — not the request.
+    When an optional default switch echoes a different ``currentValue``, record
+    the echo instead of the request.
 
     An agent may normalize the id or silently keep its current model while still
     returning success. ``currentValue`` is the only trustworthy record, so
@@ -1719,7 +1719,7 @@ async def test_model_override_trusts_echoed_value_over_request() -> None:
     never switched to, so a later ``/model`` for the requested id is wrongly
     skipped as already-active.
     """
-    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex = AcpExecutor(AcpAgentConfig(command="x", model="gemini-3-1-pro-low"))
     ex._handle_session_update(_model_option("swe-1-7-medium"))
 
     async def fake_rpc(method, params, timeout=30.0):
@@ -1727,7 +1727,7 @@ async def test_model_override_trusts_echoed_value_over_request() -> None:
         return {"result": {"configOptions": [{"id": "model", "currentValue": "gemini-3-1-pro"}]}}
 
     ex._rpc = fake_rpc  # type: ignore[assignment]
-    await ex._apply_model_override("s1", "gemini-3-1-pro-low")
+    await ex._apply_model_override("s1", None)
 
     # Echo wins over the request.
     assert ex._active_model == "gemini-3-1-pro"
@@ -1862,30 +1862,33 @@ async def test_configured_model_applies_when_the_turn_names_none() -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_model_rejection_latches_off_and_does_not_raise() -> None:
+async def test_set_model_default_rejection_does_not_block_explicit_pick() -> None:
     """
-    A rejected ``session/set_model`` never fails the turn, and is not retried.
+    A rejected catalog default does not fail the turn or block explicit picks.
 
     **What breaks if this fails**: an agent that cannot switch models loses the
     turn entirely instead of answering on the model it already has.
     """
-    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex = AcpExecutor(AcpAgentConfig(command="x", model="bogus/model"))
     ex._note_session_models(_models_result("vendor/default", "vendor/default"))
     calls: list[str] = []
 
     async def failing_rpc(method, params, timeout=30.0):
         calls.append(method)
-        return {"error": {"message": "unknown model"}}
+        return {"error": {"message": "unknown model"}} if len(calls) == 1 else {"result": {}}
 
     ex._rpc = failing_rpc  # type: ignore[assignment]
-    await ex._apply_model_override("s1", "bogus/model")
+    await ex._apply_model_override("s1", None)
 
     assert ex._model_switch_supported is False
     assert ex._active_model == "vendor/default"
 
-    # Latched off: a later turn does not retry.
-    await ex._apply_model_override("s1", "another/model")
+    # Later default-only turns do not retry, but an explicit pick still can.
+    await ex._apply_model_override("s1", None)
     assert calls == ["session/set_model"]
+    await ex._apply_model_override("s1", "another/model")
+    assert calls == ["session/set_model", "session/set_model"]
+    assert ex._active_model == "another/model"
 
 
 @pytest.mark.asyncio
@@ -2815,22 +2818,33 @@ async def test_model_override_allowed_within_curated_list() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["rpc-error", "no-option", "different-echo", "timeout"])
-async def test_curated_model_failure_stops_before_prompt_and_remains_retryable(
+@pytest.mark.parametrize(
+    ("selection", "failure"),
+    [
+        (selection, failure)
+        for selection in ("curated", "uncurated")
+        for failure in ("rpc-error", "no-option", "different-echo", "timeout")
+    ]
+    + [("catalog", "rpc-error")],
+)
+async def test_explicit_model_failure_stops_before_prompt_and_remains_retryable(
+    selection: str,
     failure: str,
 ) -> None:
-    """An unsuccessful selection must never send the turn on the previous model."""
-    ex = AcpExecutor(
-        AcpAgentConfig(command="x", available_models=("model-a", "model-b"), omnigent_mcp=False)
-    )
+    """An unsuccessful explicit pick must never send the turn on the previous model."""
+    available = ("model-a", "model-b") if selection == "curated" else ()
+    ex = AcpExecutor(AcpAgentConfig(command="x", available_models=available, omnigent_mcp=False))
     ex._proc = type("P", (), {"returncode": None})()  # type: ignore[assignment]
     ex._reader_task = Mock(spec=asyncio.Task)
     ex._reader_task.done.return_value = False
     ex._initialized = True
     ex._session_id = "s1"
     ex._handle_session_update(_model_option("model-a"))
+    if selection == "catalog":
+        ex._note_session_models(_models_result("model-a", "model-a", "model-b"))
     if failure == "no-option":
         ex._config_option_ids = {"mode"}
+        ex._model_config_option_id = None
     ex._send = AsyncMock()  # type: ignore[method-assign]
     response = (
         {"result": {"configOptions": [{"id": "model", "currentValue": "model-a"}]}}
@@ -2860,8 +2874,10 @@ async def test_curated_model_failure_stops_before_prompt_and_remains_retryable(
     assert ex._session_id == "s1"
     assert ex._model_switch_supported
     assert ex._active_model == (None if failure == "timeout" else "model-a")
+    if failure == "no-option":
+        ex._rpc.assert_not_awaited()
 
-    ex._config_option_ids = {"model"}
+    ex._handle_session_update(_model_option("model-a"))
     ex._rpc = AsyncMock(
         return_value={
             "result": {
