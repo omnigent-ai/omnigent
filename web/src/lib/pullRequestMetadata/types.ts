@@ -113,9 +113,22 @@ export interface FieldStamp {
   source: "read" | "write";
 }
 
+export type ReviewDecision = "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
+
+/**
+ * GitHub's review decision, read by a cold fill together with the reviews, and the head it was
+ * read for; null where no review rule applies. Kept beside `data`, which older loads hold to a
+ * closed set of keys, so an entry with it still loads there.
+ */
+export interface ReviewDecisionRead {
+  decision: ReviewDecision | null;
+  headSha: string;
+}
+
 export interface CatalogEntry {
   key: CatalogKey;
   data: PullRequestMetadata;
+  reviewDecision?: ReviewDecisionRead;
   setAt: Partial<Record<CatalogField, FieldStamp>>;
   validators: Partial<Record<ValidatorGroup, GroupValidators>>;
   /** Host `read_at` of the last answer that confirmed each group, changed or `304`. */

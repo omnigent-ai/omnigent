@@ -45,11 +45,14 @@ FIELD_SELECTIONS: dict[int, str] = {
         "reviewRequests(first: 40) { totalCount nodes { requestedReviewer { __typename"
         " ... on User { login } ... on Team { combinedSlug } } } }"
         " latestReviews(first: 20) { totalCount nodes { state author { login } } }"
+        " reviewDecision"
     ),
     pb.PULL_REQUEST_LIST_FIELD_LABELS: "labels(first: 10) { totalCount nodes { name color } }",
 }
 
 _REVIEW_STATES = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"})
+# GitHub's review decision; null where no review rule applies.
+_REVIEW_DECISIONS = frozenset({"APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"})
 _RATE_LIMIT = re.compile(r"\brate limit", re.IGNORECASE)
 _SSO = re.compile(r"\b(?:SAML|SSO)\b", re.IGNORECASE)
 
@@ -84,7 +87,10 @@ _REVIEW_REQUESTS = 2 * revalidate.MAX_REVIEWERS
 
 
 def _reviewers(node: dict[str, Any]) -> dict[str, Any]:
-    """Requested users and teams, as a revalidation's ``pull`` gives them, and latest reviews."""
+    """Requested users and teams, as a revalidation's ``pull`` gives them, and latest reviews.
+
+    GitHub's review decision is read with the reviews, so it's exactly as fresh as they are.
+    """
     users: list[str] = []
     teams: list[str] = []
     requests = node.get("reviewRequests")
@@ -106,6 +112,7 @@ def _reviewers(node: dict[str, Any]) -> dict[str, Any]:
         if state in _REVIEW_STATES and login is not None:
             reviews.append({"login": login, "state": state})
     cap = revalidate.MAX_REVIEWERS
+    decision = node.get("reviewDecision")
     return {
         "requested_reviewers": users[:cap],
         "requested_teams": teams[:cap],
@@ -114,6 +121,7 @@ def _reviewers(node: dict[str, Any]) -> dict[str, Any]:
         ),
         "reviews": reviews,
         "reviews_truncated": _total(latest) > cap,
+        "review_decision": decision if decision in _REVIEW_DECISIONS else None,
     }
 
 

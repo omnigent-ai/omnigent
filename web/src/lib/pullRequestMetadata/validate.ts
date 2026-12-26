@@ -11,6 +11,7 @@ import {
   type FieldStamp,
   type GroupValidators,
   type PullRequestMetadata,
+  type ReviewDecisionRead,
   type ValidatorGroup,
 } from "./types";
 
@@ -32,6 +33,7 @@ const REPOSITORY = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
 const STATES = new Set(["OPEN", "CLOSED", "MERGED"]);
 const REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED"]);
 const ROLLUPS = new Set(["passing", "failing", "pending"]);
+const REVIEW_DECISIONS = new Set(["APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"]);
 
 type Check = (value: unknown) => boolean;
 
@@ -163,6 +165,17 @@ function validValidators(group: ValidatorGroup, value: unknown): value is GroupV
   return validEntityTag(validators.etag);
 }
 
+/** A review decision as a cold fill records it: GitHub's value or null, and a head. */
+export function validReviewDecision(value: unknown): value is ReviewDecisionRead {
+  const read = record(value);
+  return (
+    !!read &&
+    (read.decision === null || REVIEW_DECISIONS.has(read.decision as string)) &&
+    isString(read.headSha) &&
+    SHA.test(read.headSha as string)
+  );
+}
+
 /** Whether `data` names the pull request `pr` keys, on the reader's GitHub host. */
 function samePullRequest(data: PullRequestMetadata, pr: string, githubHost: string): boolean {
   const parsed = parseCodeHostPullRequestUrl(data.url, [githubHost]);
@@ -210,9 +223,14 @@ export function parseStoredEntry(value: unknown): CatalogEntry | null {
   if (entry.status !== "found" && entry.status !== "missing") return null;
   if (entry.missingAt !== undefined && !isTime(entry.missingAt)) return null;
   if (!isTime(entry.lastUsedAt)) return null;
+  // Only this key is dropped when it's malformed, as one a later version may shape otherwise.
+  const reviewDecision = validReviewDecision(entry.reviewDecision)
+    ? { decision: entry.reviewDecision.decision, headSha: entry.reviewDecision.headSha }
+    : undefined;
   return {
     key: { pr: key.pr as string, reader: key.reader as CatalogReader },
     data: entry.data,
+    ...(reviewDecision ? { reviewDecision } : {}),
     setAt: setAt as CatalogEntry["setAt"],
     validators: validators as CatalogEntry["validators"],
     confirmedAt: confirmedAt as CatalogEntry["confirmedAt"],
