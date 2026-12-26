@@ -35,6 +35,20 @@ def test_new_certificates_verify_with_a_lagging_clock(tmp_path: Path) -> None:
     assert verifier.verify(cert, []) == [cert, ca_cert]
 
 
+def test_host_cert_verifies_for_hostname_longer_than_common_name_limit(tmp_path: Path) -> None:
+    """A hostname over the 64-character Common Name limit still gets a verifiable certificate."""
+    hostname = "a" * 60 + ".example.com"
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    ca_cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    cert_pem, _ = HostCertCache(cert_path, key_path)._get_or_create(hostname)
+    cert = x509.load_pem_x509_certificate(cert_pem)
+    verifier = (
+        PolicyBuilder().store(Store([ca_cert])).build_server_verifier(x509.DNSName(hostname))
+    )
+
+    assert verifier.verify(cert, []) == [cert, ca_cert]
+
+
 def test_host_cert_cache_rejects_unsupported_ca_key(tmp_path: Path) -> None:
     """Ed25519 CAs fail early because leaf signing uses SHA-256."""
     key = ed25519.Ed25519PrivateKey.generate()
