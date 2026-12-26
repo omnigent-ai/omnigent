@@ -11219,6 +11219,7 @@ def _build_policy_engine_from_spec_impl(
     automation_owner: str | None = None,
     automation_task: Any = None,
     automation_delete_review: bool = False,
+    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
 
@@ -11249,6 +11250,7 @@ def _build_policy_engine_from_spec_impl(
         automation_owner=automation_owner,
         automation_task=automation_task,
         automation_delete_review=automation_delete_review,
+        ancestry=ancestry,
     )
 
 

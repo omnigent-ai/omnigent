@@ -13815,6 +13815,7 @@ async def _evaluate_policy_with_fresh_engine(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_delete_review: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
     automation_kwargs: dict[str, Any] = {}
@@ -13831,6 +13832,7 @@ async def _evaluate_policy_with_fresh_engine(
             conversation_store,
             conv,
             ctx,
+            ancestry=ancestry,
             **automation_kwargs,
         )
         # The evaluation's label and session-state writes are store transactions:
@@ -13849,6 +13851,7 @@ def _build_policy_engine_for_context(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_delete_review: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> PolicyEngine:
     """
     Build a fresh engine; read an unread tool result only if it could see it.
@@ -13860,6 +13863,8 @@ def _build_policy_engine_for_context(
     :param ctx: The context the engine is built to evaluate. When its content is
         an :class:`_UnreadToolResult` and a policy of the new engine could see
         it, the runner's reply is parsed into it here, before evaluation.
+    :param ancestry: Rows the request's access check already loaded, by id. Passed
+        only when given, so callers without one build as before.
     :returns: The engine.
     """
     automation_kwargs: dict[str, Any] = {}
@@ -13869,11 +13874,13 @@ def _build_policy_engine_for_context(
         automation_kwargs["automation_task"] = ctx.automation_task
     if automation_delete_review:
         automation_kwargs["automation_delete_review"] = True
+    ancestry_kwargs: dict[str, Any] = {} if ancestry is None else {"ancestry": ancestry}
     engine = _build_policy_engine_from_spec(
         spec,
         session_id,
         conversation_store,
         conv,
+        **ancestry_kwargs,
         **automation_kwargs,
     )
     if isinstance(ctx.content, _UnreadToolResult) and _tool_result_policy_may_fire(
@@ -17438,6 +17445,7 @@ async def _forward_runner_mcp_output(
     tool_name: str,
     arguments: dict[str, Any],
     actor: dict[str, str] | None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> Response | tuple[dict[str, Any], PolicyEngine, PolicyResult] | None:
     """
     Run the TOOL_RESULT phase and relay the runner's string when nothing reads it.
@@ -17459,6 +17467,7 @@ async def _forward_runner_mcp_output(
     :param tool_name: The namespaced tool name, e.g. ``"github__search"``.
     :param arguments: The arguments the runner ran the tool with.
     :param actor: Policy principal, as for the TOOL_CALL phase.
+    :param ancestry: The request's loaded ancestor rows, as for the TOOL_CALL phase.
     :returns: The JSON-RPC response when relayed; ``(exec_data, engine, result)``
         when the reply was parsed and evaluated, for the caller to finish; or
         ``None`` when the caller has to parse and evaluate itself (the phase
@@ -17473,7 +17482,7 @@ async def _forward_runner_mcp_output(
         actor=actor,
     )
     engine, result = await _evaluate_policy_with_fresh_engine(
-        session_id, spec, conversation_store, conv, ctx
+        session_id, spec, conversation_store, conv, ctx, ancestry=ancestry
     )
     if unread.exec_data is not None:
         return unread.exec_data, engine, result
@@ -17923,7 +17932,13 @@ async def _handle_mcp_tools_call(
             actor=actor,
         )
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, retry_ctx, **automation_context
+            session_id,
+            spec,
+            conversation_store,
+            conv,
+            retry_ctx,
+            ancestry=ancestry,
+            **automation_context,
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
@@ -17986,7 +18001,13 @@ async def _handle_mcp_tools_call(
             actor=actor,
         )
         engine, call_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, call_ctx, **automation_context
+            session_id,
+            spec,
+            conversation_store,
+            conv,
+            call_ctx,
+            ancestry=ancestry,
+            **automation_context,
         )
         if any(engine.spec_for(name) is None for name in required_policies):
             return _mcp_error_response(rpc_id, -32000, _unguarded_call_message(namespaced_name))
@@ -18163,6 +18184,7 @@ async def _handle_mcp_tools_call(
                 tool_name=namespaced_name,
                 arguments=arguments,
                 actor=actor,
+                ancestry=ancestry,
             )
             if isinstance(forwarded, Response):
                 return forwarded
@@ -18285,7 +18307,7 @@ async def _handle_mcp_tools_call(
     )
     if tool_result_verdict is None:
         engine, result_policy = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, result_ctx
+            session_id, spec, conversation_store, conv, result_ctx, ancestry=ancestry
         )
     else:
         result_policy = tool_result_verdict

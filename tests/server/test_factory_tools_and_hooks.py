@@ -222,8 +222,8 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
     if needs_approval:
         evaluate = orchestration._evaluate_policy_with_fresh_engine
 
-        async def ask(session_id, spec, store, conv, context):
-            engine, result = await evaluate(session_id, spec, store, conv, context)
+        async def ask(session_id, spec, store, conv, context, **kwargs):
+            engine, result = await evaluate(session_id, spec, store, conv, context, **kwargs)
             if context.phase == Phase.TOOL_CALL:
                 result = PolicyResult(action=PolicyAction.ASK, reason="Review the call")
             return engine, result
