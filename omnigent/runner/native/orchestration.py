@@ -3620,6 +3620,8 @@ async def _post_native_launch_notice(
     server_client: httpx.AsyncClient | None,
     code: str,
     notice: str,
+    title: str | None = None,
+    remediation: str | None = None,
 ) -> None:
     """Surface an informational launch notice (e.g. an ignored effort setting).
 
@@ -3631,23 +3633,22 @@ async def _post_native_launch_notice(
     :param server_client: Runner Omnigent server client (``None`` in tests).
     :param code: Stable notice code, e.g. ``"pi_native_effort_ignored"``.
     :param notice: The user-facing notice text to surface.
+    :param title: Optional card headline; the web UI otherwise shows "Notice".
+    :param remediation: Optional next step the card shows after the notice.
     """
     if server_client is None:
         return
+    item_data = {"source": "execution", "code": code, "message": notice, "level": "info"}
+    if title is not None:
+        item_data["title"] = title
+    if remediation is not None:
+        item_data["remediation"] = remediation
     try:
         resp = await server_client.post(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
             json={
                 "type": "external_conversation_item",
-                "data": {
-                    "item_type": "error",
-                    "item_data": {
-                        "source": "execution",
-                        "code": code,
-                        "message": notice,
-                        "level": "info",
-                    },
-                },
+                "data": {"item_type": "error", "item_data": item_data},
             },
             timeout=30.0,
         )
@@ -6925,6 +6926,7 @@ async def _auto_create_codex_terminal(
             subagent_router=_codex_router,
             turn_router=_codex_turn_router,
             relaunch_terminal=relaunch_terminal,
+            server_client=server_client,
         )
         if launch_config.external_session_id is None
         else _codex_forward_known_thread(
@@ -7240,6 +7242,22 @@ async def _run_codex_forwarder_with_hook_review(
                 await review_task
 
 
+async def _post_codex_sign_in_pending_notice(
+    session_id: str, server_client: httpx.AsyncClient | None
+) -> None:
+    """Tell the chat that Codex waits for a launcher sign-in, before any message fails on it."""
+    from omnigent.harnesses.diagnostics import SIGN_IN_RESEND_STEP, sign_in_next_step
+
+    await _post_native_launch_notice(
+        session_id=session_id,
+        server_client=server_client,
+        code="databricks_sign_in_pending",
+        title="Sign in to Databricks to start Codex",
+        notice="Codex is waiting for a sign-in in this session's terminal.",
+        remediation=sign_in_next_step("Codex").replace(SIGN_IN_RESEND_STEP, "."),
+    )
+
+
 async def _codex_discover_thread_and_forward(
     *,
     session_id: str,
@@ -7257,6 +7275,7 @@ async def _codex_discover_thread_and_forward(
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
+    server_client: httpx.AsyncClient | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
@@ -7312,6 +7331,8 @@ async def _codex_discover_thread_and_forward(
     :param turn_router: First-message routing endpoint this launch
         started, torn down alongside the subagent one.
     :param relaunch_terminal: Forwarded to :func:`supervise_forwarder`.
+    :param server_client: Runner Omnigent server client the chat's sign-in
+        notice is posted on, or ``None`` to post none.
     """
     from omnigent.harnesses.codex_native.bridge import (
         CODEX_NATIVE_DIRECT_THREAD_START_TIMEOUT_SECONDS,
@@ -7412,6 +7433,8 @@ async def _codex_discover_thread_and_forward(
                         waited_seconds=time.monotonic() - discovery_started_at,
                     )
                     startup_pending_recorded = True
+                    if sign_in_recorded:
+                        await _post_codex_sign_in_pending_notice(session_id, server_client)
                     continue
                 # Expected failure modes of wait_for_thread_started: the TUI exited
                 # at startup, or the event stream ended before a thread was

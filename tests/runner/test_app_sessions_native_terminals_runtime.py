@@ -4817,9 +4817,10 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     A stable sign-in prompt on the pane is recorded as soon as it is seen, not at the budget.
 
     The chat turn fails fast on the record, so the card with the sign-in step
-    appears seconds after the send instead of two minutes later. Ordinary
-    startup output is never mistaken for a prompt: that pane still waits for
-    the full budget before the generic pending cause is recorded.
+    appears seconds after the send instead of two minutes later, and the chat
+    says so before any message is sent. Ordinary startup output is never
+    mistaken for a prompt: that pane still waits for the full budget before
+    the generic pending cause is recorded, and posts no notice.
     """
     from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
     from omnigent.runner.app import (
@@ -4833,6 +4834,7 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
     at_deadline: list[codex_native_bridge.CodexStartupFailure | None] = []
     pending_seen: list[codex_native_bridge.CodexStartupFailure | None] = []
     record_at_forwarding: list[str | None] = []
+    posted_items: list[dict[str, Any]] = []
     real_async_client = httpx.AsyncClient
 
     def _mock_client(**kwargs: Any) -> httpx.AsyncClient:
@@ -4841,6 +4843,14 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
             transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
             **kwargs,
         )
+
+    def _record_event(request: httpx.Request) -> httpx.Response:
+        posted_items.append(json.loads(request.content)["data"]["item_data"])
+        return httpx.Response(200, json={})
+
+    server_client = real_async_client(
+        base_url="http://server.example", transport=httpx.MockTransport(_record_event)
+    )
 
     async def _fake_wait(*_args: object, **kwargs: object) -> str:
         wait_calls.append(kwargs)
@@ -4902,11 +4912,13 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
                 app_server=app_server,  # type: ignore[arg-type]
                 terminal_instance=terminal,  # type: ignore[arg-type]
                 thread_start_timeout_seconds=120.0,
+                server_client=server_client,
             ),
             timeout=10.0,
         )
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
+        await server_client.aclose()
 
     # The budgeted wait, then the open-ended one once the cause is recorded.
     assert wait_calls == [{"timeout": 120.0}, {"timeout": None}]
@@ -4917,9 +4929,15 @@ async def test_codex_discover_thread_and_forward_records_a_sign_in_prompt_before
         assert terminal.reads >= 3
         assert at_deadline == []
         assert pending.code == "databricks_sign_in_pending"
+        (notice,) = posted_items
+        assert notice["code"] == "databricks_sign_in_pending"
+        assert notice["level"] == "info"
+        # Nothing was sent yet, so the step must not ask for a resend.
+        assert notice["remediation"].endswith("once the sign-in completes.")
     else:
         assert at_deadline == [None]
         assert pending.code == "agent_startup_pending"
+        assert posted_items == []
     # The thread start cleared the record either way.
     assert record_at_forwarding == [None]
 

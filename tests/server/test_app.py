@@ -3269,20 +3269,26 @@ async def test_on_runner_connect_defers_idle_tree_initialization_until_demand(
 
 
 @pytest.mark.asyncio
-async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
+async def test_on_runner_connect_logs_deferred_init_events(
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Reconnect logs runner_session_init_deferred event with reason for idle/archived sessions."""
+    """Reconnect logs runner_session_init_deferred with its reason for each deferred session.
+
+    A turn refused for a pending Databricks sign-in waits like an idle session: relaunching
+    its pane would open another sign-in page. Other failures and prompts still recover now.
+    """
     from omnigent.entities import Conversation
     from omnigent.runner.routing import RoutedRunner
     from omnigent.server.routes import sessions as sessions_routes
 
     app, captured = _build_minimal_app(db_uri, tmp_path, monkeypatch)
     runner_id = "runner_deferred_event_test"
-    idle_id, archived_id, active_id = _bind_sessions(db_uri, runner_id, count=3)
+    idle_id, archived_id, active_id, sign_in_id, failed_id, sign_in_prompt_id = _bind_sessions(
+        db_uri, runner_id, count=6
+    )
     store = SqlAlchemyConversationStore(db_uri)
     idle = store.get_conversation(idle_id)
     archived = store.get_conversation(archived_id)
@@ -3292,6 +3298,20 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
     store.set_session_live_status(archived.id, "running")
     store.update_conversation(archived.id, archived=True)
     store.set_session_live_status(active.id, "running")
+    for session_id, code in (
+        (sign_in_id, "databricks_sign_in_pending"),
+        (failed_id, "codex_turn_error"),
+        (sign_in_prompt_id, "databricks_sign_in_pending"),
+    ):
+        store.set_session_live_status(session_id, "failed")
+        store.set_labels(
+            session_id,
+            {
+                "omnigent.last_task_error_code": code,
+                "omnigent.last_task_error_message": "Codex is waiting for a sign-in.",
+            },
+        )
+    store.set_pending_elicitation_count(sign_in_prompt_id, 1)
     connection = _attach_live_connection(app, monkeypatch, runner_id)
     monkeypatch.setattr(
         app.state.tunnel_registry, "get", lambda rid: connection if rid == runner_id else None
@@ -3299,7 +3319,10 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
     routed = RoutedRunner(runner_id=runner_id, client=object())  # type: ignore[arg-type]
     app.state.runner_router.client_for_session_resources = lambda *_a, **_k: routed  # type: ignore[assignment]
 
+    initialized: list[str] = []
+
     async def _initialize(conv: Conversation, *_a: object, **_k: object) -> httpx.Response:
+        initialized.append(conv.id)
         return httpx.Response(
             201,
             json={"session_init_protocol_version": 2, "terminal_ready": True},
@@ -3315,20 +3338,20 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
     with caplog.at_level(logging.INFO):
         await captured["callback"](runner_id, connection)  # type: ignore[operator]
 
+    assert sorted(initialized) == sorted([active.id, failed_id, sign_in_prompt_id])
     deferred_events = [
         r
         for r in caplog.records
         if r.name == "omnigent.server.app"
         and getattr(r, "event_name", "") == "runner_session_init_deferred"
     ]
-    # Check we have events for idle and archived sessions, but not active
-    assert len(deferred_events) == 2
     messages = {r.getMessage() for r in deferred_events}
-    # Verify both idle and archived session IDs appear in the logs with the right reason
-    assert any(f"session={idle.id}" in msg and "reason=idle" in msg for msg in messages)
-    assert any(f"session={archived.id}" in msg and "reason=archived" in msg for msg in messages)
-    # Verify active session does not have a deferred event
-    assert not any(f"session={active.id}" in msg for msg in messages)
+    assert messages == {
+        f"Deferred runner session init until first use: session={idle.id} reason=idle",
+        f"Deferred runner session init until first use: session={archived.id} reason=archived",
+        "Deferred runner session init until first use: "
+        f"session={sign_in_id} reason=sign_in_pending",
+    }
     decisions = {
         record.session_id: record.attributes
         for record in caplog.records
@@ -3342,6 +3365,11 @@ async def test_on_runner_connect_logs_deferred_init_event_for_idle_and_archived(
     assert decisions[archived.id]["reason"] == "archived"
     assert decisions[archived.id]["archived"] is True
     assert decisions[active.id]["decision"] == "initialize_now"
+    assert decisions[sign_in_id]["decision"] == "defer"
+    assert decisions[sign_in_id]["has_last_task_error"] is True
+    for session_id in (failed_id, sign_in_prompt_id):
+        assert decisions[session_id]["decision"] == "initialize_now"
+        assert decisions[session_id]["reason"] == "recovery_required"
     for attrs in decisions.values():
         assert attrs["runner_generation"] == 1
         assert attrs["runner_id"] == runner_id
