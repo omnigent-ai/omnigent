@@ -3909,6 +3909,47 @@ async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent
     assert saved.next_run_at == claimed.task.next_run_at + 1
 
 
+async def test_a_reuse_wake_refused_before_its_prompt_is_handed_back_by_the_real_dispatch(
+    store, monkeypatch, caplog
+) -> None:
+    """The real reuse dispatch refuses the wake before the prompt begins, so the firing goes back.
+
+    Patches only the policy check and the runner wake; the begin of the prompt send must
+    come after the wake, or the refusal would count as sent and fail the run instead.
+    """
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    monkeypatch.setattr(sessions_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    wake = AsyncMock(
+        side_effect=WrongReplicaError(
+            f"host {_SANDBOX_HOST_ID} is live on another replica", host_id=_SANDBOX_HOST_ID
+        )
+    )
+    monkeypatch.setattr(sessions_routes, "ensure_runner_connected", wake)
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    # The workspace route claims the firing; the session's host is a sandbox on another replica.
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID))
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+
+    await ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts)
+    ).fire(claimed.task, claimed.lease)
+
+    wake.assert_awaited_once()
+    send.assert_not_awaited()
+    assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]
+    saved = store.get(claimed.task.id)
+    assert (saved.state, saved.host_id) == ("active", _SANDBOX_HOST_ID)
+    assert saved.next_run_at == claimed.task.next_run_at + 1
+
+
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
 async def test_a_cancel_stops_a_timer_firing_handed_to_another_host(
     store, caplog, cancelled
