@@ -23,7 +23,6 @@ from cachetools import LRUCache
 from pydantic import ValidationError
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_plugins import harness_capabilities
@@ -39,6 +38,7 @@ from omnigent.server.feature_flags import child_questions_to_parent_stamp
 from omnigent.server.schemas import ChildQuestionWake, ElicitationResult
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.tools._elicitation_schema import validate_content_against_schema
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 PARENT_QUESTION_WINDOW_S = 60.0
 QUESTION_PAYLOAD_MAX_BYTES = 16000

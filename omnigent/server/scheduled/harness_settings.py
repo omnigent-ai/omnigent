@@ -7,7 +7,6 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
@@ -35,6 +34,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 )
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 

@@ -10,9 +10,9 @@ from typing import Any
 
 import cachetools
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 

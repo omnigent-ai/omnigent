@@ -49,7 +49,6 @@ from starlette.datastructures import UploadFile
 from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.codex_approval_modes import CODEX_NATIVE_PERMISSION_VALUES
 from omnigent.db.utils import generate_task_id, now_epoch_us
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event, runner_log_scope
 from omnigent.entities import (
     USER_SESSION_TITLE_MAX_CHARS,
@@ -452,6 +451,7 @@ from omnigent.util.session_lifecycle import (
     title_without_closed_marker,
 )
 from omnigent.version import VERSION
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from concurrent.futures import Future

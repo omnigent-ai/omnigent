@@ -518,7 +518,7 @@ def test_resolve_session_provider_entry_warns_once_for_unconfigured_name(
     )
     # Ambient detection must not turn a missing name into a hit in a test run.
     monkeypatch.setattr("omnigent.onboarding.detected.detect_providers", list)
-    from omnigent.db.workspace_cache import WorkspaceScopedSet
+    from omnigent.workspace_cache import WorkspaceScopedSet
 
     monkeypatch.setattr(orchestration, "_WARNED_PRICING_LOOKUPS", WorkspaceScopedSet())
 
