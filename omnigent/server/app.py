@@ -7569,6 +7569,7 @@ def create_app(
                 agent_cache=agent_cache,
                 feature_flags=resolved_feature_flags,
                 harness_install=app.state.harness_install,
+                on_host_forgotten=_on_hosts_changed,
             ),
             prefix="/v1",
             tags=["hosts"],

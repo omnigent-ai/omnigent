@@ -344,6 +344,35 @@ export async function refreshHarnessAccountsOnHost(
   return (await res.json()) as RefreshHarnessAccountsResult;
 }
 
+async function forgetHost(hostId: string): Promise<void> {
+  // custom-lint: disable-next=web-transient-retry -- the host can reconnect before a delayed retry
+  const res = await authenticatedFetch(`/v1/hosts/${encodeURIComponent(hostId)}`, {
+    method: "DELETE",
+  });
+  if (res.ok) return;
+  const error = await apiErrorFromResponse(res);
+  // Already forgotten, e.g. from another tab.
+  if (res.status === 404 && error.code === "not_found") return;
+  throw error;
+}
+
+/** Forget an offline host, dropping it from the shared list at once. */
+export function useForgetHost() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: forgetHost,
+    // Fail while disconnected rather than remove the host whenever the browser reconnects.
+    networkMode: "always",
+    onSuccess: (_result, hostId) => {
+      queryClient.setQueryData<Host[]>(HOSTS_QUERY_KEY, (hosts) =>
+        hosts?.filter((host) => host.host_id !== hostId),
+      );
+    },
+    // A refusal can mean the list is stale, e.g. the host reconnected.
+    onSettled: () => queryClient.invalidateQueries({ queryKey: HOSTS_QUERY_KEY }),
+  });
+}
+
 /** Probe accounts once when Settings selects a capable host; never poll. */
 export function useRefreshHarnessAccounts(hostId: string | null, enabled: boolean) {
   const queryClient = useQueryClient();

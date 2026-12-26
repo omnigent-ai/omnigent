@@ -2502,6 +2502,7 @@ def create_scheduled_tasks_router(
                         workspace=workspace,
                         base_branch=body.base_branch,
                         host_id=host_id,
+                        require_host=getattr(request.app.state, "host_store", None) is not None,
                         project_id=project_id,
                         execution_target=execution_target,
                         trigger_config=trigger_config,
@@ -3798,6 +3799,7 @@ def create_scheduled_tasks_router(
                         scheduled_task_id,
                         expected_schedule=existing,
                         guard=guard,
+                        require_host=getattr(request.app.state, "host_store", None) is not None,
                         **fields,
                     )
                 )

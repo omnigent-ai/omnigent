@@ -227,6 +227,7 @@ class ScheduledTaskStore(ABC):
         first_run_at: int | None = None,
         kind: str = "automation",
         schedule_anchor: int | None = None,
+        require_host: bool = False,
     ) -> ScheduledTask:
         """
         Insert a new scheduled task.
@@ -288,7 +289,11 @@ class ScheduledTaskStore(ABC):
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
             The first run is still the next occurrence after now.
+        :param require_host: Save only while ``host_id`` is still registered, so the
+            pin can't land on a host being forgotten.
         :returns: The newly created :class:`ScheduledTask`.
+        :raises OmnigentError: ``NOT_FOUND`` if ``require_host`` is set and the host
+            is gone; nothing is saved.
         :raises ScheduledTaskFirstRunMismatchError: If ``first_run_at`` is set and
             the first run differs; nothing is saved.
         :raises ValueError: If ``state`` or ``kind`` is not a recognized value, or a
@@ -433,6 +438,7 @@ class ScheduledTaskStore(ABC):
         expected_schedule: ScheduledTask | None = None,
         trigger_config: dict[str, Any] | None = _UNSET,
         guard: Callable[[ScheduledTask], None] | None = None,
+        require_host: bool = False,
     ) -> ScheduledTask | None:
         """
         Update mutable fields of a task.
@@ -479,6 +485,9 @@ class ScheduledTaskStore(ABC):
         them committed keeps their skips. A pause that keeps finding new requests
         raises a ``CONFLICT`` :class:`OmnigentError` without pausing, also keeping
         those skips; pausing again carries on.
+
+        ``require_host`` saves a given ``host_id`` only while that host is still
+        registered, as for :meth:`create`.
 
         Returns ``None`` if the task does not exist.
 

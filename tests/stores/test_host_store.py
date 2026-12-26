@@ -19,11 +19,12 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import (
     SqlHost,
     SqlPreference,
+    SqlScheduledTaskRun,
     SqlUser,
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.db.enum_codecs import encode_host_status
+from omnigent.db.enum_codecs import encode_host_status, encode_scheduled_task_run_status
 from omnigent.db.utils import get_or_create_engine, now_epoch, run_write_transaction
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.feature_flags import Feature
@@ -36,6 +37,7 @@ from omnigent.stores.host_store import (
     HostStore,
     host_is_live,
 )
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.import_host_harness import serving_features
 
 
@@ -2615,6 +2617,46 @@ def test_managed_connect_revalidates_token_after_detach(db_uri: str) -> None:
     assert connected.terminating_sandbox_id == "sb-connect-old"
 
 
+def test_delete_host_fully_unbinds_bound_conversations(db_uri: str) -> None:
+    """
+    ``delete_host`` nulls the whole binding, not just ``host_id``.
+
+    The machine behind the row is gone, so a surviving ``runner_id`` /
+    ``workspace`` / ``git_branch`` points at nothing. Worse, the leftover
+    ``runner_id`` is load-bearing: rebinding matches only
+    ``runner_id IS NULL``, so a partial unbind locks the session out of
+    every future host for good.
+    """
+    from omnigent.stores.conversation_store.sqlalchemy_store import (
+        SqlAlchemyConversationStore,
+    )
+
+    store = HostStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store.upsert_on_connect(
+        host_id="c3d1b3f4c2a54c8fa1de5f0b9c7e2d10",
+        name="doomed-vm",
+        user_id="alice@example.com",
+    )
+    conv = conversations.create_conversation(
+        host_id="c3d1b3f4c2a54c8fa1de5f0b9c7e2d10",
+        workspace="/home/alice/proj",
+        git_branch="feature/x",
+        runner_id="runner_token_cafebabe",
+    )
+
+    store.delete_host("c3d1b3f4c2a54c8fa1de5f0b9c7e2d10")
+
+    unbound = conversations.get_conversation(conv.id)
+    assert unbound is not None
+    assert unbound.host_id is None
+    assert unbound.runner_id is None
+    assert unbound.workspace is None
+    assert unbound.git_branch is None
+    # The row is genuinely reusable, not merely blank.
+    assert conversations.set_runner_id(conv.id, "runner_token_d00dfeed")
+
+
 def test_revoke_launch_token_keeps_row_but_stops_resolution(db_uri: str) -> None:
     """
     ``revoke_launch_token`` is the relaunch-failure cleanup: the
@@ -2886,3 +2928,275 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+_FORGOTTEN_HOST = "7c0f6f0a4f0d4be6a7b6b1b6a0c3d2e1"
+
+
+def _task(store: SqlAlchemyScheduledTaskStore, name: str, **fields: Any) -> str:
+    """Create a task pinned to the host under test unless *fields* says otherwise."""
+    values: dict[str, Any] = {
+        "scheduled_task_id": uuid.uuid4().hex,
+        "name": name,
+        "prompt": "Triage the inbox",
+        "rrule": "FREQ=DAILY",
+        "user_id": "alice@example.com",
+        "agent_id": uuid.uuid4().hex,
+        "timezone": "UTC",
+        "host_id": _FORGOTTEN_HOST,
+    }
+    return store.create(**(values | fields)).id
+
+
+def _offline_host(store: HostStore, user_id: str = "alice@example.com") -> None:
+    store.upsert_on_connect(_FORGOTTEN_HOST, "retired-vm", user_id)
+    store.set_offline(_FORGOTTEN_HOST)
+
+
+@pytest.mark.parametrize(
+    ("fields", "refused"),
+    [
+        ({"state": "active"}, True),
+        ({"state": "paused"}, True),
+        (
+            {
+                "kind": "timer",
+                "session_mode": "continue",
+                "session_id": "a" * 32,
+                "first_run_at": 2_000_000_000,
+            },
+            False,
+        ),
+        ({"rrule": "FREQ=DAILY;COUNT=1", "schedule_anchor": 1000}, False),
+        ({"state": "deleted"}, False),
+        ({"host_id": None}, False),
+        ({"host_id": "c" * 32}, False),
+    ],
+    ids=["active", "paused", "timer", "completed", "deleted", "unpinned", "elsewhere"],
+)
+@pytest.mark.parametrize("owner", ["alice@example.com", "local"])
+def test_forget_host_refuses_only_unfinished_pinned_tasks(
+    host_store: HostStore, db_uri: str, fields: dict[str, Any], refused: bool, owner: str
+) -> None:
+    """Unfinished tasks block and are named; a server without auth saves them ownerless."""
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)  # Completes an exhausted schedule.
+    _offline_host(host_store, owner)
+    _task(tasks, "Nightly", **{"user_id": None if owner == "local" else owner, **fields})
+
+    if refused:
+        with pytest.raises(OmnigentError, match='"Nightly"') as error:
+            host_store.forget_host(_FORGOTTEN_HOST, user_id=owner)
+        assert error.value.code == ErrorCode.CONFLICT
+        assert host_store.get_host(_FORGOTTEN_HOST) is not None
+    else:
+        host_store.forget_host(_FORGOTTEN_HOST, user_id=owner)
+        assert host_store.get_host(_FORGOTTEN_HOST) is None
+
+
+def test_forget_host_waits_for_its_runners(host_store: HostStore, db_uri: str) -> None:
+    """A runner can finish its turn after its host drops off, and keeps its session until then."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    _offline_host(host_store)
+    session = conversations.create_conversation(
+        host_id=_FORGOTTEN_HOST, workspace="/ws", runner_id="runner_token_cafe"
+    )
+
+    def refused(**signals: Any) -> None:
+        with pytest.raises(OmnigentError, match="still running") as error:
+            host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com", **signals)
+        assert error.value.code == ErrorCode.CONFLICT
+
+    conversations.touch_runner_liveness(["runner_token_cafe"], now_epoch())
+    refused()
+    # Attached here, though its heartbeats stopped being saved.
+    conversations.touch_runner_liveness(["runner_token_cafe"], 1000)
+    refused(runner_connected=lambda runner_id: runner_id == "runner_token_cafe")
+    assert conversations.get_conversation(session.id).runner_id == "runner_token_cafe"
+
+    host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+    assert conversations.get_conversation(session.id).runner_id is None
+
+
+def test_forget_host_pages_the_owners_tasks(
+    host_store: HostStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pin past the first page is found, and an unfinished scan never deletes."""
+    monkeypatch.setattr("omnigent.stores.host_store._PINNED_TASK_PAGE", 2)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    _offline_host(host_store)
+    for index in range(4):
+        _task(tasks, f"other-{index}", host_id=None, schedule_anchor=1000)
+    _task(tasks, "last", schedule_anchor=2000)
+
+    with pytest.raises(OmnigentError, match='"last"'):
+        host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+    # The limit counts every task examined: five fit in five, not in four.
+    monkeypatch.setattr("omnigent.stores.host_store._PINNED_TASK_SCAN_LIMIT", 5)
+    with pytest.raises(OmnigentError, match='"last"'):
+        host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+    for task in tasks.list():
+        tasks.update(task.id, host_id=None)
+    monkeypatch.setattr("omnigent.stores.host_store._PINNED_TASK_SCAN_LIMIT", 4)
+    with pytest.raises(OmnigentError, match="too many scheduled tasks"):
+        host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+    assert host_store.get_host(_FORGOTTEN_HOST) is not None
+
+
+def test_finished_task_blocks_only_while_a_run_waits_and_cannot_resume_without_its_host(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A last run still queued counts as use; afterwards the task needs a new host to run."""
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    _offline_host(host_store)
+    task_id = _task(tasks, "Once", rrule="FREQ=DAILY;COUNT=1", schedule_anchor=1000)
+    run_id = uuid.uuid4().hex
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        session.add(
+            SqlScheduledTaskRun(
+                workspace_id=current_workspace_id(),
+                id=run_id,
+                scheduled_task_id=task_id,
+                status=encode_scheduled_task_run_status("scheduled"),
+                scheduled_at=1000,
+            )
+        )
+    with pytest.raises(OmnigentError, match='"Once"'):
+        host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+
+    with Session(get_or_create_engine(db_uri)) as session, session.begin():
+        session.get(
+            SqlScheduledTaskRun, (current_workspace_id(), run_id)
+        ).status = encode_scheduled_task_run_status("succeeded")
+    host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+
+    with pytest.raises(OmnigentError, match="Choose another host") as error:
+        tasks.update(task_id, rrule="FREQ=DAILY", require_host=True)
+    assert error.value.code == ErrorCode.CONFLICT
+    with pytest.raises(OmnigentError, match="Choose another host"):
+        tasks.update(task_id, state="paused", require_host=True)
+    assert tasks.get(task_id).state == "completed"
+    host_store.upsert_on_connect("b" * 32, "new-vm", "alice@example.com")
+    moved = tasks.update(task_id, rrule="FREQ=DAILY", host_id="b" * 32, require_host=True)
+    assert moved is not None
+    assert (moved.state, moved.host_id) == ("active", "b" * 32)
+
+
+def test_set_host_id_can_refuse_a_forgotten_host(host_store: HostStore, db_uri: str) -> None:
+    """Undoing a move doesn't put a session back on a host forgotten meanwhile."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session = conversations.create_conversation()
+    _offline_host(host_store)
+    host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+
+    with pytest.raises(OmnigentError) as error:
+        conversations.set_host_id(session.id, _FORGOTTEN_HOST, "/ws", require_host=True)
+    assert error.value.code == ErrorCode.NOT_FOUND
+    assert conversations.get_conversation(session.id).host_id is None
+
+
+def test_forget_host_is_workspace_scoped(host_store: HostStore, db_uri: str) -> None:
+    """Another workspace's host, session and task with the same host id are untouched."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    _offline_host(host_store)
+    other = current_workspace_id() + 1
+    with workspace_scope(other):
+        _offline_host(host_store)
+        session = conversations.create_conversation(host_id=_FORGOTTEN_HOST, workspace="/ws")
+        _task(tasks, "elsewhere")
+
+    host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+
+    assert host_store.get_host(_FORGOTTEN_HOST) is None
+    with pytest.raises(OmnigentError) as error:
+        host_store.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com")
+    assert error.value.code == ErrorCode.NOT_FOUND
+    with workspace_scope(other):
+        assert host_store.get_host(_FORGOTTEN_HOST) is not None
+        assert conversations.get_conversation(session.id).host_id == _FORGOTTEN_HOST
+
+
+@pytest.mark.parametrize("winner", ["forget", "other"])
+@pytest.mark.parametrize("contender", ["reconnect", "create", "update"])
+def test_forget_host_serializes_with_reconnect_and_pinning(
+    db_uri: str, contender: str, winner: str
+) -> None:
+    """Whichever commits first decides: the other sees its result, never a mix.
+
+    Holds the winner's transaction open after its last write until the loser is
+    waiting for the lock.
+    """
+    engine = get_or_create_engine(db_uri)
+    # SQLite locks the database when a write begins, other engines the host's row.
+    sqlite = engine.dialect.name == "sqlite"
+
+    def takes_lock(statement: str) -> bool:
+        if sqlite:
+            return "BEGIN IMMEDIATE" in statement
+        return "FROM hosts" in statement and "FOR UPDATE" in statement
+
+    hosts = HostStore(db_uri)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    _offline_host(hosts)
+    unpinned = _task(tasks, "moved", host_id=None) if contender == "update" else None
+
+    def other() -> object:
+        if contender == "reconnect":
+            return hosts.upsert_on_connect(_FORGOTTEN_HOST, "retired-vm", "alice@example.com")
+        if unpinned is not None:
+            return tasks.update(unpinned, host_id=_FORGOTTEN_HOST, require_host=True)
+        return _task(tasks, "new", require_host=True)
+
+    calls = {
+        "forget": lambda: hosts.forget_host(_FORGOTTEN_HOST, user_id="alice@example.com"),
+        "other": other,
+    }
+    loser = "other" if winner == "forget" else "forget"
+    holding, contending = threading.Event(), threading.Event()
+
+    def before_commit(_connection: object) -> None:
+        if threading.current_thread().name.startswith(winner) and not holding.is_set():
+            holding.set()
+            assert contending.wait(timeout=10)
+
+    def before_execute(_conn: object, _cursor: object, statement: str, *_rest: object) -> None:
+        if threading.current_thread().name.startswith(loser) and takes_lock(statement):
+            contending.set()
+
+    event.listen(engine, "commit", before_commit)
+    event.listen(engine, "before_cursor_execute", before_execute)
+    try:
+        with (
+            ThreadPoolExecutor(1, thread_name_prefix=winner) as first,
+            ThreadPoolExecutor(1, thread_name_prefix=loser) as second,
+        ):
+            won = first.submit(calls[winner])
+            try:
+                assert holding.wait(timeout=10)
+                lost = second.submit(calls[loser])
+                won.result(timeout=10)
+                error = lost.exception(timeout=10)
+            finally:
+                contending.set()  # Before the executors join their threads.
+    finally:
+        event.remove(engine, "commit", before_commit)
+        event.remove(engine, "before_cursor_execute", before_execute)
+
+    pinned = [task for task in tasks.list() if task.host_id == _FORGOTTEN_HOST]
+    host = hosts.get_host(_FORGOTTEN_HOST)
+    if winner == "other":
+        assert isinstance(error, OmnigentError)
+        assert error.code == ErrorCode.CONFLICT
+        assert host is not None
+        assert len(pinned) == (contender != "reconnect")
+    elif contender == "reconnect":
+        assert error is None
+        assert host is not None
+        assert host.status == "online"
+    else:
+        assert isinstance(error, OmnigentError)
+        assert error.code == ErrorCode.NOT_FOUND
+        assert host is None
+        assert pinned == []

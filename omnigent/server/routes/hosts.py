@@ -22,11 +22,12 @@ import logging
 import secrets
 import time
 import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field
@@ -970,6 +971,7 @@ def create_hosts_router(
     agent_cache: AgentCache | None = None,
     feature_flags: FeatureFlags | None = None,
     harness_install: HarnessInstallGate | None = None,
+    on_host_forgotten: Callable[[str, str | None], Awaitable[None]] | None = None,
 ) -> APIRouter:
     """Build the router for host REST endpoints.
 
@@ -994,6 +996,8 @@ def create_hosts_router(
         When omitted, resolves ``OMNIGENT_FEATURES`` at router construction.
     :param harness_install: Optional static or per-request harness-install gate.
         When omitted, the feature snapshot decides.
+    :param on_host_forgotten: Optional async callback fired after a host is
+        forgotten, with its id and the caller's user id.
     :returns: A FastAPI router with host endpoints.
     """
     flags = feature_flags or resolve_feature_flags()
@@ -1201,6 +1205,60 @@ def create_hosts_router(
                 result["sandbox_profile"] = None
                 result["sandbox_profile_error"] = exc.detail
         return result
+
+    @router.delete(
+        "/hosts/{host_id}",
+        status_code=204,
+        responses={
+            403: {"description": "The caller doesn't own the host."},
+            404: {"description": "No such host, including one already forgotten."},
+            409: {"description": "The host is online, server-managed, or in use."},
+        },
+    )
+    async def forget_host(request: Request, host_id: str) -> Response:
+        """Forget a retired host the caller owns.
+
+        Removes an offline, self-registered host from the host list and
+        pickers. Its sessions keep their history and can be continued on
+        another host: each loses its host, runner, workspace and git branch,
+        which all named that machine.
+
+        Refuses with 409, changing nothing, when the host is online, when a
+        session's runner there is still connected, when it is a sandbox the
+        server manages (delete its sessions instead), or when an
+        active or paused automation or reminder uses it, or a finished one still
+        has a run waiting to start. The error names them so they can be moved to
+        another host or deleted. An owner with over 10,000 scheduled tasks is
+        refused too, since they can't all be checked. Agent timers and loops
+        don't count: they follow their session to its next host.
+
+        Forgetting is cleanup, not a block: if Omnigent runs on that machine
+        again, the host registers again without its former sessions. Forgetting
+        a host twice returns 404 the second time.
+
+        :param request: The incoming request (for auth).
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :returns: 204 No Content on success.
+        """
+        # require_user: see get_host. A None user_id means auth is disabled.
+        user_id = require_user(request, auth_provider)
+        tunnels = getattr(request.app.state, "tunnel_registry", None)
+        await asyncio.to_thread(
+            host_store.forget_host,
+            host_id,
+            user_id=user_id,
+            connected=host_registry.get(host_id) is not None,
+            runner_connected=lambda runner_id: (
+                tunnels is not None and tunnels.get(runner_id) is not None
+            ),
+            liveness_ttl_s=resolve_host_liveness_window_s(
+                getattr(request.app.state, "host_liveness_ttl_s", None)
+            ),
+        )
+        add_audit_attrs(host_id=host_id)
+        if on_host_forgotten is not None:
+            await on_host_forgotten(host_id, user_id)
+        return Response(status_code=204)
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/model-options")
     async def get_host_model_options(
