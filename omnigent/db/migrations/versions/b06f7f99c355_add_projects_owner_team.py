@@ -24,6 +24,8 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
+from omnigent.db.dialects import is_sqlite_family
+
 revision: str = "b06f7f99c355"
 down_revision: str | None = "0bd57760efae"
 branch_labels: str | Sequence[str] | None = None
@@ -32,7 +34,6 @@ depends_on: str | Sequence[str] | None = None
 _TABLE = "projects"
 _COLUMN = "owner_team"
 _CHECK = "ck_projects_owner_team_bytes"
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 
 
 def _has_column() -> bool:
@@ -44,7 +45,7 @@ def upgrade() -> None:
     """Add the owning team, unset on every existing project."""
     if _has_column():
         return
-    if op.get_bind().dialect.name in _SQLITE_FAMILY:
+    if is_sqlite_family(op.get_bind()):
         # Inline, so SQLite adds the column and its check without rebuilding the table.
         op.execute(
             f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} VARCHAR(128) CONSTRAINT {_CHECK} "

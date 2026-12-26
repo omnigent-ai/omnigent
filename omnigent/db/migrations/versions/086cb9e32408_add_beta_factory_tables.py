@@ -39,13 +39,12 @@ from alembic import op
 from sqlalchemy.dialects.mysql import VARBINARY
 
 from omnigent.db.db_models import Uuid16
+from omnigent.db.dialects import is_sqlite_family
 
 revision: str = "086cb9e32408"
 down_revision: str | None = "d708d1f74e10"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
-
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 
 
 def _binary(max_bytes: int) -> sa.types.TypeEngine[bytes]:
@@ -67,7 +66,7 @@ def _sqlite_checks(
 
     Empty on other databases, which enforce the column types.
     """
-    if op.get_bind().dialect.name not in _SQLITE_FAMILY:
+    if not is_sqlite_family(op.get_bind()):
         return []
     bounds = [
         *(

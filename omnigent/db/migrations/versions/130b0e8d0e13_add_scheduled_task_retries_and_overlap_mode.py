@@ -42,13 +42,13 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
+from omnigent.db.dialects import is_sqlite_family
+
 revision: str = "130b0e8d0e13"
 down_revision: str | None = "3fd40a1aedd8"
 branch_labels: tuple[str, ...] | None = None
 depends_on: tuple[str, ...] | None = None
 
-# Dialects that store a value of any type in any column.
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 _MAX_RETRIES_INTEGER_CHECK = "ck_scheduled_tasks_max_retries_integer"
 _RUN_INDEX = "ix_scheduled_task_runs_task_status"
 
@@ -65,7 +65,7 @@ def upgrade() -> None:
         batch.create_check_constraint(
             "ck_scheduled_tasks_overlap_mode", "overlap_mode IN (1, 2, 3)"
         )
-        if op.get_bind().dialect.name in _SQLITE_FAMILY:
+        if is_sqlite_family(op.get_bind()):
             batch.create_check_constraint(
                 _MAX_RETRIES_INTEGER_CHECK, "typeof(max_retries) = 'integer'"
             )
@@ -93,7 +93,7 @@ def downgrade() -> None:
         batch.drop_column("prompt_dispatch")
         batch.drop_column("trigger_kind")
     with op.batch_alter_table("scheduled_tasks") as batch:
-        if op.get_bind().dialect.name in _SQLITE_FAMILY:
+        if is_sqlite_family(op.get_bind()):
             # The rebuilt table would otherwise keep the CHECK on the dropped column.
             batch.drop_constraint(_MAX_RETRIES_INTEGER_CHECK, type_="check")
         batch.drop_constraint("ck_scheduled_tasks_overlap_mode", type_="check")
