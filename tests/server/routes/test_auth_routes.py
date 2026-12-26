@@ -155,21 +155,49 @@ class TestResolveGithubEmail:
     """
 
     @pytest.mark.asyncio
-    async def test_returns_primary_verified_email(self) -> None:
-        """The primary, verified address from ``/user/emails`` is the identity."""
+    @pytest.mark.parametrize(
+        ("domains", "expected"),
+        [
+            ((), "personal@example.net"),
+            (("example.com", "example.net"), "personal@example.net"),
+            (("example.org",), "second@example.org"),
+            (("example.org", "example.com"), "first@Example.com"),
+            (("example.edu",), "personal@example.net"),
+        ],
+    )
+    async def test_verified_email_selection(self, domains: tuple[str, ...], expected: str) -> None:
         async with _github_client(
             emails=httpx.Response(
                 200,
                 json=[
-                    {"email": "secondary@example.com", "primary": False, "verified": True},
-                    {"email": "real@example.com", "primary": True, "verified": True},
+                    {"email": "unverified@example.edu", "primary": False, "verified": False},
+                    {"email": "first@Example.com", "primary": False, "verified": True},
+                    {"email": "personal@example.net", "primary": True, "verified": True},
+                    {"email": "second@example.org", "primary": False, "verified": True},
                 ],
             ),
             profile=httpx.Response(200, json={"email": "profile@example.com"}),
         ) as client:
-            email = await _resolve_github_email(client, "tok")
+            email = await _resolve_github_email(client, "tok", allowed_domains=frozenset(domains))
 
-        assert email == "real@example.com"
+        assert email == expected
+
+    @pytest.mark.asyncio
+    async def test_unverified_primary_with_verified_allowed_secondary(self) -> None:
+        """Unverified primary fails without domains, but allows a verified allowed secondary."""
+        emails_payload = [
+            {"email": "primary@example.com", "primary": True, "verified": False},
+            {"email": "secondary@example.com", "primary": False, "verified": True},
+        ]
+        async with _github_client(
+            emails=httpx.Response(200, json=emails_payload),
+            profile=httpx.Response(200, json={"email": "profile@example.com"}),
+        ) as client:
+            resolved = await _resolve_github_email(
+                client, "tok", allowed_domains=frozenset({"example.com"})
+            )
+            assert resolved == "secondary@example.com"
+            assert await _resolve_github_email(client, "tok") is None
 
     @pytest.mark.asyncio
     async def test_unverified_profile_email_is_not_trusted(self) -> None:

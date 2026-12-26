@@ -501,6 +501,7 @@ def create_auth_router(
                 email = await _resolve_github_email(
                     client,
                     access_token if isinstance(access_token, str) else "",
+                    allowed_domains=await asyncio.to_thread(admission.effective_domains),
                 )
             else:
                 # Report a missing or invalid id_token separately from a missing
@@ -1460,11 +1461,15 @@ def _auth_state_exp() -> int:
 async def _resolve_github_email(
     client: httpx.AsyncClient,
     access_token: str,
+    *,
+    allowed_domains: frozenset[str] = frozenset(),
 ) -> str | None:
-    """Fetch the primary *verified* email from GitHub's user API.
+    """Choose a verified sign-in address from GitHub's ``/user/emails``.
 
-    Only a ``primary`` and ``verified`` address from ``/user/emails`` is
-    returned. GitHub's ``/user.email`` (the public *profile* email) is not
+    Prefer the primary among allowed addresses, then the first in GitHub's
+    order. When no allowed address exists, fall back to the verified primary
+    for admin and invite checks.
+    GitHub's ``/user.email`` (the public *profile* email) is not
     guaranteed to be verified or owned by the caller, so it is never used
     as the sign-in identity — trusting it would let a user log in as an
     arbitrary address they merely typed into their profile, bypassing the
@@ -1474,15 +1479,16 @@ async def _resolve_github_email(
 
     :param client: An active ``httpx.AsyncClient``.
     :param access_token: GitHub OAuth access token.
-    :returns: The user's primary verified email, or ``None`` if none is
+    :param allowed_domains: Allowed email domains from the admission policy.
+    :returns: The selected verified email, or ``None`` if none is
         available (the caller rejects a ``None`` email with 400).
     """
+    normalized_domains = frozenset(d.strip().lower() for d in allowed_domains if d.strip())
     headers = {
         "Authorization": f"Bearer {access_token}",
         "Accept": "application/json",
     }
 
-    # Fetch email list — primary verified email is the identity.
     emails_resp = await client.get(
         _GITHUB_EMAILS_ENDPOINT,
         headers=headers,
@@ -1492,19 +1498,29 @@ async def _resolve_github_email(
         payload = _response_json(emails_resp)
         if not isinstance(payload, list):
             return None
+        primary = None
+        first_allowed = None
         for raw_entry in payload:
             entry = _json_object(raw_entry)
-            if entry is None:
+            if entry is None or entry.get("verified") is not True:
                 continue
-            if entry.get("primary") and entry.get("verified"):
-                email = entry.get("email")
-                if isinstance(email, str) and email:
+            raw_email = entry.get("email")
+            if not isinstance(raw_email, str):
+                continue
+            email = raw_email.strip()
+            if not email:
+                continue
+            local, sep, domain = email.rpartition("@")
+            allowed = bool(sep and local and domain.lower() in normalized_domains)
+            if entry.get("primary") is True:
+                if not normalized_domains or allowed:
                     return email
+                primary = email
+            if allowed and first_allowed is None:
+                first_allowed = email
+        return first_allowed or primary
 
-    # No primary, verified address. Deliberately do NOT fall back to the
-    # ``/user.email`` profile field: it is unverified and attacker-settable,
-    # so returning it would let a caller assume an identity they do not own.
-    # Fail closed — the caller turns a ``None`` email into a 400.
+    # Fail closed: never fall back to the unverified /user.email profile field.
     return None
 
 
