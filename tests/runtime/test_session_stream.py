@@ -24,12 +24,14 @@ import asyncio
 import contextlib
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from typing import Any, Literal
 
 import pytest
 
 from omnigent.runtime import session_stream
+from tests._helpers.polling import poll_until_async
 
 
 # Each test resets the global subscriber registry so cross-test leak
@@ -616,6 +618,143 @@ async def test_heartbeat_interleaves_with_published_events() -> None:
         )
     finally:
         await gen.aclose()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_subscriber_arms_one_wakeup_for_many_events(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A heartbeat subscriber arms one loop timer per idle interval, not one per event."""
+    loop = asyncio.get_running_loop()
+    gen = session_stream.subscribe("conv_hb_timers", heartbeat_interval_s=30.0)
+    try:
+        async with asyncio.timeout(5.0):
+            ready = asyncio.ensure_future(gen.__anext__())
+            await asyncio.sleep(0)
+            armed: list[float] = []
+            call_at = loop.call_at
+
+            def counting_call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+                armed.append(when)
+                return call_at(when, callback, *args, **kwargs)
+
+            monkeypatch.setattr(loop, "call_at", counting_call_at)
+            session_stream.publish("conv_hb_timers", {"type": "real", "i": 0})
+            received = [await ready]
+            for index in range(1, 200):
+                session_stream.publish("conv_hb_timers", {"type": "real", "i": index})
+                received.append(await gen.__anext__())
+    finally:
+        await gen.aclose()
+    assert received == [{"type": "real", "i": index} for index in range(200)]
+    assert len(armed) <= 2, f"{len(armed)} timers armed for 200 events"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_arrives_when_its_wakeup_fires_early(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wakeup that fires before its deadline still yields the heartbeat, as uvloop's can."""
+    loop = asyncio.get_running_loop()
+    call_at = loop.call_at
+
+    wakeups: list[float] = []
+
+    def early_call_at(when: float, callback: Any, *args: Any, **kwargs: Any) -> Any:
+        if getattr(callback, "__func__", None) is session_stream._Wakeup.fire:
+            wakeups.append(when)
+        return call_at(when - 0.01, callback, *args, **kwargs)
+
+    gen = session_stream.subscribe("conv_hb_early", heartbeat_interval_s=0.1)
+    try:
+        monkeypatch.setattr(loop, "call_at", early_call_at)
+        for _ in range(2):
+            assert await asyncio.wait_for(gen.__anext__(), timeout=1.0) == {
+                "type": "session.heartbeat"
+            }
+    finally:
+        await gen.aclose()
+    # One wakeup per heartbeat: an early wakeup counts as its deadline, not a re-arm.
+    assert len(wakeups) == 2, f"{len(wakeups)} wakeups armed for 2 heartbeats"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_deadline_starts_when_the_consumer_waits() -> None:
+    """A slow consumer's next heartbeat comes a full interval after it resumes waiting."""
+    gen = session_stream.subscribe("conv_hb_slow", heartbeat_interval_s=0.2)
+    try:
+        first = asyncio.ensure_future(gen.__anext__())
+        await asyncio.sleep(0)
+        session_stream.publish("conv_hb_slow", {"type": "real"})
+        assert await asyncio.wait_for(first, timeout=1.0) == {"type": "real"}
+        await asyncio.sleep(0.15)  # the consumer is busy with the event
+        resumed = asyncio.get_running_loop().time()
+        heartbeat = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+        waited = asyncio.get_running_loop().time() - resumed
+    finally:
+        await gen.aclose()
+    assert heartbeat == {"type": "session.heartbeat"}
+    assert waited >= 0.19, f"heartbeat came {waited:.3f}s after the consumer resumed"
+
+
+@pytest.mark.asyncio
+async def test_receive_by_waits_through_a_stale_notification() -> None:
+    """A wakeup with nothing queued keeps waiting instead of consuming from an empty mailbox."""
+    loop = asyncio.get_running_loop()
+    entry = session_stream._Subscriber(loop)
+    entry.ready.set()  # e.g. a producer's wakeup for an item already consumed
+    task = asyncio.ensure_future(entry.receive_by(loop.time() + 5.0))
+    await asyncio.sleep(0.01)  # custom-lint: disable=sleep-then-assert -- a negative check
+    assert not task.done()
+    with session_stream._lock:
+        entry.enqueue({"type": "real"})
+    assert await asyncio.wait_for(task, timeout=1.0) == {"type": "real"}
+    with pytest.raises(TimeoutError):
+        await entry.receive_by(loop.time() + 0.05)
+
+
+@pytest.mark.asyncio
+async def test_empty_heartbeat_wait_does_not_block_the_loop_on_producers() -> None:
+    """An idle heartbeat wait never takes the lock a producer thread may be holding."""
+    loop = asyncio.get_running_loop()
+    gen = session_stream.subscribe("conv_hb_locked", heartbeat_interval_s=0.05)
+    held = threading.Event()
+
+    def producer_holding_the_lock() -> None:
+        with session_stream._lock:
+            held.set()
+            time.sleep(0.5)
+
+    holder = threading.Thread(target=producer_holding_the_lock, daemon=True)
+    try:
+        assert await asyncio.wait_for(gen.__anext__(), timeout=1.0) == {
+            "type": "session.heartbeat"
+        }
+        holder.start()
+        assert held.wait(5)
+        started = loop.time()
+        # The empty pass and the timer-only wakeup both run while the producer holds the lock.
+        assert await asyncio.wait_for(gen.__anext__(), timeout=2.0) == {
+            "type": "session.heartbeat"
+        }
+        waited = loop.time() - started
+    finally:
+        holder.join(5)
+        await gen.aclose()
+    assert waited < 0.3, f"the idle heartbeat waited {waited:.3f}s behind a producer's lock"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_heartbeat_wait_removes_the_subscriber() -> None:
+    """Cancelling a consumer mid heartbeat wait unregisters it before any explicit close."""
+    gen = session_stream.subscribe("conv_hb_closed", heartbeat_interval_s=0.1)
+    pending = asyncio.ensure_future(gen.__anext__())
+    await poll_until_async(lambda: session_stream.has_subscribers("conv_hb_closed"), timeout_s=1)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert not session_stream.has_subscribers("conv_hb_closed")
+    await gen.aclose()
 
 
 @pytest.mark.asyncio

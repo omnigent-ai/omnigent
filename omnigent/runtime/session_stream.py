@@ -66,6 +66,19 @@ class SubscriberOverflowError(RuntimeError):
 _lock = threading.Lock()
 
 
+@dataclass(eq=False, slots=True)
+class _Wakeup:
+    """A subscriber's armed heartbeat wakeup: its deadline, and whether it has fired."""
+
+    deadline: float
+    ready: asyncio.Event
+    fired: bool = False
+
+    def fire(self) -> None:
+        self.fired = True
+        self.ready.set()
+
+
 @dataclass(eq=False)
 class _Subscriber:
     """A bounded mailbox shared by producer threads and one async consumer."""
@@ -75,6 +88,7 @@ class _Subscriber:
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     notified: bool = False
     overflowed: bool = False
+    wakeup: _Wakeup | None = None
 
     def enqueue(self, item: dict[str, Any] | object) -> None:
         """Append under ``_lock``; retain at most one loop wakeup per backlog."""
@@ -99,6 +113,40 @@ class _Subscriber:
                 self.ready.clear()
                 self.notified = False
             return item
+
+    async def receive_by(self, deadline: float) -> dict[str, Any] | object:
+        """Consume the oldest item, or raise ``TimeoutError`` at loop time *deadline* without one.
+
+        Unlike ``asyncio.wait_for(receive(), ...)``, which arms and cancels a timer for every
+        item, this keeps at most one wakeup armed and re-arms it only after it fires. The
+        wakeup holds only ``ready``, so one that fires after the subscription ends keeps
+        nothing else alive.
+        """
+        while True:
+            # Only this consumer pops, so an item seen here is still queued under the lock,
+            # and an empty or timer-only pass never waits on producer threads.
+            if self.pending:
+                with _lock:
+                    item = self.pending.popleft()
+                    if not self.pending:
+                        self.ready.clear()
+                        self.notified = False
+                    return item
+            # Nothing queued, so ``ready`` was set by a wakeup or a stale notification.
+            # Clearing it without the lock is safe: producers set it only through a later
+            # loop callback (``call_soon_threadsafe``), which this clear can't overtake.
+            self.ready.clear()
+            wakeup = self.wakeup
+            # A timer may fire slightly before its deadline (uvloop rounds to milliseconds),
+            # so the wakeup armed for this deadline firing counts as reaching it.
+            if self.loop.time() >= deadline or (
+                wakeup is not None and wakeup.fired and wakeup.deadline >= deadline
+            ):
+                raise TimeoutError
+            if wakeup is None or wakeup.fired or wakeup.deadline > deadline:
+                self.wakeup = wakeup = _Wakeup(deadline, self.ready)
+                self.loop.call_at(deadline, wakeup.fire)
+            await self.ready.wait()
 
 
 _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
@@ -609,7 +657,7 @@ async def subscribe(
                 item = await entry.receive()
             else:
                 try:
-                    item = await asyncio.wait_for(entry.receive(), timeout=heartbeat_interval_s)
+                    item = await entry.receive_by(entry.loop.time() + heartbeat_interval_s)
                 except TimeoutError:
                     # Queue was idle past the heartbeat deadline. Emit
                     # a synthetic keepalive. Its wire bytes give the
