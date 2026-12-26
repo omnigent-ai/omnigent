@@ -98,6 +98,58 @@ def test_wall_clock_preserved_across_dst_spring_forward() -> None:
     assert after.astimezone(UTC).hour == 16  # PDT
 
 
+@pytest.mark.parametrize("anchored", [False, True])
+@pytest.mark.parametrize(
+    ("tz_name", "after", "rule", "expected"),
+    [
+        # 2026-11-01 07:05Z is 01:05 CST, the second pass through 01:00-02:00.
+        (
+            "America/Chicago",
+            _dt(2026, 11, 1, 7, 5),
+            "FREQ=DAILY;BYHOUR=1;BYMINUTE=30",
+            _dt(2026, 11, 2, 7, 30),
+        ),
+        (
+            "America/Chicago",
+            _dt(2026, 11, 1, 7, 5),
+            "FREQ=HOURLY;BYMINUTE=45",
+            _dt(2026, 11, 1, 8, 45),
+        ),
+        (
+            "America/Chicago",
+            _dt(2026, 11, 1, 7, 5),
+            "FREQ=MINUTELY;INTERVAL=15",
+            _dt(2026, 11, 1, 8, 0),
+        ),
+        # 2026-10-25 01:05Z is 01:05 GMT, after the clocks went back from BST.
+        (
+            "Europe/London",
+            _dt(2026, 10, 25, 1, 5),
+            "FREQ=HOURLY;BYMINUTE=45",
+            _dt(2026, 10, 25, 2, 45),
+        ),
+    ],
+)
+def test_next_fire_is_not_in_the_past_during_dst_fall_back(
+    tz_name: str, after: datetime, rule: str, expected: datetime, anchored: bool
+) -> None:
+    # The occurrence at the same wall-clock time an hour earlier has already passed.
+    tz = ZoneInfo(tz_name)
+    anchor = _dt(2026, 10, 1, 12, 0) if anchored else None
+    got = get_next_fire_time(rule, after, tz, anchor=anchor)
+    assert got is not None
+    assert got.astimezone(UTC) == expected
+    assert got.astimezone(UTC) > after
+
+
+def test_first_pass_of_dst_fall_back_hour_still_fires() -> None:
+    # 06:05Z is 01:05 CDT, before the clocks go back: 01:30 CDT is still ahead.
+    chicago = ZoneInfo("America/Chicago")
+    got = get_next_fire_time("FREQ=DAILY;BYHOUR=1;BYMINUTE=30", _dt(2026, 11, 1, 6, 5), chicago)
+    assert got is not None
+    assert got.astimezone(UTC) == _dt(2026, 11, 1, 6, 30)
+
+
 def test_default_timezone_is_utc_semantics() -> None:
     got = get_next_fire_time("FREQ=DAILY;BYHOUR=12;BYMINUTE=0", _dt(2026, 1, 1, 0, 0), UTC)
     assert got == _dt(2026, 1, 1, 12, 0)

@@ -113,8 +113,16 @@ class _BoundedRRule:
             raise RRuleValidationError(str(exc)) from exc
 
     def after(self, dt: datetime, inc: bool = False) -> datetime | None:
+        # Same-zone datetimes compare by wall clock and ignore ``fold``, so compare instants:
+        # in a fall-back's repeated hour an earlier occurrence would otherwise count as later.
+        instant = dt.astimezone(_UTC)
         return next(
-            (occ for occ in self._occurrences(dt) if occ > dt or (inc and occ == dt)), None
+            (
+                occ
+                for occ in self._occurrences(dt)
+                if (at := occ.astimezone(_UTC)) > instant or (inc and at == instant)
+            ),
+            None,
         )
 
 
