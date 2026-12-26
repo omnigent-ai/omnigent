@@ -9,7 +9,7 @@
 // useRenameConversation (overlaying the PATCH response after a rename), and
 // the chat store's `session.title` handler (a terminal-side `/rename`).
 
-import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-query";
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
@@ -88,14 +88,17 @@ export type SessionListWireItem = Partial<Conversation> & { id: string };
  * manage. Converting null → undefined here keeps streamed rows in the list's
  * shape, so a cleared field reads as empty and the sentinel is never tripped.
  *
+ * `host_online` keeps its `null`: it means "not host-bound", distinct from absent
+ * ("not observed"), and list reads fill the same `null` from the liveness ledger.
+ *
  * @param wire - A wire item from a snapshot/changed frame.
- * @returns A copy with every `null` value replaced by `undefined`; keys are
- *   kept (with `undefined` values) so the diff still sees a cleared field.
+ * @returns A copy with `null` values replaced by `undefined` (except
+ *   `host_online`); keys are kept so the diff still sees a cleared field.
  */
 export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(wire)) {
-    out[key] = value === null ? undefined : value;
+    out[key] = value === null && key !== "host_online" ? undefined : value;
   }
   return out as SessionListWireItem;
 }
@@ -105,9 +108,8 @@ export function nullsToUndefined(wire: SessionListWireItem): SessionListWireItem
  *
  * Lets the merge skip rewriting rows that are already up to date, so a
  * snapshot frame (which restates the whole watch-set, mostly unchanged)
- * doesn't churn the cache and re-render the sidebar. `labels` and
- * `pull_request` are compared structurally because every parsed frame yields
- * a fresh object reference.
+ * doesn't churn the cache and re-render the sidebar. Compare nested fields
+ * structurally because every parsed frame yields a fresh object reference.
  *
  * @param conv - The cached conversation row.
  * @param wire - The incoming wire item overlaying it.
@@ -121,7 +123,12 @@ function changedWireFields(conv: Conversation, wire: SessionListWireItem): Set<s
   const row = conv as unknown as Record<string, unknown>;
   for (const [key, value] of Object.entries(wire)) {
     const current = row[key];
-    if (key === "labels" || key === "pull_request" || key === "family") {
+    if (
+      key === "labels" ||
+      key === "pull_request" ||
+      key === "additional_pull_request_numbers" ||
+      key === "family"
+    ) {
       if (JSON.stringify(current) !== JSON.stringify(value)) changed.add(key);
     } else if (current !== value) {
       changed.add(key);
@@ -289,9 +296,16 @@ export const LIST_ROW_QUERY_ROOTS = ["conversations", "project-sessions"] as con
  * @param queryClient - The app QueryClient.
  * @param id - Conversation id to find.
  */
-export function findCachedListRow(queryClient: QueryClient, id: string): Conversation | undefined {
+export function findCachedListRow(
+  queryClient: QueryClient,
+  id: string,
+  predicate?: QueryFilters["predicate"],
+): Conversation | undefined {
   for (const root of LIST_ROW_QUERY_ROOTS) {
-    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [root] });
+    const caches = queryClient.getQueriesData<ConversationsInfiniteData>({
+      queryKey: [root],
+      predicate,
+    });
     for (const [, data] of caches) {
       for (const page of data?.pages ?? []) {
         const row = page.data.find((c) => c.id === id);
@@ -426,6 +440,12 @@ export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
 }
 
+/** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */
+export function refreshRecentlyCreated(item: SessionListWireItem): void {
+  const row = recentlyCreatedSessions.get(item.id);
+  if (row) recentlyCreatedSessions.set(item.id, { ...row, ...item });
+}
+
 /**
  * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
  */
@@ -477,7 +497,11 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
  * is its home. Skips: search lists (membership unknown), archived/wrong-project
  * rows, sub-agent children (`parent_session_id` — they live off the sidebar),
  * and ids the caller excludes via `skip` (e.g. an optimistic delete in flight).
- * `candidates` should already exclude rows the list holds.
+ * `candidates` should already exclude rows the list holds. With `compare`, the
+ * list's sort order, rows go to their sort positions on page 0 instead (see
+ * {@link placeRowsInOrder}), for lists whose new members aren't all new sessions.
+ * The fetch keep-alive holds only page 0, so a row sorting below it is left out
+ * for the list's refetch to bring.
  */
 export function insertNewRowsIntoPages(
   data: ConversationsInfiniteData | undefined,
@@ -485,6 +509,7 @@ export function insertNewRowsIntoPages(
   filters: ConversationListFilters,
   skip?: (id: string) => boolean,
   viewerId?: string | null,
+  compare?: (a: Conversation, b: Conversation) => number,
 ): { data: ConversationsInfiniteData | undefined; inserted: Conversation[] } {
   // Archived caches hold only archived rows; new sessions are never archived.
   if (!data || candidates.size === 0 || filters.searchQuery) return { data, inserted: [] };
@@ -513,9 +538,44 @@ export function insertNewRowsIntoPages(
     rows.push(conv);
   }
   if (rows.length === 0) return { data, inserted: [] };
+  if (compare) {
+    const { pages, placed } = placeRowsInOrder(data.pages.slice(0, 1), rows, compare);
+    return placed.length > 0
+      ? { data: { ...data, pages: [...pages, ...data.pages.slice(1)] }, inserted: placed }
+      : { data, inserted: [] };
+  }
   const [first, ...rest] = data.pages;
   const nextFirst = { ...first, data: [...rows, ...first.data], first_id: rows[0].id };
   return { data: { ...data, pages: [nextFirst, ...rest] }, inserted: rows };
+}
+
+/**
+ * Splice rows into a sorted list's pages, each before the first loaded row that
+ * sorts after it. A row sorting below every loaded row while more pages remain
+ * belongs to a page not loaded yet, so it is left out.
+ */
+export function placeRowsInOrder(
+  pages: ConversationsPage[],
+  rows: Conversation[],
+  compare: (a: Conversation, b: Conversation) => number,
+): { pages: ConversationsPage[]; placed: Conversation[] } {
+  let next = pages;
+  const placed: Conversation[] = [];
+  for (const row of rows) {
+    const sortsBefore = (other: Conversation) => compare(row, other) < 0;
+    let index = next.findIndex((page) => page.data.some(sortsBefore));
+    let at = index < 0 ? -1 : next[index].data.findIndex(sortsBefore);
+    if (index < 0) {
+      index = next.length - 1;
+      if (index < 0 || next[index].has_more) continue;
+      at = next[index].data.length;
+    }
+    const page = next[index];
+    const data = [...page.data.slice(0, at), row, ...page.data.slice(at)];
+    next = next.map((p, i) => (i === index ? { ...page, data, first_id: data[0].id } : p));
+    placed.push(row);
+  }
+  return { pages: next, placed };
 }
 
 // Only known legacy row-ID cursors can be repaired after removing their anchor.

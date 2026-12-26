@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 
 from omnigent.entities.conversation import USER_SESSION_TITLE_MAX_CHARS
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.session_host import normalize_session_id
 from omnigent.stores.conversation_store import PINNED_LABEL_KEY, RETIRED_PROJECT_LABEL_KEY
@@ -44,7 +44,11 @@ _ARCHIVE_RUNNER_CHECKS = "session_archive_runner_checks"
 
 
 async def resolve_project_id(
-    client: httpx.AsyncClient, name: str, *, headers: dict[str, str] | None = None
+    client: httpx.AsyncClient,
+    name: str,
+    *,
+    headers: dict[str, str] | None = None,
+    move_session_id: str | None = None,
 ) -> tuple[str, bool]:
     """
     Return the id of the caller's project named *name* and whether it was created.
@@ -56,6 +60,7 @@ async def resolve_project_id(
     :param client: HTTP client pointed at the Omnigent server.
     :param name: The project name, e.g. ``"nightly triage"``.
     :param headers: Extra headers for the create request, e.g. the orchestration source.
+    :param move_session_id: Session whose placement is checked before its project is created.
     :returns: ``(project_id, created)``.
     :raises ValueError: If the name is blank or the project can't be resolved.
     """
@@ -70,8 +75,11 @@ async def resolve_project_id(
     existing = await find()
     if existing is not None:
         return existing, False
+    creation_headers = dict(headers or {})
+    if move_session_id is not None:
+        creation_headers[PROJECT_MOVE_TARGET_HEADER] = move_session_id
     created = await client.post(
-        "/v1/projects", json={"name": trimmed}, headers=headers, timeout=30.0
+        "/v1/projects", json={"name": trimmed}, headers=creation_headers, timeout=30.0
     )
     if created.status_code < 400:
         return str(created.json()["id"]), True
@@ -271,7 +279,12 @@ def _refusal(response: httpx.Response) -> str:
 
 
 async def _updatable_snapshot(
-    client: httpx.AsyncClient, session_id: str, *, set_project: bool, archive_only: bool
+    client: httpx.AsyncClient,
+    session_id: str,
+    source_id: str | None,
+    *,
+    set_project: bool,
+    archive_only: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """
     Return ``(snapshot, None)`` for a session this tool may update, else ``(None, error)``.
@@ -282,7 +295,10 @@ async def _updatable_snapshot(
     """
     try:
         snapshot = await client.get(
-            f"/v1/sessions/{session_id}", params=_SNAPSHOT_PARAMS, timeout=30.0
+            f"/v1/sessions/{session_id}",
+            params=_SNAPSHOT_PARAMS,
+            headers={ORCHESTRATION_SOURCE_HEADER: source_id} if source_id else None,
+            timeout=30.0,
         )
         if snapshot.is_error:
             return None, _refusal(snapshot)
@@ -291,7 +307,7 @@ async def _updatable_snapshot(
         return None, f"session could not be read: {exc}"
     level = current.get("permission_level")
     # Refuse here so a readable foreign session is never "unchanged".
-    if isinstance(level, int) and level < LEVEL_OWNER:
+    if isinstance(level, int) and level != LEVEL_OWNER:
         if set_project:
             return None, "only the session's owner can change its project"
         return None, "only the session's owner can update it"
@@ -381,7 +397,7 @@ async def _patch_session(
 
 
 async def _server_checks_source(client: httpx.AsyncClient, flag: str) -> bool:
-    """Whether ``/v1/info`` says the server refuses these writes from an edit-shared source."""
+    """Whether ``/v1/info`` says the server checks the calling session for these writes."""
     try:
         info = await client.get("/v1/info", timeout=30.0)
         body = info.json() if info.status_code == 200 else None
@@ -394,7 +410,8 @@ def _unchecked_server_error(tool_name: str, where: str) -> str:
     return json.dumps(
         {
             "error": f"{tool_name}: this Omnigent server cannot check the calling "
-            f"session's sharing before changing {where}; upgrade the server or use "
+            f"session's runner binding and ownership before changing {where}; "
+            "upgrade the server or use "
             "the sidebar"
         }
     )
@@ -461,9 +478,9 @@ async def execute_session_update(
     A sub-agent session anywhere in the owner's trees can only be archived, which
     also closes it like ``sys_session_close`` so its parent can reuse its name.
     The calling session is sent as the orchestration source on every write, so
-    the server refuses both the update and any project creation from a session
-    shared with edit access. A project is created only after the session is
-    known to be updatable.
+    the server checks that the caller owns it and that it runs on its bound runner
+    before the update and any project creation. A project is created only after
+    the session is known to be updatable.
 
     :param args: Tool arguments: ``session_id`` plus any of ``project``
         (``""`` unfiles), ``title``, ``pinned`` and ``archived``.
@@ -514,6 +531,7 @@ async def execute_session_update(
     current, error = await _updatable_snapshot(
         client,
         canonical,
+        source_id,
         set_project=set_project,
         archive_only=not set_project and changes == {"archived": True},
     )
@@ -578,7 +596,9 @@ async def execute_session_update(
             project_id = str(existing["id"])
         elif name:
             try:
-                project_id, created = await resolve_project_id(client, name, headers=headers)
+                project_id, created = await resolve_project_id(
+                    client, name, headers=headers, move_session_id=canonical
+                )
             except (httpx.HTTPError, ValueError) as exc:
                 return json.dumps(
                     {"session_id": session_id, "error": f"sys_session_update: {exc}"}
