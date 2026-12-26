@@ -338,3 +338,73 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
     )
     assert expected is not None
     assert agents_md.read_bytes() == expected.read_bytes()
+
+
+async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_server(
+    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Cancelling during the state write waits for it, so nothing lands after teardown."""
+    import asyncio
+    import threading
+    from types import SimpleNamespace
+
+    from omnigent.native import native_bridge_common
+
+    class _PublishingServer(_FakeStartedServer):
+        base_url = "http://127.0.0.1:4096"
+        auth_secret = "secret"
+        xdg_data_home = tmp_path / "data"
+        xdg_config_home = tmp_path / "config"
+        process = SimpleNamespace(pid=4242)
+        process_start_id = "linux:boot:1"
+
+    servers: list[_PublishingServer] = []
+
+    def _server(**kwargs: Any) -> _PublishingServer:
+        servers.append(_PublishingServer(**kwargs))
+        return servers[-1]
+
+    async def _no_keys(client: Any, *, stored: Any = ()) -> list[str]:
+        return []
+
+    bridge_dir = bridge.bridge_dir_for_bridge_id("conv_launch")
+    lock_held, release = threading.Event(), threading.Event()
+
+    def _hold_lock() -> None:
+        with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+            lock_held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=_hold_lock)
+
+    async def _resolve(**kwargs: Any) -> str:
+        # Another holder takes the bridge lock, so the state write that follows must wait.
+        holder.start()
+        assert await asyncio.to_thread(lock_held.wait, 5)
+        return "ses_launch"
+
+    monkeypatch.setattr(app_server, "OpenCodeNativeServer", _server)
+    monkeypatch.setattr(bridge, "seeded_provider_ids", lambda bridge_dir: frozenset())
+    monkeypatch.setattr(bridge, "connect_env_provider_keys", _no_keys)
+    monkeypatch.setattr(orchestration, "_resolve_opencode_session", _resolve)
+    monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", {})
+    launch = asyncio.create_task(
+        orchestration._auto_create_opencode_terminal(
+            "conv_launch", SessionResourceRegistry(), lambda *a: None
+        )
+    )
+    try:
+        assert await asyncio.to_thread(lock_held.wait, 5)
+        await asyncio.sleep(0.2)
+        launch.cancel()
+        await asyncio.sleep(0.2)
+        assert not launch.done()
+        assert not servers[0].closed
+    finally:
+        release.set()
+        holder.join(5)
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+    assert servers[0].closed
+    state = bridge.read_bridge_state(bridge_dir)
+    assert state is not None and state.server_pid == 4242

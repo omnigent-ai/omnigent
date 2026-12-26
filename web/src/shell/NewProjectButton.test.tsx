@@ -26,6 +26,11 @@ const mocks = vi.hoisted(() => ({
   serverInfo: "loading" as unknown,
 }));
 
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [], isPending: false, isError: false }),
+  prefetchAvailableAgentDetails: vi.fn(),
+}));
+
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
   useServerInfo: () => mocks.serverInfo,

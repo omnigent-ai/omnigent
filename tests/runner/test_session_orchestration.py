@@ -1734,7 +1734,9 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
     async with _outage_server(monkeypatch, failure, persistent, hint) as state:
 
         async def short_read(request):
-            request.extensions["timeout"]["read"] = 0.05
+            # Only the timeout row holds its reply until teardown.
+            if failure == "timeout":
+                request.extensions["timeout"]["read"] = 0.05
 
         async with httpx.AsyncClient(
             base_url=state.url, trust_env=False, event_hooks={"request": [short_read]}

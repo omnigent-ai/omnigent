@@ -929,6 +929,7 @@ function renderItem(
                   mode={isTextStreaming || keepsStreamingMode(item) ? "streaming" : "static"}
                   isStreaming={isTextStreaming}
                   linkPullRequestRefs
+                  linkFactoryTicketRefs
                   // Harnesses like Claude Code emit terminal-style bullets (• lines)
                   // with single newlines; keep those lines from merging into a paragraph.
                   breaks
@@ -991,6 +992,7 @@ function renderItem(
           arguments={item.execution.arguments}
           output={item.output}
           state={item.state}
+          explicitlyCancelled={item.explicitlyCancelled}
           startedAt={item.startedAt}
           duration={item.duration}
         />
