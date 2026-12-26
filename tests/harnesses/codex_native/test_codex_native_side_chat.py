@@ -1276,6 +1276,51 @@ def test_old_side_chat_forwarder_cannot_unregister_its_replacement(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_side_chat_session_for_thread_maps_only_its_parents_side_chats(
+    tmp_path: Path,
+) -> None:
+    parent_state = fwd._CodexForwarderState(parent_session_id="conv_parent")
+    parent_state.note_child_thread("thread_side", "conv_side")
+    parent_state.note_child_thread("thread_worker", "conv_worker")
+    parent_state.note_side_chat_thread("thread_side")
+    other_state = fwd._CodexForwarderState(parent_session_id="conv_other")
+    other_state.note_child_thread("thread_other_side", "conv_side")
+    other_state.note_side_chat_thread("thread_other_side")
+    clients = (_FakeCodexClient({}), _FakeCodexClient({}))
+    for bridge_dir, codex_client, state in zip(
+        (tmp_path / "other", tmp_path / "parent"),
+        clients,
+        (other_state, parent_state),
+        strict=True,
+    ):
+        side_chat.register_side_chat_forwarder(
+            bridge_dir,
+            codex_client=codex_client,
+            ap_client=AsyncMock(),
+            forwarder_state=state,
+        )
+    try:
+        resolved = [
+            await side_chat.side_chat_session_for_thread(parent, thread_id)
+            for parent, thread_id in (
+                ("conv_parent", "thread_side"),
+                ("conv_parent", "thread_worker"),
+                ("conv_parent", "thread_parent"),
+                ("conv_parent", "thread_other_side"),
+                ("conv_other", "thread_other_side"),
+            )
+        ]
+    finally:
+        side_chat.unregister_side_chat_forwarder(tmp_path / "other", clients[0])
+        side_chat.unregister_side_chat_forwarder(tmp_path / "parent", clients[1])
+
+    # The worker is mapped but never verified as a side chat, so it keeps the
+    # parent's identity, as do the parent's own thread and the other parent's
+    # unverified threads.
+    assert resolved == ["conv_side", None, None, None, "conv_side"]
+
+
+@pytest.mark.asyncio
 async def test_resume_side_chat_cannot_recover_without_new_provider(tmp_path: Path) -> None:
     effective_provider = "old_provider"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
