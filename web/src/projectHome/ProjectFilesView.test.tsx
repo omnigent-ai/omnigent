@@ -626,6 +626,7 @@ describe("Factory files", () => {
 
   it.each([
     ["text/plain", 2],
+    ["text/html", 2],
     ["application/pdf", 8],
     ["image/png", 10],
     ["video/mp4", 50],
@@ -656,7 +657,24 @@ describe("Factory files", () => {
     expect(state.requests.filter((r) => r.url.pathname.endsWith("/comments"))).toHaveLength(2);
   });
 
-  it.each(["text/html", "image/svg+xml", "application/octet-stream"])(
+  it("previews uploaded HTML in the shared sandbox", async () => {
+    const state = await serve();
+    state.file.content_type = "text/html";
+    state.content = "<h1>Project preview</h1><script>unsafe()</script>";
+    mount();
+    const frame = await screen.findByTitle("HTML preview");
+    expect(frame.tagName).toBe("IFRAME");
+    expect(frame.getAttribute("srcdoc")).toContain(state.content);
+    expect(frame).toHaveAttribute("sandbox");
+    const sandbox = frame.getAttribute("sandbox")!;
+    expect(sandbox).not.toContain("allow-same-origin");
+    expect(sandbox).not.toContain("allow-top-navigation");
+    expect(
+      screen.queryByText("Preview unavailable for this file type. Download to open it."),
+    ).toBeNull();
+  });
+
+  it.each(["image/svg+xml", "application/octet-stream"])(
     "keeps unsupported uploaded bytes inert: %s",
     async (mime) => {
       const state = await serve();

@@ -115,6 +115,7 @@ import {
   isEditorLevel,
   isOwnerLevel,
   isPermissionLevelPending,
+  LEVEL_COMMENT,
 } from "@/lib/permissionsApi";
 import { toast } from "sonner";
 import { ApiError, createSideChat, retrySession, sendUserMessage } from "@/lib/sessionsApi";
@@ -2299,9 +2300,9 @@ interface ComposerProps {
   permissionPending?: boolean;
   /**
    * When non-null, the composer is forced read-only and the string is
-   * shown as the textarea placeholder. Distinct from
-   * ``permissionLevel === 1`` (which means "user has read-only
-   * grant") — this captures the "this session structurally can't be
+   * shown as the textarea placeholder. Distinct from a below-edit
+   * ``permissionLevel`` (a read or comment grant), which only means the
+   * user can't send. This captures the "this session structurally can't be
    * interacted with" case: e.g. a claude-native sub-agent whose
    * transcript is mirrored from disk and has no input surface. ``null``
    * leaves the existing ``permissionLevel`` gate alone.
@@ -2857,10 +2858,8 @@ function ComposerImpl(
   );
   const isStreaming = status === "streaming";
 
-  // Read-only when either the user lacks a write grant OR the session
-  // is structurally non-interactive (``readOnlyReason``). The
-  // structural reason takes priority for the placeholder text since it
-  // explains *why* this specific row can't receive input.
+  // Read and comment grants can't send. A structural read-only reason overrides
+  // the permission placeholder.
   const isReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
   // This session's own blocking card parks the turn, so a message sent now
   // would sit unread: lock Send, but keep the textarea editable so focus and
@@ -4690,10 +4689,18 @@ function ComposerImpl(
     textareaRef.current = tailTextareaRef.current;
   };
 
+  // A side chat ignores a focus request while another text field has focus, so
+  // the composer that opened it lets go first.
+  const handFocusToSideChat = (childId: string) => {
+    const textarea = textareaRef.current;
+    if (textarea !== null && isComposerTargetFocused(textarea)) textarea.blur();
+    useChatStore.getState().requestSideChatFocus(childId);
+  };
+
   const openPendingSideChat = (sourceId: string) => {
     const store = useChatStore.getState();
     const pendingId = newPendingSideChatId();
-    store.requestSideChatFocus(pendingId);
+    handFocusToSideChat(pendingId);
     store.openSideChatWithDraft(pendingId, "", sourceId);
   };
 
@@ -4716,6 +4723,7 @@ function ComposerImpl(
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
       (!trimmed && files.length === 0 && !hasMentions && localReviewComments.length === 0) ||
+      isReadOnly ||
       sendDisabledReason !== null ||
       hasPendingElicitation
     )
@@ -4794,6 +4802,7 @@ function ComposerImpl(
             if (valueRef.current === submitted) {
               dirtyRef.current = true;
               replaceText("");
+              handFocusToSideChat(childSessionId);
             }
             useChatStore.getState().openSideChatWithDraft(childSessionId, question, sourceId);
           },
@@ -4986,7 +4995,7 @@ function ComposerImpl(
           : (sendDisabledReason ??
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
-  // "Use this" on the open question's card sends its suggestion and leaves the draft alone.
+  // "Use this" in the question's tray sends its suggestion and leaves the draft alone.
   const answerFactoryQuestion = (answer: string) => {
     const reason = blockedReasonFor("answer the Lead");
     if (reason) {
@@ -5478,7 +5487,11 @@ function ComposerImpl(
             label never peeks a nameless tray. */}
         {subAgentLabel ? <SubagentComposerTray label={subAgentLabel} /> : null}
         {openQuestion !== null && (
-          <FactoryQuestionTray question={openQuestion.question} suggested={suggested} />
+          <FactoryQuestionTray
+            conversationId={conversationId ?? null}
+            question={openQuestion.question}
+            suggested={suggested}
+          />
         )}
         {/* Mounted on mobile too, where the bar is hidden, so the session's PR reads don't depend on layout. */}
         <ComposerGitStatusSource {...composerGitArgs}>
@@ -5610,7 +5623,9 @@ function ComposerImpl(
             : readOnlyReason !== null
               ? readOnlyReason
               : isReadOnly
-                ? "You have read-only access to this session"
+                ? permissionLevel === LEVEL_COMMENT
+                  ? "You have comment-only access to this session"
+                  : "You have read-only access to this session"
                 : sendBlockedOffline && sendDisabledReason === null
                   ? offlinePlaceholder
                   : hasPendingElicitation
