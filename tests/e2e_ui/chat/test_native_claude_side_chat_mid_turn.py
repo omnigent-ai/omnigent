@@ -106,10 +106,19 @@ def test_native_claude_side_chat_opened_mid_turn_fences_the_parent_partial_conte
         assert side_requests, "the side question never reached the model"
         # The side chat's own request carries the most history; title requests are shorter.
         side_body = max(side_requests, key=lambda body: len(body["messages"]))
-        messages: list[dict[str, Any]] = side_body["messages"]
+        # Claude can merge adjacent user records; compare their content blocks in wire order.
+        message_blocks: list[dict[str, Any]] = [
+            {**message, "content": [block]}
+            for message in side_body["messages"]
+            for block in (
+                message["content"]
+                if isinstance(message.get("content"), list)
+                else [{"type": "text", "text": message.get("content")}]
+            )
+        ]
 
         def positions(matches: Any) -> list[int]:
-            return [index for index, message in enumerate(messages) if matches(message)]
+            return [index for index, message in enumerate(message_blocks) if matches(message)]
 
         boundaries = positions(
             lambda message: (

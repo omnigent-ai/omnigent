@@ -81,8 +81,10 @@ from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
     EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
+    EnvelopedJSON,
     EnvelopeSizeError,
     open_envelope,
+    open_envelope_values,
     open_json_envelope_page,
     seal_envelopes,
 )
@@ -549,9 +551,11 @@ def _require_version(payload: dict[str, Any]) -> None:
         raise BetaStoreError('a payload is a dict with an integer "v"')
 
 
-def _payload(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str, Any]:
+def _payload(
+    stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN, max_decoded_bytes: int | None = None
+) -> dict[str, Any]:
     """The versioned payload in *stored*; raises one of :data:`_UNREADABLE` if it has none."""
-    payload = open_envelope(stored, domain=domain)
+    payload = open_envelope(stored, domain=domain, max_decoded_bytes=max_decoded_bytes)
     _require_version(payload)
     return payload
 
@@ -564,32 +568,48 @@ def _opened(stored: bytes, *, domain: str = FACTORY_ENVELOPE_DOMAIN) -> dict[str
         return None
 
 
-def _readable(stored: bytes) -> dict[str, Any]:
+def _readable(stored: bytes, *, max_decoded_bytes: int | None = None) -> dict[str, Any]:
     """The stored payload, or ``{}`` when it's damaged for good.
 
     :raises EnvelopeCipherUnavailableError: When it's encrypted and can't be opened now,
         so nothing is known about it yet.
     """
     try:
-        return _payload(stored)
+        return _payload(stored, max_decoded_bytes=max_decoded_bytes)
     except EnvelopeCipherUnavailableError:
         raise
     except _UNREADABLE:
         return {}
 
 
-def _open_page(workspace: int, stored: Sequence[bytes]) -> list[dict[str, Any] | None]:
+def _open_page(
+    workspace: int,
+    stored: Sequence[bytes],
+    *,
+    max_decoded_bytes: int | Sequence[int | None] | None = None,
+) -> list[dict[str, Any] | None]:
     """Open a page of *workspace*'s stored payloads with one cipher call.
 
+    :param max_decoded_bytes: The kind's decoded limit, or one per payload for a mixed page.
     :returns: Each payload in order, ``None`` for one that's damaged for good.
     :raises EnvelopeCipherUnavailableError: When the page can't be opened now, so
         nothing is known about any of it.
     """
-    opened = open_json_envelope_page(
-        workspace,
-        stored,
-        max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
-        domain=FACTORY_ENVELOPE_DOMAIN,
+    limits = (
+        max_decoded_bytes
+        if isinstance(max_decoded_bytes, Sequence)
+        else [max_decoded_bytes] * len(stored)
+    )
+    columns = {
+        limit: EnvelopedJSON(
+            BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+            domain=FACTORY_ENVELOPE_DOMAIN,
+            max_decoded_bytes=limit,
+        )
+        for limit in set(limits)
+    }
+    opened = open_envelope_values(
+        workspace, [(value, columns[limit]) for value, limit in zip(stored, limits, strict=True)]
     )
     return [value if isinstance(value, dict) else None for value in opened]
 
@@ -693,6 +713,8 @@ def _doc_pk(workspace: int, project: str, code: int, key: bytes) -> tuple[Any, .
 
 
 _RAW_DOC_PAYLOAD = type_coerce(SqlBetaFactoryDoc.payload, LargeBinary)
+#: Each document kind's decoded limit, by stored kind code.
+DECODED_LIMITS = {kind.code: kind.max_decoded_bytes for kind in DOC_KINDS.values()}
 _DOC_COLUMNS = (
     SqlBetaFactoryDoc.doc_key,
     _RAW_DOC_PAYLOAD,
@@ -713,8 +735,10 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
     :raises EnvelopeCipherUnavailableError: When the payload can't be opened now.
     """
-    row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
-    return None if row is None else _readable(row[0])
+    row = session.execute(
+        select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk).with_for_update()
+    ).first()
+    return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -876,6 +900,52 @@ class SqlAlchemyBetaFactoryStore:
         except BetaCapError as exc:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
+
+    def put_connection_rule(
+        self,
+        project_id: str,
+        rule_id: str,
+        payload: dict[str, Any],
+        *,
+        expected_revision: int | None,
+        expected_version: int,
+    ) -> bool:
+        """Compare and replace a rule under its document counter's write lock."""
+        project = _project(project_id)
+        spec = _doc_kind("connection_rule", project)
+        raw_key = _key(spec, rule_id)
+        _require_version(payload)
+        if payload["v"] != expected_version:
+            raise BetaRevisionConflictError("The new connection rule has an unsupported version")
+        if payload.get("revision") != (1 if expected_revision is None else expected_revision + 1):
+            raise BetaRevisionConflictError("The next rule revision must advance by one")
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, "connection_rule", spec)
+
+        def write(session: Session) -> bool:
+            # The counter lock also serializes two first inserts of the same rule.
+            self._lock_kind(session, workspace, project, spec, now)
+            row = session.execute(
+                select(*_DOC_COLUMNS)
+                .where(*_doc_pk(workspace, project, spec.code, raw_key))
+                .with_for_update()
+            ).first()
+            current = self._doc(project, "connection_rule", row) if row is not None else None
+            if row is not None and current is None:
+                raise BetaRevisionConflictError("The current connection rule cannot be read")
+            if current is not None and current.payload["v"] != expected_version:
+                raise BetaRevisionConflictError(
+                    "The current connection rule has an unsupported version"
+                )
+            revision = current.payload.get("revision") if current is not None else None
+            if (row is not None and expected_revision is None) or revision != expected_revision:
+                raise BetaRevisionConflictError("The connection rule changed; read it again")
+            self._upsert(session, workspace, project, spec, raw_key, now, payload)
+            return True
+
+        return self._write("save_connection_rule", write)
 
     def append_kpi_revision(
         self,
@@ -1054,7 +1124,9 @@ class SqlAlchemyBetaFactoryStore:
         )
         with self._session("get_docs") as session:
             rows = list(session.execute(stmt))
-        payloads = _open_page(workspace, [row[1] for row in rows])
+        payloads = _open_page(
+            workspace, [row[1] for row in rows], max_decoded_bytes=spec.max_decoded_bytes
+        )
         docs = [
             doc
             for row, payload in zip(rows, payloads, strict=True)
@@ -1152,6 +1224,7 @@ class SqlAlchemyBetaFactoryStore:
             [row[1] for row in page],
             max_stored_bytes=BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
             domain=FACTORY_ENVELOPE_DOMAIN,
+            max_decoded_bytes=spec.max_decoded_bytes,
         )
         docs = [
             doc
@@ -1256,7 +1329,7 @@ class SqlAlchemyBetaFactoryStore:
             row = session.execute(select(_RAW_DOC_PAYLOAD).where(*pk).with_for_update()).first()
             reserved_payload = payload
             if row is not None:
-                current = _readable(row[0])
+                current = _readable(row[0], max_decoded_bytes=spec.max_decoded_bytes)
                 replacement = reopen(current) if reopen is not None and current else None
                 if replacement is None:
                     return DocReservation(created=False, existing=current)
@@ -2874,7 +2947,10 @@ class SqlAlchemyBetaFactoryStore:
         try:
             key = row.doc_key.decode()
             if payload is _NOT_DECODED:
-                payload = _payload(row[1])
+                spec = DOC_KINDS.get(kind)
+                payload = _payload(
+                    row[1], max_decoded_bytes=spec.max_decoded_bytes if spec else None
+                )
             if isinstance(payload, EnvelopeDecodeError):
                 raise payload
             _require_version(payload)
