@@ -1332,6 +1332,195 @@ def test_online_host_ids_empty_input_skips_query(host_store: HostStore) -> None:
     assert host_store.online_host_ids([]) == set()
 
 
+def test_bounded_online_host_ids_chunks_pk_lookups_and_isolates_transactions(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Bounded online_host_ids chunks PK IN lists, pins PRIMARY, and bounds transactions."""
+    from sqlalchemy import create_engine as sa_create_engine
+    from sqlalchemy.exc import StatementError
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.utils import make_named_managed_session_maker, shared_read_scope
+    from omnigent.stores import host_store as host_store_mod
+    from tests._helpers.statements import recorded_statements
+
+    engine = get_or_create_engine(db_uri)
+    fixed_now = 2_000_000_000
+    monkeypatch.setattr(host_store_mod, "now_epoch", lambda: fixed_now)
+
+    # Seed 450 hosts covering all 5 liveness outcomes (live fresh, live at exact TTL boundary,
+    # live 1s past TTL, offline, and tombstoned), plus identical IDs in another workspace.
+    kinds = (
+        ("online", fixed_now, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S - 1, None),
+        ("offline", fixed_now, None),
+        ("online", fixed_now, fixed_now),
+    )
+    known_ids = [f"{idx + 1:032x}" for idx in range(450)]
+    unknown_ids = [f"{idx + 1:032x}" for idx in range(450, 510)]
+    ws = current_workspace_id()
+    rows = [
+        {
+            "workspace_id": ws,
+            "host_id": hid,
+            "user_id": "alice@example.com",
+            "name": f"h-{idx:04d}",
+            "status": encode_host_status(kinds[idx % len(kinds)][0]),
+            "created_at": kinds[idx % len(kinds)][1],
+            "updated_at": kinds[idx % len(kinds)][1],
+            "deleted_at": kinds[idx % len(kinds)][2],
+        }
+        for idx, hid in enumerate(known_ids)
+    ] + [
+        {
+            "workspace_id": ws + 1,
+            "host_id": hid,
+            "user_id": "alice@example.com",
+            "name": f"other-h-{idx:04d}",
+            "status": encode_host_status("online"),
+            "created_at": fixed_now,
+            "updated_at": fixed_now,
+            "deleted_at": None,
+        }
+        for idx, hid in enumerate(known_ids[:20])
+    ]
+    with engine.begin() as conn:
+        conn.execute(insert(SqlHost), rows)
+
+    def _capture(fn: Any) -> tuple[set[str], list[tuple[str, Any]], list[str]]:
+        stmts: list[tuple[str, Any]] = []
+        txns: list[str] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            if "FROM hosts" in stmt:
+                stmts.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txns.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txns.append("end")
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        event.listen(engine, "begin", _on_begin)
+        event.listen(engine, "rollback", _on_end)
+        event.listen(engine, "commit", _on_end)
+        try:
+            res = fn()
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+            event.remove(engine, "begin", _on_begin)
+            event.remove(engine, "rollback", _on_end)
+            event.remove(engine, "commit", _on_end)
+        return res, stmts, txns
+
+    def _in_count(sql: str, params: Any) -> int:
+        assert "hosts.host_id IN (" in sql, sql
+        # Every bound parameter other than workspace_id is one host_id in the IN list.
+        return len(params) - 1
+
+    # Boundary sizes (at real 200-key production chunk size!) + duplicates + equivalent spellings
+    # + whitespace-containing malformed strings (which decode to <16 bytes under uuid_to_bytes).
+    alias_ids = [str(uuid.UUID(known_ids[0])), f"host_{known_ids[1]}", known_ids[0], known_ids[1]]
+    whitespace_malformed = [" " * 32, " " * 30 + "ab"]
+    cases = [
+        ("empty", []),
+        ("one", known_ids[:1]),
+        ("exact_200", known_ids[:200]),
+        ("over_200", known_ids[:201]),
+        ("exact_400", known_ids[:400]),
+        ("510_with_unknowns", known_ids + unknown_ids),
+        ("duplicates_and_aliases", known_ids + known_ids[:100] + alias_ids),
+        ("whitespace_malformed_alone", whitespace_malformed),
+        ("whitespace_malformed_mixed", [known_ids[0], *whitespace_malformed]),
+    ]
+    with serving_features(set()) as active:
+        for label, ids in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            with recorded_statements(db_uri) as off_all_stmts:
+                off_res, off_stmts, _ = _capture(lambda ids=ids: host_store.online_host_ids(ids))
+            active.add(Feature.BOUNDED_STORE_READS)
+            on_res, on_stmts, _ = _capture(lambda ids=ids: host_store.online_host_ids(ids))
+            assert on_res == off_res, label
+            off_queries = [s for s in off_all_stmts if not s.lstrip().upper().startswith("PRAGMA")]
+            if not ids:
+                assert off_queries == [] and off_stmts == [] and on_stmts == []
+                continue
+            assert len(off_queries) == 1 and "FORCE INDEX" not in off_stmts[0][0]
+            assert all(_in_count(s, p) <= 200 for s, p in on_stmts), label
+            if label == "duplicates_and_aliases":
+                assert [_in_count(s, p) for s, p in on_stmts] == [200, 200, 50]
+            if engine.dialect.name == "mysql":
+                assert all("FORCE INDEX (PRIMARY)" in s for s, _ in on_stmts), label
+
+        # Ordinary invalid non-UUID string raises identically with flag off and on.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            host_store.online_host_ids(["not-a-uuid"])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            host_store.online_host_ids(["not-a-uuid"])
+
+        # Multi-chunk call inside a warmed shared_read_scope() releases ambient checkout first
+        # and executes each 200-key chunk in its own strictly sequential DB transaction.
+        active.add(Feature.BOUNDED_STORE_READS)
+        with shared_read_scope():
+            assert host_store.get_host(known_ids[0]) is not None
+            _, multi_stmts, multi_txns = _capture(
+                lambda: host_store.online_host_ids(known_ids + unknown_ids)
+            )
+            assert host_store.get_host(known_ids[0]) is not None
+        assert len(multi_stmts) == 3  # 200 + 200 + 110
+        assert [_in_count(s, p) for s, p in multi_stmts] == [200, 200, 110]
+        assert multi_txns == ["end"] + ["begin", "end"] * 3
+
+        # Cloudflare D1 caps single-statement binds at 100 (workspace_id + <=99 host_ids).
+        if engine.dialect.name == "sqlite":
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(engine.dialect, "name", "cloudflare_d1")
+                d1_res, d1_stmts, _ = _capture(lambda: host_store.online_host_ids(known_ids[:150]))
+            assert len(d1_stmts) == 2
+            assert all(len(p) <= 100 for _, p in d1_stmts)
+            assert d1_res == {hid for idx, hid in enumerate(known_ids[:150]) if idx % 5 < 2}
+
+        # Finite-pool regression: pool_size=1, max_overflow=0 inside a warmed shared_read_scope().
+        finite_db = tmp_path / "finite_online_hosts.db"
+        finite_store = HostStore(f"sqlite:///{finite_db}")
+        finite_engine = sa_create_engine(
+            f"sqlite:///{finite_db}",
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        try:
+            finite_store._engine = finite_engine
+            finite_store._session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store"
+            )
+            finite_store._unshared_session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store", reuse_shared_reads=False
+            )
+            finite_store._session_immediate = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store", immediate=True
+            )
+            with finite_engine.begin() as conn:
+                conn.execute(insert(SqlHost), rows[:205])
+            with shared_read_scope():
+                assert finite_store.get_host(known_ids[0]) is not None
+                f_res = finite_store.online_host_ids(known_ids[:205])
+                assert f_res == {hid for idx, hid in enumerate(known_ids[:205]) if idx % 5 < 2}
+                assert finite_store.get_host(known_ids[0]) is not None
+        finally:
+            finite_engine.dispose()
+
+
 def test_host_is_live_boundary_is_inclusive() -> None:
     """
     Verify the freshness boundary at exactly the TTL counts as live.
