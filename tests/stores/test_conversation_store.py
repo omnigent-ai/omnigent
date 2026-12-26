@@ -6081,6 +6081,291 @@ def test_list_conversations_by_runner_id_hydrates_labels(
     }
 
 
+def test_bounded_list_conversations_by_runner_id_pages_and_chunks_matching_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded runner listing pages metadata, chunks conversations/labels, and matches legacy."""
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        workspace_scope,
+    )
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    runner = "runner_bounded_target"
+    created = [conversation_store.create_conversation(runner_id=runner) for _ in range(18)]
+    # Bystander runner and another workspace must never leak into results.
+    conversation_store.create_conversation(runner_id="runner_other")
+    with workspace_scope(7):
+        conversation_store.create_conversation(runner_id=runner)
+
+    # Orphan metadata row with no matching conversations row must still be skipped.
+    orphan_id = uuid.uuid4().hex
+    with Session(conversation_store._engine) as sess, sess.begin():
+        sess.add(
+            SqlConversationMetadata(
+                workspace_id=0,
+                id=orphan_id,
+                kind=1,
+                runner_id=runner,
+            )
+        )
+
+    # Seed varied labels: 0 on first, heavy (14 labels across both receipt sides) on one session
+    # to force multi-page continuation, exact page-size (4 lower labels) on another to cover the
+    # empty-tail continuation boundary, normal labels on others, plus hidden receipt/recovery.
+    label_rows: list[SqlConversationLabel] = []
+    heavy_conv = created[3]
+    for idx in range(7):
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"a_heavy_{idx:02d}",
+                value=f"low_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"z_heavy_{idx:02d}",
+                value=f"high_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+    boundary_conv = created[4]
+    for idx in range(3):
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=boundary_conv.id,
+                key=f"a_bound_{idx:02d}",
+                value=f"bound_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+    for conv in created[1:]:
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=conv.id,
+                key="a_common",
+                value=conv.id[:6],
+                updated_at=1_700_000_000,
+            )
+        )
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=conv.id,
+                key="z_common",
+                value=conv.id[-6:],
+                updated_at=1_700_000_000,
+            )
+        )
+    label_rows.extend(
+        [
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"{RECEIPT_LABEL_PREFIX}001",
+                value="receipt",
+                updated_at=1_700_000_000,
+            ),
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"{RECOVERY_LABEL_PREFIX}phase",
+                value="hidden",
+                updated_at=1_700_000_000,
+            ),
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=EXPIRED_AUTOMATIC_LABEL,
+                value="2",
+                updated_at=1_700_000_000,
+            ),
+        ]
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(label_rows)
+
+    # Production defaults must keep each UNION ALL label batch within the 10,001-row bound.
+    assert (
+        2
+        * store_mod._RUNNER_SESSION_LABELS_UNION_CONVS
+        * store_mod._RUNNER_SESSION_LABELS_PAGE_SIZE
+        <= 10_001
+    )
+
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSIONS_PAGE_SIZE", 7)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSIONS_ID_CHUNK_SIZE", 5)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSION_LABELS_PAGE_SIZE", 4)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSION_LABELS_UNION_CONVS", 3)
+
+    sorted_ids = sorted(c.id for c in created)
+    exact_keys = (
+        "a_common",
+        "z_common",
+        "a_heavy_00",
+        "z_heavy_06",
+        "missing_k",
+        "a_common",
+        EXPIRED_AUTOMATIC_LABEL,
+    )
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    def _count_in_items(sql: str, pattern: str) -> int:
+        match = re.search(pattern, sql)
+        assert match is not None, sql
+        return match.group(1).count(",") + 1
+
+    @contextmanager
+    def _capture_sql_with_params() -> Iterator[list[tuple[str, Any]]]:
+        captured: list[tuple[str, Any]] = []
+        engines = list(
+            dict.fromkeys([conversation_store._engine, conversation_store._conv_engine])
+        )
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        for eng in engines:
+            event.listen(eng, "before_cursor_execute", _on_exec)
+        try:
+            yield captured
+        finally:
+            for eng in engines:
+                event.remove(eng, "before_cursor_execute", _on_exec)
+
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    with serving_features(set()) as active:
+        cases: list[dict[str, Any]] = [
+            {},
+            {"limit": 1},
+            {"limit": 7},
+            {"limit": 12},
+            {"after": sorted_ids[5]},
+            {"after": sorted_ids[-1]},
+            {"limit": 5, "after": sorted_ids[3]},
+            {"label_keys": ()},
+            {"label_keys": exact_keys},
+            {"limit": 10, "label_keys": ("a_common",)},
+        ]
+        for kwargs in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off = conversation_store.list_conversations_by_runner_id(runner, **kwargs)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = conversation_store.list_conversations_by_runner_id(runner, **kwargs)
+            if kwargs.get("limit") is not None:
+                assert on == off, kwargs
+            else:
+                # Legacy limit=None has no ORDER BY; bounded always returns id order.
+                assert on == sorted(off, key=lambda c: c.id), kwargs
+                assert [c.id for c in on] == sorted(c.id for c in on)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        assert conversation_store.list_conversations_by_runner_id(runner, limit=0) == []
+
+        # Verify SQL shape: flag OFF has unpaged metadata query; flag ON bounds every statement
+        # and isolates each batch/continuation read into its own short-lived session.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params() as off_stmts:
+            conversation_store.list_conversations_by_runner_id(runner)
+        off_meta = [s for s, _ in off_stmts if "FROM omnigent_conversation_metadata" in s]
+        assert len(off_meta) == 1 and "LIMIT" not in off_meta[0]
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        conv_session_calls = 0
+        orig_conv_session = conversation_store._conv_session
+
+        def _counting_conv_session(*args: Any, **kwargs: Any) -> Any:
+            nonlocal conv_session_calls
+            conv_session_calls += 1
+            return orig_conv_session(*args, **kwargs)
+
+        monkeypatch.setattr(conversation_store, "_conv_session", _counting_conv_session)
+        with _capture_sql_with_params() as on_stmts:
+            conversation_store.list_conversations_by_runner_id(runner)
+        on_meta = [(s, p) for s, p in on_stmts if "FROM omnigent_conversation_metadata" in s]
+        on_convs = [(s, p) for s, p in on_stmts if "FROM conversations" in s]
+        on_labels = [(s, p) for s, p in on_stmts if "FROM conversation_labels" in s]
+        # 19 metadata rows (18 + 1 orphan) with page size 7 -> 3 pages (7 + 7 + 5).
+        assert len(on_meta) == 3
+        for stmt, params in on_meta:
+            assert "ORDER BY omnigent_conversation_metadata.id" in stmt
+            limits = _extract_limits(stmt, params)
+            assert len(limits) == 1 and 1 <= limits[0] <= 7
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (ix_conversation_metadata_runner_id)" in stmt
+        # 19 ids with chunk size 5 -> 4 chunks, each probing <= 5 PKs.
+        assert len(on_convs) == 4
+        for stmt, _ in on_convs:
+            assert _count_in_items(stmt, r"conversations\.id IN \(([^)]+)\)") <= 5
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        # Every label read uses equality seeks (no IN on conversation_id, no OR) with LIMIT <= 4.
+        assert on_labels
+        union_stmts = [(s, p) for s, p in on_labels if "UNION ALL" in s]
+        tail_stmts = [(s, p) for s, p in on_labels if "UNION ALL" not in s and ">" in s]
+        if dialect_name != "sqlite":
+            assert union_stmts
+            assert all(s.count("UNION ALL") + 1 <= 2 * 3 for s, _ in union_stmts)
+        # heavy_conv (7 low + 7 high -> 2 tails) + boundary_conv (4 low -> 1 empty tail) = 3 tails.
+        assert len(tail_stmts) >= 3
+        for stmt, params in on_labels:
+            assert "conversation_labels.conversation_id IN" not in stmt
+            assert " OR " not in stmt
+            limits = _extract_limits(stmt, params)
+            assert limits and all(1 <= val <= 4 for val in limits)
+            assert sum(limits) <= 2 * 3 * 4
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        # Conversations chunks (4) + separate label batches + continuation tails must each open
+        # their own short-lived session rather than sharing one transaction across pages.
+        assert conv_session_calls > len(on_convs) + 3
+
+        # Exact-key label reads bound (id_count * key_count) <= chunk size and force PRIMARY.
+        with _capture_sql_with_params() as exact_stmts:
+            conversation_store.list_conversations_by_runner_id(runner, label_keys=exact_keys)
+        exact_labels = [s for s, _ in exact_stmts if "FROM conversation_labels" in s]
+        assert exact_labels
+        for stmt in exact_labels:
+            id_count = _count_in_items(
+                stmt, r"conversation_labels\.conversation_id IN \(([^)]+)\)"
+            )
+            key_count = _count_in_items(stmt, r'conversation_labels\.[`"]?key[`"]? IN \(([^)]+)\)')
+            assert id_count * key_count <= 5
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+
+        with _capture_sql_with_params() as no_label_stmts:
+            conversation_store.list_conversations_by_runner_id(runner, label_keys=())
+        assert [s for s, _ in no_label_stmts if "FROM conversation_labels" in s] == []
+
+
 # ── Host id ─────────────────────────────────────────
 
 
