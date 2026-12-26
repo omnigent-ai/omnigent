@@ -16,6 +16,8 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   factoryKeys,
+  watcherStateLabel,
+  watcherActionLabel,
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
@@ -234,13 +236,6 @@ function EnabledSlackLinksSettings({
     mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
     onSettled: refresh,
   });
-  const stateLabels = {
-    active: "Active",
-    paused: "Paused",
-    starting: "Starting",
-    needs_repair: "Needs repair",
-    lead_not_started: "Lead not started",
-  };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
   const canLink = canManage && links.isSuccess && currentLinks.length === 0;
   const channelId = draft.channel_id.trim();
@@ -315,7 +310,7 @@ function EnabledSlackLinksSettings({
                         aria-hidden="true"
                         className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
                       />
-                      {stateLabels[current.manager_state]}
+                      {watcherStateLabel(current.manager_state)}
                     </span>
                   )}
                 </div>
@@ -333,8 +328,7 @@ function EnabledSlackLinksSettings({
                 )}
                 {canManage && current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
-                    Connect a host, then use Repair. Repair preserves the link's paused or active
-                    state.
+                    {watcherActionLabel("repair_watcher")}
                   </p>
                 )}
               </div>

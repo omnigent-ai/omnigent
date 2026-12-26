@@ -20,6 +20,9 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
 import {
   factoryKeys,
+  type ConnectionRule,
+  type ConnectionRuleProvider,
+  type WatcherAction,
   type FactoryShare,
   type FactoryShareLevel,
   type FactoryStage,
@@ -191,6 +194,10 @@ function serve({
     shareConflict: null as string | null,
     runConflict: "This watcher is being repaired; retry when repair finishes.",
     refuseLinks: false,
+    ruleRows: [] as ConnectionRule[],
+    ruleQueries: [] as URLSearchParams[],
+    rulePageSize: 50,
+    ruleFailureAfter: undefined as string | null | undefined,
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
     refuseSettings: false,
@@ -354,6 +361,22 @@ function serve({
       if (state.connectionsError === "resource")
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       return json(state.connections);
+    }
+    if (path === `${PROJECT}/connections/rules`) {
+      state.ruleQueries.push(new URLSearchParams(requestUrl.search));
+      const after = requestUrl.searchParams.get("after");
+      if (state.ruleFailureAfter === after)
+        return json({ error: { code: "unavailable", message: "Try again" } }, 422);
+      if (after && !after.startsWith("cursor:"))
+        return json({ error: { code: "invalid_cursor" } }, 422);
+      const rows = state.ruleRows
+        .filter((rule) => rule.provider === requestUrl.searchParams.get("provider"))
+        .sort((a, b) => a.id.localeCompare(b.id))
+        .filter((rule) => !after || rule.id.localeCompare(after.slice(7)) > 0);
+      const data = rows.slice(0, state.rulePageSize);
+      return json(
+        page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
+      );
     }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
       state.stages = body.stages;
@@ -1229,7 +1252,7 @@ it.each([
     return;
   }
   if (mode.startsWith("shared")) {
-    expect(await screen.findByText("1 configured · active")).toBeVisible();
+    expect(await screen.findByText("1 configured · Active")).toBeVisible();
     expect(screen.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(screen.getByText("1 linked")).toBeVisible();
     expect(screen.getByText(/read-only for your project role/)).toBeVisible();
@@ -1237,14 +1260,24 @@ it.each([
     expect(taskReads()).toEqual([]);
     expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
     expect(connectionReads()).toHaveLength(1);
+    expect(
+      within(screen.getByRole("region", { name: "Linear" })).getByRole("button", {
+        name: "View connections",
+      }),
+    ).toBeEnabled();
     if (mode === "shared") {
       server.connections.source_scan_complete = false;
       server.connections.configured_count_more = true;
       await act(() =>
         view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
       );
-      expect(await screen.findByText("1+ configured · active")).toBeVisible();
+      expect(await screen.findByText("1+ configured · Active")).toBeVisible();
       expect(screen.getAllByText("Unknown")).toHaveLength(3);
+      expect(
+        within(screen.getByRole("region", { name: "Linear" })).getByRole("button", {
+          name: "View connections",
+        }),
+      ).toBeEnabled();
       expect(screen.queryByText("Not configured")).toBeNull();
       expect(connectionReads()).toHaveLength(2);
     }
@@ -4150,4 +4183,155 @@ it("hides watcher Share and Clone when their features are disabled", async () =>
   fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
   expect(screen.queryByTestId("task-share")).toBeNull();
   expect(screen.queryByTestId("task-clone")).toBeNull();
+});
+
+function connectionRule(
+  provider: ConnectionRuleProvider,
+  owner = true,
+  id = "connection-1",
+  action: WatcherAction = "repair_watcher",
+): ConnectionRule {
+  const row = {
+    object: "project.connection_rule" as const,
+    id,
+    project_id: PROJECT_ID,
+    provider,
+    source_label: `Demo ${provider} ${id}`,
+    desired_state: "paused",
+    health: { state: action === "delivery_recovery" ? "lead_not_started" : "needs_repair" },
+    events: ["pr_opened", "updated"],
+    destination: { kind: "lead" },
+    can_manage: false as const,
+  };
+  return owner
+    ? {
+        ...row,
+        can_manage: true,
+        health: { state: row.health.state, action },
+      }
+    : row;
+}
+
+it.each(
+  (["jira", "linear", "github", "pagerduty"] as const).flatMap((provider) =>
+    [true, false].map((owner) => ({ provider, owner })),
+  ),
+)("opens compact $provider rules on demand, owner=$owner", async ({ provider, owner }) => {
+  const server = serve();
+  server.permissionLevel = owner ? LEVEL_MANAGE : LEVEL_READ;
+  const rule = connectionRule(provider, owner);
+  const healthy = connectionRule(provider, owner, "healthy");
+  healthy.health = healthy.can_manage ? { state: "healthy", action: null } : { state: "healthy" };
+  healthy.desired_state = "active";
+  const paused = connectionRule(provider, owner, "paused");
+  paused.health = paused.can_manage ? { state: "paused", action: null } : { state: "paused" };
+  server.ruleRows = [
+    rule,
+    healthy,
+    paused,
+    connectionRule(provider, owner, "reconnect", "reconnect_account"),
+    connectionRule(provider, owner, "delivery", "delivery_recovery"),
+  ];
+  const view = mount(
+    <FactoryConnectionsMenu
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      initialStage={STAGES[0]}
+      owner={owner}
+    />,
+    undefined,
+    CONNECTIONS_INFO,
+  );
+  expect(server.ruleQueries).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  const region = await screen.findByRole("region", {
+    name: triggerServiceName(provider),
+  });
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  if (owner) expect(server.requests).toEqual(["GET /v1/scheduled-tasks"]);
+  expect(screen.getAllByRole("button", { name: "View connections" })).toHaveLength(4);
+  expect(server.ruleQueries).toHaveLength(0);
+  fireEvent.click(within(region).getByRole("button", { name: "View connections" }));
+  const title = await within(region).findByText(rule.source_label);
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  const row = within(title.closest("li")!);
+  expect(within(region).queryByText(/Connect a host/)).toBeNull();
+  expect(row.getByText("Paused · Needs repair")).toBeVisible();
+  expect(within(region).getByText("Active")).toBeVisible();
+  expect(within(region).getByText("Paused", { exact: true })).toBeVisible();
+  expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
+  fireEvent.click(row.getByText("Connection details", { exact: true }));
+  expect(row.getByText("Events: PR opened, Updated")).toBeVisible();
+  expect(row.getByText("Destination: Project Lead")).toBeVisible();
+  if (owner) {
+    expect(
+      within(region).getByText("Reconnect the account that set up this connection."),
+    ).toBeVisible();
+    expect(
+      within(region).getByText("Start the project's Lead so events can be delivered."),
+    ).toBeVisible();
+  }
+  expect(within(region).queryByText(/needs_repair|repair_watcher|Destination: lead/)).toBeNull();
+  expect(server.ruleQueries).toHaveLength(1);
+  expect(server.ruleQueries[0].get("provider")).toBe(provider);
+  expect(server.ruleQueries[0].get("limit")).toBe("50");
+  expect(server.requests.filter((request) => request.includes("/connections/rules/"))).toEqual([]);
+  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+});
+
+it("shows a rule the summary doesn't list, and keeps its first page while retrying the cursor", async () => {
+  const server = serve();
+  server.rulePageSize = 1;
+  expect(server.connections.sources).toEqual([]);
+  server.ruleRows = [
+    connectionRule("jira"),
+    connectionRule("linear"),
+    connectionRule("jira", true, "connection-2"),
+  ];
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  const jira = await screen.findByRole("region", { name: "Jira" });
+  fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
+  await within(jira).findByText("Demo jira connection-1");
+  expect(within(jira).queryByText(/Connect a host, then repair/)).toBeNull();
+  expect(within(jira).getByText("Paused · Needs repair")).toBeVisible();
+  expect(within(jira).queryByText("Demo jira connection-2")).toBeNull();
+  server.ruleFailureAfter = "cursor:connection-1";
+  fireEvent.click(within(jira).getByRole("button", { name: "Show more" }));
+  expect(await within(jira).findByRole("alert")).toHaveTextContent(
+    "Couldn’t load connection details.",
+  );
+  expect(within(jira).getByText("Demo jira connection-1")).toBeVisible();
+  server.ruleFailureAfter = undefined;
+  fireEvent.click(within(jira).getByRole("button", { name: "Retry" }));
+  expect(await within(jira).findByText("Demo jira connection-2")).toBeVisible();
+  expect(within(jira).getAllByRole("listitem")).toHaveLength(2);
+  expect(server.ruleQueries.map((query) => query.get("after"))).toEqual([
+    null,
+    "cursor:connection-1",
+    "cursor:connection-1",
+  ]);
+  expect(within(jira).queryByRole("button", { name: "Show more" })).toBeNull();
+});
+
+it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
+  const server = serve({
+    links: [{ ...slackLink("repair", "C0DEMO", "demo"), manager_state: "needs_repair" }],
+  });
+  const rule = connectionRule("jira");
+  rule.desired_state = "future_state";
+  Object.assign(rule.health, { state: "future_health", action: "future_action" });
+  server.ruleRows = [rule];
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  const jira = await screen.findByRole("region", { name: "Jira" });
+  fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
+  await within(jira).findByText(rule.source_label);
+  expect(within(jira).getByText("Unavailable")).toBeVisible();
+  expect(within(jira).queryByText(/future_/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+  expect(await screen.findByText("Needs repair")).toBeVisible();
+  expect(
+    screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
+  ).toBeVisible();
 });
