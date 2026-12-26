@@ -54,6 +54,8 @@ export interface HomeProjectRequest {
   /** The composer's folder on the host, used when the draft keeps it; `null` when none is chosen. */
   workspace: string | null;
   launch: FactoryProjectLaunchSettings;
+  /** The server's declared role modes, which a harness such as Pi needs before it saves a mode. */
+  roleModes?: Readonly<Record<string, string>>;
 }
 
 // New project's wording for a taken name, which trying again can't fix.
@@ -210,7 +212,7 @@ export function useHomeProject({
       const config = await placement(request, name, isCurrent);
       if (config === null || !isCurrent()) return;
       const created = await factoryProject.create(
-        { name, config, launch: request.launch },
+        { name, config, launch: request.launch, roleModes: request.roleModes },
         { isCurrent, onProgress },
       );
       if (!isCurrent()) return;
