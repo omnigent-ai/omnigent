@@ -651,6 +651,67 @@ async def test_concurrent_install_updates_the_winner(client, agent_store, monkey
     assert resp.json()["description"] == "second"
 
 
+async def test_install_answers_without_reading_its_bundle_back(
+    client, artifact_store, monkeypatch
+) -> None:
+    """A store that can't yet serve its own put() still answers the install and list."""
+    written: set[str] = set()
+    real_put, real_get = artifact_store.put, artifact_store.get
+
+    def put(location: str, data: bytes) -> None:
+        written.add(location)
+        real_put(location, data)
+
+    def lagging_get(location: str) -> bytes:
+        if location in written:
+            raise KeyError(location)
+        return real_get(location)
+
+    monkeypatch.setattr(artifact_store, "put", put)
+    monkeypatch.setattr(artifact_store, "get", lagging_get)
+
+    resp = await _install(client, ALICE, "orion", "fresh")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["description"] == "fresh"
+    assert resp.json()["harness"] is not None
+    assert [row["description"] for row in (await _mine(client, ALICE))["data"]] == ["fresh"]
+
+
+async def test_install_succeeds_when_the_cache_warm_fails(
+    client, agent_store, monkeypatch, caplog
+) -> None:
+    """The durable install has committed by then, so a cache failure is only logged."""
+
+    def broken_replace(self: AgentCache, *a: Any, **k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(AgentCache, "replace", broken_replace)
+    resp = await _install(client, ALICE, "orion", "v1")
+    assert resp.status_code == 200, resp.text
+    assert agent_store.get(resp.json()["id"]) is not None
+    assert resp.json()["description"] == "v1"
+    assert "Could not warm cache for installed user agent" in caplog.text
+
+
+async def test_install_publishes_to_the_cache_under_the_install_lock(
+    client, monkeypatch
+) -> None:
+    """Installs serialize their row write and cache publication in one process."""
+    from omnigent.server.routes import builtin_agents
+
+    held: list[bool] = []
+    real_replace = AgentCache.replace
+
+    def replace(self: AgentCache, *a: Any, **k: Any) -> Any:
+        held.append(builtin_agents._USER_AGENT_INSTALL_LOCK.locked())
+        return real_replace(self, *a, **k)
+
+    monkeypatch.setattr(AgentCache, "replace", replace)
+    assert (await _install(client, ALICE, "orion", "v1")).status_code == 200
+    assert (await _install(client, ALICE, "orion", "v2")).status_code == 200
+    assert held == [True, True]
+
+
 async def test_my_agents_page_with_after(client) -> None:
     for name in ("a", "b", "c"):
         assert (await _install(client, ALICE, name)).status_code == 200
