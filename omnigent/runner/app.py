@@ -6679,9 +6679,13 @@ def create_runner_app(
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[session_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(session_id, 0) != _seq:
-                await _cond.wait()
+        try:
+            async with _cond:
+                while _ingest_now_serving.get(session_id, 0) != _seq:
+                    await _cond.wait()
+        except asyncio.CancelledError:
+            _native_controls.retire_ingest_ticket(session_id, _seq, _cond)
+            raise
         try:
             if session_id in _active_turns:
                 return
@@ -10072,9 +10076,13 @@ def create_runner_app(
             if _cond is None:
                 _cond = asyncio.Condition()
                 _ingest_cond[conversation_id] = _cond
-            async with _cond:
-                while _ingest_now_serving.get(conversation_id, 0) != _seq:
-                    await _cond.wait()
+            try:
+                async with _cond:
+                    while _ingest_now_serving.get(conversation_id, 0) != _seq:
+                        await _cond.wait()
+            except asyncio.CancelledError:
+                _native_controls.retire_ingest_ticket(conversation_id, _seq, _cond)
+                raise
             turn_started = False
             try:
                 accepted = _message_already_taken(conversation_id, message_body)

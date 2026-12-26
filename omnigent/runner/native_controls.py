@@ -343,6 +343,7 @@ class NativeControls:
     handle_qwen_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
     is_sdk_compact_body: Callable[[dict[str, Any]], bool]
     opencode_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]]
+    retire_ingest_ticket: Callable[[str, int, asyncio.Condition], None]
     teardown_session_terminals: Callable[[str], Coroutine[Any, Any, None]]
 
 
@@ -2425,9 +2426,13 @@ def build_native_controls(
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[conv_id] = _cond
-        async with _cond:
-            while _ingest_now_serving.get(conv_id, 0) != _seq:
-                await _cond.wait()
+        try:
+            async with _cond:
+                while _ingest_now_serving.get(conv_id, 0) != _seq:
+                    await _cond.wait()
+        except asyncio.CancelledError:
+            _retire_ingest_ticket(conv_id, _seq, _cond)
+            raise
         try:
             # A turn is already running: buffer so /compact runs as the next turn
             # rather than racing the live one; the buffer drains via
@@ -2721,5 +2726,6 @@ def build_native_controls(
         handle_qwen_native_compact=_handle_qwen_native_compact,
         is_sdk_compact_body=_is_sdk_compact_body,
         opencode_native_model_options=_opencode_native_model_options,
+        retire_ingest_ticket=_retire_ingest_ticket,
         teardown_session_terminals=_teardown_session_terminals,
     )
