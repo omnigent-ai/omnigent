@@ -9462,7 +9462,10 @@ async def _forward_native_terminal_message(
         )
         raise HTTPException(
             status_code=502,
-            detail=f"{display_name} terminal message delivery failed ({resp.status_code})",
+            detail=(
+                f"{display_name} terminal message delivery failed ({resp.status_code}): "
+                f"{_runner_reject_detail(resp)}"
+            ),
         )
     if failure is not None:
         _logger.warning(

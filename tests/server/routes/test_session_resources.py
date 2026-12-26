@@ -989,6 +989,52 @@ async def test_claude_native_message_surfaces_runner_sse_failure(
 
 
 @pytest.mark.asyncio
+async def test_claude_native_message_surfaces_runner_refusal_detail(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A runner that refuses a native message explains why in the route's 502.
+
+    The runner answers missing workspace credentials with a structured 503;
+    reporting only the status code leaves the user without the remedy.
+    """
+    refusal = (
+        "Host credential service could not supply workspace credentials. "
+        "Request failed on the runner; see the runner log for details: runner.log"
+    )
+    fake_runner = _FakeRunnerClient(
+        responses={
+            "/v1/sessions/64a784c3aa907d1774f44313546947c6/events": (
+                503,
+                {"error": "runner_credentials_unavailable", "detail": refusal},
+            )
+        }
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_client(fake_runner)  # type: ignore[arg-type]
+
+    resp = await client.post(
+        "/v1/sessions/64a784c3aa907d1774f44313546947c6/events",
+        json={
+            "type": "message",
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hello claude"}],
+            },
+        },
+    )
+
+    assert resp.status_code == 502, resp.text
+    assert resp.json()["detail"] == (
+        f"Claude terminal message delivery failed (503): runner_credentials_unavailable: {refusal}"
+    )
+    assert fake_runner.calls == [
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/resources/terminals"),
+        ("POST", "/v1/sessions/64a784c3aa907d1774f44313546947c6/events"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_claude_native_message_tunnel_close_mid_forward_returns_502(
     client: httpx.AsyncClient,
 ) -> None:
