@@ -73,6 +73,7 @@ from omnigent.stores.factory_delivery import (
     FactoryDeliveryCollision,
     FactoryDeliveryDeferred,
     delivery_matches,
+    no_host_retry,
 )
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
@@ -625,6 +626,8 @@ async def deliver_turn_result(
             ):
                 return "saved"
             if conv.host_id is None:
+                if no_host_retry.get() is not None:
+                    no_host_retry.set(True)
                 return None
             held = True
     event = SessionEventInput(
