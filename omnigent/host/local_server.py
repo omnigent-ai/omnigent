@@ -621,9 +621,9 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
     """Return the owner uids of the loopback listeners on *port* on macOS.
 
     ``lsof`` run without root omits other users' sockets, so an empty ``lsof``
-    result doesn't prove nothing listens. ``netstat`` lists every socket, so it
-    decides whether anything listens, and a listener ``lsof`` can't attribute
-    is unverifiable rather than absent.
+    result doesn't prove nothing listens. ``netstat`` normally lists every
+    socket, but output with no TCP rows cannot prove the port is empty. A
+    listener ``lsof`` can't attribute is unverifiable rather than absent.
 
     :param port: Loopback TCP port, e.g. ``6767``.
     :returns: The owner uids (empty when nothing listens), or ``None`` when the
@@ -648,7 +648,8 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
         return None
     if netstat.returncode != 0:
         return None
-    if not any(_netstat_line_listens_on(line, port) for line in netstat.stdout.splitlines()):
+    netstat_rows = [line for line in netstat.stdout.splitlines() if line.startswith("tcp")]
+    if netstat_rows and not any(_netstat_line_listens_on(line, port) for line in netstat_rows):
         return set()
     uids = {
         int(line[1:])

@@ -338,6 +338,34 @@ def test_darwin_listener_owner_comes_from_lsof(monkeypatch: pytest.MonkeyPatch) 
     assert local_server._darwin_listener_uids(6767) == {501}
 
 
+def test_darwin_empty_netstat_still_accepts_our_listener(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, raising=False)
+    monkeypatch.setattr(
+        local_server.subprocess,
+        "run",
+        _fake_subprocess_run({"netstat": (0, ""), "lsof": (0, f"p123\nu{os.getuid()}\n")}),
+    )
+    monkeypatch.setattr(
+        local_server, "_loopback_listener_uids", local_server._darwin_listener_uids
+    )
+
+    assert local_server._reused_server_listener_is_ours(6767, 123)
+    assert not local_server.local_url_has_foreign_listener("http://127.0.0.1:6767")
+
+
+def test_darwin_empty_netstat_without_lsof_owner_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        local_server.subprocess,
+        "run",
+        _fake_subprocess_run({"netstat": (0, ""), "lsof": (1, "")}),
+    )
+    assert local_server._darwin_listener_uids(6767) is None
+
+
 def test_darwin_listener_that_lsof_cannot_attribute_is_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
