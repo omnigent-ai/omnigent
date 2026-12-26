@@ -4402,6 +4402,71 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
     )
 
 
+_ENV_LOGIN_RETRY_SECONDS = 5.0
+
+
+def _ensure_accounts_login_from_env(server: str, *, wait_for_server: bool = False) -> None:
+    """Sign in to an accounts server from the environment when no usable login is stored.
+
+    A host in a container or under a service manager has nobody to run
+    ``omnigent login`` for it. When ``OMNIGENT_LOGIN_PASSWORD`` is set, the
+    host signs itself in before it connects, with ``OMNIGENT_LOGIN_USERNAME``
+    (default ``"admin"``), so the host command is the only thing such a
+    deployment has to start. A stored login the server still accepts is
+    kept, and so is every server that is not in accounts mode. Without the
+    variable this does nothing.
+
+    :param server: Remote server base URL without a trailing slash, e.g.
+        ``"http://omnigent:8000"``.
+    :param wait_for_server: When ``True``, keep trying while the server
+        cannot be reached instead of failing. A foreground host started
+        together with its server, as in a compose file, is usually up
+        first.
+    :raises click.ClickException: When the server cannot be reached and
+        ``wait_for_server`` is not set, or when it rejects the username
+        and password.
+    """
+    if not os.environ.get(_LOGIN_PASSWORD_ENV_VAR):
+        return
+
+    import httpx as _httpx
+
+    from omnigent.cli_auth import load_token
+
+    headers = _client_identity_headers()
+    token = load_token(server)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    announced = False
+    while True:
+        try:
+            probe = _httpx.get(
+                f"{server}/v1/me",
+                headers=headers,
+                timeout=10.0,
+                trust_env=_trust_env_for(server),
+            )
+            break
+        except _httpx.HTTPError as exc:
+            if not wait_for_server:
+                raise click.ClickException(
+                    f"Could not reach {server}/v1/me: {exc}\nIs the server running?"
+                ) from exc
+            if not announced:
+                click.echo(f"Waiting for {server} to sign in: {exc}")
+                announced = True
+            time.sleep(_ENV_LOGIN_RETRY_SECONDS)
+    if probe.status_code != 401:
+        return
+    try:
+        login_url = probe.json().get("login_url")
+    except ValueError:
+        return
+    if login_url != "/login":
+        return
+    _accounts_login(server, username=os.environ.get(_LOGIN_USERNAME_ENV_VAR) or None)
+
+
 def _ensure_backend(server: str | None) -> str:
     """Ensure the host daemon is running and return the Omnigent server URL.
 
@@ -11063,6 +11128,7 @@ def _run_background_host(
     """
     if server:
         _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+        _ensure_accounts_login_from_env(server)
     target = _normalize_daemon_target(server)
     previous = _find_daemon_record(target)
     _ensure_host_daemon(server or None)
@@ -11387,6 +11453,7 @@ def host(
             from omnigent.host.daemon_lifecycle import resolve_daemon_workspace_id
 
             _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+            _ensure_accounts_login_from_env(server, wait_for_server=True)
             from omnigent.cli_auth import pin_databricks_org_id
             from omnigent.util.server_url import is_workspace_hosted_url
 
@@ -15641,9 +15708,25 @@ def _remember_default_server(server: str) -> None:
     click.echo(f"Set {display_server_url(server)} as your default server.")
 
 
+_LOGIN_USERNAME_ENV_VAR = "OMNIGENT_LOGIN_USERNAME"
+_LOGIN_PASSWORD_ENV_VAR = "OMNIGENT_LOGIN_PASSWORD"
+
+
 @cli.command("login")
 @click.argument("server_url")
-def login(server_url: str) -> None:
+@click.option(
+    "--username",
+    envvar=_LOGIN_USERNAME_ENV_VAR,
+    default=None,
+    help="Accounts mode: sign in as this user instead of prompting for the username.",
+)
+@click.option(
+    "--password-stdin",
+    is_flag=True,
+    default=False,
+    help="Accounts mode: read the password from stdin instead of prompting for it.",
+)
+def login(server_url: str, username: str | None, password_stdin: bool) -> None:
     """Authenticate with a remote Omnigent server.
 
     Probes the server's auth mode and runs the matching flow:
@@ -15676,11 +15759,27 @@ def login(server_url: str) -> None:
       omnigent login example.cloud.databricks.com/omnigent  # https:// assumed
       omnigent          # connects to the server just logged in to
 
+    Accounts mode can also sign in without a terminal, for a host that runs
+    in a container or under a service manager. Give the username with
+    ``--username`` (or ``OMNIGENT_LOGIN_USERNAME``) and the password on stdin
+    with ``--password-stdin`` (or in ``OMNIGENT_LOGIN_PASSWORD``). There is
+    no option that takes the password itself, because command-line
+    arguments are visible to other processes.
+
+    \b
+    Example:
+      printf '%s' "$PASSWORD" | omnigent login --username alice --password-stdin http://omnigent:8000
+
     :param server_url: The remote server URL, e.g.
         ``"http://localhost:6767"``. A missing scheme defaults to
         ``https://`` (``http://`` for loopback hosts), and the workspace
         web-UI URL (``<ws>/omnigent``) is accepted alongside the bare
         workspace root.
+    :param username: Accounts-mode username, e.g. ``"alice"``. ``None``
+        prompts for it, unless a password was supplied without a prompt,
+        in which case the bootstrap username ``"admin"`` is used.
+    :param password_stdin: When ``True``, read the accounts-mode password
+        from stdin instead of prompting for it.
     """
     import httpx as _httpx
 
@@ -15740,7 +15839,7 @@ def login(server_url: str) -> None:
         return
 
     if detected_login_url == "/login":
-        _accounts_login(server)
+        _accounts_login(server, username=username, password_stdin=password_stdin)
         _remember_default_server(server)
         return
 
@@ -15919,11 +16018,20 @@ def _proxy_interference_hint(base_url: str) -> str:
     )
 
 
-def _accounts_login(server: str) -> None:
+def _accounts_login(
+    server: str, *, username: str | None = None, password_stdin: bool = False
+) -> None:
     """Run the accounts-mode login flow: prompt + POST /auth/login.
 
     No browser, no polling — accounts auth is username + password,
     we just collect them, send them, and store the returned JWT.
+
+    The password comes from stdin when ``password_stdin`` is set, else
+    from ``OMNIGENT_LOGIN_PASSWORD`` when that is non-empty, else from
+    the prompt. With either of the first two nothing is prompted for, so
+    a host in a container or under a service manager can sign in
+    without a terminal. The password is never taken as an argument:
+    arguments show in the process list.
 
     Three failure paths surface as ClickExceptions so the click
     error formatter renders them consistently with the rest of
@@ -15940,16 +16048,37 @@ def _accounts_login(server: str) -> None:
     :func:`omnigent.cli_auth.store_token`. From there both
     ``omnigent run`` and ``omnigent host`` pick it up
     automatically when they call ``--server <url>``.
+
+    :param server: The server's API base URL, e.g.
+        ``"http://localhost:6767"``.
+    :param username: The username to sign in as, e.g. ``"alice"``.
+        ``None`` prompts for it, or uses ``"admin"`` when the password
+        was supplied without a prompt.
+    :param password_stdin: When ``True``, read the password from stdin
+        (everything up to the first line break) instead of prompting.
     """
     import httpx as _httpx
 
     from omnigent.cli_auth import store_token
 
     click.echo(f"Signing in to {server} (accounts auth).")
+    password: str | None = None
+    if password_stdin:
+        # One line, like `docker login --password-stdin`: both
+        # `printf '%s' "$PW"` and `echo "$PW"` work.
+        password = sys.stdin.readline().rstrip("\r\n")
+        if not password:
+            raise click.ClickException(
+                "--password-stdin was given but no password was read from stdin."
+            )
+    else:
+        password = os.environ.get(_LOGIN_PASSWORD_ENV_VAR) or None
     # `admin` is the bootstrap username; prefill to match what
     # the web LoginPage does.
-    username = click.prompt("Username", default="admin")
-    password = click.prompt("Password", hide_input=True)
+    if username is None:
+        username = "admin" if password is not None else click.prompt("Username", default="admin")
+    if password is None:
+        password = click.prompt("Password", hide_input=True)
 
     try:
         resp = _httpx.post(
