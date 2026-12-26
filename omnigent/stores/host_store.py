@@ -41,12 +41,17 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
-from omnigent.server.feature_flags import managed_resume_single_flight_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    managed_resume_single_flight_enabled,
+)
+from omnigent.util.uuid import parse_uuid
 
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel writes a heartbeat with
@@ -61,6 +66,19 @@ from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 # host list and detail, the absent-host answer and the import offline message
 # (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
+
+# Largest primary-key IN list one bounded online_host_ids statement may carry.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 host ids).
+_ONLINE_HOST_IDS_CHUNK_SIZE = 200
+_ONLINE_HOST_IDS_D1_CHUNK_SIZE = 99
+
+
+def _online_host_ids_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_ONLINE_HOST_IDS_CHUNK_SIZE, _ONLINE_HOST_IDS_D1_CHUNK_SIZE)
+    return _ONLINE_HOST_IDS_CHUNK_SIZE
+
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
@@ -392,6 +410,11 @@ class HostStore:
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.host_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -960,8 +983,49 @@ class HostStore:
         """
         if not host_ids:
             return set()
-        unique_ids = list(set(host_ids))
         ref = now_epoch()
+        online_code = encode_host_status("online")
+        if bounded_store_reads_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings (bare hex, dashed, host_-prefixed)
+            # while passing non-UUID and short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for host_id in dict.fromkeys(host_ids):
+                parsed = parse_uuid(host_id)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(host_id)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
+            workspace_id = current_workspace_id()
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                # Release any ambient shared_read_scope() checkout before opening sequential
+                # per-chunk transactions so pool_size=1, max_overflow=0 never deadlocks.
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            online: set[str] = set()
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("select_online_host_ids") as session:
+                    rows = session.execute(
+                        select(SqlHost.host_id, SqlHost.status, SqlHost.updated_at)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlHost.workspace_id == workspace_id,
+                            SqlHost.host_id.in_(chunk),
+                            SqlHost.deleted_at.is_(None),
+                        )
+                    ).all()
+                online.update(
+                    row.host_id
+                    for row in rows
+                    if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
+                )
+            return online
+
+        unique_ids = list(set(host_ids))
         with self._session("select_online_host_ids") as session:
             rows = session.execute(
                 select(SqlHost.host_id, SqlHost.status, SqlHost.updated_at).where(
@@ -970,7 +1034,6 @@ class HostStore:
                     SqlHost.deleted_at.is_(None),
                 )
             ).all()
-        online_code = encode_host_status("online")
         return {
             row.host_id
             for row in rows
