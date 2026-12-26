@@ -52,6 +52,9 @@ _EVALUATE_POLICY_MAX_RETRY_AFTER_S = 10.0
 # Fast connect budget so an unreachable server fails into the retry
 # loop quickly rather than blocking on the day-long read timeout.
 _EVALUATE_POLICY_CONNECT_TIMEOUT_S = 5.0
+# Server error text kept in the block reason. It must fit the bridge's capped
+# 502 detail, whose tail names the recovery step, e.g. a re-login command.
+_SERVER_ERROR_PREVIEW_CHARS = 500
 # A 5xx or torn connection that arrives only after the POST was held at
 # least this long is a gateway severing a parked ASK long-poll (the
 # Databricks front door caps any request at 300s and answers 504), not a
@@ -978,7 +981,9 @@ def post_evaluate_with_retry(
             return None, "hook deadline exhausted"
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            body_preview = exc.response.text[:200] if exc.response.content else ""
+            body_preview = (
+                exc.response.text[:_SERVER_ERROR_PREVIEW_CHARS] if exc.response.content else ""
+            )
             last_error = f"server returned {status}" + (
                 f": {body_preview}" if body_preview else ""
             )
