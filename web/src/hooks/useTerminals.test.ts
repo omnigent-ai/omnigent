@@ -853,8 +853,6 @@ describe("useTerminals reconcile poll (stuck-spinner self-heal)", () => {
 
   function makeWrapper() {
     // A fresh client per render so query cache never leaks between tests.
-    // (The hook hard-codes retry:1, which this default does not override; the
-    // mocks below always resolve, so no retry/backoff fires under fake timers.)
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client }, children);
@@ -998,6 +996,65 @@ describe("useTerminals — SSE-primary list, poll corrects on edges", () => {
 
     expect(result.current.terminals).toEqual([TERMINAL]);
   });
+
+  it("paces pending reads while offline and checks immediately on reconnect", async () => {
+    runnerOnlineMock.mockReturnValue(false);
+    fetchMock.mockResolvedValue(mockResponse(null, { ok: false, status: 503 }));
+    const { result, rerender } = renderHook(
+      () => useTerminals("conv_abc", { reconcileWhilePending: true }),
+      { wrapper: makeClientWrapper().wrapper },
+    );
+
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetchMock).toHaveBeenCalledTimes(3); // Seed and two fallback polls.
+
+    // The runner has returned but its terminal is still starting.
+    fetchMock.mockResolvedValueOnce(emptyList()).mockResolvedValue(oneTerminal());
+    runnerOnlineMock.mockReturnValue(true);
+    rerender();
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    await act(() => vi.advanceTimersByTimeAsync(PENDING_RECONCILE_INTERVAL_MS + 1));
+    expect(result.current.terminals).toEqual([TERMINAL]);
+  });
+
+  it("still recovers a missed terminal event if liveness stays offline", async () => {
+    runnerOnlineMock.mockReturnValue(false);
+    fetchMock
+      .mockResolvedValueOnce(mockResponse(null, { ok: false, status: 404 }))
+      .mockResolvedValue(oneTerminal());
+    const { result } = renderHook(() => useTerminals("conv_abc", { reconcileWhilePending: true }), {
+      wrapper: makeClientWrapper().wrapper,
+    });
+
+    await act(() => vi.advanceTimersByTimeAsync(5_001));
+    expect(result.current.terminals).toEqual([TERMINAL]);
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([401, 403])(
+    "does not retry or poll a refused list (%i) until refreshed",
+    async (status) => {
+      fetchMock.mockResolvedValue(mockResponse(null, { ok: false, status }));
+      const { client, wrapper } = makeClientWrapper();
+      const { result } = renderHook(
+        () => useTerminals("conv_abc", { reconcileWhilePending: true }),
+        {
+          wrapper,
+        },
+      );
+
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(result.current.error).toMatchObject({ status });
+
+      fetchMock.mockResolvedValue(oneTerminal());
+      await act(() => client.invalidateQueries({ queryKey: terminalsQueryKey("conv_abc") }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(result.current.terminals).toEqual([TERMINAL]);
+    },
+  );
 
   it("clears terminals on a confirmed stop (true → false edge)", async () => {
     // The poll's subtractive correction: a running runner's terminal is shown,
