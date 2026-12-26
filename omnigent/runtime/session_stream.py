@@ -585,8 +585,12 @@ async def subscribe(
     try:
         if ready_event is not None:
             yield ready_event
+        # The generator frame outlives both snapshots. Release each iterable
+        # and its last loop variable before waiting on the live tail.
         for pre_ready_event in pre_ready_events:
             yield pre_ready_event
+            del pre_ready_event
+        del pre_ready_events
         if on_subscribed is not None:
             # Gather the snapshot AFTER the slot is registered (above) so a
             # delta published during the gather lands on ``queue`` and is
@@ -604,6 +608,8 @@ async def subscribe(
                 snapshot_events = ()
             for snapshot_event in snapshot_events:
                 yield snapshot_event
+                del snapshot_event
+            del snapshot_events
         while True:
             if heartbeat_interval_s is None:
                 item = await entry.receive()
@@ -628,6 +634,8 @@ async def subscribe(
                 )
             assert isinstance(item, dict)
             yield item
+            # Idle heartbeats can repeat indefinitely without reassigning item.
+            del item
     finally:
         with _lock:
             subs = _subscribers.get(conversation_id)
