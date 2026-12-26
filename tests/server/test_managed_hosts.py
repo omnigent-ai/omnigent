@@ -62,15 +62,12 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
     build_owner_launcher,
-    end_firing_host_row_reuse,
-    firing_host_row_scope,
     host_resume_supported,
     launch_managed_host,
     managed_repo_labels,
     parse_project_repository,
     parse_repo_workspace,
     parse_sandbox_config,
-    read_host_row,
     read_managed_repo_workspaces,
     relaunch_managed_host,
     resolve_managed_agent_label,
@@ -7770,58 +7767,6 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
     ]
 
 
-async def test_a_firings_reused_offline_row_does_not_relaunch_a_reconnected_sandbox(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A relaunch replaces the sandbox, so it is decided on the current row, not a reused one."""
-    from omnigent.server.managed_hosts import firing_host_row_scope
-    from omnigent.server.routes._sessions import orchestration
-
-    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
-    launches: list[object] = []
-
-    async def _launch(**kwargs: object) -> None:
-        launches.append(kwargs["session_id"])
-        tracker = kwargs["tracker"]
-        assert isinstance(tracker, ManagedLaunchTracker)
-        # Settled, so a relaunch that wrongly starts returns rather than waits.
-        tracker.finish(str(kwargs["session_id"]))
-
-    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
-    # The firing's route read the sandbox offline; it reconnected elsewhere since.
-    routed_row = SimpleNamespace(
-        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
-    )
-    current_row = SimpleNamespace(
-        sandbox_provider="modal", user_id=_OWNER, status="online", updated_at=now_epoch()
-    )
-    reads: list[str] = []
-
-    def _get_host(host_id: str) -> SimpleNamespace:
-        reads.append(host_id)
-        return current_row
-
-    app_state = SimpleNamespace(
-        host_store=SimpleNamespace(get_host=_get_host),
-        sandbox_config=SimpleNamespace(configs=()),
-        managed_launches=ManagedLaunchTracker(),
-        agent_store=None,
-        host_registry=None,
-        tunnel_registry=None,
-    )
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
-    with firing_host_row_scope("host_1", routed_row):
-        engaged = await orchestration._maybe_relaunch_managed_sandbox(
-            session_id="conv_1",
-            conv=conv,
-            app_state=app_state,
-            conversation_store=SimpleNamespace(),
-            unattended=True,
-        )
-    await asyncio.gather(*list(orchestration._managed_launch_tasks))
-    assert (engaged, launches, reads) == (False, [], ["host_1"])
-
-
 # ── Gensee sandbox provider ─────────────────────────────────
 
 
@@ -8674,37 +8619,3 @@ def test_failed_launch_stage_logs_a_bounded_single_line_reason(
     assert len(logged_reason) == 200
     assert logged_reason.endswith("…")
     assert vars(stage)["attributes"]["error"] is None
-
-
-class _CountingHostStore:
-    """A host store whose row reads are counted."""
-
-    def __init__(self, host: Any) -> None:
-        self.host = host
-        self.reads = 0
-
-    def get_host(self, host_id: str) -> Any:
-        self.reads += 1
-        return self.host
-
-
-async def test_a_firing_host_row_read_reuses_the_routed_row_until_the_reuse_ends() -> None:
-    """Inside a firing the routed row is reused; once its reuse ends, reads go to the store."""
-    store = _CountingHostStore(SimpleNamespace(host_id="host_routed", fresh=True))
-    routed = SimpleNamespace(host_id="host_routed", fresh=False)
-
-    assert await read_host_row(store, "host_routed") is store.host
-    assert store.reads == 1
-
-    with firing_host_row_scope("host_routed", routed):
-        assert await read_host_row(store, "host_routed") is routed
-        assert store.reads == 1
-        # A task created in the scope copies the context; it must not keep reusing the row.
-        task = asyncio.create_task(read_host_row(store, "host_routed"))
-    assert await task is store.host
-    assert store.reads == 2
-
-    with firing_host_row_scope("host_routed", routed):
-        end_firing_host_row_reuse()
-        assert await read_host_row(store, "host_routed") is store.host
-        assert store.reads == 3

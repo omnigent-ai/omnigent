@@ -219,13 +219,10 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
     archive_stop_policy,
-    end_firing_host_row_reuse,
     host_resume_supported,
     host_sandbox_is_running,
     parse_repo_workspace,
-    read_host_row,
     read_managed_repo_workspaces,
-    reread_reused_host_row,
     stop_archived_session_sandbox,
 )
 from omnigent.server.message_sender import session_sender_context
@@ -7168,15 +7165,9 @@ async def _maybe_relaunch_managed_sandbox(
     # Opened before the first await: a launch that succeeds leaves the tracker, so
     # only the watch tells "no launch" from "one finished while this request waited".
     with tracker.watch(session_id) as watch:
-        host = await read_host_row(host_store, conv.host_id)
+        host = await asyncio.to_thread(host_store.get_host, conv.host_id)
         if host is None or host.sandbox_provider is None:
             return False
-        if not host_is_live(host) and not host_resume_supported(host, sandbox_config):
-            # A relaunch replaces the sandbox, so a firing's reused row, which can predate
-            # a reconnect during the firing's policy check, is read again first.
-            host = await reread_reused_host_row(host_store, conv.host_id, host)
-            if host is None or host.sandbox_provider is None:
-                return False
         if host_is_live(host):
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
@@ -7506,7 +7497,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     if host_store is None or sandbox_config is None or conv.host_id is None:
         return False
 
-    host = await read_host_row(host_store, conv.host_id)
+    host = await asyncio.to_thread(host_store.get_host, conv.host_id)
     if host is None or not host_resume_supported(host, sandbox_config):
         return False
     await _raise_if_managed_wake_misses_host_tunnel(
@@ -7679,8 +7670,6 @@ async def ensure_runner_connected(
         request_driven=request_driven,
         unattended=unattended,
     ):
-        # The wake may have changed the host row a firing read; re-read it.
-        end_firing_host_row_reuse()
         conv = await _reread()
         runner_client = await _get_runner_client(
             session_id,
@@ -7784,8 +7773,6 @@ async def ensure_runner_connected(
             request_driven=request_driven,
             unattended=unattended,
         ):
-            # The relaunch may have changed the host row a firing read; re-read it.
-            end_firing_host_row_reuse()
             conv = await _reread()
             runner_client = await _get_runner_client(
                 session_id,
@@ -8145,7 +8132,6 @@ def _kick_managed_relaunch(
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     """
-    end_firing_host_row_reuse()
     repos = _recorded_repo_workspaces(
         session_id,
         conv.labels,
@@ -8211,7 +8197,6 @@ def _kick_managed_wake(
     """
     from omnigent.server.routes import sessions as _facade
 
-    end_firing_host_row_reuse()
     return _facade._kick_managed_wake(
         session_id=session_id,
         conv=conv,

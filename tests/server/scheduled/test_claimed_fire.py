@@ -3651,17 +3651,23 @@ async def test_a_live_unkeyed_sandboxs_timer_fires_where_its_tunnel_is(
     assert handed_back.next_run_at - claimed.task.next_run_at in range(delay, delay + 3)
 
 
+@pytest.mark.parametrize("between", ["nothing", "an_identity_deferral"])
 @pytest.mark.parametrize(
     "saved_host", [_SANDBOX_HOST_ID, None], ids=["from_the_sandbox", "from_the_workspace"]
 )
 async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_then_skipped(
-    store, monkeypatch, saved_host
+    store, monkeypatch, saved_host, between
 ) -> None:
-    """A live sandbox's firing moves once; asked to move again, it waits for its next run."""
+    """A live sandbox's firing moves once; asked to move again, it waits for its next run.
+
+    A one-shot's identity deferral between the two legs keeps the cap.
+    """
     import omnigent.server.routes._host_launch as host_launch
 
     monkeypatch.setattr(host_launch, "_host_sharded", True)
-    claimed = _claim_timer(store, repeat=True, host_id=saved_host)
+    deferral = between == "an_identity_deferral"
+    # Identity deferrals apply to one-shot timers only.
+    claimed = _claim_timer(store, repeat=not deferral, host_id=saved_host)
     sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
     hosts = FakeHostStore(
         {
@@ -3677,12 +3683,16 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
     # The tunnel is on a third replica, so neither route's replica holds it.
     registry = FakeHostRegistry(sandbox_hosts=set())
     dispatch = AsyncMock()
-    executor = ClaimedRunExecutor(
-        _timer_deps(store, conversation_store=sessions, host_store=hosts, host_registry=registry),
-        launch_dispatch=dispatch,
+    deps = _timer_deps(
+        store,
+        conversation_store=sessions,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_timer_identity_retries(True),
     )
+    executor = ClaimedRunExecutor(deps, launch_dispatch=dispatch)
 
-    async def claim_and_fire(task: ScheduledTask) -> int:
+    async def claim_and_fire(task: ScheduledTask, *, identity_fails: bool = False) -> int | None:
         """Claim *task*'s due firing on its saved route and fire it; return its next occurrence."""
         assert task.next_run_at is not None
         now = task.next_run_at
@@ -3695,7 +3705,10 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
             lease_seconds=_LEASE_SECONDS,
         )
         assert run is not None
-        await executor.fire(
+        failing = _failing_identity(ConnectionError("token service unavailable"))
+        await ClaimedRunExecutor(
+            deps, launch_dispatch=dispatch, fire_identity=failing if identity_fails else None
+        ).fire(
             task, StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
         )
         return next_occurrence
@@ -3704,9 +3717,21 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
     handed_back = store.get(claimed.task.id)
     other_route = None if saved_host is not None else _SANDBOX_HOST_ID
     assert handed_back.host_id == other_route
+    if deferral:
+        await claim_and_fire(handed_back, identity_fails=True)
+        handed_back = store.get(claimed.task.id)
+        [run] = _runs(store, handed_back)
+        assert (run.error_code, handed_back.host_id) == (
+            "owner_identity_unavailable_after_move",
+            other_route,
+        )
     next_occurrence = await claim_and_fire(handed_back)
     dispatch.assert_not_awaited()
     skipped = store.get(claimed.task.id)
+    if deferral:
+        # A skipped one-shot ends, never moving back.
+        assert skipped is None
+        return
     assert (skipped.host_id, skipped.next_run_at) == (other_route, next_occurrence)
     [run] = _runs(store, skipped)
     assert (run.status, run.error_code) == ("skipped", "timer_route_bounced")
@@ -3716,22 +3741,42 @@ async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_the
     assert [run.error_code for run in _runs(store, skipped)] == ["timer_host_moved"]
 
 
-async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_the_wake(
-    store, monkeypatch
+class _RecoveryClaimingHostStore(FakeHostStore):
+    """A host store that records each claim to recover a sandbox, then refuses it."""
+
+    def __init__(self, hosts: dict[str, Any]) -> None:
+        super().__init__(hosts)
+        self.recovery_claims: list[str] = []
+
+    def claim_managed_recovery(self, host: Any, token: str) -> bool:
+        self.recovery_claims.append(host.host_id)
+        raise ValueError("another replica is recovering this sandbox")
+
+
+class _DeregisteringHostRegistry(FakeHostRegistry):
+    """A host registry whose deregister drops the host's connection, as the real one does."""
+
+    def deregister(self, host_id: str) -> None:
+        self.sandbox_hosts.discard(host_id)
+
+
+@pytest.mark.parametrize("change", ["reconnected", "went_offline"])
+async def test_a_timer_wake_reads_the_sandboxs_host_row_after_its_policy_check(
+    store, monkeypatch, change
 ) -> None:
-    """The route and the first wake decision share one host-row read, through the real dispatch."""
+    """A sandbox that reconnects or drops during the policy check is recovered by its new row."""
     import omnigent.server.routes._host_launch as host_launch
-    from omnigent.server import managed_hosts
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import sessions as session_routes
+    from tests.server.helpers import FakeSandboxLauncher
 
     monkeypatch.setattr(host_launch, "_host_sharded", True)
     claimed = _claim_timer(store, repeat=False, host_id=None)
     session = _timer_session(host_id=_SANDBOX_HOST_ID, labels={})
     session.inference_snapshot = None
     sessions = _ExistingConversationStore(session)
-    from tests.server.helpers import FakeSandboxLauncher
-
-    launcher = FakeSandboxLauncher(can_resume=True)
+    # A reconnecting sandbox resumes in place; one that drops can only be replaced.
+    launcher = FakeSandboxLauncher(can_resume=change == "reconnected")
     sandbox_config = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://test.example.com",
@@ -3740,34 +3785,40 @@ async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_
             provider="modal",
         )
     )
-    hosts = FakeHostStore(
+    online = {"status": "online", "updated_at": int(time.time())}
+    hosts = _RecoveryClaimingHostStore(
         {
             _SANDBOX_HOST_ID: _FakeHost(
-                _SANDBOX_HOST_ID, "local", sandbox_provider="modal", sandbox_id="sandbox-1"
+                _SANDBOX_HOST_ID,
+                "local",
+                sandbox_provider="modal",
+                sandbox_id="sandbox-1",
+                **({} if change == "reconnected" else online),
             )
         }
     )
-    # No tunnel: the sandbox is offline, so there is none to register.
-    registry = None
-    tracker = ManagedLaunchTracker()
-    resumed: list[str] = []
+    registry = _DeregisteringHostRegistry(
+        sandbox_hosts=set() if change == "reconnected" else {_SANDBOX_HOST_ID}
+    )
 
-    async def refuse_resume(host_id: str, *_: Any, **__: Any) -> None:
-        # The provider boundary: the wake starts, and the provider refuses it.
-        resumed.append(host_id)
-        raise RuntimeError("provider refused the resume")
+    async def change_the_host_during_the_check(*_: Any, **__: Any) -> None:
+        # The route read the row before this await; the sandbox changes while it waits.
+        host = hosts.hosts[_SANDBOX_HOST_ID]
+        if change == "reconnected":
+            hosts.hosts[_SANDBOX_HOST_ID] = replace(host, **online)
+            registry.sandbox_hosts.add(_SANDBOX_HOST_ID)
+            registry.frame_times[_SANDBOX_HOST_ID] = time.time()
+        else:
+            hosts.hosts[_SANDBOX_HOST_ID] = replace(host, status="offline")
+            registry.sandbox_hosts.discard(_SANDBOX_HOST_ID)
 
-    monkeypatch.setattr(managed_hosts, "resume_managed_host", refuse_resume)
-    from omnigent.server.routes import sessions as session_routes
-
-    # The input policies need a running runtime; none applies to this wake.
-    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    monkeypatch.setattr(session_routes, "_evaluate_input_policy", change_the_host_during_the_check)
     app_state = SimpleNamespace(
         host_store=hosts,
         host_registry=registry,
         tunnel_registry=None,
         sandbox_config=sandbox_config,
-        managed_launches=tracker,
+        managed_launches=ManagedLaunchTracker(),
         agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
         sandbox_profiles=None,
     )
@@ -3777,53 +3828,17 @@ async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_
         host_store=hosts,
         host_registry=registry,
         sandbox_config=sandbox_config,
-        managed_launches=tracker,
+        managed_launches=app_state.managed_launches,
         app_state=app_state,
     )
     # No launch_dispatch: the real reuse dispatch runs the wake ladder.
     await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
-    assert resumed == [_SANDBOX_HOST_ID]
-    assert hosts.reads == 1
-
-
-async def test_a_managed_sandbox_timer_reads_its_online_host_row_once_per_firing(
-    store, monkeypatch
-) -> None:
-    """The route read and the sandbox ownership check share one host-row read."""
-    import omnigent.server.routes._host_launch as host_launch
-    from omnigent.server.routes import sessions as session_routes
-
-    monkeypatch.setattr(host_launch, "_host_sharded", True)
-    # No input policy applies to this wake.
-    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
-    claimed = _claim_timer(store, repeat=False, host_id=None)
-    task = replace(claimed.task, execution_target="managed_sandbox")
-    sandbox_host_id = continued_sandbox_host_id(task.id, task.workspace_id)
-    sessions = _ExistingConversationStore(_timer_session(host_id=sandbox_host_id, labels={}))
-    hosts = FakeHostStore(
-        {
-            sandbox_host_id: _FakeHost(
-                sandbox_host_id,
-                "local",
-                sandbox_provider="modal",
-                sandbox_id="sandbox-1",
-                status="online",
-                updated_at=int(time.time()),
-            )
-        }
-    )
-    registry = FakeHostRegistry(sandbox_hosts={sandbox_host_id})
-    executor = ClaimedRunExecutor(
-        _timer_deps(
-            store,
-            conversation_store=sessions,
-            host_store=hosts,
-            host_registry=registry,
-        )
-    )
-    await executor.fire(task, claimed.lease)
-    # The route read chooses the firing's route; the ownership check reuses that row.
-    assert hosts.reads == 1
+    if change == "reconnected":
+        # The live connection is kept, and the running sandbox isn't resumed again.
+        assert (launcher.resumed, registry.get(_SANDBOX_HOST_ID) is not None) == ([], True)
+    else:
+        # The dropped sandbox's replacement starts with its recovery claim.
+        assert hosts.recovery_claims == [_SANDBOX_HOST_ID]
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])

@@ -119,12 +119,9 @@ from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
-    end_firing_host_row_reuse,
-    firing_host_row_scope,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
-    read_host_row,
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
     sandbox_route_host_id,
@@ -3571,7 +3568,7 @@ async def _read_host_row(deps: FireDeps, host_id: str) -> Any:
     """Read a host row or record a launch refusal on store failure."""
     assert deps.host_store is not None
     try:
-        return await read_host_row(deps.host_store, host_id)
+        return await asyncio.to_thread(deps.host_store.get_host, host_id)
     except Exception as exc:
         _logger.exception("scheduled fire: could not read sandbox host %s", host_id)
         raise _CannotLaunchScheduledFire(
@@ -3865,8 +3862,6 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 # The first run's sandbox is still provisioning. Wait for it the way a
                 # user's message does, then read the host and workspace it bound.
                 await _await_settled_managed_launch(launch, conv, deps.conversation_store)
-                # A settled launch can change the host row the route read.
-                end_firing_host_row_reuse()
                 conv = (
                     await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
                     or conv
@@ -4659,7 +4654,7 @@ def timer_route_host_id(host_store: Any | None, conv: Conversation) -> str | Non
 
 def timer_fire_route_host_id(
     host_store: Any | None, host_registry: Any | None, conv: Conversation, claimed: str | None
-) -> tuple[str | None, Any]:
+) -> str | None:
     """The route a firing of *conv*'s timer, claimed under *claimed*, runs from.
 
     An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
@@ -4671,24 +4666,23 @@ def timer_fire_route_host_id(
     :param host_registry: This replica's connected hosts, or ``None`` when not wired.
     :param conv: The timer's session.
     :param claimed: The route the firing was claimed under.
-    :returns: The host id, or ``None`` for the workspace's default route; and the host
-        row read to choose it, or ``None`` when none was read.
+    :returns: The host id, or ``None`` for the workspace's default route.
     """
     from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.stores.host_store import host_is_live
 
     if conv.host_id is None or host_store is None or not _deployment_is_sharded():
-        return conv.host_id, None
+        return conv.host_id
     # One read of the host row serves both the route and the liveness check.
     host = host_store.get_host(conv.host_id)
     route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
     if route is not None or claimed not in (None, conv.host_id):
-        return route, host
+        return route
     if host_registry is not None and host_registry.get(conv.host_id) is not None:
-        return claimed, host
+        return claimed
     if host is not None and host_is_live(host):
-        return (conv.host_id if claimed is None else None), host
-    return None, host
+        return conv.host_id if claimed is None else None
+    return None
 
 
 class TimerWakeRefused(Exception):
@@ -4778,9 +4772,8 @@ async def _fire_timer(
         return
     # Firings are claimed by the replica that owns the timer's saved route, which may no
     # longer serve the session; a session without a host keeps the saved one.
-    routed_host = None
     if conv.host_id is not None:
-        route, routed_host = await asyncio.to_thread(
+        route = await asyncio.to_thread(
             timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
         )
         if route != task.host_id and recorder.follows_hand_back:
@@ -4810,9 +4803,7 @@ async def _fire_timer(
             await recorder.hand_back_timer_firing(route, due_at=due_at)
             return
     try:
-        # The wake's recovery decisions reuse the row read above until a wake starts.
-        with firing_host_row_scope(conv.host_id, routed_host):
-            await dispatch(conv, task)
+        await dispatch(conv, task)
     except TimerWakeRefused as refused:
         _logger.info("scheduled fire: a policy refused timer %s's wake: %s", task.id, refused)
         await recorder.finish(
@@ -4896,7 +4887,10 @@ class ClaimedRunExecutor:
                         retry_at,
                         deadline=_timer_identity_deadline(task),
                         error="Could not act as the timer's owner; the firing tries again.",
-                        error_code="owner_identity_unavailable",
+                        # Its own code keeps a hand-back's mark for the retry's claim.
+                        error_code="owner_identity_unavailable_after_move"
+                        if recorder.follows_hand_back
+                        else "owner_identity_unavailable",
                     ):
                         return
                 await recorder.finish(

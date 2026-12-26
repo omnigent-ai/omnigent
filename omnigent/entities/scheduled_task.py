@@ -249,7 +249,7 @@ class ScheduledTaskRun:
         run that was never claimed, or was claimed by a release that doesn't
         record it.
     :param follows_hand_back: Set by a timer's claim when its previous firing was handed
-        back to another route (``timer_host_moved``); never stored.
+        back to another route (``timer_host_moved``), or deferred after one; never stored.
     """
 
     id: str

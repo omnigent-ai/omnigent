@@ -1142,6 +1142,10 @@ def _purge_finished_deleted_task(
         session.delete(task)
 
 
+# A hand-back, or an identity deferral of the firing that followed one.
+_HANDED_BACK_ERROR_CODES = frozenset({"timer_host_moved", "owner_identity_unavailable_after_move"})
+
+
 def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool | None:
     """Delete a timer's finished runs before it claims another firing; the caller holds its lock.
 
@@ -1168,7 +1172,7 @@ def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool | Non
                 SqlScheduledTaskRun.id.in_([run.id for run in runs]),
             )
         )
-    return bool(runs) and runs[0].error_code == "timer_host_moved"
+    return bool(runs) and runs[0].error_code in _HANDED_BACK_ERROR_CODES
 
 
 _DEFAULT_TIMEZONE_KEY = "scheduled_task_default_timezone"

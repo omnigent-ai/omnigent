@@ -946,7 +946,8 @@ whether new loops are enabled. Cancellation remains available when creation is o
   the new route claims it at its next poll. A one-shot reopens for that. A firing
   handed back once that would move again is skipped (`timer_route_bounced`) until its
   next occurrence, so a tunnel on neither route's replica can't bounce it; a skipped
-  one-shot ends. A wake routed by the sandbox's own ID moves its tunnel to the
+  one-shot ends. An identity deferral between the two keeps the mark
+  (`owner_identity_unavailable_after_move`). A wake routed by the sandbox's own ID moves its tunnel to the
   sandbox's route, so while the sandbox is live a firing runs on whichever of the two
   routes holds its tunnel; once it is offline the firing wakes it from the workspace
   route.
