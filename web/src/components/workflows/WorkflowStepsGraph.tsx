@@ -54,6 +54,8 @@ const NODE_TINT: Record<StepState, string> = {
   needs_input: "border-brand-accent bg-brand-accent/[0.06] ring-4 ring-brand-accent/10",
   done: "border-success/60 bg-success/[0.06]",
   failed: "border-destructive/60 bg-destructive/[0.06]",
+  no_work: "border-status-gray bg-muted",
+  skipped: "border-dashed border-status-gray",
 };
 
 // The states a run's legend explains, in the order work moves through them.

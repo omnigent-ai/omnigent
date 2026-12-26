@@ -430,6 +430,53 @@ async def test_the_runner_appends_and_people_page_the_journal(
     assert stale.status_code == 400 and "stale_cursor" in stale.text
 
 
+async def test_status_progress_and_no_work_round_trip_through_the_journal_route(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = _session(db_uri)
+    url = f"/v1/sessions/{session_id}/journal"
+    plan = await client.post(
+        url,
+        json=_write(
+            "plan", {"name": "Build", "steps": [{"id": "build", "name": "Build"}]}, "plan"
+        ),
+        headers=_runner(session_id),
+    )
+    assert plan.status_code == 200, plan.text
+    started = await client.post(
+        url,
+        json=_write(
+            "status",
+            {
+                "status": "started",
+                "text": "Parts landed",
+                "parts_done": 2,
+                "parts_total": 4,
+                "waiting_on": "CI",
+            },
+            "progress",
+            step="build",
+        ),
+        headers=_runner(session_id),
+    )
+    assert started.status_code == 200, started.text
+    assert started.json()["content"]["parts_done"] == 2
+    assert started.json()["content"]["waiting_on"] == "CI"
+    finished = await client.post(
+        url,
+        json=_write(
+            "status", {"status": "no_work", "text": "No eligible records"}, "no-work", step="build"
+        ),
+        headers=_runner(session_id),
+    )
+    assert finished.status_code == 200, finished.text
+    statuses = await client.get(url, params={"kind": "status"}, headers=_headers())
+    assert [item["content"]["status"] for item in statuses.json()["data"]] == [
+        "started",
+        "no_work",
+    ]
+
+
 async def test_entries_are_attributed_to_the_run_the_session_serves(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:
@@ -1233,7 +1280,15 @@ async def test_saving_a_workflow_names_the_sessions_plan_after_it(
     )
     runs_url = f"/v1/workflows/{saved['id']}/runs"
     progress = (await client.get(runs_url)).json()["data"][0]["progress"]
-    assert progress == {"total": 2, "started": 1, "done": 1, "needs_input": 0, "failed": 0}
+    assert progress == {
+        "total": 2,
+        "started": 1,
+        "done": 1,
+        "needs_input": 0,
+        "failed": 0,
+        "no_work": 0,
+        "skipped": 0,
+    }
 
     url = f"/v1/sessions/{session_id}/journal"
     plans = (await client.get(url, params={"kind": "plan"})).json()["data"]
@@ -1327,6 +1382,8 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
         "done": 1,
         "needs_input": 0,
         "failed": 0,
+        "no_work": 0,
+        "skipped": 0,
     }
     assert by_session[second]["progress"]["needs_input"] == 1
     # The steps and their newest statuses, for the run's timeline and graph.
@@ -1442,6 +1499,8 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
         "done": 2,
         "needs_input": 0,
         "failed": 0,
+        "no_work": 0,
+        "skipped": 0,
     }
     assert [(s["step"], s["content"]["status"]) for s in original["statuses"]] == [
         ("explore", "done"),

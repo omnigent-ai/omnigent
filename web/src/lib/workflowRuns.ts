@@ -1,5 +1,6 @@
 import {
   isPlanComplete,
+  isNoWorkTerminal,
   type JournalEntry,
   type JournalPlanStep,
   type StepProgress,
@@ -32,6 +33,8 @@ export interface WorkflowRun {
     done: number;
     needsInput: number;
     failed: number;
+    noWork?: number;
+    skipped?: number;
   };
   /** The latest plan's steps within this invocation. */
   steps: JournalPlanStep[];
@@ -86,7 +89,14 @@ export function runStepProgress(
   run: WorkflowRun,
   sessionWorking = isWorkflowRunWorking(run),
 ): StepProgress[] {
-  return stepProgress(run.steps, run.statuses, run.isCurrent && sessionWorking);
+  // An older response without a graph revision cannot prove no-work belongs to this plan.
+  return stepProgress(
+    run.steps,
+    run.statuses,
+    run.isCurrent && sessionWorking,
+    false,
+    run.planGraphRevision ?? Number.POSITIVE_INFINITY,
+  );
 }
 
 /** How a run's row looks: its icon and its one-line state. */
@@ -107,8 +117,12 @@ export function describeWorkflowRun(
   sessionWorking = isWorkflowRunWorking(run),
 ): WorkflowRunState {
   const { total, done, needsInput, failed } = run.progress;
-  const count = `${done} of ${total} done`;
   const unknownActivePlan = run.planGraphRevision === undefined && run.isCurrent && sessionWorking;
+  const projected = runStepProgress(run, sessionWorking);
+  if (!unknownActivePlan && isNoWorkTerminal(projected, run.planGraphRevision)) {
+    return { kind: "done", label: "No eligible work" };
+  }
+  const count = `${done} of ${total} done`;
   if (
     (run.planGraphRevision !== undefined &&
       isPlanComplete(runStepProgress(run, sessionWorking), run.planGraphRevision)) ||

@@ -323,6 +323,57 @@ async def test_calls_without_a_call_id_get_their_own_key() -> None:
     assert len(keys[2]) <= 128 and keys[2].startswith("tool:sha256:")
 
 
+async def test_status_progress_reaches_the_writer_and_survives_a_journal_read() -> None:
+    posted: list[dict] = []
+    started = {
+        **_ENTRY,
+        "kind": "status",
+        "step": "build",
+        "content": {
+            "status": "started",
+            "text": "Parts landed",
+            "parts_done": 2,
+            "parts_total": 4,
+            "waiting_on": "CI",
+        },
+    }
+    no_work = {
+        **_ENTRY,
+        "id": "b" * 32,
+        "position": 1,
+        "kind": "status",
+        "step": "intake",
+        "content": {"status": "no_work", "text": "No eligible records"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posted.append(json.loads(request.content))
+            return httpx.Response(200, json=started)
+        return httpx.Response(200, json={"data": [no_work, started], "has_more": False})
+
+    async with _client(handler) as client:
+        result = await _run(
+            client,
+            "sys_journal_write_status",
+            {
+                "step": "build",
+                "status": "started",
+                "text": "Parts landed",
+                "parts_done": 2,
+                "parts_total": 4,
+                "waiting_on": "CI",
+            },
+            publish_event=lambda *_: None,
+        )
+        read = await _run(client, "sys_journal_read", {})
+    assert result == {"id": "a" * 32, "position": 0}
+    assert posted[0]["content"] == started["content"]
+    assert "parts 2/4" in read["entries"][0]
+    assert "waiting on CI" in read["entries"][0]
+    assert "∅ no_work: No eligible records" in read["entries"][1]
+
+
 @pytest.mark.parametrize(
     "body", [{"detail": "Not Found"}, {"error": {"code": "not_found", "message": "Not found"}}]
 )

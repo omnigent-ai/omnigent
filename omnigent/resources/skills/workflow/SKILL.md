@@ -233,6 +233,18 @@ When the user asks to review the plan before the work starts:
   TodoWrite, TaskCreate or update_plan): the user sees the plan, and a second
   list would only disagree with it.
 - Write `started` with `sys_journal_write_status` when you begin a step yourself.
+- For a multipart step, keep it `started` and report `parts_done` and
+  `parts_total` as parts finish. Use `waiting_on` for an external check or
+  review, and clear it on the next active update. Keep the status text short;
+  put handles, commands and other technical details in a journal note. Progress
+  updates and waiting do not start a new attempt. After a real failure, a new
+  `started` status is a retry.
+- When discovery proves there is no eligible work for this run, write `no_work`
+  with a brief reason on the ready discovery step, after checking that no
+  other step is still running, waiting for input, or failed. The remaining
+  untouched steps appear skipped only when the run has no such work; they are
+  not done and cannot satisfy dependencies.
+  Do not infer no work from an idle session or a note alone.
 - Start a step only once the steps it depends on are done: the journal refuses
   any status on it otherwise, even a question with `sys_workflow_request_input`
   (`step_not_ready`). If another step's work covered one, write `done` on it

@@ -308,6 +308,7 @@ _STATUS_GLYPHS = {
     "done": "✅",
     "needs_input": "✋",
     "failed": "❌",
+    "no_work": "∅",
 }
 # What a server answers for a path it has no route for, unlike a route's own
 # 404: FastAPI's default body, or the web UI catch-all's generic error.
@@ -399,7 +400,13 @@ def _write_request(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "sys_journal_write_note":
         return {"kind": "note", "content": normalize_note(args.get("body")), "step": step}
     if tool_name == "sys_journal_write_status":
-        content = normalize_status(args.get("status"), text=args.get("text"))
+        content = normalize_status(
+            args.get("status"),
+            text=args.get("text"),
+            parts_done=args.get("parts_done"),
+            parts_total=args.get("parts_total"),
+            waiting_on=args.get("waiting_on"),
+        )
         return {"kind": "status", "content": content, "step": step}
     plan = normalize_plan(
         args.get("steps"), name=args.get("name"), description=args.get("description")
@@ -811,7 +818,15 @@ def _line(entry: dict[str, Any], previous_plans: dict[str, dict[str, Any] | None
     if kind == "status":
         status = str(content.get("status"))
         text = f": {content['text']}" if content.get("text") else ""
-        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{text}"
+        detail = []
+        if isinstance(content.get("parts_done"), int) and isinstance(
+            content.get("parts_total"), int
+        ):
+            detail.append(f"parts {content['parts_done']}/{content['parts_total']}")
+        if content.get("waiting_on"):
+            detail.append(f"waiting on {content['waiting_on']}")
+        progress = f" ({'; '.join(detail)})" if detail else ""
+        return f"{head} · status{step} {_STATUS_GLYPHS.get(status, '')} {status}{progress}{text}"
     if kind == "note":
         first, _, rest = str(content.get("body", "")).partition("\n")
         line = f"{head} · note{step}: {first}"

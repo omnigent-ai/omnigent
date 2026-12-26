@@ -36,7 +36,7 @@ JOURNAL_KINDS: tuple[str, ...] = (
 # The kinds an agent writes through its tools; Omnigent writes the rest.
 AGENT_KINDS: frozenset[str] = frozenset({"status", "note", "plan"})
 
-STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed")
+STEP_STATUSES: tuple[str, ...] = ("started", "done", "needs_input", "failed", "no_work")
 # A step ID is short and stable, e.g. "propose"; it is stored in a column.
 STEP_ID_MAX_CHARS = 64
 _STEP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -223,7 +223,14 @@ def normalize_step_id(step: object) -> str:
     return value
 
 
-def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
+def normalize_status(
+    status: object,
+    *,
+    text: object = None,
+    parts_done: object = None,
+    parts_total: object = None,
+    waiting_on: object = None,
+) -> dict[str, Any]:
     """Check a step status and return its content.
 
     :param status: One of :data:`STEP_STATUSES`.
@@ -239,7 +246,22 @@ def normalize_status(status: object, *, text: object = None) -> dict[str, Any]:
         text = None
     else:
         text = _line("text", text)
-    return {"status": status, "text": text}
+    content: dict[str, Any] = {"status": status, "text": text}
+    if parts_done is not None or parts_total is not None:
+        if (
+            status != "started"
+            or type(parts_done) is not int
+            or type(parts_total) is not int
+            or not 0 <= parts_done <= parts_total
+            or parts_total == 0
+        ):
+            raise InvalidJournalEntryError("started progress needs 0 <= parts_done <= parts_total")
+        content.update(parts_done=parts_done, parts_total=parts_total)
+    if waiting_on is not None:
+        if status != "started":
+            raise InvalidJournalEntryError("waiting_on is only valid for started")
+        content["waiting_on"] = _line("waiting_on", waiting_on, 120)
+    return content
 
 
 def normalize_note(body: object) -> dict[str, Any]:
@@ -368,10 +390,16 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
         or a field is invalid.
     """
     if kind == "status":
-        unknown = set(content) - {"status", "text"}
+        unknown = set(content) - {"status", "text", "parts_done", "parts_total", "waiting_on"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown status fields: {', '.join(sorted(unknown))}")
-        return normalize_status(content.get("status"), text=content.get("text"))
+        return normalize_status(
+            content.get("status"),
+            text=content.get("text"),
+            parts_done=content.get("parts_done"),
+            parts_total=content.get("parts_total"),
+            waiting_on=content.get("waiting_on"),
+        )
     if kind == "note":
         if set(content) != {"body"}:
             raise InvalidJournalEntryError("a note has exactly one field, body")

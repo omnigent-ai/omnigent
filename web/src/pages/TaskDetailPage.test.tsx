@@ -1978,6 +1978,38 @@ describe("runs of a saved workflow", () => {
   );
   const renderWithWorkflows = () => render(pageWithWorkflows());
 
+  it("keeps a stale no-work result from skipping a revised run's steps", () => {
+    setTask(task({ prompt: WORKFLOW_PROMPT }));
+    setRuns([run({ id: "run_1", status: "succeeded", conversationId: "c_9" })]);
+    vi.mocked(hooks.useScheduledTaskRunSteps).mockReturnValue(
+      new Map([
+        [
+          "run_1",
+          {
+            ...STEPS,
+            planGraphRevision: "graph-1",
+            statuses: [
+              {
+                ...STEPS.statuses[0]!,
+                content: {
+                  status: "no_work",
+                  text: "No eligible records",
+                  graph_revision: "graph-0",
+                },
+              },
+            ],
+          },
+        ],
+      ]),
+    );
+    renderWithWorkflows();
+    const segments = screen.getAllByTestId("tasks-progress-segment");
+    expect(segments.map((segment) => segment.getAttribute("aria-label"))).toEqual([
+      "Task 1, Explore: No work",
+      "Task 2, Fix: Not started",
+    ]);
+  });
+
   it.each([false, true])("shows each run's tasks and graph (trigger header=%s)", (header) => {
     const prompt = header
       ? encodeTriggerPrompt(
