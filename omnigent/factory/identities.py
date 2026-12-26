@@ -431,6 +431,13 @@ class _RoleAgents:
             require_spec_keeps_approval(spec, name, harness_override=harness)
         return harness, spec
 
+    def permission_agent(self, identity: ProjectIdentity) -> Agent | None:
+        """Resolve the row that decides whether the role inherits project permissions."""
+        explicit, automatic = split_agent_reference(self.project, identity.id, identity.agent_id)
+        return self.resolve(
+            explicit or automatic, self._launch_settings(identity.session_overrides)
+        )
+
     def session_permission_spec(
         self, identity: ProjectIdentity, conversation: Conversation
     ) -> tuple[AgentSpec | None, bool, Agent | None]:
@@ -449,16 +456,18 @@ class _RoleAgents:
         store, cache = self.factory.agent_store, self.factory.agent_cache
         if store is None or cache is None:
             return None, False, None
-        loaded = store.get_many(list(agent_ids), include_project=True)
-        self.agents.update({key: loaded.get(key) for key in agent_ids})
+        unresolved = agent_ids - self.agents.keys()
+        if unresolved:
+            loaded = store.get_many(list(unresolved), include_project=True)
+            self.agents.update({key: loaded.get(key) for key in unresolved})
         settings = self._launch_settings(identity.session_overrides)
         if explicit is None and automatic is None and not self.project.config.get("agent_id"):
             # This session already selected its host default; do not look it up again at init.
             session_agent_id = parse_id(conversation.agent_id or "")
-            self.defaults[settings.get("host_id")] = loaded.get(session_agent_id or "")
+            self.defaults[settings.get("host_id")] = self.agents.get(session_agent_id or "")
         agent = None
         try:
-            agent = self.resolve(explicit or automatic, settings)
+            agent = self.permission_agent(identity)
             _, spec = self.launch(
                 explicit or automatic,
                 identity.session_overrides,
@@ -663,9 +672,9 @@ def identity_permission_modes(
 def role_fresh_permission_mode(
     factory: FactoryRuntime | None, conversation: Conversation
 ) -> str | None:
-    """Read this role and project, returning ROLE_FRESH_UNSET when neither decides.
+    """Read this role's choices, returning ROLE_FRESH_UNSET when neither tier decides.
 
-    Never load an agent bundle; None means the settings could not be resolved.
+    Read agent rows only for a stored assignment; never load a bundle. None means unavailable.
     """
     if (
         factory is None
@@ -688,7 +697,14 @@ def role_fresh_permission_mode(
         ):
             _logger.info("Role permission settings are unavailable for %s", conversation.id)
             return None
-        role_mode, project_mode = identity_permission_modes(project, identity)
+        agent = None
+        if identity.agent_id is not None:
+            if factory.agent_store is None:
+                return None
+            agents = _RoleAgents(factory, project, None)
+            agents.prefetch([identity])
+            agent = agents.permission_agent(identity)
+        role_mode, project_mode = identity_permission_modes(project, identity, agent=agent)
         if (
             role_chosen_permission_mode(
                 role_permission_harness(conversation) or "", role_mode, project_mode

@@ -3210,6 +3210,7 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
+        factory_provider=lambda: getattr(app.state, "factory", None),
     )
     user_settings_store = open_user_settings_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(

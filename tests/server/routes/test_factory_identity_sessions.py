@@ -396,6 +396,7 @@ LAUNCH_WINDOW_LEAD_BUDGET = 12
         ("", True, "role", 0),
         ("factory", True, "none", 9),  # a session that isn't an identity's
         ("factory", True, "role", LAUNCH_WINDOW_ROLE_BUDGET),
+        ("factory", True, "shared-agent", 1),  # full init reads its scoped agent once
         ("factory", True, "lead", LAUNCH_WINDOW_LEAD_BUDGET),
         # Deployment on, project off: one project read, with its connection PRAGMAs.
         ("factory", False, "role", 3),
@@ -411,7 +412,12 @@ async def test_launch_window_statement_budget(
 ) -> None:
     client = client_for(client_flag)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=factory_on)
-    identity_by_source = {"none": None, "role": identity_id, "lead": LEAD_IDENTITY_UUID}
+    identity_by_source = {
+        "none": None,
+        "role": identity_id,
+        "shared-agent": identity_id,
+        "lead": LEAD_IDENTITY_UUID,
+    }
     labels = (
         {PROJECT_IDENTITY_LABEL_KEY: identity_by_source[label_source]}
         if identity_by_source[label_source]
@@ -420,8 +426,45 @@ async def test_launch_window_statement_budget(
     factory = client._transport.app.state.factory
     # The full session init: the instructions and the window come from the same reads.
     conversation = replace(_conversation(), project_id=project_id, labels=labels)
+    if label_source == "shared-agent":
+        from omnigent.factory.role_launch import (
+            role_permission_args,
+            role_permission_config_labels,
+        )
+
+        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=ALICE,
+            agent_id=NATIVE_AGENT_ID,
+            session_overrides={"permission_mode": "plan"},
+        )
+        projects = SqlAlchemyProjectStore(db_uri)
+        project = projects.get(project_id, user_id=ALICE)
+        assert project is not None
+        projects.update(
+            project_id, user_id=ALICE, config={**project.config, "agent_id": NATIVE_AGENT_ID}
+        )
+        factory.agent_cache.load_spec(NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle")
+        labels.update(
+            role_permission_config_labels(
+                "claude-native", "plan", role_permission_args("claude-native", None)
+            )
+        )
+        labels["omnigent.claude_native.launch_permission_mode"] = "plan"
+        conversation = replace(
+            conversation,
+            agent_id=NATIVE_AGENT_ID,
+            harness_override="claude-native",
+            terminal_launch_args=role_permission_args("claude-native", "plan"),
+        )
     initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
-        _Registry(), server_version="test", agent_store=_Agents(conversation.agent_id)
+        _Registry(),
+        server_version="test",
+        agent_store=factory.agent_store
+        if label_source == "shared-agent"
+        else _Agents(conversation.agent_id),
+        factory_provider=lambda: factory,
     )
     unregister = register_session_instructions_provider(FactoryInstructionsProvider(factory))
     try:
@@ -429,7 +472,12 @@ async def test_launch_window_statement_budget(
             await initializer.initialize(conversation, _initialized_runner(), timeout=1)  # type: ignore[arg-type]
     finally:
         unregister()
-    assert len(statements) == expected, statements
+    if label_source == "shared-agent":
+        agent_reads = [sql for sql in statements if "FROM agents" in sql]
+        assert len(agent_reads) == expected, statements
+        assert "agents.project_id" in agent_reads[0]
+    else:
+        assert len(statements) == expected, statements
 
 
 async def test_a_role_start_posts_the_current_window_to_its_runner(
@@ -6842,7 +6890,7 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert len(ancestor_reads) == 23, ancestor_reads
 
 
-@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only"])
+@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only", "deleted-agent"])
 @pytest.mark.parametrize(
     "harness,initial,selected,picker",
     [
@@ -6883,22 +6931,35 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
-    if actor == "pin-only":
+    if actor in {"pin-only", "deleted-agent"}:
         projects = SqlAlchemyProjectStore(db_uri)
         project = projects.get(project_id, user_id=ALICE)
         assert project is not None
         projects.update(
             project_id,
             user_id=ALICE,
-            config={**project.config, "agent_id": NATIVE_AGENT_ID, "harness": harness},
+            config={
+                **project.config,
+                "agent_id": NATIVE_AGENT_ID,
+                "harness": harness,
+                **({"permission_mode": initial} if actor == "deleted-agent" else {}),
+            },
         )
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        agent_id=None if actor == "pin-only" else NATIVE_AGENT_ID,
-        session_overrides={"permission_mode": initial} if actor != "pin-only" else {},
+        agent_id=None
+        if actor == "pin-only"
+        else IDENTITY_AGENT_ID
+        if actor == "deleted-agent"
+        else NATIVE_AGENT_ID,
+        session_overrides={"permission_mode": initial}
+        if actor not in {"pin-only", "deleted-agent"}
+        else {},
     )
+    if actor == "deleted-agent":
+        assert client._transport.app.state.factory.agent_store.delete(IDENTITY_AGENT_ID)
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation(
         agent_id=NATIVE_AGENT_ID,
@@ -6914,7 +6975,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
         },
     )
-    if actor == "pin-only":
+    if actor in {"pin-only", "deleted-agent"}:
         spec = client._transport.app.state.factory.agent_cache.load_spec(
             NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle"
         )
@@ -6950,14 +7011,15 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
-        if actor == "pin-only":
-            project = projects.get(project_id, user_id=ALICE)
-            assert project is not None
-            projects.update(
-                project_id,
-                user_id=ALICE,
-                config={**project.config, "permission_mode": initial},
-            )
+        if actor in {"pin-only", "deleted-agent"}:
+            if actor == "pin-only":
+                project = projects.get(project_id, user_id=ALICE)
+                assert project is not None
+                projects.update(
+                    project_id,
+                    user_id=ALICE,
+                    config={**project.config, "permission_mode": initial},
+                )
             live_keys = (
                 ROLE_PERMISSION_MODE_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABELS[harness],
@@ -6976,7 +7038,9 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
                 unregister()
             restarted = store.get_conversation(session.id)
             assert restarted is not None
-            expected_args = role_permission_args(harness, initial)
+            expected_args = role_permission_args(
+                harness, initial if actor == "pin-only" else selected
+            )
             assert restarted.terminal_launch_args == expected_args
             assert sent["session_init"]["snapshot"]["terminal_launch_args"] == expected_args
             assert {key: restarted.labels.get(key) for key in live_keys} == live_labels

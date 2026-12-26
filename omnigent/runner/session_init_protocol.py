@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from enum import Enum
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -17,6 +17,10 @@ from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
 )
+
+if TYPE_CHECKING:
+    from omnigent.entities import Agent
+    from omnigent.stores.agent_store import AgentStore
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -161,6 +165,9 @@ class SessionInitLaunch:
     permission_labels: dict[str, str] | None = None
     permission_launch_args: list[str] | None = None
     permission_error: Exception | None = None
+    # Only a scoped Factory read may seed provider agent resolution.
+    agent: Agent | None = None
+    agent_store: AgentStore | None = None
 
 
 def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) -> dict[str, object]:

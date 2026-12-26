@@ -307,13 +307,15 @@ async def session_init_payload_with_window(
     *,
     store_slots: asyncio.Semaphore | None = None,
     read: SessionInstructionsRead | None = None,
+    launch: SessionInitLaunch | None = None,
 ) -> dict[str, object]:
     """*payload* with the providers' text and the session's current launch window.
 
     Every session-init body goes through this, so the window is resolved in the
     providers' read rather than taken from the label stored at start.
     """
-    launch = SessionInitLaunch()
+    if launch is None:
+        launch = SessionInitLaunch()
     body = await with_session_instructions(
         payload, conversation, store_slots=store_slots, launch=launch, read=read
     )
@@ -325,11 +327,12 @@ async def read_session_init_payload(
     conversation: Conversation,
     *,
     store_slots: asyncio.Semaphore | None = None,
+    launch: SessionInitLaunch | None = None,
 ) -> tuple[dict[str, object], SessionInstructionsRead]:
     """Return the launch payload and the read outcome for successful-init completion."""
     read = SessionInstructionsRead()
     body = await session_init_payload_with_window(
-        payload, conversation, store_slots=store_slots, read=read
+        payload, conversation, store_slots=store_slots, read=read, launch=launch
     )
     return body, read
 

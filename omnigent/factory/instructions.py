@@ -383,9 +383,15 @@ class FactoryInstructionsProvider:
                     harness in ROLE_PERMISSION_MODE_LABELS
                     and conversation.parent_conversation_id is None
                 ):
-                    spec, spec_ready, permission_agent = _RoleAgents(
-                        self._runtime, project, None
-                    ).session_permission_spec(identity, conversation)
+                    agents = _RoleAgents(self._runtime, project, None)
+                    if (
+                        launch.agent is not None
+                        and launch.agent_store is self._runtime.agent_store
+                    ):
+                        agents.agents[launch.agent.id] = launch.agent
+                    spec, spec_ready, permission_agent = agents.session_permission_spec(
+                        identity, conversation
+                    )
                 mode, project_mode = identity_permission_modes(
                     project, identity, agent=permission_agent, spec=spec
                 )

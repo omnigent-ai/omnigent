@@ -24,8 +24,12 @@ from omnigent.errors import (
     ErrorImpact,
     OmnigentError,
 )
+from omnigent.factory.role_launch import is_top_level_role_session
 from omnigent.mcp_selection import mcp_selection_revision
-from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+from omnigent.runner.session_init_protocol import (
+    SessionInitLaunch,
+    build_runner_session_init_payload,
+)
 from omnigent.server.session_instructions import (
     SessionInstructionsRead,
     read_session_init_payload,
@@ -35,6 +39,7 @@ from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
     from omnigent.entities import ConversationItem
+    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store import AgentStore
@@ -222,6 +227,7 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
+        factory_provider: Callable[[], FactoryRuntime | None] | None = None,
     ) -> None:
         self._registry = registry
         self._server_version = server_version
@@ -234,6 +240,7 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
+        self._factory_provider = factory_provider
         self._tasks: dict[
             tuple[str, int, str, str, str | None, bool],
             asyncio.Task[httpx.Response],
@@ -433,9 +440,20 @@ class RunnerSessionInitializer:
         )
         task = self._tasks.get(key)
         agent = None
+        scoped_agent = False
         if task is None and self._agent_store is not None:
+            if is_top_level_role_session(conversation) and self._factory_provider is not None:
+                factory = self._factory_provider()
+                scoped_agent = (
+                    factory is not None
+                    and factory.may_be_enabled()
+                    and self._agent_store is factory.agent_store
+                )
+            get_agent = (
+                self._agent_store.get_for_factory if scoped_agent else self._agent_store.get
+            )
             async with store_slots or nullcontext():
-                agent = await asyncio.to_thread(self._agent_store.get, agent_id)
+                agent = await asyncio.to_thread(get_agent, agent_id)
             if agent is None:
                 self.log_decision(
                     conversation,
@@ -506,7 +524,13 @@ class RunnerSessionInitializer:
                             tunnel_registry=self._registry,
                         )
                 body, instructions_read = await read_session_init_payload(
-                    payload, conversation, store_slots=store_slots
+                    payload,
+                    conversation,
+                    store_slots=store_slots,
+                    launch=SessionInitLaunch(
+                        agent=agent if scoped_agent else None,
+                        agent_store=self._agent_store if scoped_agent else None,
+                    ),
                 )
                 session_payload = await with_execution_source(
                     body,
