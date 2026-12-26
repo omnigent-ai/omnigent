@@ -104,6 +104,7 @@ import { RunnerStartingIndicator, SandboxActionBanner } from "@/pages/ChatIndica
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { DesignOutboxStrip } from "@/components/BrowserPane/designTools/LazyDesignOutboxStrip";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { type ComposerSendOptions, isTurnBlockingSend, shouldQueueSend } from "@/lib/messageQueue";
 import { attachmentAccept, clipboardFiles, validateAttachments } from "@/lib/attachments";
 import { insertPastedText } from "@/lib/composerText";
@@ -1430,6 +1431,8 @@ function SideChatComposer({
   // Slash suggestions mirror the main composer: the session's skills plus /help.
   // Other built-ins (/model, /compact, …) act on the main session and stay out.
   const isMobile = useIsMobileViewport();
+  // Read once per mount, like the main composer, so a pane keeps one send key while open.
+  const [submitWithModEnter] = useState(() => readSubmitWithModEnter());
   const [inputFocused, setInputFocused] = useState(false);
   const [commandNotice, setCommandNotice] = useState<string | null>(null);
   useDismissOnEscape(commandNotice !== null, () => setCommandNotice(null));
@@ -1852,7 +1855,7 @@ function SideChatComposer({
         onActiveInputChange={rebindActiveInput}
         hasContent={!pending && files.length > 0}
         data-side-chat="true"
-        keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+        keyboard={{ submitWithModEnter, preventsKeyboardSubmit: false }}
         className={cn(
           highlight.cardClassName,
           openQuestion !== null && COMPOSER_ACCENT_RING_CLASS,
@@ -1925,7 +1928,7 @@ function SideChatComposer({
               <ReplyDraftBlocks
                 quotes={quotes}
                 activeTextId={activeTextId}
-                keyboard={{ submitWithModEnter: false, preventsKeyboardSubmit: false }}
+                keyboard={{ submitWithModEnter, preventsKeyboardSubmit: false }}
                 disabled={!ready}
                 inputFor={(replyQuote) => ({
                   onChange: (event) => editText(replyQuote.id, event.currentTarget.value),

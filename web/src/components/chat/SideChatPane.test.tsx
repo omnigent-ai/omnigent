@@ -19,6 +19,7 @@ import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -1775,6 +1776,32 @@ describe("side-chat interrupt", () => {
     expect(sessionsApi.interrupt).not.toHaveBeenCalled();
     expect(sessionsApi.stopSession).not.toHaveBeenCalled();
   });
+});
+
+describe("side-chat send key", () => {
+  it.each([false, true])(
+    "follows the Submit with Mod+Enter setting (full session: %s)",
+    (fullSession) => {
+      writeSubmitWithModEnter(true);
+      conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+      renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
+      const input = screen.getByTestId("side-chat-input");
+      fireEvent.change(input, { target: { value: "First line" } });
+
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(send).not.toHaveBeenCalled();
+      expect(input).toHaveValue("First line");
+
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        "First line",
+        "agent_side",
+        undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      );
+      expect(input).toHaveValue("");
+    },
+  );
 });
 
 describe("seeded /side question survives an unmount before the child binds", () => {
