@@ -2200,6 +2200,13 @@ function withSeenAcknowledgedSince(
   });
 }
 
+/** A page's markers, and `publish` to call once they are cached with their tickets. */
+interface PageMarkers {
+  data: TicketReadState[];
+  deferred: boolean;
+  publish?: () => void;
+}
+
 function TicketLane({
   actions,
   viewerId,
@@ -2271,8 +2278,8 @@ function TicketLane({
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
   const unreadPages = useRef(new Set<string>());
-  // Bumped when an ordinary marker read of a page succeeds, so an older recovery read of
-  // that page is dropped instead of overwriting the newer markers. A failed read keeps it.
+  // Bumped when an ordinary read's markers are cached, so an older recovery read of that page
+  // is dropped instead of overwriting them. A failed read or ticket list keeps the page queued.
   const markerReadGenerations = useRef(new Map<string, number>());
   const bumpMarkerReadGeneration = (pending: string) =>
     markerReadGenerations.current.set(
@@ -2284,7 +2291,7 @@ function TicketLane({
   const readMarkers = (
     cursor: string | null,
     cached: TicketReadState[] | undefined,
-  ): Promise<{ data: TicketReadState[]; deferred: boolean }> => {
+  ): Promise<PageMarkers> => {
     const pending = JSON.stringify([laneKeyText, cursor]);
     if (rateLimitRemainingMs() > 0) {
       // Cached markers can go stale during the window, so the recovery reads them again,
@@ -2293,11 +2300,14 @@ function TicketLane({
       return Promise.resolve({ data: cached ?? [], deferred: true });
     }
     return getReadState(projectId, stage.id, cursor).then(
-      (page) => {
-        unreadPages.current.delete(pending);
-        bumpMarkerReadGeneration(pending);
-        return { data: page.data, deferred: false };
-      },
+      (page) => ({
+        data: page.data,
+        deferred: false,
+        publish: () => {
+          unreadPages.current.delete(pending);
+          bumpMarkerReadGeneration(pending);
+        },
+      }),
       () => {
         unreadPages.current.add(pending);
         return { data: [], deferred: true };
@@ -2375,7 +2385,7 @@ function TicketLane({
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
         actions.needs || actions.owner !== undefined
-          ? Promise.resolve({ data: [], deferred: false })
+          ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
           : readMarkers(pageParam, cachedReads),
       ]);
       signal.throwIfAborted();
@@ -2389,6 +2399,8 @@ function TicketLane({
           [cursorKey]: reads.data,
         }));
       }
+      // Only once the markers are cached does a recovery read of this page yield to them.
+      reads.publish?.();
       return {
         tickets: tickets.data,
         readState: markers,

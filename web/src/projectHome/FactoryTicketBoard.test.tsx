@@ -8998,6 +8998,7 @@ describe("Factory board under a rate limit", () => {
     const recoveryHeld = new Promise<void>((resolve) => {
       releaseRecovery = resolve;
     });
+    let recoveryParsed = false;
     let markerReads = 0;
     serve({
       owned: true,
@@ -9011,14 +9012,22 @@ describe("Factory board under a rate limit", () => {
         markerReads += 1;
         if (markerReads > 1) return undefined;
         await recoveryHeld;
-        return [
-          200,
-          {
+        // Flags once the client has parsed the recovery's answer, so its outcome is settled.
+        const answer = new Response(
+          JSON.stringify({
             object: "list",
             data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
             next_cursor: null,
-          },
-        ];
+          }),
+          { headers: { "Content-Type": "application/json" } },
+        );
+        const parse = answer.json.bind(answer);
+        answer.json = async () => {
+          const value = await parse();
+          recoveryParsed = true;
+          return value;
+        };
+        return [200, answer];
       },
     });
     const client = renderHome(true, "/projects/Payments", { banner: true });
@@ -9036,11 +9045,7 @@ describe("Factory board under a rate limit", () => {
 
     // The older recovery answer lands last and must not clear the newer unread marker.
     releaseRecovery();
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 50);
-      });
-    });
+    await waitFor(() => expect(recoveryParsed).toBe(true));
     expect(marker()).toHaveAttribute("data-unread");
     expect(markerReads).toBe(2);
   }, 15_000);
@@ -9090,6 +9095,79 @@ describe("Factory board under a rate limit", () => {
     releaseRecovery();
     await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
     expect(markerReads).toBe(2);
+  }, 15_000);
+
+  it("keeps a recovery read's markers when the newer read's tickets fail after its markers", async () => {
+    await observeServerResponse(() =>
+      Promise.resolve(
+        new Response("{}", {
+          status: 429,
+          headers: { "content-type": "application/json", "Retry-After": "1" },
+        }),
+      ),
+    );
+    // The recovery's read is held. The board refresh's markers arrive read, but its tickets
+    // fail on every try, so nothing it read reaches the page.
+    let releaseRecovery: () => void = () => {};
+    const recoveryHeld = new Promise<void>((resolve) => {
+      releaseRecovery = resolve;
+    });
+    let ticketsDown = false;
+    let ticketTries = 0;
+    let markerReads = 0;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        const openStage = url.searchParams.get("stage_id") === "open";
+        if (ticketsDown && openStage && path === `/v1/projects/${PROJECT_ID}/tickets`) {
+          ticketTries += 1;
+          return [500, { error: { message: "unavailable" } }];
+        }
+        if (path !== `/v1/projects/${PROJECT_ID}/read-state` || !openStage) return undefined;
+        markerReads += 1;
+        if (markerReads === 1) {
+          await recoveryHeld;
+          return undefined;
+        }
+        return [
+          200,
+          {
+            object: "list",
+            data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+            next_cursor: null,
+          },
+        ];
+      },
+    });
+    // Three retries, so a failing ticket list is tried four times before the lane gives up.
+    const client = new QueryClient({ defaultOptions: { queries: { retry: 3, retryDelay: 0 } } });
+    renderHome(true, "/projects/Payments", { client, banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(markerReads).toBe(1), { timeout: 5_000 });
+
+    ticketsDown = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(markerReads).toBe(5));
+    expect(ticketTries).toBe(4);
+    await waitFor(() =>
+      expect(
+        client.getQueryCache().findAll({
+          predicate: (query) =>
+            query.queryKey.includes("lane") &&
+            query.queryKey.at(-1) === "open" &&
+            query.state.status === "error",
+        }),
+      ).toHaveLength(1),
+    );
+
+    // Only the recovery's answer can reach the page now, and it is unread.
+    releaseRecovery();
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
   }, 15_000);
 
   it("reads a page's markers again after its own refused marker read", async () => {
