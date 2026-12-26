@@ -21,6 +21,8 @@ from typing import TYPE_CHECKING
 import pytest
 
 from omnigent.runtime.space_data_stream import Cursor, SpaceUpdateHub
+from omnigent.server import feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.spaces.access import (
     FULL_ACCESS,
     NO_ACCESS,
@@ -462,6 +464,24 @@ ON_EACH_STORE = pytest.mark.parametrize("spaces", ["local", "volume"], indirect=
 # scenario whose asserted reads and writes must be the store's, with faults only at the OS or
 # the clock.
 ON_PRODUCTION_HANDLES = pytest.mark.parametrize("spaces", ["local-production"], indirect=True)
+
+
+class OperationHistory:
+    """The serving process's ``space_operation_history`` flag, flipped live with ``on``."""
+
+    def __init__(self) -> None:
+        self.on = True
+
+    def flags(self) -> FeatureFlags:
+        return FeatureFlags(frozenset({Feature.SPACE_OPERATION_HISTORY} if self.on else ()))
+
+
+@pytest.fixture
+def operation_history(monkeypatch: pytest.MonkeyPatch) -> OperationHistory:
+    """Serve with ``space_operation_history`` on; a test turns it off with ``.on = False``."""
+    switch = OperationHistory()
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", switch.flags)
+    return switch
 
 
 def watch(hub: SpaceUpdateHub, space_id: str, viewer: SpaceViewer) -> Cursor:
