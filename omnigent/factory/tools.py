@@ -58,8 +58,8 @@ from omnigent.factory.router_source import require_router_source
 from omnigent.factory.runtime import COORDINATION_LABEL_KEYS, collect_ticket_writes
 from omnigent.factory.session_control import interrupt_session
 from omnigent.factory.session_prompts import (
-    CitationRefusal,
     answer_session_prompt,
+    log_prompt_answer,
     prepare_prompt_answer,
 )
 from omnigent.factory.stage_edits import StageEdit, set_stages
@@ -1137,11 +1137,10 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "session_prompt_answer",
         "Answer one pending prompt in this Factory project. Router only. Use its generation "
-        "from pending_elicitations and name linked audit tickets. Permission accepts require "
-        "an in-person owner ticket comment after the prompt opened, authorizing this exact "
-        "action, at most 24 hours old. Each comment authorizes one prompt. Never retry an "
-        "accept after delivery_unknown. Mode changes, saved "
-        "approvals, Pi confirmations and turn-scoped permission grants cannot be accepted.",
+        "from pending_elicitations. Approving an action or permission prompt follows your "
+        "project's rules; the tool doesn't check them. Never retry an accept after "
+        "delivery_unknown. Mode changes, saved approvals, Pi confirmations and "
+        "turn-scoped permission grants cannot be accepted.",
         SessionPromptAnswer,
         None,
     ),
@@ -1246,10 +1245,9 @@ class FactoryTools:
                 getattr(request.state, "factory_credential_owner", None),
                 parsed,
             )
-        except CitationRefusal as exc:
-            assert isinstance(parsed, SessionPromptAnswer)
-            request.state.factory_prompt_answer_refusal = (parsed, exc.reply)
         except OmnigentError as exc:
+            if isinstance(parsed, SessionPromptAnswer):
+                log_prompt_answer(conversation.project_id, parsed, "refused")
             return exc.message
         return None
 

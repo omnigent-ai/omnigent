@@ -325,17 +325,13 @@ updates and other work. A comment such as "I approve" on a ticket never answers 
 in a worker's chat.
 
 The project's router can answer a pending worker prompt with
-`omnigent_factory__session_prompt_answer`, naming its generation and linked audit tickets.
-Decline or cancel whenever appropriate; answer ordinary questions within the ticket's scope.
-A form that confirms an action counts as a permission prompt: accepting it needs a cited
-owner OK.
-Approve a tool-permission prompt only when the owner personally approved that exact action
-in a linked ticket comment, citing that event. The comment must follow the prompt's opening
-and may authorize only one prompt. Match its action, arguments and environment yourself:
-a valid citation proves authorship and age, not consent to the action. Agent comments
-as the owner and blanket permission never count. Router-chat citations and Pi confirmations
-are unsupported. Never change permission modes, save approvals, or retry an accept after
-`delivery_unknown`; check the worker and report the uncertain outcome to the owner.
+`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel whenever
+appropriate; answer ordinary questions within the ticket's scope. Approve an action or
+permission prompt, including a Run/Cancel confirmation, only after the owner has given OK
+under this project's rules. The tool does not check consent: projects state any
+owner-approval rule in their router's instructions. Never change permission modes, save
+approvals, or retry an accept after `delivery_unknown`; check the worker and report the
+uncertain outcome to the owner.
 
 ### Changing stages
 When the owner or a Manager asks to rename, add, remove or reorder the board's stages,

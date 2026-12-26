@@ -74,7 +74,6 @@ class _AnswerClaim:
 
 _answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
 _answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
-_published_at: WorkspaceScopedCache[tuple[str, str], int] = WorkspaceScopedCache()
 # Each pending session's root conversation, recorded by the ancestor mirror so a
 # snapshot can skip other trees' sessions unread. Dropped with the session's
 # ``_pending`` entry.
@@ -218,11 +217,10 @@ def record_publish(
             if condition is not None and not condition(current):
                 return False
             if current is None or current.get("params") != event.get("params"):
-                # Changed parameters describe a new opening: an old generation cannot
-                # answer it. Citation reservations also survive this in the ticket store.
+                # Changed parameters describe a new opening; an old answer or fence
+                # must not apply to it.
                 _answer_generations.pop((conversation_id, elicitation_id), None)
                 _answer_attempts.pop((conversation_id, elicitation_id), None)
-                _published_at[(conversation_id, elicitation_id)] = int(time.time())
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
@@ -283,7 +281,6 @@ def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int
     removed = ids is not None and ids.pop(elicitation_id, None) is not None
     _answer_generations.pop((conversation_id, elicitation_id), None)
     _answer_attempts.pop((conversation_id, elicitation_id), None)
-    _published_at.pop((conversation_id, elicitation_id), None)
     count = len(ids) if ids is not None else 0
     if ids is not None and not ids:
         _pending.pop(conversation_id, None)
@@ -591,12 +588,6 @@ def generation_is_current(session_id: str, elicitation_id: str, generation: str)
         ) == generation and elicitation_id in _pending.get(session_id, {})
 
 
-def published_at_for(session_id: str, elicitation_id: str) -> int | None:
-    """Return only this process's publish time, never caller-supplied evidence."""
-    with _lock:
-        return _published_at.get((session_id, elicitation_id))
-
-
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     """
     Project a stored elicitation event into a compact peek item.
@@ -709,7 +700,6 @@ def reset_for_tests() -> None:
         _answer_generations.clear()
         _answer_claims.clear()
         _answer_attempts.clear()
-        _published_at.clear()
     _observer = None
     from omnigent.runner import pending_approvals
 

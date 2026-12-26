@@ -1,10 +1,11 @@
-"""Guard cited router answers, cross-replica delivery, privacy and first-answer ownership."""
+"""Guard router authority, cross-replica delivery, privacy and first-answer ownership."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
+import logging
 import socket
 import sqlite3
 import threading
@@ -25,12 +26,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
-from omnigent.db.db_models import SqlProject, SqlProjectTicketEvent, current_workspace_id
+from omnigent.db.db_models import current_workspace_id
 from omnigent.db.query_context import current_query_name
-from omnigent.db.utils import get_or_create_engine, now_epoch
-from omnigent.factory.board_scan import SYSTEM_ACTOR
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.ticket_store import EventActor
 from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     SESSION_PROMPT_ANSWER_PATH,
@@ -48,7 +47,6 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_pre_resolved_elicitations,
 )
-from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -73,7 +71,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     _project_with_identity,
     client_for,  # noqa: F401
 )
-from tests.server.routes.test_factory_routes import BOB, _project, _share
+from tests.server.routes.test_factory_routes import _project
 from tests.server.test_factory_tools import _rpc, _session_of, _with_tools
 
 pytestmark = pytest.mark.asyncio
@@ -130,7 +128,6 @@ class Board:
     project: str
     lead: dict[str, str]
     worker: dict[str, str]
-    ticket: str
 
     @property
     def app(self):
@@ -139,14 +136,6 @@ class Board:
     @property
     def target(self):
         return self.worker[ORCHESTRATION_SOURCE_HEADER]
-
-
-async def _ticket(client, project):
-    response = await client.post(
-        f"/v1/projects/{project}/tickets", headers=HEADERS, json={"title": "Work"}
-    )
-    assert response.status_code == 200, response.text
-    return response.json()["id"]
 
 
 async def _board(client_for, db_uri):  # noqa: F811
@@ -161,34 +150,7 @@ async def _board(client_for, db_uri):  # noqa: F811
         sid, _ = _session_of(headers)
         factory.conversation_store.set_labels(sid, {PROJECT_IDENTITY_LABEL_KEY: role})
         assert factory.identities.set_active_session(project, role, sid, expected=None)
-    ticket = await _ticket(client, project)
-    response = await client.put(
-        f"/v1/projects/{project}/tickets/{ticket}/sessions/{worker[ORCHESTRATION_SOURCE_HEADER]}",
-        headers=HEADERS,
-        json={},
-    )
-    assert response.status_code == 200, response.text
-    return Board(client, project, lead, worker, ticket)
-
-
-async def _citation(board, *, headers=None, ticket=None, project=None):
-    published = max(
-        (
-            pending_elicitations.published_at_for(sid, p["elicitation_id"]) or 0
-            for sid in pending_elicitations.pending_session_ids()
-            for p in pending_elicitations.snapshot_for(sid)
-        ),
-        default=0,
-    )
-    await poll_until_async(lambda: now_epoch() > published, timeout_s=3)
-    response = await board.client.post(
-        f"/v1/projects/{project or board.project}/tickets/{ticket or board.ticket}/comments",
-        headers=headers or HEADERS,
-        json={"text": "I approve this exact action."},
-    )
-    assert response.status_code == 200, response.text
-    event = response.json()["comment"]
-    return {"kind": "ticket_comment", "ticket_id": ticket or board.ticket, "event_id": event["id"]}
+    return Board(client, project, lead, worker)
 
 
 def _park(board, kind="permission", *, target=None, elicitation_id=None):
@@ -214,7 +176,6 @@ def _park(board, kind="permission", *, target=None, elicitation_id=None):
         "session_id": target,
         "elicitation_id": eid,
         "generation": generation,
-        "ticket_ids": [board.ticket],
     }, future
 
 
@@ -236,102 +197,6 @@ async def _answer(board, args, action="decline", **extra):
 @pytest.mark.parametrize(
     "actor",
     [
-        "owner",
-        "agent-owner",
-        "system",
-        "manager",
-        "other-project",
-        "unlinked",
-        "old",
-        "future",
-        "missing",
-        "chat",
-    ],
-)
-async def test_citation_provenance_grid(client_for, db_uri, actor):  # noqa: F811
-    """Owner-valued agent/system attribution must not turn a comment into human permission."""
-    board = await _board(client_for, db_uri)
-    args, future = _park(board)
-    if actor == "other-project":
-        project = await _project(board.client, db_uri)
-        ticket = await _ticket(board.client, project)
-        citation = await _citation(board, ticket=ticket, project=project)
-    elif actor == "unlinked":
-        citation = await _citation(board, ticket=await _ticket(board.client, board.project))
-    elif actor == "system":
-        event = board.app.state.factory.tickets.append_event(
-            board.project,
-            board.ticket,
-            kind="comment",
-            payload={"text": "Approved"},
-            actor=EventActor(user_id=HEADERS["X-Forwarded-Email"], agent_id=SYSTEM_ACTOR),
-        )
-        citation = {"kind": "ticket_comment", "ticket_id": board.ticket, "event_id": event.id}
-    else:
-        headers = board.lead if actor == "agent-owner" else HEADERS
-        if actor == "manager":
-            _share(db_uri, board.project, LEVEL_MANAGE)
-            headers = {"X-Forwarded-Email": BOB}
-        citation = await _citation(board, headers=headers)
-    if actor in ("old", "future"):
-        with get_or_create_engine(db_uri).begin() as connection:
-            connection.execute(
-                sa.update(SqlProjectTicketEvent)
-                .where(SqlProjectTicketEvent.id == citation["event_id"])
-                .values(created_at=now_epoch() + (60 if actor == "future" else -86401))
-            )
-    if actor == "missing":
-        citation["event_id"] = uuid.uuid4().hex
-    if actor == "chat":
-        citation = {
-            "kind": "router_message",
-            "ticket_id": board.ticket,
-            "event_id": uuid.uuid4().hex,
-        }
-    changes = []
-    stop = board.app.state.factory.on_ticket_events(changes.append)
-    try:
-        error, result = await _answer(board, args, "accept", citation=citation)
-    finally:
-        stop()
-    assert error is (actor != "owner"), result
-    if actor == "owner":
-        assert result["outcome"] == "accepted"
-        verdict = await future
-        assert verdict.action == "accept" and verdict.content is None and verdict.meta is None
-        event = board.app.state.factory.tickets.list_events(board.project, board.ticket).items[-1]
-        assert (
-            event.kind == "execution"
-            and event.actor.session_id == board.lead[ORCHESTRATION_SOURCE_HEADER]
-        )
-        assert event.payload["citation"] == citation and event.payload["content_recorded"] is False
-        assert "Private" not in json.dumps(event.payload)
-        emitted = [event for change in changes for event in change.events]
-        assert [e.payload["outcome"] for e in emitted] == ["delivery_unknown"]
-        assert event.payload["outcome"] == "accepted"
-        records = board.app.state.factory.conversation_store.list_items(board.target).data
-        record = next(item for item in records if item.type == "resource_event")
-        assert record.data.resource == {
-            "action": "accept",
-            "actor": {
-                "user_id": HEADERS["X-Forwarded-Email"],
-                "session_id": board.lead[ORCHESTRATION_SOURCE_HEADER],
-            },
-        }
-    else:
-        assert not future.done()
-        assert not [
-            event
-            for event in board.app.state.factory.tickets.list_events(
-                board.project, board.ticket
-            ).items
-            if event.payload.get("type") == "prompt_answer"
-        ]
-
-
-@pytest.mark.parametrize(
-    "actor",
-    [
         "role",
         "side-chat",
         "stale-router",
@@ -339,11 +204,10 @@ async def test_citation_provenance_grid(client_for, db_uri, actor):  # noqa: F81
         "other-project",
         "conflicting-child",
         "capped",
-        "unlinked",
     ],
 )
 async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
-    """Only the current router may act on linked sessions with verified project ancestry."""
+    """Only the current router may act on project sessions with verified project ancestry."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     store = board.app.state.factory.conversation_store
@@ -382,8 +246,6 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
         from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
         store.set_labels(board.lead[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: "0"})
-    else:
-        args["ticket_ids"] = [await _ticket(board.client, board.project)]
     error, result = await _answer(board, args)
     assert error, result
     assert not future.done()
@@ -406,24 +268,22 @@ async def test_denial_kind_grid(client_for, db_uri, kind, action):  # noqa: F811
 
 @pytest.mark.parametrize(
     "kind",
-    ["pi-confirm", "plan", "codex-profile", "unknown", "unknown-schema", "url", "permission"],
+    ["pi-confirm", "plan", "codex-profile", "unknown", "unknown-schema", "url"],
 )
-async def test_held_or_uncited_accepts(client_for, db_uri, kind):  # noqa: F811
-    """Affirmative answers cannot widen permission scope or bypass citation requirements."""
+async def test_unsupported_accepts(client_for, db_uri, kind):  # noqa: F811
+    """Unsupported affirmative prompt kinds cannot widen the router answer contract."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, kind)
-    citation = await _citation(board) if kind != "permission" else None
-    error, result = await _answer(board, args, "accept", citation=citation)
+    error, result = await _answer(board, args, "accept")
     assert error, result
     assert not future.done()
 
 
 @pytest.mark.parametrize("kind", ["permission", "mcp", "codex-question"])
-async def test_minimal_accept_payloads(client_for, db_uri, kind):  # noqa: F811
-    """Permission controls and private answers never travel into ticket audit payloads."""
+async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noqa: F811
+    """Uncited permissions deliver once; input controls and private content stay out of logs."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, kind)
-    citation = await _citation(board) if kind == "permission" else None
     content = {
         "value": "private-answer",
         "remember": True,
@@ -436,15 +296,36 @@ async def test_minimal_accept_payloads(client_for, db_uri, kind):  # noqa: F811
         "updatedPermissions": "unsafe",
         "_meta": "unsafe",
     }
-    error, result = await _answer(board, args, "accept", content=content, citation=citation)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        error, result = await _answer(board, args, "accept", content=content)
     assert not error and result["outcome"] == "accepted", result
     verdict = await future
     assert verdict.content == (None if kind == "permission" else {"value": "private-answer"})
     assert verdict.meta is None
-    event = board.app.state.factory.tickets.list_events(board.project, board.ticket).items[-1]
-    assert "private-answer" not in json.dumps(event.payload) and "unsafe" not in json.dumps(
-        event.payload
+    assert not any(
+        is_write_statement(sql) and "project_ticket" in sql.lower() for sql in statements
     )
+    logs = [record for record in caplog.records if record.message == "Router prompt answer"]
+    assert len(logs) == 1
+    record = logs[0]
+    assert (
+        record.project_id,
+        record.session_id,
+        record.elicitation_id,
+        record.action,
+        record.outcome,
+    ) == (board.project, board.target, args["elicitation_id"], "accept", "accepted")
+    assert "private-answer" not in str(record.__dict__) and "unsafe" not in str(record.__dict__)
+    items = board.app.state.factory.conversation_store.list_items(board.target).data
+    attribution = next(item for item in items if item.type == "resource_event")
+    assert attribution.data.resource == {
+        "action": "accept",
+        "actor": {
+            "user_id": HEADERS["X-Forwarded-Email"],
+            "session_id": board.lead[ORCHESTRATION_SOURCE_HEADER],
+        },
+    }
 
 
 @pytest.mark.parametrize("state", ["unknown-id", "unknown-generation", "answered", "expired"])
@@ -453,7 +334,6 @@ async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state
     """A stale Factory call cannot seed a tombstone that later approves a different waiter."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
-    citation = await _citation(board) if action == "accept" else None
     if state == "unknown-id":
         args["elicitation_id"] = "elicit_" + uuid.uuid4().hex
     elif state == "unknown-generation":
@@ -477,7 +357,7 @@ async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state
             },
         )
     async with _tunnel(board.client, board.worker):
-        error, result = await _answer(board, args, action, citation=citation)
+        error, result = await _answer(board, args, action)
     assert error and result["outcome"] == ("expired" if state == "expired" else "stale"), result
     assert not future.done()
     assert _harness_pre_resolved_elicitations.get(args["elicitation_id"]) is None
@@ -627,8 +507,9 @@ def _record_lineage_reads(db_uri):
         "worst",
     ],
 )
-async def test_cross_host_child_journey(client_for, db_uri, replicas, request, tmp_path):  # noqa: F811
+async def test_cross_host_child_journey(client_for, db_uri, replicas, request, tmp_path, caplog):  # noqa: F811
     """Route an inherited child answer through the private plane and the real runner tunnel."""
+    caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
     board = await _board(client_for, db_uri)
     source = board.app
     local = replicas in ("same", "worst")
@@ -669,21 +550,7 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
         "session_id": child_id,
         "elicitation_id": eid,
         "generation": snapshot["generation"],
-        "ticket_ids": [board.ticket],
     }
-    citation = None
-    if replicas == "worst":
-        args["ticket_ids"] = []
-        for _ in range(10):
-            ticket = await _ticket(board.client, board.project)
-            linked = await board.client.put(
-                f"/v1/projects/{board.project}/tickets/{ticket}/sessions/{board.target}",
-                headers=HEADERS,
-                json={},
-            )
-            assert linked.status_code == 200, linked.text
-            args["ticket_ids"].append(ticket)
-        citation = await _citation(board)
     plane = None
     stack = contextlib.AsyncExitStack()
     if not local:
@@ -749,13 +616,27 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 if replicas == "uds-host-routed":
                     # The receiver inherits this operation's SQL recording context.
                     await stack.enter_async_context(_uds_server(ingress, tmp_path / "plane.sock"))
-                error, result = await _answer(
-                    board, args, "accept", content={"value": "chosen"}, citation=citation
+                error, result = await _answer(board, args, "accept", content={"value": "chosen"})
+            logs = [
+                record for record in caplog.records if record.message == "Router prompt answer"
+            ]
+            assert [
+                (
+                    record.project_id,
+                    record.session_id,
+                    record.elicitation_id,
+                    record.action,
+                    record.outcome,
                 )
+                for record in logs
+            ] == [(board.project, child_id, eid, "accept", result["outcome"])]
             # Initial authorization reads exist; publication must add no second traversal.
             assert lineage_reads
             for offset in receipts:
                 assert not lineage_reads[offset:], lineage_reads[offset:]
+            assert not any(
+                is_write_statement(sql) and "project_ticket" in sql.lower() for sql in statements
+            )
             selects = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
             writes = sum(map(is_write_statement, statements))
             control = len(statements) - selects - writes
@@ -767,17 +648,17 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 ]
             )
             budgets = {
-                "same": (64, 8, 86),
-                "remote": (66, 8, 90),
-                "old-receiver": (42, 0, 52),
-                "lost-receipt": (65, 2, 84),
-                "connect-error": (65, 3, 84),
-                "runner-old": (65, 3, 84),
-                "unavailable": (42, 0, 52),
-                "unavailable-unmarked": (42, 0, 52),
+                "same": (54, 5, 68),
+                "remote": (56, 5, 72),
+                "old-receiver": (41, 0, 50),
+                "lost-receipt": (55, 0, 66),
+                "connect-error": (55, 0, 66),
+                "runner-old": (55, 0, 66),
+                "unavailable": (41, 0, 50),
+                "unavailable-unmarked": (41, 0, 50),
                 "uds": (39, 0, 46),
-                "uds-host-routed": (62, 8, 82),
-                "worst": (278, 68, 320),
+                "uds-host-routed": (56, 5, 72),
+                "worst": (234, 35, 278),
             }
             if db_uri.startswith("sqlite:") and replicas in budgets:
                 assert all(
@@ -824,9 +705,6 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                     json={"action": "accept", "content": {"value": "again"}},
                 )
                 assert ui.status_code == 202
-                events = source.state.factory.tickets.list_events(board.project, board.ticket)
-                audits = [e for e in events.items if e.payload.get("type") == "prompt_answer"]
-                assert len(audits) == 1 and audits[0].payload["outcome"] == "delivery_unknown"
     finally:
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -836,23 +714,48 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
         await stack.aclose()
 
 
+@contextlib.contextmanager
+def _held_generation_read():
+    """Hold a completed generation read while the shared answer claim remains owned."""
+    entered, resume = threading.Event(), threading.Event()
+    selection = threading.Lock()
+    selected = False
+    loop = asyncio.get_running_loop()
+    previous = loop._default_executor
+
+    class HeldExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            def run():
+                nonlocal selected
+                result = fn(*args, **kwargs)
+                operation = fn.args[0] if isinstance(fn, partial) else fn
+                with selection:
+                    if selected or getattr(operation, "__name__", "") != "generation_is_current":
+                        return result
+                    selected = True
+                entered.set()
+                assert resume.wait(15), "The test must release the generation read"
+                return result
+
+            return super().submit(run)
+
+    executor = HeldExecutor(max_workers=4)
+    loop.set_default_executor(executor)
+    try:
+        yield entered, resume
+    finally:
+        resume.set()
+        loop.set_default_executor(previous)
+        executor.shutdown(wait=True)
+
+
 @pytest.mark.parametrize("entry", ["url", "event"])
 async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa: F811
-    """A UI answer cannot replace a router verdict while its audit commit is held."""
+    """A UI answer cannot replace a router verdict while its claimed generation read is held."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
-    entered, release = threading.Event(), threading.Event()
-
-    def barrier(_conn, _cursor, _sql, *_args):
-        if (
-            current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer"
-            and not entered.is_set()
-        ):
-            entered.set()
-            assert release.wait(10), "audit barrier not released"
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", barrier)
+    stack = contextlib.ExitStack()
+    entered, release = stack.enter_context(_held_generation_read())
     task = asyncio.create_task(_answer(board, args))
     try:
         assert await asyncio.to_thread(entered.wait, 10)
@@ -885,10 +788,10 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
     finally:
         release.set()
         await task
-        sa.event.remove(engine, "before_cursor_execute", barrier)
+        stack.close()
 
 
-def _plane_body(board, args, *, citation=None):
+def _plane_body(board, args):
     source = board.app.state.factory.conversation_store.get_conversation(
         board.lead[ORCHESTRATION_SOURCE_HEADER]
     )
@@ -901,7 +804,7 @@ def _plane_body(board, args, *, citation=None):
         user_id=HEADERS["X-Forwarded-Email"],
         level_cap=None,
         host_id=HOST,
-        answer=SessionPromptAnswer(**args, action="accept", citation=citation),
+        answer=SessionPromptAnswer(**args, action="accept"),
     )
 
 
@@ -915,17 +818,15 @@ def _plane_body(board, args, *, citation=None):
         "runner",
         "grant",
         "cap",
-        "citation",
         "generation",
         "owner-off",
     ],
 )
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
-    """Trusted plane delivery cannot retain authority or evidence that has since changed."""
+    """Trusted plane delivery cannot retain authority that has since changed."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
-    citation = await _citation(board)
-    body = _plane_body(board, args, citation=citation)
+    body = _plane_body(board, args)
     store = board.app.state.factory.conversation_store
     if change == "owner-off":
         from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -957,13 +858,6 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
         from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
         store.set_labels(body.source_session_id, {TURN_LEVEL_CAP_LABEL: "0"})
-    elif change == "citation":
-        with get_or_create_engine(db_uri).begin() as conn:
-            conn.execute(
-                sa.update(SqlProjectTicketEvent)
-                .where(SqlProjectTicketEvent.id == citation["event_id"])
-                .values(created_at=now_epoch() - 86401)
-            )
     elif change == "generation":
         body = body.model_copy(
             update={"answer": body.answer.model_copy(update={"generation": uuid.uuid4().hex})}
@@ -992,68 +886,9 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
         assert not future.done()
 
 
-@pytest.mark.parametrize("change", ["age", "owner", "citation-link"])
-async def test_evidence_rechecked_at_commit(client_for, db_uri, change):  # noqa: F811
-    """Evidence lost after preflight must roll back the audit and leave the waiter open."""
-    board = await _board(client_for, db_uri)
-    args, future = _park(board)
-    citation = await _citation(board)
-    if change == "citation-link":
-        # A second linked ticket can supply a citation without being an audit destination.
-        ticket = await _ticket(board.client, board.project)
-        board.app.state.factory.tickets.link_session(
-            board.project,
-            ticket,
-            board.target,
-        )
-        citation = await _citation(board, ticket=ticket)
-    injected = False
-
-    def change_at_write(conn, _cursor, _sql, *_args):
-        nonlocal injected
-        if (
-            injected
-            or current_query_name() != "omnigent.factory.ticket_store.record_prompt_answer"
-        ):
-            return
-        injected = True
-        if change == "age":
-            conn.execute(
-                sa.update(SqlProjectTicketEvent)
-                .where(SqlProjectTicketEvent.id == citation["event_id"])
-                .values(created_at=now_epoch() - 86401)
-            )
-        elif change == "owner":
-            conn.execute(
-                sa.update(SqlProject).where(SqlProject.id == board.project).values(user_id=BOB)
-            )
-        else:
-            from omnigent.db.db_models import SqlProjectTicketSession
-
-            conn.execute(
-                sa.delete(SqlProjectTicketSession).where(
-                    SqlProjectTicketSession.ticket_id == citation["ticket_id"]
-                )
-            )
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "before_cursor_execute", change_at_write)
-    try:
-        error, result = await _answer(board, args, "accept", citation=citation)
-    finally:
-        sa.event.remove(engine, "before_cursor_execute", change_at_write)
-    assert error, result
-    assert not future.done()
-    assert not [
-        event
-        for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-        if event.payload.get("type") == "prompt_answer"
-    ]
-
-
 @pytest.mark.parametrize("native", [False, True], ids=["resolved", "native-sending"])
 async def test_mirror_resolves_only_real_child(client_for, db_uri, native):  # noqa: F811
-    """A role's mirrored prompt uses its child's generation, waiter and audit identity."""
+    """A role's mirrored prompt uses its child's generation, waiter and target identity."""
     board = await _board(client_for, db_uri)
     child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
     child_id = child[ORCHESTRATION_SOURCE_HEADER]
@@ -1113,139 +948,13 @@ async def test_mirror_resolves_only_real_child(client_for, db_uri, native):  # n
         assert (
             pending_elicitations.lookup(args["elicitation_id"], conversation_id=child_id) is None
         )
-    event = board.app.state.factory.tickets.list_events(board.project, board.ticket).items[-1]
-    assert event.payload["target_session_id"] == child_id
-
-
-@pytest.mark.parametrize(
-    "case", ["before", "same-second", "reused", "republished", "missing-time"]
-)
-async def test_citation_is_bound_to_one_opening(client_for, db_uri, case):  # noqa: F811
-    """A genuine owner comment cannot preauthorize future prompts or authorize two openings."""
-    board = await _board(client_for, db_uri)
-    args, future = _park(board)
-    other = _park(board) if case == "reused" else None
-    if other is not None:
-        another_ticket = await _ticket(board.client, board.project)
-        response = await board.client.put(
-            f"/v1/projects/{board.project}/tickets/{another_ticket}/sessions/{board.target}",
-            headers=HEADERS,
-            json={},
-        )
-        assert response.status_code == 200, response.text
-        other[0]["ticket_ids"] = [another_ticket]
-    citation = await _citation(board)
-    if case in ("before", "same-second"):
-        with get_or_create_engine(db_uri).begin() as conn:
-            conn.execute(
-                sa.update(SqlProjectTicketEvent)
-                .where(SqlProjectTicketEvent.id == citation["event_id"])
-                .values(
-                    created_at=pending_elicitations.published_at_for(
-                        board.target, args["elicitation_id"]
-                    )
-                    - (case == "before")
-                )
-            )
-    elif case == "republished":
-        session_stream.publish(
-            board.target,
-            {
-                "type": "response.elicitation_request",
-                "elicitation_id": args["elicitation_id"],
-                "params": {**PERMISSION, "message": "A changed action"},
-            },
-        )
-        replacement = pending_elicitations.snapshot_for(board.target, include_generation=True)[0]
-        assert replacement["generation"] != args["generation"]
-        args["generation"] = replacement["generation"]
-    elif case == "missing-time":
-        from omnigent.factory.session_prompts import CitationRefusal
-        from omnigent.factory.session_prompts import _citation as verify_citation
-
-        # Resolution removes the trusted publish time through the real event path.
-        session_stream.publish(
-            board.target,
-            {"type": "response.elicitation_resolved", "elicitation_id": args["elicitation_id"]},
-        )
-        factory = board.app.state.factory
-        with pytest.raises(CitationRefusal) as refused:
-            verify_citation(
-                factory,
-                factory.project(board.project),
-                SessionPromptAnswer(**args, action="accept", citation=citation),
-            )
-        assert refused.value.reply.reason_code == "citation_publish_time_missing"
-        assert not future.done()
-        return
-    else:
-        error, first = await _answer(board, args, "accept", citation=citation)
-        assert not error and first["outcome"] == "accepted", first
-        assert (await future).action == "accept"
-        args, future = other
-    if case == "reused":
-        for event_id in (
-            citation["event_id"].upper(),
-            str(uuid.UUID(citation["event_id"])),
-            str(uuid.UUID(citation["event_id"])).upper(),
-        ):
-            alternate = {
-                **citation,
-                "ticket_id": str(uuid.UUID(citation["ticket_id"])).upper(),
-                "event_id": event_id,
-            }
-            error, result = await _answer(board, args, "accept", citation=alternate)
-            assert error and result == {"outcome": "refused", "reason_code": "citation_reused"}
-            assert not future.done()
-    error, result = await _answer(board, args, "accept", citation=citation)
-    reasons = {
-        "before": "citation_before_prompt",
-        "same-second": "citation_before_prompt",
-        "reused": "citation_reused",
-        "republished": "citation_before_prompt",
-    }
-    assert error and result == {"outcome": "refused", "reason_code": reasons[case]}, result
-    assert not future.done()
-
-
-async def test_live_flag_read_does_not_hold_project_write_lock(client_for, db_uri):  # noqa: F811
-    """A slow external flag provider can write another project ticket before returning."""
-    from omnigent.server.feature_flags import Feature, FeatureFlags
-
-    board = await _board(client_for, db_uri)
-    other = await _ticket(board.client, board.project)
-    tickets = board.app.state.factory.tickets
-    before = tickets.get_ticket(board.project, other).updated_at
-    original = board.app.state.feature_flags
-
-    class WritingFlagProvider(FeatureFlags):
-        def enabled_for(self, feature, user_id):
-            if feature == Feature.FACTORY:
-                with sqlite3.connect(db_uri.removeprefix("sqlite:///"), timeout=0.1) as conn:
-                    conn.execute(
-                        "UPDATE project_tickets SET updated_at = updated_at + 1 WHERE id = ?",
-                        (uuid.UUID(other).bytes,),
-                    )
-            return super().enabled_for(feature, user_id)
-
-    board.app.state.feature_flags = WritingFlagProvider(original.enabled_features)
-    args, future = _park(board, "mcp")
-    try:
-        error, result = await _answer(board, args, "accept", content={"value": "chosen"})
-        assert not error and result["outcome"] == "accepted", result
-        assert (await future).content == {"value": "chosen"}
-        assert tickets.get_ticket(board.project, other).updated_at > before
-    finally:
-        board.app.state.feature_flags = original
 
 
 async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_uri):  # noqa: F811
     """A blocked read cannot keep the caller waiting or accept after the receiver deadline."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
-    body = _plane_body(board, args, citation=await _citation(board)).model_copy(
-        update={"deadline_epoch": time.time() + 1.0}
-    )
+    body = _plane_body(board, args).model_copy(update={"deadline_epoch": time.time() + 1.0})
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
 
     def slow_read(_conn, _cursor, _sql, *_args):
@@ -1290,53 +999,6 @@ async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_ur
         release.set()
         assert await asyncio.to_thread(finished.wait, 5)
         sa.event.remove(engine, "before_cursor_execute", slow_read)
-
-
-@pytest.mark.parametrize("point", ["before_cursor_execute", "after_cursor_execute"])
-@pytest.mark.parametrize("fault", ["once", "always"])
-async def test_receipt_failure_does_not_change_acceptance(
-    client_for,  # noqa: F811
-    db_uri,
-    caplog,
-    fault,
-    point,
-):
-    """A failed receipt update cannot disguise a confirmed approval as failed delivery."""
-    board = await _board(client_for, db_uri)
-    args, future = _park(board, "mcp")
-
-    failed = False
-
-    def fail_receipt(_conn, _cursor, sql, *_args):
-        nonlocal failed
-        if (
-            current_query_name() == "omnigent.factory.ticket_store.finish_prompt_answer"
-            and (point == "before_cursor_execute" or is_write_statement(sql))
-            and (fault == "always" or not failed)
-        ):
-            failed = True
-            raise sqlite3.OperationalError("external database receipt write failed")
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, point, fail_receipt)
-    try:
-        error, result = await _answer(board, args, "accept", content={"value": "chosen"})
-    finally:
-        sa.event.remove(engine, point, fail_receipt)
-    assert not error and result["outcome"] == "accepted", result
-    assert (await future).content == {"value": "chosen"}
-    audits = [
-        e
-        for e in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-        if e.payload.get("type") == "prompt_answer"
-    ]
-    assert len(audits) == 1 and audits[0].payload["outcome"] == (
-        "accepted" if fault == "once" else "delivery_unknown"
-    )
-    assert board.target in caplog.text and args["elicitation_id"] in caplog.text
-    assert "OperationalError" in caplog.text
-    assert "external database receipt write failed" not in caplog.text
-    assert all(record.exc_info is None for record in caplog.records)
 
 
 async def test_duplicate_ui_answers_keep_main_status(client_for, db_uri):  # noqa: F811
@@ -1494,7 +1156,7 @@ async def test_plane_admission_errors_are_definite(client_for, db_uri, fault):  
     """Pre-delivery 401, 422 and 503 responses leave the opening available to its owner."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
-    body = _plane_body(board, args, citation=await _citation(board))
+    body = _plane_body(board, args)
     private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
     engine = get_or_create_engine(db_uri)
 
@@ -1572,7 +1234,6 @@ async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, reque
     args = {
         "session_id": child_id,
         "elicitation_id": eid,
-        "ticket_ids": [board.ticket],
         "generation": pending_elicitations.snapshot_for(child_id, include_generation=True)[0][
             "generation"
         ],
@@ -1603,150 +1264,6 @@ async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, reque
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await wait
-
-
-@pytest.mark.parametrize("outcome", ["not_delivered", "accepted", "delivery_unknown"])
-async def test_citation_retry_after_delivery(client_for, db_uri, outcome):  # noqa: F811
-    """Definite failures release owner consent; accepted and uncertain sends consume it."""
-    board = await _board(client_for, db_uri)
-    waits, prompts = [], []
-    restored = asyncio.Event()
-
-    def runner_events(session_id, event):
-        if outcome != "delivery_unknown" or event.get("type") != "response.elicitation_resolved":
-            session_stream.publish(session_id, event)
-
-    for _ in range(2):
-        ready = asyncio.Event()
-        eid = "elicit_" + uuid.uuid4().hex
-
-        async def published(eid=eid, ready=ready):
-            session_stream.publish(
-                board.target,
-                {
-                    "type": "response.elicitation_request",
-                    "elicitation_id": eid,
-                    "params": PERMISSION,
-                },
-            )
-            ready.set()
-
-        waits.append(
-            asyncio.create_task(
-                pending_approvals.wait_for_user_verdict(
-                    elicitation_id=eid,
-                    conversation_id=board.target,
-                    publish_event=runner_events,
-                    on_registered=published,
-                )
-            )
-        )
-        await ready.wait()
-        prompts.append(
-            {
-                "session_id": board.target,
-                "elicitation_id": eid,
-                "generation": next(
-                    p["generation"]
-                    for p in pending_elicitations.snapshot_for(
-                        board.target, include_generation=True
-                    )
-                    if p["elicitation_id"] == eid
-                ),
-                "ticket_ids": [board.ticket],
-            }
-        )
-    citation = await _citation(board)
-    try:
-        async with _tunnel(
-            board.client,
-            board.worker,
-            network_fault="connect-error" if outcome == "not_delivered" else None,
-            network_restored=restored,
-            lose_receipt=outcome == "delivery_unknown",
-        ):
-            error, result = await _answer(board, prompts[0], "accept", citation=citation)
-            assert error is (outcome != "accepted") and result == {"outcome": outcome}, result
-            if outcome == "not_delivered":
-                assert not waits[0].done()
-                restored.set()
-                error, result = await _answer(board, prompts[0], "accept", citation=citation)
-                assert not error and result == {"outcome": "accepted"}, result
-            assert (await asyncio.wait_for(waits[0], timeout=10)).approved
-            error, result = await _answer(board, prompts[1], "accept", citation=citation)
-            assert error and result == {
-                "outcome": "refused",
-                "reason_code": "citation_reused",
-            }, result
-            assert not waits[1].done()
-            events = board.app.state.factory.tickets.list_events(board.project, board.ticket)
-            audits = [
-                event for event in events.items if event.payload.get("type") == "prompt_answer"
-            ]
-            assert [event.payload["outcome"] for event in audits] == (
-                ["not_delivered", "accepted"] if outcome == "not_delivered" else [outcome]
-            )
-            assert len({event.id for event in audits}) == len(audits)
-            public = await board.client.get(
-                f"/v1/projects/{board.project}/tickets/{board.ticket}/events", headers=HEADERS
-            )
-            assert public.status_code == 200, public.text
-            assert "prompt_answer_reservation" not in public.text
-    finally:
-        for wait in waits:
-            wait.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await wait
-
-
-async def test_audit_commit_past_deadline_releases_citation(client_for, db_uri):  # noqa: F811
-    """An unsent audit that commits after cancellation releases its durable consent reservation."""
-    board = await _board(client_for, db_uri)
-    args, future = _park(board)
-    citation = await _citation(board)
-    deadline = time.time() + 1.0
-    body = _plane_body(board, args, citation=citation).model_copy(
-        update={"deadline_epoch": deadline}
-    )
-    entered, release = threading.Event(), threading.Event()
-
-    def slow_commit(_conn):
-        if current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer":
-            entered.set()
-            assert release.wait(5), "audit commit was not released"
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "commit", slow_commit)
-    private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=private), base_url="http://plane"
-        ) as client:
-            task = asyncio.create_task(
-                client.post(
-                    SESSION_PROMPT_ANSWER_PATH,
-                    headers={PLANE_TOKEN_HEADER: TOKEN},
-                    json=body.model_dump(),
-                )
-            )
-            assert await asyncio.to_thread(entered.wait, 5)
-            await poll_until_async(lambda: time.time() > deadline + 0.05)
-            release.set()
-            response = await task
-        assert response.status_code == 200 and response.json() == {"outcome": "not_delivered"}
-        audits = [
-            e
-            for e in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-            if e.payload.get("type") == "prompt_answer"
-        ]
-        assert [e.payload["outcome"] for e in audits] == ["not_delivered"]
-        assert not future.done()
-        error, result = await _answer(board, args, "accept", citation=citation)
-        assert not error and result["outcome"] == "accepted", result
-        assert (await future).action == "accept"
-    finally:
-        release.set()
-        sa.event.remove(engine, "commit", slow_commit)
 
 
 @pytest.mark.parametrize("delivered", [True, False], ids=["runner-accepts", "connect-error"])
@@ -1790,18 +1307,10 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
         "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[0][
             "generation"
         ],
-        "ticket_ids": [board.ticket],
     }
-    citation = await _citation(board)
-    entered, release = threading.Event(), threading.Event()
+    stack = contextlib.ExitStack()
+    entered, release = stack.enter_context(_held_generation_read())
 
-    def audit_barrier(_conn):
-        if current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer":
-            entered.set()
-            assert release.wait(5), "audit commit was not released"
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "commit", audit_barrier)
     wait = asyncio.create_task(
         pending_approvals.wait_for_user_verdict(
             elicitation_id=eid, conversation_id=board.target, publish_event=session_stream.publish
@@ -1813,17 +1322,13 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
         async with _tunnel(
             board.client, board.worker, network_fault=None if delivered else "connect-error"
         ):
-            answer = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+            answer = asyncio.create_task(_answer(board, args, "accept"))
             assert await asyncio.to_thread(entered.wait, 5)
             assert await asyncio.wait_for(reaping, 5) == (False, False)
             release.set()
             error, result = await answer
             assert error is not delivered
             assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
-            events = board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-            assert [
-                e.payload["outcome"] for e in events if e.payload.get("type") == "prompt_answer"
-            ] == [result["outcome"]]
             records = board.app.state.factory.conversation_store.list_items(board.target).data
             assert sum(item.type == "resource_event" for item in records) == int(delivered)
             if delivered:
@@ -1836,7 +1341,7 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
         if answer is not None:
             await answer
         assert await hook is None
-        sa.event.remove(engine, "commit", audit_barrier)
+        stack.close()
         wait.cancel()
         await asyncio.gather(wait, return_exceptions=True)
 
@@ -1846,8 +1351,13 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
     [(True, False), (False, False), (True, True)],
     ids=["runner-accepts", "connect-error", "repark-during-post"],
 )
-async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, delivered, repark):  # noqa: F811
-    """A vanished hook needs a real runner receipt before consent or attribution is consumed."""
+async def test_hook_disconnect_during_generation_read_uses_runner(
+    client_for,  # noqa: F811
+    db_uri,
+    delivered,
+    repark,
+):
+    """A vanished hook needs a real runner receipt before recording router attribution."""
     board = await _board(client_for, db_uri)
     eid = "elicit_claude_" + uuid.uuid4().hex
     path = f"/v1/sessions/{board.target}/hooks/permission-request"
@@ -1884,21 +1394,10 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
         "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[0][
             "generation"
         ],
-        "ticket_ids": [board.ticket],
     }
-    citation = await _citation(board)
-    entered, release = threading.Event(), threading.Event()
+    stack = contextlib.ExitStack()
+    entered, release = stack.enter_context(_held_generation_read())
 
-    def audit_barrier(_conn):
-        if (
-            current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer"
-            and not entered.is_set()
-        ):
-            entered.set()
-            assert release.wait(5), "audit commit was not released"
-
-    engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "commit", audit_barrier)
     restored = asyncio.Event()
     post_started, post_release = asyncio.Event(), asyncio.Event()
     wait = asyncio.create_task(
@@ -1919,7 +1418,7 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
             network_restored=restored,
             request_gate=("/resolve", post_started, post_release) if repark else None,
         ):
-            task = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+            task = asyncio.create_task(_answer(board, args, "accept"))
             assert await asyncio.to_thread(entered.wait, 5)
             await hook.send_input({"type": "http.disconnect"})
             start = await hook.receive_output(timeout=5)
@@ -1946,14 +1445,6 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
             error, result = await task
             assert error is not delivered
             assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
-            audits = [
-                event
-                for event in board.app.state.factory.tickets.list_events(
-                    board.project, board.ticket
-                ).items
-                if event.payload.get("type") == "prompt_answer"
-            ]
-            assert [event.payload["outcome"] for event in audits] == [result["outcome"]]
             records = [
                 item
                 for item in board.app.state.factory.conversation_store.list_items(
@@ -1974,9 +1465,9 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
             if not delivered:
                 assert not wait.done()
                 assert _harness_pre_resolved_elicitations.get(eid) is None
-                # A definite unsent answer leaves this owner's consent available to retry.
+                # A definite unsent answer leaves the same opening available to retry.
                 restored.set()
-                error, result = await _answer(board, args, "accept", citation=citation)
+                error, result = await _answer(board, args, "accept")
                 assert not error and result == {"outcome": "accepted"}, result
             assert (await asyncio.wait_for(wait, 5)).approved
     finally:
@@ -1984,7 +1475,7 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
         post_release.set()
         if task is not None:
             await task
-        sa.event.remove(engine, "commit", audit_barrier)
+        stack.close()
         await hook.wait(timeout=5)
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -2008,50 +1499,17 @@ async def test_prior_hook_tombstone_is_not_a_new_router_acceptance(client_for, d
     # A stale local waiter must not inherit acceptance from an older verdict receipt.
     args, future = _park(board, elicitation_id=eid)
     retry, other = _park(board)
-    citation = await _citation(board)
-    error, result = await _answer(board, args, "accept", citation=citation)
+    error, result = await _answer(board, args, "accept")
     assert error and result == {"outcome": "stale"}, result
     assert not future.done()
-    audits = [
-        event
-        for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-        if event.payload.get("type") == "prompt_answer"
-    ]
-    assert [event.payload["outcome"] for event in audits] == ["stale"]
     assert not [
         item
         for item in board.app.state.factory.conversation_store.list_items(board.target).data
         if item.type == "resource_event"
     ]
-    error, result = await _answer(board, retry, "accept", citation=citation)
+    error, result = await _answer(board, retry, "accept")
     assert not error and result == {"outcome": "accepted"}, result
     assert (await other).action == "accept"
-
-
-async def test_two_router_requests_reserve_one_citation(client_for, db_uri):  # noqa: F811
-    """Concurrent router requests cannot spend the same owner's consent on two prompts."""
-    board = await _board(client_for, db_uri)
-    first, second = _park(board), _park(board)
-    citation = await _citation(board)
-    alternate = {
-        **citation,
-        "ticket_id": str(uuid.UUID(citation["ticket_id"])).upper(),
-        "event_id": str(uuid.UUID(citation["event_id"])).upper(),
-    }
-    replies = await asyncio.gather(
-        _answer(board, first[0], "accept", citation=citation),
-        _answer(board, second[0], "accept", citation=alternate),
-    )
-    assert sorted(result["outcome"] for _, result in replies) == ["accepted", "refused"]
-    assert next(result for error, result in replies if error)["reason_code"] == "citation_reused"
-    assert sum(future.done() for _, future in (first, second)) == 1
-    audits = [
-        e
-        for e in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-        if e.payload.get("type") == "prompt_answer"
-    ]
-    assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
-    assert audits[0].payload["citation"] == citation
 
 
 @pytest.mark.parametrize("features", ["", "factory"])
@@ -2111,13 +1569,10 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
     args = {
         "session_id": board.target,
         "elicitation_id": eid,
-        "ticket_ids": [board.ticket],
         "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[0][
             "generation"
         ],
     }
-    other = _park(board, target=board.target) if fault in ("attribution", "stash") else None
-    citation = await _citation(board) if action == "accept" else None
     root_id = store.get_conversation(board.target).root_conversation_id
     engine = get_or_create_engine(db_uri)
     if fault in ("attribution", "stash"):
@@ -2192,7 +1647,7 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             target_client, board.worker, lose_receipt=fault == "lost-receipt", network_fault=fault
         ):
             if delayed:
-                body = _plane_body(board, args, citation=citation).model_copy(
+                body = _plane_body(board, args).model_copy(
                     update={"deadline_epoch": time.time() + (10 if cancellation else 1.0)}
                 )
                 token = answer_context.set(True)
@@ -2217,7 +1672,7 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
                     result = (await task).model_dump()
                     error = result["outcome"] != "accepted"
             else:
-                error, result = await _answer(board, args, action, citation=citation)
+                error, result = await _answer(board, args, action)
             if fault in ("lost-receipt", "connect-error"):
                 outcome = "delivery_unknown" if fault == "lost-receipt" else "not_delivered"
                 assert error and result["outcome"] == outcome, result
@@ -2240,29 +1695,10 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             assert pending_elicitations.lookup(eid, conversation_id=board.target) is None
             if fault in ("attribution", "stash"):
                 assert board.target in caplog.text and eid in caplog.text
-                retry_error, retry = await _answer(board, args, action, citation=citation)
+                retry_error, retry = await _answer(board, args, action)
                 assert retry_error and retry["outcome"] == "stale", retry
-                audits = [
-                    e
-                    for e in board.app.state.factory.tickets.list_events(
-                        board.project, board.ticket
-                    ).items
-                    if e.payload.get("type") == "prompt_answer"
-                ]
-                assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
-                reuse_error, reuse = await _answer(board, other[0], "accept", citation=citation)
-                assert reuse_error and reuse["reason_code"] == "citation_reused", reuse
-                assert not other[1].done()
         assert eid not in _pending_policy_ask_writes
         if delayed:
-            audits = [
-                e
-                for e in board.app.state.factory.tickets.list_events(
-                    board.project, board.ticket
-                ).items
-                if e.payload.get("type") == "prompt_answer"
-            ]
-            assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
             records = [
                 item.data
                 for item in store.list_items(board.target).data
@@ -2304,7 +1740,7 @@ async def test_lineage_free_snapshot_does_not_read_factory_availability(client_f
 
     client = client_for("")
     headers = _agent_in(db_uri, None)
-    board = Board(client, "", headers, headers, "")
+    board = Board(client, "", headers, headers)
     _park(board, "mcp")
     reads = []
 
@@ -2335,11 +1771,6 @@ async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noq
     )
     assert error and "Question answer is too large" in str(result)
     assert not future.done()
-    assert not [
-        event
-        for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
-        if event.payload.get("type") == "prompt_answer"
-    ]
 
 
 @pytest.mark.parametrize(
@@ -2347,7 +1778,7 @@ async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noq
     [("authorize", False), ("generation_is_current", False), ("generation_is_current", True)],
 )
 async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri, phase, cancel):  # noqa: F811
-    """Real snapshot copying may delay an answer, but cannot block the loop or strand consent."""
+    """Real snapshot copying may delay an answer, but cannot block the loop or strand a claim."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     armed, held, release, loop_blocked = (threading.Event() for _ in range(4))
@@ -2412,10 +1843,9 @@ async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri,
     args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[
         0
     ]["generation"]
-    citation = await _citation(board)
     pending_elicitations._lock = ObservedLock()
     loop.set_default_executor(executor)
-    answer = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+    answer = asyncio.create_task(_answer(board, args, "accept"))
     try:
         await asyncio.wait_for(waiting.wait(), 5)
         response = await board.client.get("/health")
@@ -2429,15 +1859,7 @@ async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri,
             with pytest.raises(asyncio.CancelledError):
                 await answer
             assert not future.done() and not pending_elicitations._answer_claims
-            audits = [
-                event
-                for event in board.app.state.factory.tickets.list_events(
-                    board.project, board.ticket
-                ).items
-                if event.payload.get("type") == "prompt_answer"
-            ]
-            assert [event.payload["outcome"] for event in audits] == ["not_delivered"]
-            error, result = await _answer(board, args, "accept", citation=citation)
+            error, result = await _answer(board, args, "accept")
         else:
             error, result = await answer
         assert not error and result["outcome"] == "accepted", result

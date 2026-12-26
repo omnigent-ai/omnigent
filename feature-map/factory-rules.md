@@ -13,10 +13,10 @@ kind an approval references become proposal cards only the owner can accept.
 ## Sub-features
 
 - `session-prompt-answer`: the project's live router uses `session_prompt_answer`
-  for a linked role or child prompt, including runners on other machines connected
-  to the same replica. Permission accepts need an in-person owner ticket
-  comment at most 24 hours old and published after the prompt; one owner comment backs at most one accepted approval.
-  Answers use one-time payloads and record IDs/verdicts on verified linked tickets.
+  for a role or child prompt, including runners on other machines connected to the
+  same replica. The tool does not check consent; projects state any owner-approval
+  rule in their router's instructions. Answers use one-time payloads, record router
+  attribution in the session, and log only IDs, action and delivery outcome.
   Cross-replica answering needs host-routed transport, which is not enabled by
   the default production plane constructor. Unsupported transports fail closed.
 
@@ -144,12 +144,11 @@ kind an approval references become proposal cards only the owner can accept.
 
 The project router reads a role or child's `pending_elicitations` with
 `sys_session_get_info`, keeping the prompt's target session, elicitation ID and
-`generation`. It calls Factory `session_prompt_answer` with those IDs, an action,
-and caller-named linked `ticket_ids`. Question accepts include `content`; permission
-accepts include an in-person owner's recent `ticket_comment` citation
-(`ticket_id`, `event_id`). Check the returned delivery outcome and the linked
-tickets' `execution` events (`type: prompt_answer`); they record verdicts and IDs,
-not private question text or answers. Refresh pending prompts after a conflict.
+`generation`. It calls Factory `session_prompt_answer` with those IDs and an action.
+Question accepts include `content`. The tool does not check consent; put any
+owner-approval rule in the router's instructions. Check the returned delivery
+outcome and the session's router attribution. Structured outcome logs contain only
+IDs, action and outcome. Refresh pending prompts after a conflict.
 
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
@@ -231,14 +230,12 @@ with a Viewer and Manager.
 Ask the Lead to change kinds or approvals; a change that needs the owner shows its
 proposal card in the Lead's chat for the owner to accept.
 
-For `session_prompt_answer`, open a prompt in a linked role or child session,
-read its generation as the project's router, and decline or cancel it. Check
-that the role receives the verdict and the named linked ticket records the
-router session and final outcome. For a permission accept, post the owner's
-in-person OK after the prompt opens, then supply its comment citation. Reusing
-that comment after acceptance must return `citation_reused`; an unlinked ticket
-or a non-router caller must fail without delivery. The route/transport and audit
-journeys are in `tests/server/test_factory_session_prompts.py`.
+For `session_prompt_answer`, open a prompt in a role or child session, read its
+generation as the project's router, and accept, decline or cancel it. Follow the
+project's router instructions for owner approval; the tool does not enforce consent.
+Check that the role receives the verdict, the reply reports delivery, and the
+session records router attribution. A non-router caller must fail without delivery.
+The route and transport journeys are in `tests/server/test_factory_session_prompts.py`.
 
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated

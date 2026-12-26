@@ -12,10 +12,8 @@ from typing import Any, Literal
 
 import httpx
 from fastapi import Request
-from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, NewConversationItem, Project, ResourceEventData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.access import FactoryCaller, agent_caller
@@ -28,15 +26,8 @@ from omnigent.factory.runtime import (
     FactoryRuntime,
 )
 from omnigent.factory.session_control import session_in_project
-from omnigent.factory.ticket_store import (
-    PromptCitationUsedError,
-    Ticket,
-    TicketEvent,
-    TicketStoreError,
-)
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.planes.api import (
-    PromptAnswerCitation,
     SessionPromptAnswer,
     SessionPromptAnswerReply,
     SessionPromptAnswerRequest,
@@ -71,12 +62,6 @@ _logger = logging.getLogger(__name__)
 
 def _refusal(message: str) -> OmnigentError:
     return OmnigentError(message, code=ErrorCode.FORBIDDEN)
-
-
-class CitationRefusal(OmnigentError):
-    def __init__(self, reason_code: str, message: str) -> None:
-        super().__init__(message, code=ErrorCode.FORBIDDEN)
-        self.reply = SessionPromptAnswerReply(outcome="refused", reason_code=reason_code)
 
 
 class _DeliveryRefusal(Exception):
@@ -173,8 +158,6 @@ def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> Elicitation
     if kind == "unsupported":
         raise _refusal("This prompt cannot be accepted by the router; answer it in person")
     if kind == "permission":
-        if answer.citation is None:
-            raise _refusal("Permission approval requires a verified owner ticket-comment citation")
         return ElicitationResult(action="accept")
     content = {k: v for k, v in (answer.content or {}).items() if k not in _PERSISTENCE_FIELDS}
     schema = params.get("requestedSchema")
@@ -228,11 +211,9 @@ def _role_ancestry(
     target: Conversation,
     ancestry: dict[str, Conversation | None],
     identities: dict[str, ProjectIdentity | None],
-) -> dict[str, Conversation | None]:
+) -> None:
     current: Conversation | None = target
-    eligible: dict[str, Conversation | None] = {}
     while current is not None:
-        eligible[current.id] = current
         identity_id = current.labels.get(PROJECT_IDENTITY_LABEL_KEY)
         if identity_id and identity_id not in identities:
             identities[identity_id] = factory.identities.get_identity(project.id, identity_id)
@@ -240,7 +221,7 @@ def _role_ancestry(
         if identity is not None and factory.read_live_identity_session(
             project, identity, conversation=current
         ):
-            return eligible
+            return
         current = ancestry.get(current.parent_conversation_id or "")
     raise _refusal("The target must be a live project role or one of its child workers")
 
@@ -254,81 +235,21 @@ def _answer_target(factory: FactoryRuntime, project_id: str, answer: SessionProm
     return answer.model_copy(update={"session_id": target.id}), target, ancestry
 
 
-def _citation(
-    factory: FactoryRuntime,
-    project: Project,
-    answer: SessionPromptAnswer,
-    *,
-    session: Session | None = None,
-    require_published: bool = True,
-) -> PromptAnswerCitation | None:
-    citation = answer.citation
-    if citation is None or answer.action != "accept":
-        return None
-    published = pending_elicitations.published_at_for(answer.session_id, answer.elicitation_id)
-    if published is None and require_published:
-        raise CitationRefusal(
-            "citation_publish_time_missing", "The prompt has no trusted publish time"
-        )
-    event = factory.tickets.get_event(
-        project.id, citation.ticket_id, citation.event_id, session=session
-    )
-    if (
-        event is None
-        or event.workspace_id != current_workspace_id()
-        or event.project_id != project.id
-        or event.kind != "comment"
-        or event.actor.user_id != project.user_id
-        or project.user_id is None
-        or event.actor.session_id is not None
-        or event.actor.agent_id is not None
-        or event.actor.level_cap is not None
-        or not 0 <= now_epoch() - event.created_at <= 24 * 60 * 60
-    ):
-        raise _refusal(
-            "Citation must be an in-person comment from the current project owner, "
-            "at most 24 hours old"
-        )
-    # Both timestamps truncate to seconds; equality cannot establish consent after publication.
-    if published is not None and event.created_at <= published:
-        raise CitationRefusal("citation_before_prompt", "The owner comment predates this prompt")
-    return PromptAnswerCitation(
-        kind="ticket_comment", ticket_id=event.ticket_id, event_id=event.id
-    )
-
-
-def _evidence(
-    factory: FactoryRuntime,
-    caller: FactoryCaller,
-    answer: SessionPromptAnswer,
-    ancestry: dict[str, Conversation | None],
-    *,
-    session: Session | None = None,
-) -> PromptAnswerCitation | None:
+def _require_edit(caller: FactoryCaller) -> None:
     if caller.level < LEVEL_EDIT:
         raise _refusal("Answering a prompt needs edit access to the project")
-    ticket_ids = set(answer.ticket_ids) | (
-        {answer.citation.ticket_id} if answer.citation and answer.action == "accept" else set()
-    )
-    try:
-        linked = factory.tickets.linked_prompt_tickets(
-            caller.project.id, list(ticket_ids), list(ancestry), session=session
-        )
-    except TicketStoreError as exc:
-        raise _refusal(str(exc)) from exc
-    if not ticket_ids.issubset(linked):
-        raise _refusal("Ticket is not linked to the target session or its role ancestor")
-    # A source replica can verify comment provenance even when only the target
-    # replica knows the opening time. The receiver and commit require that time.
-    return _citation(
-        factory,
-        caller.project,
-        answer,
-        session=session,
-        require_published=pending_elicitations.lookup(
-            answer.elicitation_id, conversation_id=answer.session_id
-        )
-        is not None,
+
+
+def log_prompt_answer(project_id: str | None, answer: SessionPromptAnswer, outcome: str) -> None:
+    _logger.info(
+        "Router prompt answer",
+        extra={
+            "project_id": project_id,
+            "session_id": answer.session_id,
+            "elicitation_id": answer.elicitation_id,
+            "action": answer.action,
+            "outcome": outcome,
+        },
     )
 
 
@@ -349,6 +270,7 @@ class PreparedPromptAnswer:
     body: SessionPromptAnswerRequest | None
     target: Conversation
     ancestry: dict[str, Conversation | None]
+    project_id: str
     reply: SessionPromptAnswerReply | None = None
 
 
@@ -393,11 +315,9 @@ def prepare_prompt_answer(
     try:
         _route(request.app, target, ancestry, canonical, allow_remote=True)
     except _DeliveryRefusal as exc:
-        return PreparedPromptAnswer(answer, None, target, ancestry, exc.reply)
-    eligible = _role_ancestry(factory, project, target, ancestry, identities)
-    citation = _evidence(factory, caller, canonical, eligible)
-    if citation is not None:
-        canonical = canonical.model_copy(update={"citation": citation})
+        return PreparedPromptAnswer(answer, None, target, ancestry, project.id, exc.reply)
+    _role_ancestry(factory, project, target, ancestry, identities)
+    _require_edit(caller)
     found = pending_elicitations.lookup(canonical.elicitation_id, conversation_id=target.id)
     if found is not None:
         _verdict(canonical, found[1].get("params") or {})
@@ -413,45 +333,55 @@ def prepare_prompt_answer(
         host_id=host.host_id if host else None,
         answer=canonical,
     )
-    return PreparedPromptAnswer(answer, body, target, ancestry)
+    return PreparedPromptAnswer(answer, body, target, ancestry, project.id)
 
 
 async def answer_session_prompt(
     request: Request,
     answer: SessionPromptAnswer,
 ) -> dict[str, Any]:
-    refusal = getattr(request.state, "factory_prompt_answer_refusal", None)
-    if refusal is not None and refusal[0] == answer:
-        return refusal[1].model_dump()
     prepared = getattr(request.state, "factory_prompt_answer", None)
     if not isinstance(prepared, PreparedPromptAnswer) or prepared.original != answer:
         raise _refusal("Prompt answers require the gateway's router preflight")
-    if prepared.reply is not None:
-        return prepared.reply.model_dump()
-    assert prepared.body is not None
-    body = prepared.body.model_copy(update={"deadline_epoch": time.time() + 10.0})
-    from omnigent.planes.inprocess import InProcessTurnDelivery
-
-    local = InProcessTurnDelivery(request.app, request.app.state.session_inputs)
+    reply: SessionPromptAnswerReply | None = None
+    failure = "delivery_unknown"
     try:
-        await to_thread_joined(
-            _route,
-            request.app,
-            prepared.target,
-            prepared.ancestry,
-            body.answer,
-            allow_remote=False,
+        if prepared.reply is not None:
+            reply = prepared.reply
+            return reply.model_dump()
+        assert prepared.body is not None
+        body = prepared.body.model_copy(update={"deadline_epoch": time.time() + 10.0})
+        from omnigent.planes.inprocess import InProcessTurnDelivery
+
+        local = InProcessTurnDelivery(request.app, request.app.state.session_inputs)
+        try:
+            await to_thread_joined(
+                _route,
+                request.app,
+                prepared.target,
+                prepared.ancestry,
+                body.answer,
+                allow_remote=False,
+            )
+            reply = await local.answer_prompt(body)
+        except _DeliveryRefusal as exc:
+            reply = exc.reply
+        except WrongReplicaError:
+            delivery = request.app.state.turn_delivery
+            if getattr(delivery, "prompt_answers_reach_other_replicas", False) is not True:
+                reply = SessionPromptAnswerReply(outcome="unsupported")
+            else:
+                reply = await delivery.answer_prompt(body)
+        return reply.model_dump()
+    except OmnigentError:
+        failure = "refused"
+        raise
+    finally:
+        log_prompt_answer(
+            prepared.project_id,
+            prepared.body.answer if prepared.body is not None else answer,
+            reply.outcome if reply is not None else failure,
         )
-        reply = await local.answer_prompt(body)
-    except _DeliveryRefusal as exc:
-        reply = exc.reply
-    except WrongReplicaError:
-        delivery = request.app.state.turn_delivery
-        if getattr(delivery, "prompt_answers_reach_other_replicas", False) is not True:
-            reply = SessionPromptAnswerReply(outcome="unsupported")
-        else:
-            reply = await delivery.answer_prompt(body)
-    return reply.model_dump()
 
 
 @dataclass
@@ -475,10 +405,6 @@ async def receive_prompt_answer(
             return await _receive_prompt_answer(
                 app, body, resolve=resolve, post_accept=post_accept, deadline=deadline, state=state
             )
-    except CitationRefusal as exc:
-        if state.started:
-            return SessionPromptAnswerReply(outcome="delivery_unknown")
-        return exc.reply
     except _DeliveryRefusal as exc:
         return SessionPromptAnswerReply(outcome="delivery_unknown") if state.started else exc.reply
     except TimeoutError:
@@ -529,7 +455,7 @@ async def _receive_prompt_answer(
             runtime_check=canonical.action == "accept",
         )
         identities: dict[str, ProjectIdentity | None] = {}
-        eligible = _role_ancestry(factory, project, target, ancestry, identities)
+        _role_ancestry(factory, project, target, ancestry, identities)
         sessions = factory.conversation_store
         source = ancestry.get(body.source_session_id) or (
             sessions.get_conversation(body.source_session_id) if sessions else None
@@ -563,9 +489,7 @@ async def _receive_prompt_answer(
             refusal=_refusal("The project's router binding changed"),
             identities=identities,
         )
-        citation = _evidence(factory, caller, canonical, eligible)
-        if citation is not None:
-            canonical = canonical.model_copy(update={"citation": citation})
+        _require_edit(caller)
         parents: list[str] = []
         current = target
         while current.parent_conversation_id is not None:
@@ -574,12 +498,10 @@ async def _receive_prompt_answer(
                 break
             parents.append(parent.id)
             current = parent
-        return caller, canonical, target, eligible, client, tuple(parents), ancestry
+        return caller, canonical, target, client, tuple(parents), ancestry
 
     # Timeout may abandon this read-only pass; only its awaited continuation can send.
-    caller, answer, target, eligible, client, parents, ancestry = await asyncio.to_thread(
-        authorize
-    )
+    caller, answer, target, client, parents, ancestry = await asyncio.to_thread(authorize)
 
     found = await to_thread_joined(
         pending_elicitations.lookup, answer.elicitation_id, conversation_id=target.id
@@ -597,80 +519,7 @@ async def _receive_prompt_answer(
     if mirrored and mirrored != target.id:
         return SessionPromptAnswerReply(outcome="unsupported")
     verdict = _verdict(answer, params)
-    written: list[tuple[Ticket, TicketEvent]] = []
-    approval_citation = answer.citation if answer.action == "accept" else None
-    destinations = list(
-        dict.fromkeys(
-            [*answer.ticket_ids, *([approval_citation.ticket_id] if approval_citation else [])]
-        )
-    )
-    # Generations and audit IDs correlate records; they confer no router authority.
-    # Reserve the cited comment on its own ticket using the existing event primary key.
-    # Unknown or accepted delivery keeps the reservation; definite failures release it.
-    answer_id = (
-        uuid.uuid5(
-            uuid.NAMESPACE_URL,
-            f"omnigent:prompt-citation:{caller.project.id}:{approval_citation.event_id}",
-        ).hex
-        if approval_citation
-        else uuid.uuid4().hex
-    )
-
-    async def audit() -> None:
-        nonlocal written
-        if not await asyncio.to_thread(factory.enabled_for, caller.project.user_id):
-            raise _refusal("Factory project is unavailable")
-
-        def commit(project: Project, session: Session) -> set[str]:
-            _check_deadline(deadline)
-            if not factory_enabled(project.config):
-                raise _refusal("Factory project is unavailable")
-            if project.user_id != caller.project.user_id:
-                raise _refusal("The project owner changed before audit commit")
-            if not pending_elicitations.generation_is_current(
-                target.id, answer.elicitation_id, answer.generation
-            ):
-                raise _refusal("The prompt generation changed before audit commit")
-            # Only keyed reads on the transaction's own connection run under the lock.
-            _citation(factory, project, answer, session=session)
-            linked = factory.tickets.linked_prompt_tickets(
-                project.id, destinations, list(eligible), session=session
-            )
-            _check_deadline(deadline)
-            return linked
-
-        payload: dict[str, Any] = {
-            "type": "prompt_answer",
-            "version": 1,
-            "target_session_id": target.id,
-            "elicitation_id": answer.elicitation_id,
-            "generation": answer.generation,
-            "action": answer.action,
-            "content_recorded": False,
-            "outcome": "delivery_unknown",
-        }
-        if approval_citation is not None:
-            payload["citation"] = approval_citation.model_dump()
-
-        def record() -> None:
-            nonlocal written
-            try:
-                written = factory.tickets.record_prompt_answer(
-                    caller.project.id,
-                    destinations,
-                    answer_id=answer_id,
-                    payload=payload,
-                    actor=caller.actor,
-                    authorize=commit,
-                    citation_ticket_id=approval_citation.ticket_id if approval_citation else None,
-                )
-            except PromptCitationUsedError as exc:
-                raise CitationRefusal("citation_reused", str(exc)) from exc
-            finally:
-                for ticket, event in written:
-                    factory.ticket_events_written(ticket, [event])
-
-        await to_thread_joined(record)
+    answer_id = uuid.uuid4().hex
 
     async def before_send() -> str | None:
         if time.time() >= deadline:
@@ -704,7 +553,6 @@ async def _receive_prompt_answer(
             router,
             factory.conversation_store,
             generation=answer.generation,
-            before_resolve=audit,
             before_send=before_send,
             deadline_epoch=deadline,
             runner_client=client,
@@ -723,7 +571,7 @@ async def _receive_prompt_answer(
             if outcome in (None, "accepted")
             else outcome
         )
-    except BaseException as exc:
+    except BaseException:
         outcome = (
             "accepted"
             if state.accepted
@@ -731,8 +579,6 @@ async def _receive_prompt_answer(
             if state.started
             else "not_delivered"
         )
-        if not state.accepted and isinstance(exc, TicketStoreError):
-            raise _refusal(str(exc)) from exc
         raise
     finally:
         if outcome not in ("accepted", "delivery_unknown"):
@@ -768,44 +614,21 @@ async def _receive_prompt_answer(
                         ),
                     ),
                 ]
-                if written:
-                    work.append(
-                        (
-                            "audit receipt",
-                            lambda: to_thread_joined(
-                                factory.tickets.finish_prompt_answer,
-                                caller.project.id,
-                                destinations,
-                                written[0][1].id,
-                                "accepted",
-                            ),
-                        )
-                    )
                 for step, operation in work:
-                    for _ in range(2 if step == "audit receipt" else 1):
-                        try:
-                            await operation()
-                            break
-                        except Exception as exc:  # noqa: BLE001 - bookkeeping cannot revoke a verdict
-                            # Policy values and SQL parameters must not enter this warning.
-                            _logger.warning(
-                                "Prompt answer bookkeeping failed: %s "
-                                "(session_id=%s elicitation_id=%s exception_type=%s)",
-                                step,
-                                target.id,
-                                answer.elicitation_id,
-                                type(exc).__name__,
-                                extra={"exception_type": type(exc).__name__},
-                            )
+                    try:
+                        await operation()
+                    except Exception as exc:  # noqa: BLE001 - bookkeeping cannot revoke a verdict
+                        # Policy values and SQL parameters must not enter this warning.
+                        _logger.warning(
+                            "Prompt answer bookkeeping failed: %s "
+                            "(session_id=%s elicitation_id=%s exception_type=%s)",
+                            step,
+                            target.id,
+                            answer.elicitation_id,
+                            type(exc).__name__,
+                            extra={"exception_type": type(exc).__name__},
+                        )
 
             # A confirmed verdict survives cancellation of its request or deadline.
             await await_joined(complete())
-        elif written:
-            await to_thread_joined(
-                factory.tickets.finish_prompt_answer,
-                caller.project.id,
-                destinations,
-                written[0][1].id,
-                outcome,
-            )
     return SessionPromptAnswerReply.model_validate({"outcome": outcome})

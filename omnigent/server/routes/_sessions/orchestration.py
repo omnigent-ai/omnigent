@@ -3436,7 +3436,6 @@ async def _resolve_elicitation(
     conversation_store: ConversationStore | None = None,
     *,
     generation: str | None = None,
-    before_resolve: Callable[[], Awaitable[None]] | None = None,
     before_send: Callable[[], Awaitable[str | None]] | None = None,
     deadline_epoch: float | None = None,
     runner_client: httpx.AsyncClient | None = None,
@@ -3535,13 +3534,11 @@ async def _resolve_elicitation(
             future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
         ):
             return "stale"
-        if before_resolve is not None:
-            await before_resolve()
         if not await to_thread_joined(
             pending_elicitations.generation_is_current, session_id, elicitation_id, generation
         ):
             return "stale"
-        # The hook can lose its last waiter while the audit transaction is suspended.
+        # The hook can lose its last waiter while the generation read is suspended.
         future = _harness_elicitation_registry.get(elicitation_id)
         if future is not None and (
             future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id

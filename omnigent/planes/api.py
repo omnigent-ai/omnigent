@@ -7,7 +7,6 @@ from typing import Annotated, Any, Literal, Protocol
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from omnigent.stores.conversation_store import DeliveryClaim
-from omnigent.util.uuid import normalize_uuid
 
 PROMPT_ANSWER_CONTENT_LIMIT = 32 * 1024
 PROMPT_ANSWER_LIST_LIMIT = 1024
@@ -84,27 +83,6 @@ TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
 SESSION_PROMPT_ANSWER_PATH = "/internal/v1/session-prompts/answer"
 
 
-class PromptAnswerCitation(BaseModel):
-    """An owner comment; message text and audit user IDs are never evidence."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    kind: Literal["ticket_comment"]
-    ticket_id: str = Field(min_length=1, max_length=64)
-    event_id: str = Field(min_length=1, max_length=64)
-
-    @field_validator("ticket_id", "event_id")
-    @classmethod
-    def canonical_ids(cls, value: str) -> str:
-        return normalize_uuid(value) or value
-
-    @field_validator("kind", mode="before")
-    @classmethod
-    def ticket_comments_only(cls, value: object) -> object:
-        if value == "router_message":
-            raise ValueError("Router-chat citations are unsupported; use an owner ticket comment")
-        return value
-
-
 class SessionPromptAnswer(BaseModel):
     """A bounded Factory answer, with no permission-persistence controls."""
 
@@ -116,8 +94,6 @@ class SessionPromptAnswer(BaseModel):
     content: dict[str, str | int | float | bool | list[str] | None] | None = Field(
         default=None, max_length=64
     )
-    ticket_ids: list[str] = Field(min_length=1, max_length=10)
-    citation: PromptAnswerCitation | None = None
 
     @field_validator("content", mode="before")
     @classmethod
@@ -151,10 +127,8 @@ class SessionPromptAnswerReply(BaseModel):
         "expired",
         "unsupported",
         "not_delivered",
-        "refused",
         "delivery_unknown",
     ]
-    reason_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PlaneError(BaseModel):
