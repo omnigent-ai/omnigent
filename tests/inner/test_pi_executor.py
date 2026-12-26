@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import socket
+import sys
 import tempfile
 import textwrap
 import threading
@@ -21,6 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
+import psutil
 import pytest
 
 from omnigent.debug_logging import record_to_row
@@ -1816,6 +1818,86 @@ class TestPiRpcSession(unittest.TestCase):
             self.assertTrue(rpc.stdout_at_eof())
 
         _run(_test())
+
+
+@pytest.mark.asyncio
+async def test_rpc_close_stops_descendants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RPC teardown stops descendants even if they ignore SIGTERM or leave the group."""
+    import omnigent.inner.pi_executor as module
+
+    marker = tmp_path / "pids.json"
+    marker_tmp = tmp_path / "pids.json.tmp"
+    script = tmp_path / "tree.py"
+    script.write_text(
+        "import json, os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c', 'import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],\n"
+        "    start_new_session=os.name != 'nt',\n"
+        ")\n"
+        f"Path({str(marker_tmp)!r}).write_text(json.dumps([os.getpid(), child.pid]))\n"
+        f"os.replace({str(marker_tmp)!r}, {str(marker)!r})\n"
+        "time.sleep(60)\n"
+    )
+
+    async def spawn(*args, **kwargs):
+        kwargs.pop("env", None)
+        return await asyncio.create_subprocess_exec(sys.executable, str(script), **kwargs)
+
+    monkeypatch.setattr(module, "_create_subprocess_exec", spawn)
+    rpc = _PiRpcSession()
+    processes: list[psutil.Process] = []
+    try:
+        await rpc.start("fixture", env={}, cwd=str(tmp_path))
+        async with asyncio.timeout(10):
+            while not marker.exists():
+                await asyncio.sleep(0.01)
+        processes = [psutil.Process(pid) for pid in json.loads(marker.read_text())]
+        await rpc.close()
+        _, alive = await asyncio.to_thread(psutil.wait_procs, processes, 5)
+        assert alive == []
+    finally:
+        await rpc.close()
+        for proc in processes:
+            with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
+                proc.kill()
+        if processes:
+            await asyncio.to_thread(psutil.wait_procs, processes, 2)
+
+
+@pytest.mark.asyncio
+async def test_rpc_start_and_close_manage_windows_job_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows, start assigns a kill-on-close job and close releases its handle."""
+    import omnigent.inner.pi_executor as module
+    import omnigent.inner.windows_jobobject_sandbox as job_mod
+
+    fake_proc = _FakeProcess(stdout_lines=[], stderr_lines=[])
+    job_handle = MagicMock()
+    assigned_pids: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return fake_proc
+
+    def fake_assign(pid: int):
+        assigned_pids.append(pid)
+        return job_handle
+
+    monkeypatch.setattr(module, "_create_subprocess_exec", spawn)
+    monkeypatch.setattr(module, "IS_WINDOWS", True)
+    monkeypatch.setattr(job_mod, "assign_pid_to_kill_on_close_job", fake_assign)
+
+    rpc = _PiRpcSession()
+    await rpc.start("fixture", env={})
+    assert assigned_pids == [fake_proc.pid]
+
+    await rpc.close()
+    job_handle.close.assert_called_once_with()
+    assert rpc._job_handle is None
 
 
 # ---------------------------------------------------------------------------

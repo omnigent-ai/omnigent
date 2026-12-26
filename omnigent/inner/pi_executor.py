@@ -53,7 +53,7 @@ from asyncio import Queue, Task
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib.resources import files
-from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
 from omnigent._platform import IS_WINDOWS
@@ -69,6 +69,7 @@ from omnigent.inner._proc import (
     pipe_supervised_command,
     remember_process_group,
     spawn_kwargs,
+    terminate_tree,
 )
 from omnigent.inner.agent_env import clean_agent_env
 from omnigent.inner.native_attachments import parse_data_uri
@@ -128,6 +129,9 @@ from .executor import (
 )
 from .model_credential import _authoritative_expiry, static_printf_secret
 from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
+
+if TYPE_CHECKING:
+    from .windows_jobobject_sandbox import ContainmentHandle
 
 logger = logging.getLogger(__name__)
 
@@ -1323,6 +1327,7 @@ class _PiRpcSession:
     _line_queue: Queue[str | None] = field(default_factory=Queue)
     _stderr_lines: list[str] = field(default_factory=list)
     _tmp_dir: str | None = None
+    _job_handle: ContainmentHandle | None = None
 
     async def start(
         self,
@@ -1386,7 +1391,13 @@ class _PiRpcSession:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            **spawn_kwargs(),
         )
+        if IS_WINDOWS and self.process.pid is not None:
+            from .windows_jobobject_sandbox import assign_pid_to_kill_on_close_job
+
+            self._job_handle = assign_pid_to_kill_on_close_job(self.process.pid)
+        remember_process_group(self.process)
         self._read_task = asyncio.create_task(self._reader())
         self._stderr_task = asyncio.create_task(self._stderr_reader())
 
@@ -1523,20 +1534,23 @@ class _PiRpcSession:
         self._read_task = None
         self._stderr_task = None
         if self.process is not None:
-            with contextlib.suppress(ProcessLookupError):
-                self.process.terminate()
-            try:
+            terminate_tree(self.process)
+            # RuntimeError can happen when the subprocess was created on a
+            # different event loop (e.g. test fixtures that call close() in
+            # a fresh loop).  Fall back to synchronous tree kill.
+            with contextlib.suppress(TimeoutError, ProcessLookupError, RuntimeError):
                 await asyncio.wait_for(
                     self.process.wait(), timeout=_RPC_SESSION_CLOSE_REAP_TIMEOUT_S
                 )
-            except (TimeoutError, ProcessLookupError, RuntimeError):
-                # RuntimeError can happen when the subprocess was created on a
-                # different event loop (e.g. test fixtures that call close() in
-                # a fresh loop).  Fall back to synchronous kill.
-                with contextlib.suppress(ProcessLookupError):
-                    self.process.kill()
+            if self._job_handle is not None:
+                self._job_handle.close()
+                self._job_handle = None
+            kill_tree(self.process)
             close_subprocess_transport(self.process)
             self.process = None
+        elif self._job_handle is not None:
+            self._job_handle.close()
+            self._job_handle = None
         if self._tmp_dir is not None:
             shutil.rmtree(self._tmp_dir, ignore_errors=True)
             self._tmp_dir = None
