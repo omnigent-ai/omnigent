@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation, Project, ScheduledTask
@@ -216,6 +217,8 @@ async def prepare_private_manager_session(
             task,
             labels=_fire._session_labels(task),
             workflow=None,
+            # Date placeholders in the session name render at this start, like a Run now.
+            scheduled_at=int(time.time()),
             manager_project=project,
             manager_project_active=True,
             agent=agent,

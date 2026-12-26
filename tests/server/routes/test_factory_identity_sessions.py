@@ -6569,7 +6569,9 @@ async def test_factory_scheduled_run_keeps_agent_permission_mode(
         conversation_store=conversations,
         project_store=SqlAlchemyProjectStore(db_uri),
     )
-    run = await fire._create_session(deps, task, labels=fire._session_labels(task), workflow=None)
+    run = await fire._create_session(
+        deps, task, labels=fire._session_labels(task), workflow=None, scheduled_at=0
+    )
     saved = conversations.get_conversation(run.id)
     assert saved is not None and saved.project_id == project_id
     assert saved.terminal_launch_args == PERMISSION_LAUNCH_ARGS[harness][expected]
