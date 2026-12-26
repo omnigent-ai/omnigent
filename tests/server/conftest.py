@@ -40,6 +40,7 @@ from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations, pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import _elicitation_registry, presence
+from omnigent.server.activity_logging import install_server_activity_observer
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -462,6 +463,18 @@ def _reset_elicitation_state() -> Iterator[None]:
     # Presence is likewise module-global (keyed by conversation/user)
     # with pending leave-grace timers that would fire into later tests.
     presence.reset_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _reset_server_activity_observer() -> Iterator[None]:
+    """Remove the server activity observer after every test.
+
+    The observer is process-wide, and ``create_app(activity_observer=...)``
+    installs it, so one a test passed would otherwise see every later test's
+    logs in the same worker.
+    """
+    yield
+    install_server_activity_observer(None)
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.
