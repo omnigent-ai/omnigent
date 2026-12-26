@@ -3436,17 +3436,32 @@ async def _resolve_elicitation(
         # A rejected parent verdict sends nothing; humans need not wait for its cleanup.
         await release_question_claim(session_id, elicitation_id, question_claim)
         raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
-    claim = pending_elicitations.claim_answer(session_id, elicitation_id, generation)
+    claim = pending_elicitations.claim_answer(
+        session_id,
+        elicitation_id,
+        generation,
+        wait_timeout=1.0 if question_claim is not None else 0,
+    )
+    entered = False
+
+    def enter() -> bool:
+        nonlocal entered
+        claimed = claim.__enter__()
+        entered = True
+        return claimed
+
     try:
         # Index publication can hold this lock while copying a question on another thread.
-        claimed = await to_thread_joined(claim.__enter__)
+        claimed = await to_thread_joined(enter)
         if not claimed:
             if generation is None:
                 if await to_thread_joined(
                     pending_elicitations.router_answer_in_flight, session_id, elicitation_id
                 ):
                     return "in_flight"
-                # Preserve the parent's retryable conflict before treating a UI retry as stale.
+                if question_claim is not None:
+                    return "in_flight"
+                # Only a UI caller competes with the parent's own handoff reservation.
                 require_no_parent_answer_in_flight(session_id, elicitation_id)
             return (
                 "expired"
@@ -3472,7 +3487,9 @@ async def _resolve_elicitation(
             return "stale"
         if before_resolve is not None:
             await before_resolve()
-        if not pending_elicitations.generation_is_current(session_id, elicitation_id, generation):
+        if not await to_thread_joined(
+            pending_elicitations.generation_is_current, session_id, elicitation_id, generation
+        ):
             return "stale"
         # The hook can lose its last waiter while the audit transaction is suspended.
         future = _harness_elicitation_registry.get(elicitation_id)
@@ -3494,8 +3511,8 @@ async def _resolve_elicitation(
             )
 
             sending = False
-            pending_before_send = pending_elicitations.lookup(
-                elicitation_id, conversation_id=session_id
+            pending_before_send = await to_thread_joined(
+                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
             )
 
             if runner_client is None and runner_router is not None:
@@ -3523,12 +3540,20 @@ async def _resolve_elicitation(
                 )
             except BaseException:
                 if sending:
-                    pending_elicitations.begin_answer_attempt(
-                        session_id, elicitation_id, generation
+                    await to_thread_joined(
+                        pending_elicitations.begin_answer_attempt,
+                        session_id,
+                        elicitation_id,
+                        generation,
                     )
                 raise
             if outcome == "delivery_unknown":
-                pending_elicitations.begin_answer_attempt(session_id, elicitation_id, generation)
+                await to_thread_joined(
+                    pending_elicitations.begin_answer_attempt,
+                    session_id,
+                    elicitation_id,
+                    generation,
+                )
             if outcome != "accepted":
                 return outcome
             # Delivery is committed before any projection or notification can suspend.
@@ -3581,7 +3606,8 @@ async def _resolve_elicitation(
         return "accepted" if accepted else result or "stale"
     finally:
         # Join acquisition and release even when the request is cancelled between them.
-        await to_thread_joined(claim.__exit__, None, None, None)
+        if entered:
+            await to_thread_joined(claim.__exit__, None, None, None)
 
 
 async def _resolve_elicitation_impl(
