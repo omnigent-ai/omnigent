@@ -10756,6 +10756,7 @@ def create_runner_app(
                 return await _handle_claude_native_permission_mode_change(
                     conversation_id,
                     mode,
+                    body.get("extended_tui_timeout") is True,
                 )
             return Response(status_code=204)
 

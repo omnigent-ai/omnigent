@@ -550,6 +550,9 @@ _MODE_CYCLE_MAX_PRESSES = 8
 # Wait for the footer to repaint after a shift+tab before reading it.
 _MODE_FOOTER_SETTLE_TIMEOUT_S = 2.0
 _MODE_FOOTER_POLL_INTERVAL_S = 0.1
+# Claude Code replaces the mode row for eight seconds after a large paste.
+_PASTE_EXPAND_HINT = "paste again to expand"
+_PASTE_EXPAND_HINT_DURATION_S = 8.0
 # Footer Claude Code's interactive ``/model`` picker renders while it is open.
 # Omnigent never drives that picker — it switches with ``/model <id>`` — but a
 # picker the person opened by hand covers the input box, so an injection would
@@ -8218,28 +8221,34 @@ def _permission_mode_from_pane(pane: str) -> str | None:
         e.g. ``"auto"``, or ``None`` when no footer is visible (the
         pane is mid-repaint, or the mode is one with no footer).
     """
-    lines = [line for line in pane.splitlines() if line.strip()]
-    rules = _composer_frame_rule_indices(lines)
-    # The live input box is drawn from column 0; an indented frame is model text.
-    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
-        return None
-    if len(rules) >= 2:
-        opening, closing = rules[-2], rules[-1]
-        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
-            return None
-    elif len(rules) == 1:
-        if _scrolled_draft_rows(lines, rules) is None:
-            return None
-        closing = rules[0]
-    else:
-        return None
-    for line in lines[closing + 1 :]:
-        if _is_box_rule(line):
-            break
+    for line in _permission_footer_rows(pane):
         match = _PERMISSION_MODE_ROW_RE.match(line)
         if match is not None:
             return _PERMISSION_MODE_BY_FOOTER[match.group("footer")]
     return None
+
+
+def _permission_footer_rows(pane: str) -> Iterator[str]:
+    """Yield only the rows below Claude's live input box."""
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = _composer_frame_rule_indices(lines)
+    # The live input box is drawn from column 0; an indented frame is model text.
+    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
+        return
+    if len(rules) >= 2:
+        opening, closing = rules[-2], rules[-1]
+        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
+            return
+    elif len(rules) == 1:
+        if _scrolled_draft_rows(lines, rules) is None:
+            return
+        closing = rules[0]
+    else:
+        return
+    for line in lines[closing + 1 :]:
+        if _is_box_rule(line):
+            break
+        yield line
 
 
 # Claude Code's spinner row while it retries a request, its error cut to the pane
@@ -8525,9 +8534,11 @@ def _read_settled_permission_mode(
         read, where there is nothing to change from).
     :returns: The rendered mode, or ``None`` if none appeared — or the
         footer never moved off *previous* — before
-        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`.
+        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`, allowing for the paste hint
+        on the initial read.
     """
     deadline = time.monotonic() + _MODE_FOOTER_SETTLE_TIMEOUT_S
+    can_wait_for_paste = previous is None
     while True:
         pane = _capture_pane(socket_path, tmux_target)
         if auto_mode_billing_notice_visible(pane):
@@ -8536,8 +8547,16 @@ def _read_settled_permission_mode(
         mode = _permission_mode_from_pane(pane)
         if mode is not None and mode != previous:
             return mode
+        # Wait out the hint once, before the first key. A missing or stale
+        # footer after a key still means the switch is unconfirmed.
+        if (
+            can_wait_for_paste
+            and _PASTE_EXPAND_HINT in pane
+            and any(line.strip() == _PASTE_EXPAND_HINT for line in _permission_footer_rows(pane))
+        ):
+            deadline += _PASTE_EXPAND_HINT_DURATION_S
+            can_wait_for_paste = False
         if time.monotonic() >= deadline:
-            # Without a confirmed repaint the current mode is unknown.
             return None
         time.sleep(_MODE_FOOTER_POLL_INTERVAL_S)
 
