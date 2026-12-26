@@ -41,8 +41,11 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     now_epoch,
     now_epoch_us,
+    release_shared_read_session,
     run_write_transaction,
 )
+from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -56,6 +59,18 @@ _MAX_STORED_BYTES = 16_000
 _MAX_MEMBERSHIP_BYTES = 12_000
 # Headroom for compression framing on incompressible text.
 _FRAMING_BYTES = 32
+# Primary-key IN-list bounds for bounded summaries reads.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 ids).
+_PR_SUMMARIES_CHUNK_SIZE = 200
+_PR_SUMMARIES_D1_CHUNK_SIZE = 99
+
+
+def _pr_summaries_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_PR_SUMMARIES_CHUNK_SIZE, _PR_SUMMARIES_D1_CHUNK_SIZE)
+    return _PR_SUMMARIES_CHUNK_SIZE
+
 
 # A stronger relationship survives any later report; "created" is never downgraded.
 _RELATIONSHIP_RANK: dict[str, int] = {"inferred": 0, "worked_on": 1, "attached": 2, "created": 3}
@@ -435,8 +450,14 @@ class SessionPullRequestStore:
         """
         self.storage_location = storage_location
         engine = get_or_create_engine(storage_location)
+        self._engine = engine
         self._session = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            engine,
+            query_name_prefix="omnigent.session_pull_request_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.session_pull_request_store", immediate=True
@@ -586,9 +607,37 @@ class SessionPullRequestStore:
         """
         if not conversation_ids:
             return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_session_pull_request_summaries") as session:
-            rows = session.execute(stmt).all()
+        if bounded_store_reads_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings (bare hex, dashed, conv_-prefixed)
+            # while passing non-UUID and short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                parsed = parse_uuid(cid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _pr_summaries_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                # Release any ambient shared_read_scope() checkout before opening sequential
+                # per-chunk transactions so pool_size=1, max_overflow=0 never deadlocks.
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            rows = []
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                stmt = self._rows(chunk).with_hint(
+                    SqlConversationMetadata, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                )
+                with session_maker("list_session_pull_request_summaries") as session:
+                    rows.extend(session.execute(stmt).all())
+        else:
+            stmt = self._rows(list(dict.fromkeys(conversation_ids)))
+            with self._session("list_session_pull_request_summaries") as session:
+                rows = session.execute(stmt).all()
         summaries: dict[str, SessionSummary] = {}
         for row in rows:
             try:
