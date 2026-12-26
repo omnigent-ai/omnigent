@@ -12,6 +12,7 @@ from omnigent.factory.role_launch import (
     ROLE_PERMISSION_MODE_LABELS,
     ROLE_PERSON_PERMISSION_LABEL_KEY,
     require_role_launch_flags,
+    role_chosen_permission_mode,
     role_codex_report_args,
     role_create_permission_args,
     role_permission_args,
@@ -63,28 +64,46 @@ def test_role_defaults_keep_approval_review(
 
 
 @pytest.mark.parametrize(
-    "harness,role_mode,project_mode,expected,person_mode,person_at,role_at",
+    "harness,role_mode,project_mode,expected,person_mode,person_at,role_at,chosen",
     [
-        ("claude-native", "plan", "auto", "plan", None, None, None),
-        ("claude-native", None, "plan", "plan", None, None, None),
-        ("claude-native", None, None, "auto", None, None, None),
-        ("claude-native", "bypassPermissions", "default", "default", None, None, None),
-        ("claude-native", "dontAsk", "plan", "plan", None, None, None),
-        ("claude-native", None, "bypassPermissions", "auto", None, None, None),
-        ("claude-native", "read-only", "default", "default", None, None, None),
-        ("codex-native", "full-access", "read-only", "read-only", None, None, None),
-        ("codex-native", None, "bypass", "approve-for-me", None, None, None),
-        ("codex-native", "plan", None, "approve-for-me", None, None, None),
-        ("codex-native", "default", "read-only", "approve-for-me", None, None, None),
-        ("pi-native", None, None, "ask", None, None, None),
-        ("claude-native", "plan", None, "auto", "auto", 20, 10),
-        ("claude-native", "plan", None, "plan", "auto", 20, 30),
-        ("codex-native", "read-only", None, "approve-for-me", "approve-for-me", 40, 30),
-        ("claude-native", "plan", None, "plan", "bypassPermissions", 20, 10),
-        ("claude-native", "plan", None, "plan", "auto", None, 10),
-        ("claude-native", "plan", None, "plan", "auto", 20, None),
-        ("claude-native", "plan", None, "plan", "auto", 2_999_999, 3_000_000),
-        ("claude-native", "plan", None, "auto", "auto", 3_000_001, 3_000_000),
+        ("claude-native", "plan", "auto", "plan", None, None, None, "plan"),
+        ("claude-native", None, "plan", "plan", None, None, None, "plan"),
+        ("claude-native", None, None, "auto", None, None, None, None),
+        ("claude-native", "bypassPermissions", "default", "default", None, None, None, "default"),
+        ("claude-native", "dontAsk", "plan", "plan", None, None, None, "plan"),
+        ("claude-native", None, "bypassPermissions", "auto", None, None, None, None),
+        ("claude-native", "read-only", "default", "default", None, None, None, "default"),
+        ("codex-native", "full-access", "read-only", "read-only", None, None, None, "read-only"),
+        ("codex-native", None, "bypass", "approve-for-me", None, None, None, None),
+        ("codex-native", "plan", None, "approve-for-me", None, None, None, None),
+        (
+            "codex-native",
+            "default",
+            "read-only",
+            "approve-for-me",
+            None,
+            None,
+            None,
+            "approve-for-me",
+        ),
+        ("pi-native", None, None, "ask", None, None, None, None),
+        ("claude-native", "plan", None, "auto", "auto", 20, 10, "auto"),
+        ("claude-native", "plan", None, "plan", "auto", 20, 30, "plan"),
+        (
+            "codex-native",
+            "read-only",
+            None,
+            "approve-for-me",
+            "approve-for-me",
+            40,
+            30,
+            "approve-for-me",
+        ),
+        ("claude-native", "plan", None, "plan", "bypassPermissions", 20, 10, "plan"),
+        ("claude-native", "plan", None, "plan", "auto", None, 10, "plan"),
+        ("claude-native", "plan", None, "plan", "auto", 20, None, "plan"),
+        ("claude-native", "plan", None, "plan", "auto", 2_999_999, 3_000_000, "plan"),
+        ("claude-native", "plan", None, "auto", "auto", 3_000_001, 3_000_000, "auto"),
     ],
 )
 def test_role_saved_permission_mode(
@@ -95,7 +114,18 @@ def test_role_saved_permission_mode(
     person_mode: str | None,
     person_at: int | None,
     role_at: int | None,
+    chosen: str | None,
 ) -> None:
+    assert (
+        role_chosen_permission_mode(
+            harness,
+            role_mode,
+            project_mode,
+            person_choice={"mode": person_mode, "at": person_at} if person_mode else None,
+            role_changed_at=role_at,
+        )
+        == chosen
+    )
     assert (
         role_saved_permission_mode(
             harness,

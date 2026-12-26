@@ -3581,6 +3581,7 @@ async def _resolve_elicitation(
                 updates = role_person_permission_labels(conversation, "auto")
                 if updates:
                     updates["omnigent.claude_native.launch_permission_mode"] = "auto"
+                # Record the owner's choice before pinning args, so a label race cannot widen them.
                 if updates and not await asyncio.to_thread(
                     conversation_store.set_labels_if_match,
                     session_id,
@@ -3590,11 +3591,21 @@ async def _resolve_elicitation(
                         )
                     },
                     updates,
-                    terminal_launch_args=role_permission_args("claude-native", "auto"),
-                    expected_terminal_launch_args=conversation.terminal_launch_args,
                 ):
                     raise OmnigentError(
                         "The person permission choice changed; retry", code=ErrorCode.CONFLICT
+                    )
+                if updates and not await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=role_permission_args("claude-native", "auto"),
+                    expected_terminal_launch_args=conversation.terminal_launch_args,
+                ):
+                    _logger.info(
+                        "Launch args changed for %s; recorded owner choice applies at init",
+                        session_id,
                     )
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation

@@ -40,6 +40,7 @@ from omnigent.factory import role_guidance
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.role_launch import role_chosen_permission_mode
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runner.session_init_protocol import LaunchWindowState
@@ -398,19 +399,31 @@ class FactoryInstructionsProvider:
                     spec, spec_ready = _RoleAgents(
                         self._runtime, project, None
                     ).session_permission_spec(identity, conversation)
-                # A cold agent spec leaves next-start state untouched until its pin is known.
                 updates = {}
                 args = None
                 if harness in ROLE_PERMISSION_MODE_LABELS:
-                    if spec_ready and conversation.parent_conversation_id is None:
-                        resolved_mode = role_saved_permission_mode(
-                            harness,
-                            mode,
-                            project_mode,
-                            spec=spec,
-                            person_choice=role_person_permission_choice(conversation.labels),
-                            role_changed_at=role_changed_at,
-                        )
+                    resolved_mode = None
+                    if conversation.parent_conversation_id is None:
+                        choice = role_person_permission_choice(conversation.labels)
+                        if spec_ready:
+                            resolved_mode = role_saved_permission_mode(
+                                harness,
+                                mode,
+                                project_mode,
+                                spec=spec,
+                                person_choice=choice,
+                                role_changed_at=role_changed_at,
+                            )
+                        else:
+                            # Higher-tier choices do not depend on a cold agent spec.
+                            resolved_mode = role_chosen_permission_mode(
+                                harness,
+                                mode,
+                                project_mode,
+                                person_choice=choice,
+                                role_changed_at=role_changed_at,
+                            )
+                    if resolved_mode is not None:
                         args = role_permission_args(harness, resolved_mode)
                         updates = role_permission_launch_labels(
                             conversation, mode, project_mode, resolved_mode=resolved_mode

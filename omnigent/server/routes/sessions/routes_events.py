@@ -46,6 +46,7 @@ from omnigent.entities.conversation import (
     without_runtime_origin,
 )
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.role_launch import is_top_level_role_session
 from omnigent.harness_aliases import is_native_harness
 from omnigent.harness_plugins import NativeCodingAgent
 from omnigent.harnesses.codex_native.shell_input import shell_command_from_input
@@ -3390,6 +3391,7 @@ def register_events_routes(
                 conversation=conv,
                 person_permission_choice=isinstance(request, Request)
                 and not is_agent_connection(request)
+                and is_top_level_role_session(conv)
                 and await asyncio.to_thread(
                     _is_session_owner,
                     user_id,

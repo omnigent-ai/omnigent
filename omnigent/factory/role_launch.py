@@ -145,21 +145,31 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     return args
 
 
-def role_saved_permission_mode(
+def _applicable_role_permission_mode(harness: str, mode: object) -> str | None:
+    """Canonicalize one applicable choice while retaining role approval requirements."""
+    if mode is None:
+        return None
+    modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    if isinstance(mode, str) and mode not in APPROVAL_SKIPPING_PERMISSION_MODES and mode in modes:
+        try:
+            args = role_create_permission_args(harness, mode)
+        except OmnigentError:
+            pass
+        else:
+            return next(name for name, flags in modes.items() if flags == args)
+    logger.info("Ignoring inapplicable saved permission mode %r for %s role", mode, harness)
+    return None
+
+
+def role_chosen_permission_mode(
     harness: str,
     role_mode: str | None,
     project_mode: str | None,
     *,
-    spec: AgentSpec | None = None,
     person_choice: Mapping[str, Any] | None = None,
     role_changed_at: int | None = None,
-) -> str:
-    """Resolve role, eligible project and agent choices before the Factory default."""
-    modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
-    matching_spec = spec is not None and _spec_harness(spec) == harness
-    spec_mode = (
-        spec.executor.config.get("permission_mode") if spec is not None and matching_spec else None
-    )
+) -> str | None:
+    """Resolve person, role and eligible project choices without requiring an agent spec."""
     # Missing times from an older writer always retain the saved-order policy.
     person_mode = None
     if (
@@ -170,21 +180,46 @@ def role_saved_permission_mode(
         and person_choice["at"] > role_changed_at
     ):
         person_mode = person_choice.get("mode")
-    for mode in (person_mode, role_mode, project_mode, spec_mode):
-        if mode is None:
-            continue
-        if (
-            isinstance(mode, str)
-            and mode not in APPROVAL_SKIPPING_PERMISSION_MODES
-            and mode in modes
-        ):
-            try:
-                args = role_create_permission_args(harness, mode)
-            except OmnigentError:
-                pass
-            else:
-                return next(name for name, flags in modes.items() if flags == args)
-        logger.info("Ignoring inapplicable saved permission mode %r for %s role", mode, harness)
+    for mode in (person_mode, role_mode, project_mode):
+        chosen = _applicable_role_permission_mode(harness, mode)
+        if chosen is not None:
+            return chosen
+    return None
+
+
+def role_saved_permission_mode(
+    harness: str,
+    role_mode: str | None,
+    project_mode: str | None,
+    *,
+    spec: AgentSpec | None = None,
+    person_choice: Mapping[str, Any] | None = None,
+    role_changed_at: int | None = None,
+    refuse_unusable_pin: bool = False,
+) -> str:
+    """Resolve role, eligible project and agent choices before the Factory default."""
+    chosen = role_chosen_permission_mode(
+        harness,
+        role_mode,
+        project_mode,
+        person_choice=person_choice,
+        role_changed_at=role_changed_at,
+    )
+    if chosen is not None:
+        return chosen
+    modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    matching_spec = spec is not None and _spec_harness(spec) == harness
+    spec_mode = (
+        spec.executor.config.get("permission_mode") if spec is not None and matching_spec else None
+    )
+    chosen = _applicable_role_permission_mode(harness, spec_mode)
+    if chosen is not None:
+        return chosen
+    if refuse_unusable_pin and spec_mode is not None:
+        raise UnsupportedRolePermissionMode(
+            f"The agent's permission mode {spec_mode!r} cannot launch a {harness!r} role",
+            code=ErrorCode.INVALID_INPUT,
+        )
     if spec is not None and matching_spec:
         try:
             args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
@@ -211,12 +246,17 @@ def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any
     return choice if isinstance(choice, dict) else None
 
 
+def is_top_level_role_session(conversation: Conversation) -> bool:
+    """Whether the session belongs to a role rather than an inheriting child."""
+    return (
+        PROJECT_IDENTITY_LABEL_KEY in conversation.labels
+        and conversation.parent_conversation_id is None
+    )
+
+
 def role_person_permission_labels(conversation: Conversation, mode: str) -> dict[str, str]:
     """Record a confirmed person choice separately from pane observations."""
-    if (
-        PROJECT_IDENTITY_LABEL_KEY not in conversation.labels
-        or conversation.parent_conversation_id is not None
-    ):
+    if not is_top_level_role_session(conversation):
         return {}
     harness = role_permission_harness(conversation)
     if harness not in ROLE_PERMISSION_MODE_LABELS:

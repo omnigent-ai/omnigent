@@ -12,6 +12,7 @@ from fastapi import (
     Request,
 )
 
+from omnigent.factory.role_launch import is_top_level_role_session
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
@@ -152,6 +153,7 @@ def register_elicitations_routes(
             resolved_by=_attribution_user(user_id),
             conversation=conv,
             person_permission_choice=not is_agent_connection(request)
+            and is_top_level_role_session(conv)
             and await asyncio.to_thread(
                 _is_session_owner,
                 user_id,

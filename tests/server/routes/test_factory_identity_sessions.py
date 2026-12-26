@@ -5854,7 +5854,6 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
     assert role["saved_permission_mode"] == (None if inherited_mode else "plan")
     assert role["effective_permission_mode"] == {
-        "cursor-native": "auto-review",
         "derive-error": "approve-for-me",
     }.get(bundle)
     if explicit_modes:

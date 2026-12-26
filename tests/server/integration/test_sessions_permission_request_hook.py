@@ -52,6 +52,8 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._auth_helpers import is_session_owner
+from omnigent.server.routes.sessions import routes_elicitations, routes_events
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
@@ -879,6 +881,8 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
         ("Bash", None, "owner"),
         ("Bash", "default", "editor"),
         ("Bash", "default", "editor-url"),
+        ("Bash", "default", "owner-race"),
+        ("Bash", "default", "non-role-url"),
     ],
 )
 async def test_permission_request_hook_auto_mode_round_trip(
@@ -887,8 +891,12 @@ async def test_permission_request_hook_auto_mode_round_trip(
     permission_mode: str | None,
     answerer: str,
     db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from omnigent.factory.role_launch import ROLE_PERSON_PERMISSION_LABEL_KEY
+    from omnigent.factory.role_launch import (
+        ROLE_PERSON_PERMISSION_LABEL_KEY,
+        role_person_permission_labels,
+    )
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -899,7 +907,8 @@ async def test_permission_request_hook_auto_mode_round_trip(
     agent = await create_test_agent(client, "test-permission-auto-mode")
     session_id = await _create_session(client, agent["id"])
     store = SqlAlchemyConversationStore(db_uri)
-    role = tool_name == "Bash" and permission_mode == "default"
+    editor = answerer.startswith("editor")
+    role = tool_name == "Bash" and permission_mode == "default" and answerer != "non-role-url"
     if role:
         store.set_labels(
             session_id,
@@ -908,7 +917,10 @@ async def test_permission_request_hook_auto_mode_round_trip(
                 "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
             },
         )
-    if answerer != "owner":
+        store.update_conversation(
+            session_id, terminal_launch_args=["--permission-mode", "default"]
+        )
+    if editor:
         permissions = SqlAlchemyPermissionStore(db_uri)
         permissions.ensure_user("editor@example.test")
         permissions.grant("editor@example.test", session_id, LEVEL_EDIT)
@@ -926,9 +938,19 @@ async def test_permission_request_hook_auto_mode_round_trip(
 
     event = await drain_task
     assert event["params"]["allow_auto_mode"] is True
-    if answerer != "owner":
+    owner_calls: list[str] = []
+
+    def record_owner(*args: Any, **kwargs: Any) -> bool:
+        if answerer == "owner-race" and not owner_calls:
+            store.set_labels(session_id, role_person_permission_labels(before, "plan"))
+        owner_calls.append(session_id)
+        return is_session_owner(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_is_session_owner", record_owner)
+    monkeypatch.setattr(routes_elicitations, "_is_session_owner", record_owner)
+    if editor:
         client.headers["X-Forwarded-Email"] = "editor@example.test"
-    if answerer == "editor-url":
+    if answerer.endswith("-url"):
         verdict = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
             json={"action": "accept", "content": {"allow_auto_mode": True}},
@@ -937,7 +959,19 @@ async def test_permission_request_hook_auto_mode_round_trip(
         verdict = await _post_approval(
             client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
         )
+    if answerer == "owner-race":
+        assert verdict.status_code == 409, verdict.text
+        conflicted = store.get_conversation(session_id)
+        assert conflicted is not None
+        assert conflicted.terminal_launch_args == before.terminal_launch_args
+        assert json.loads(conflicted.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "plan"
+        # Retry the still-pending prompt with the current snapshot to release its hook.
+        verdict = await _post_approval(
+            client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
+        )
     assert verdict.status_code == 202, verdict.text
+    if not role:
+        assert not owner_calls
     response = await hook_task
     assert response.status_code == 200, response.text
     assert response.json()["hookSpecificOutput"]["decision"] == {
@@ -946,8 +980,8 @@ async def test_permission_request_hook_auto_mode_round_trip(
     }
     saved = store.get_conversation(session_id)
     assert saved is not None
-    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == (role and answerer == "owner")
-    if role and answerer == "owner":
+    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == (role and not editor)
+    if role and not editor:
         assert json.loads(saved.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "auto"
         assert saved.terminal_launch_args == ["--permission-mode", "auto"]
     elif role:

@@ -541,7 +541,11 @@ class _RoleAgents:
                 return view
             try:
                 view["effective_permission_mode"] = role_saved_permission_mode(
-                    harness or "", saved, settings.get("permission_mode"), spec=spec
+                    harness or "",
+                    saved,
+                    settings.get("permission_mode"),
+                    spec=spec,
+                    refuse_unusable_pin=True,
                 )
             except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
                 return view

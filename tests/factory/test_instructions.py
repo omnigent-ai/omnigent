@@ -1032,18 +1032,37 @@ async def test_role_init_reapplies_saved_mode(
             identities.update_identity(
                 project_id, role.id, actor_user_id=None, agent_id=agent.id, session_overrides={}
             )
-            store.update_conversation(
-                session.id, terminal_launch_args=role_permission_args(harness, "default")
-            )
-            before = store.get_conversation(session.id)
-            with recorded_statements(engines=store_engines) as statements:
-                await initialize()
-            assert store.get_conversation(session.id) == before
-            assert not any(
-                sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
-                for sql in statements
-            )
-            assert sum("FROM agents" in sql for sql in statements) == 1
+            for saved_mode, stored_mode in ((None, "default"), ("plan", "auto")):
+                identities.update_identity(
+                    project_id,
+                    role.id,
+                    actor_user_id=None,
+                    session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                )
+                store.update_conversation(
+                    session.id, terminal_launch_args=role_permission_args(harness, stored_mode)
+                )
+                store.set_labels(
+                    session.id, {"omnigent.claude_native.launch_permission_mode": stored_mode}
+                )
+                before = store.get_conversation(session.id)
+                with recorded_statements(engines=store_engines) as statements:
+                    sent = await initialize()
+                saved = store.get_conversation(session.id)
+                assert saved is not None
+                if saved_mode is None:
+                    assert saved == before
+                    assert not any(
+                        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+                        for sql in statements
+                    )
+                else:
+                    assert saved.terminal_launch_args == role_permission_args(harness, "plan")
+                    assert saved.labels["omnigent.claude_native.launch_permission_mode"] == "plan"
+                    assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
+                        saved.terminal_launch_args
+                    )
+                assert sum("FROM agents" in sql for sql in statements) == 1
 
             cached = True
             for saved_mode, expected in ((None, "plan"), ("auto", "auto")):
