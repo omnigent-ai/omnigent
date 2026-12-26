@@ -42,6 +42,33 @@ def cleared_runner_receipt_value(
     return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
 
 
+_VOIDED_RECEIPT_PREFIX = "voided:"
+
+
+def voided_cleared_runner_receipt(token: str) -> str:
+    """The receipt value one launch attempt leaves behind; every check reads it as no receipt."""
+    return _VOIDED_RECEIPT_PREFIX + token
+
+
+def is_live_cleared_runner_receipt(value: str | None) -> bool:
+    """Whether a stored receipt label still claims its binding: not absent, empty or voided."""
+    return bool(value) and not value.startswith(_VOIDED_RECEIPT_PREFIX)
+
+
+@dataclass(frozen=True)
+class ClearedRunnerReceiptVoid:
+    """One launch attempt's void; only that attempt may put the replaced value back.
+
+    :param conversation: The session as read before the void; a restore requires its binding.
+    :param token: Unique to the attempt, stored as ``voided:<token>``.
+    :param replaced: The label value the void replaced, written back by a restore.
+    """
+
+    conversation: Conversation
+    token: str
+    replaced: str
+
+
 def has_cleared_runner_receipt(conversation: Conversation) -> bool:
     return (
         conversation.runner_id is None
@@ -2724,8 +2751,10 @@ class ConversationStore(ABC):
         del explicit_clear
         return conversation
 
-    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
-        """Invalidate an already-loaded receipt before claiming launch work."""
+    def invalidate_cleared_runner_receipt(
+        self, conversation: Conversation
+    ) -> ClearedRunnerReceiptVoid | None:
+        """Void an already-loaded receipt with a fresh token before claiming launch work."""
         enabled = self.cleared_runner_receipts_enabled
         if (
             conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
@@ -2733,6 +2762,11 @@ class ConversationStore(ABC):
             and enabled(conversation)
         ):
             raise NotImplementedError
+        return None
+
+    def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
+        """Put back what one refused attempt voided, if nothing has bound or moved since."""
+        del voided
         return False
 
     @abstractmethod

@@ -116,7 +116,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.host_registry import host_owner_scope, launch_admissions
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
@@ -130,6 +130,7 @@ from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
 from omnigent.server.project_session_cleanup import (
     invalidate_cleared_runner_receipt,
     project_fence_options,
+    restore_unlaunched_receipt,
 )
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
@@ -1363,8 +1364,14 @@ async def _run_fire_for_task(
     await recorder.check()
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
-        await invalidate_cleared_runner_receipt(deps.conversation_store, conv)
-        await dispatch(conv, effective)
+        with launch_admissions() as admitted:
+            voided = await invalidate_cleared_runner_receipt(deps.conversation_store, conv)
+            try:
+                await dispatch(conv, effective)
+            except Exception:
+                # No launch passed admission, so the kept session's receipt still holds.
+                await restore_unlaunched_receipt(deps.conversation_store, voided, admitted)
+                raise
     except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.

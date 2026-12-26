@@ -7,7 +7,7 @@ import hashlib
 import json
 import secrets
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -40,6 +40,7 @@ from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
     PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+    ClearedRunnerReceiptVoid,
     ConversationNotFoundError,
     ConversationStore,
     ProjectFenceOptions,
@@ -93,9 +94,22 @@ async def runner_binding_options(
 
 async def invalidate_cleared_runner_receipt(
     conversation_store: ConversationStore, member: Conversation
-) -> None:
+) -> ClearedRunnerReceiptVoid | None:
     if member.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY):
-        await asyncio.to_thread(conversation_store.invalidate_cleared_runner_receipt, member)
+        return await asyncio.to_thread(
+            conversation_store.invalidate_cleared_runner_receipt, member
+        )
+    return None
+
+
+async def restore_unlaunched_receipt(
+    conversation_store: ConversationStore,
+    voided: ClearedRunnerReceiptVoid | None,
+    admitted: Collection[str],
+) -> None:
+    """Undo a refused attempt's void unless one of its launches passed admission."""
+    if voided is not None and voided.conversation.id not in admitted:
+        await asyncio.to_thread(conversation_store.restore_cleared_runner_receipt, voided)
 
 
 # This prefix is already protected from client writes by older replicas.

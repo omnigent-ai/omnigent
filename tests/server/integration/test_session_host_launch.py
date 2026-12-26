@@ -540,6 +540,11 @@ async def _answer_runner_status_then_wait_for_launch(
         "split-inline-race",
         "split-host-race",
         "split-pending",
+        "relaunch-snapshot-race",
+        "split-relaunch-snapshot-race",
+        "scheduled-incompatible",
+        "revoid-race",
+        "split-revoid-race",
         "receipt-recheck",
         "split-receipt-recheck",
         "inline-archived",
@@ -562,12 +567,17 @@ async def _answer_runner_status_then_wait_for_launch(
     ],
 )
 async def test_inline_launch_binds_runner_and_returns_host(
-    runtime_init: None, db_uri: str, tmp_path: Path, binding: str
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    binding: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """The same live host receives evidence-enabled launches only while Factory is on."""
     factory_on = False
+    split = binding.startswith("split-")
     store = SqlAlchemyConversationStore(
-        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if binding.startswith("split-") else None
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if split else None
     )
     binding = binding.removeprefix("split-")
 
@@ -609,6 +619,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 project_id, actor_user_id=None, changes={"enabled": True}
             )
             store = app.state.factory.conversation_store
+            assert (store._conv_engine is not store._engine) is split
             if binding == "receipt-write-failed":
                 failed_receipt = False
 
@@ -638,6 +649,83 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
                 assert refused.status_code == 409, refused.text
                 assert refused.json()["error"]["cleanup_code"] == "runner_generation_missing"
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait()
+                return
+            if binding == "scheduled-incompatible":
+                from omnigent.runtime import get_agent_cache
+                from omnigent.server.scheduled import fire as fire_mod
+                from omnigent.server.scheduled.fire import FireDeps, build_run_now
+                from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+                    SqlAlchemyScheduledTaskStore,
+                )
+
+                # The fake host advertises no TCP egress, so admission refuses this agent.
+                route = {"name": "db", "host": "db.example.test", "port": 5432}
+                sandbox = {"type": "linux_bwrap", "tcp_egress": [route]}
+                tcp_agent = await create_test_agent(
+                    client,
+                    name="tcp-agent",
+                    terminals={
+                        "shell": {
+                            "command": "bash",
+                            "os_env": {"type": "caller_process", "sandbox": sandbox},
+                        }
+                    },
+                )
+                tasks = SqlAlchemyScheduledTaskStore(db_uri)
+                task = tasks.create(
+                    uuid4().hex,
+                    "Nightly",
+                    "Run the checks",
+                    "FREQ=DAILY",
+                    None,
+                    tcp_agent["id"],
+                    "UTC",
+                    host_id=_HOST_ID,
+                    workspace=_WORKSPACE,
+                    project_id=project_id,
+                )
+                deps = FireDeps(
+                    scheduled_task_store=tasks,
+                    agent_store=app.state.agent_store,
+                    conversation_store=store,
+                    permission_store=app.state.permission_store,
+                    host_store=app.state.host_store,
+                    host_registry=app.state.host_registry,
+                    agent_cache=get_agent_cache(),
+                    runner_router=app.state.runner_router,
+                    tunnel_registry=app.state.tunnel_registry,
+                    app_state=app.state,
+                    project_store=projects,
+                    single_user_owner=None,
+                )
+                responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+                try:
+                    assert await build_run_now(deps)(0, task.id)
+                    await asyncio.wait_for(
+                        asyncio.gather(*fire_mod._PENDING_FIRES), timeout=budget(30)
+                    )
+                    (run,), _cursor = tasks.list_runs(task.id)
+                    assert (run.status, run.error_code) == ("failed", "launch_failed")
+                    assert "does not advertise TCP egress support" in caplog.text
+                    (session_id,) = store.list_project_conversation_ids_page(project_id)
+                    kept = store.get_conversation(session_id)
+                    assert kept.host_id == _HOST_ID and kept.runner_id is None
+                    assert has_cleared_runner_receipt(kept) and not responder.done()
+                finally:
+                    responder.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await responder
+                cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                assert cleaned.status_code == 200, cleaned.text
+                deleted = await client.delete(
+                    f"/v1/projects/{project_id}", params={"require_session_cleanup": "true"}
+                )
+                assert deleted.status_code == 200, deleted.text
+                history = await client.get(f"/v1/sessions/{session_id}")
+                assert history.status_code == 200, history.text
+                assert history.json()["archived"] and history.json().get("project_id") is None
                 await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                 await comm.wait()
                 return
@@ -723,6 +811,26 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                     return
+                if binding == "revoid-race":
+                    from omnigent.stores.conversation_store import voided_cleared_runner_receipt
+
+                    first = store.invalidate_cleared_runner_receipt(created)
+                    # A concurrent attempt re-voids before the first one's refusal restores.
+                    second = store.invalidate_cleared_runner_receipt(
+                        store.get_conversation(created.id)
+                    )
+                    assert first is not None and second is not None
+                    assert not store.restore_cleared_runner_receipt(first)
+                    current = store.get_conversation(created.id)
+                    assert current.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == (
+                        voided_cleared_runner_receipt(second.token)
+                    )
+                    refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                    assert refused.status_code == 409, refused.text
+                    assert refused.json()["error"]["cleanup_code"] == "runner_generation_missing"
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                    return
                 if binding == "never-launched":
                     cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
                     assert cleaned.status_code == 200, cleaned.text
@@ -731,6 +839,47 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                     return
+            if binding == "relaunch-snapshot-race":
+                from omnigent.server.routes._sessions.helpers import _relaunch_locks
+                from omnigent.server.routes.sessions import _launch_runner_on_host
+
+                lock = _relaunch_locks.setdefault(created.id, asyncio.Lock())
+                responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+                launch = None
+                try:
+                    async with lock:
+                        launch = asyncio.create_task(
+                            _launch_runner_on_host(
+                                created,
+                                store,
+                                app.state.host_registry,
+                                app.state.host_registry.get(_HOST_ID),
+                            )
+                        )
+                        await asyncio.sleep(0)
+                        assert not launch.done()
+                        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                        assert cleaned.status_code == 200, cleaned.text
+                        deleted = await client.delete(
+                            f"/v1/projects/{project_id}",
+                            params={"require_session_cleanup": "true"},
+                        )
+                        assert deleted.status_code == 200, deleted.text
+                    attempt = await asyncio.wait_for(launch, timeout=budget(10))
+                    assert attempt.error_code == "session_binding_changed"
+                    current = store.get_conversation(created.id)
+                    assert current.archived and current.project_id is None
+                    assert current.runner_id is None and not responder.done()
+                finally:
+                    if launch is not None:
+                        launch.cancel()
+                        await asyncio.gather(launch, return_exceptions=True)
+                    responder.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await responder
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                return
             if binding.endswith("-admission-archived"):
                 before: Conversation | None = None
                 frames: list[HostFrame] = []
@@ -892,7 +1041,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     # A stale host-placement result must not recreate a voided receipt.
                     await asyncio.to_thread(store.record_cleared_runner_receipt, created)
                     pending = await asyncio.to_thread(store.get_conversation, session_id)
-                    assert pending.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""
+                    assert pending.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY].startswith("voided:")
                     refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
                     assert refused.status_code == 409, refused.text
                     assert refused.json()["error"]["cleanup_code"] == "runner_generation_missing"

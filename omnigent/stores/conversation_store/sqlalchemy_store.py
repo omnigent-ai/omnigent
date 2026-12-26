@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext, suppress
@@ -180,6 +181,7 @@ from omnigent.stores.conversation_store import (
     STUCK_LABEL_KEY,
     STUCK_NOTIFIED_LABEL_KEY,
     BoundedSessionOwner,
+    ClearedRunnerReceiptVoid,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
@@ -205,9 +207,11 @@ from omnigent.stores.conversation_store import (
     StartupAttemptSuperseded,
     cleared_runner_receipt_value,
     family_pinned_label_key,
+    is_live_cleared_runner_receipt,
     pending_input_is_waiting,
     pinned_label_key,
     runner_seen_is_fresh,
+    voided_cleared_runner_receipt,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -882,6 +886,19 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     reject_recovery_labels(updates)
     # Clamp by characters, matching PostgreSQL ``VARCHAR(n)`` semantics.
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
+
+
+def _receipt_withdrawn(value: str | None) -> bool:
+    """Whether a launch already withdrew the receipt, so only an explicit clear records it."""
+    return value is not None and not is_live_cleared_runner_receipt(value)
+
+
+def _settle_voided_receipt(session: Session, conversation_id: str, value: str | None) -> None:
+    """Empty a voided receipt as its session binds, so no earlier attempt can restore it."""
+    if value and not is_live_cleared_runner_receipt(value):
+        _upsert_prepared_labels(
+            session, conversation_id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""}, now_epoch()
+        )
 
 
 def _upsert_labels(
@@ -9044,7 +9061,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             or (
                 not explicit_clear
                 and (
-                    conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == ""
+                    _receipt_withdrawn(conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY))
                     or conversation.labels.get(STARTUP_LABEL) == "pending"
                 )
             )
@@ -9052,8 +9069,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             or not enabled(conversation)
         ):
             return conversation
-        if self._change_cleared_runner_receipt(
-            conversation, clear=False, explicit_clear=explicit_clear
+        if (
+            self._change_cleared_runner_receipt(conversation, explicit_clear=explicit_clear)
+            is not None
         ):
             return replace(
                 conversation,
@@ -9069,25 +9087,105 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return conversation
 
-    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
+    def invalidate_cleared_runner_receipt(
+        self, conversation: Conversation
+    ) -> ClearedRunnerReceiptVoid | None:
         enabled = self.cleared_runner_receipts_enabled
         if (
             not conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
             or enabled is None
             or not enabled(conversation)
         ):
-            return False
+            return None
         return self._invalidate_cleared_runner_receipt(conversation)
 
-    def _invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
-        if not self._change_cleared_runner_receipt(conversation, clear=True):
+    def _invalidate_cleared_runner_receipt(
+        self, conversation: Conversation
+    ) -> ClearedRunnerReceiptVoid:
+        token = secrets.token_hex(16)
+        replaced = self._change_cleared_runner_receipt(conversation, void_token=token)
+        if replaced is None:
             raise ValueError("The session binding or archive state changed; retry the request")
-        return True
+        return ClearedRunnerReceiptVoid(conversation, token, replaced)
+
+    def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
+        enabled = self.cleared_runner_receipts_enabled
+        if enabled is None or not enabled(voided.conversation):
+            return False
+        try:
+            return self._restore_cleared_runner_receipt(voided)
+        except Exception:
+            _logger.warning(
+                "Could not restore cleared-runner receipt for session %s",
+                voided.conversation.id,
+                exc_info=True,
+            )
+            return False
+
+    def _restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
+        expected = voided.conversation
+
+        def write(metadata: Session) -> bool:
+            meta = metadata.get(
+                SqlConversationMetadata,
+                (current_workspace_id(), expected.id),
+                with_for_update=True,
+            )
+            # A bind, move or unfile since the void voids any claim the receipt made.
+            if meta is None or (
+                meta.host_id,
+                meta.runner_id,
+                meta.project_id,
+                meta.workspace,
+                meta.git_branch,
+            ) != (
+                expected.host_id,
+                None,
+                expected.project_id,
+                expected.workspace,
+                expected.git_branch,
+            ):
+                return False
+            with self._profile_label_session(
+                metadata, operation="restore_cleared_runner_receipt"
+            ) as labels:
+                row = labels.get(
+                    SqlConversation, (current_workspace_id(), expected.id), with_for_update=True
+                )
+                if row is None or row.archived:
+                    return False
+                # A later attempt's void replaced this token, so its own restore decides.
+                result = cast(
+                    _RowCountResult,
+                    labels.execute(
+                        update(SqlConversationLabel)
+                        .where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == expected.id,
+                            SqlConversationLabel.key == PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+                            SqlConversationLabel.value
+                            == voided_cleared_runner_receipt(voided.token),
+                        )
+                        .values(value=voided.replaced, updated_at=now_epoch())
+                    ),
+                )
+                return result.rowcount == 1
+
+        return run_write_transaction(
+            self._session_immediate, "restore_cleared_runner_receipt", write
+        )
 
     def _change_cleared_runner_receipt(
-        self, expected: Conversation, *, clear: bool, explicit_clear: bool = False
-    ) -> bool:
-        def write(metadata: Session) -> bool:
+        self,
+        expected: Conversation,
+        *,
+        void_token: str | None = None,
+        explicit_clear: bool = False,
+    ) -> str | None:
+        """Record the receipt, or void it with *void_token*; returns the replaced value."""
+        clear = void_token is not None
+
+        def write(metadata: Session) -> str | None:
             meta = metadata.get(
                 SqlConversationMetadata,
                 (current_workspace_id(), expected.id),
@@ -9106,7 +9204,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 expected.workspace,
                 expected.git_branch,
             ):
-                return False
+                return None
             with self._profile_label_session(
                 metadata, operation="change_cleared_runner_receipt"
             ) as labels:
@@ -9114,24 +9212,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversation, (current_workspace_id(), expected.id), with_for_update=True
                 )
                 if row is None or (clear and row.archived):
-                    return False
-                current = _fetch_labels(
+                    return None
+                previous = _fetch_labels(
                     labels, expected.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-                )
-                if (
-                    not clear
-                    and not explicit_clear
-                    and current.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == ""
-                ):
-                    return False
-                if clear:
-                    if current.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) != "":
-                        _upsert_labels(
-                            labels,
-                            expected.id,
-                            {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""},
-                            now_epoch(),
-                        )
+                ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+                if not clear and not explicit_clear and _receipt_withdrawn(previous):
+                    return None
+                if void_token is not None:
+                    _upsert_labels(
+                        labels,
+                        expected.id,
+                        {
+                            PROJECT_CLEANUP_CLEARED_LABEL_KEY: voided_cleared_runner_receipt(
+                                void_token
+                            )
+                        },
+                        now_epoch(),
+                    )
                 else:
                     _upsert_labels(
                         labels,
@@ -9146,17 +9243,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                         },
                         now_epoch(),
                     )
-                return True
+                return "" if previous is None else previous
 
         return run_write_transaction(
             self._session_immediate, "change_cleared_runner_receipt", write
         )
 
     def _after_runner_binding(self, conversation: Conversation) -> Conversation:
-        if not conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY):
+        if not is_live_cleared_runner_receipt(
+            conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        ):
             return conversation
         try:
-            if not self.invalidate_cleared_runner_receipt(conversation):
+            if (voided := self.invalidate_cleared_runner_receipt(conversation)) is None:
                 return conversation
         except ValueError:
             # A stale launch must not retain its claim after cleanup detached the session.
@@ -9174,7 +9273,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "reject_cleared_runner_bind", undo)
             raise
         return replace(
-            conversation, labels={**conversation.labels, PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""}
+            conversation,
+            labels={
+                **conversation.labels,
+                PROJECT_CLEANUP_CLEARED_LABEL_KEY: voided_cleared_runner_receipt(voided.token),
+            },
         )
 
     @contextmanager
@@ -9190,13 +9293,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             receipt = _fetch_labels(
                 labels, conversation_id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-            )
+            ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
             allowed = (
                 row is not None
                 and not row.archived
-                and not receipt.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+                and not is_live_cleared_runner_receipt(receipt)
             )
             yield allowed
+            if allowed:
+                _settle_voided_receipt(labels, conversation_id, receipt)
             if allowed and metadata is not labels:
                 # Keep the history lock until the guarded metadata claim commits.
                 metadata.commit()
@@ -9591,12 +9696,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         previous = expected_binding or expected_runner
         expected_project_id = self._live_binding_project(previous)
-        if (
-            previous is not None
+        own_void = (
+            self._invalidate_cleared_runner_receipt(previous)
+            if previous is not None
             and expected_project_id is not None
             and previous.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
-        ):
-            self._invalidate_cleared_runner_receipt(previous)
+            else None
+        )
 
         def write(session: Session) -> SqlConversationMetadata:
             meta = session.get(
@@ -9645,7 +9751,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     session.refresh(meta)
             return meta
 
-        meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
+        try:
+            meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
+        except ValueError:
+            # Refused under the row locks before binding, so no launch used this void.
+            if own_void is not None:
+                self.restore_cleared_runner_receipt(own_void)
+            raise
         with self._conv_session("replace_runner_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))
             if ap_row is None:
@@ -10256,15 +10368,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                         (current_workspace_id(), conversation_id),
                         with_for_update=True,
                     )
+                    receipt = _fetch_labels(
+                        labels, conversation_id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
+                    ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
                     if (
                         meta.project_id != expected_project_id
                         or row is None
                         or row.archived
-                        or _fetch_labels(
-                            labels, conversation_id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
-                        ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+                        or is_live_cleared_runner_receipt(receipt)
                     ):
                         raise ValueError("The session binding or archive state changed; retry")
+                    if runner_id is not None:
+                        _settle_voided_receipt(labels, conversation_id, receipt)
                 saved = profile_from_labels(
                     _fetch_labels(labels, conversation_id, keys=PROFILE_LABEL_KEYS)
                 )

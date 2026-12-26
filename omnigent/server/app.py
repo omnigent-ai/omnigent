@@ -4021,6 +4021,8 @@ def create_app(
         generation: str | None,
         allow_unbound: bool,
         transfer_from_host_id: str | None,
+        *,
+        require_host: Callable[[], None] | None = None,
     ) -> None:
         """Authorize the launch and validate its host against the saved agent."""
         if host_store is not None:
@@ -4036,13 +4038,15 @@ def create_app(
         from omnigent.server.runtime_compatibility import require_session_runtime_support
 
         connection = host_registry.get(host_id)
-        if connection is not None:
-            conv = conversation_store.get_conversation(session_id)
-            if conv is not None:
-                try:
-                    conversation_store.invalidate_cleared_runner_receipt(conv)
-                except ValueError as exc:
-                    raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        conv = conversation_store.get_conversation(session_id) if connection is not None else None
+        voided = None
+        if conv is not None:
+            try:
+                voided = conversation_store.invalidate_cleared_runner_receipt(conv)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        try:
+            if connection is not None and conv is not None:
                 require_session_runtime_support(
                     conv,
                     connection.hello.capabilities,
@@ -4050,6 +4054,13 @@ def create_app(
                     agent_store=agent_store,
                     agent_cache=agent_cache,
                 )
+            if require_host is not None:
+                require_host()
+        except BaseException:
+            # Refused before any bind or launch frame, so the receipt still holds.
+            if voided is not None:
+                conversation_store.restore_cleared_runner_receipt(voided)
+            raise
 
     host_registry.launch_authorizer = _admit_host_launch
     app.state.agent_store = agent_store
@@ -4448,6 +4459,17 @@ def create_app(
             allow_unbound: bool = False,
             transfer_from_host_id: str | None = None,
         ) -> None:
+            def require_profiled_host() -> None:
+                host = host_store.get_host(host_id)
+                sandbox_profiles.require_session_host(
+                    session_id,
+                    host_id,
+                    bind=not allow_unbound and transfer_from_host_id is None,
+                    sandbox_provider=host.sandbox_provider if host is not None else None,
+                    user_id=host.user_id if host is not None else None,
+                    host=host,
+                )
+
             _admit_host_launch(
                 host_id,
                 session_id,
@@ -4455,15 +4477,7 @@ def create_app(
                 generation,
                 allow_unbound,
                 transfer_from_host_id,
-            )
-            host = host_store.get_host(host_id)
-            sandbox_profiles.require_session_host(
-                session_id,
-                host_id,
-                bind=not allow_unbound and transfer_from_host_id is None,
-                sandbox_provider=host.sandbox_provider if host is not None else None,
-                user_id=host.user_id if host is not None else None,
-                host=host,
+                require_host=require_profiled_host,
             )
 
         host_registry.launch_authorizer = admit_profiled_launch

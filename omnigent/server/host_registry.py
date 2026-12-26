@@ -75,6 +75,29 @@ _logger = logging.getLogger(__name__)
 _expected_host_owner: ContextVar[AccountAuthority | None] = ContextVar(
     "expected_host_owner", default=None
 )
+# Sessions whose runner launch passed admission within the current launch attempt.
+_admitted_launch_sessions: ContextVar[set[str] | None] = ContextVar(
+    "admitted_launch_sessions", default=None
+)
+
+
+@contextmanager
+def launch_admissions() -> Iterator[set[str]]:
+    """Collect the sessions this attempt admitted a launch for; nested attempts share one set.
+
+    Admission precedes every runner bind and launch frame, so a session absent from the
+    set had no launch from this attempt or the tasks it started.
+    """
+    admitted = _admitted_launch_sessions.get()
+    if admitted is not None:
+        yield admitted
+        return
+    admitted = set()
+    token = _admitted_launch_sessions.set(admitted)
+    try:
+        yield admitted
+    finally:
+        _admitted_launch_sessions.reset(token)
 
 
 @contextmanager
@@ -1199,6 +1222,8 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
+        if (admitted := _admitted_launch_sessions.get()) is not None:
+            admitted.add(session_id)
 
     def send_text(self, conn: HostConnection, data: str) -> None:
         """Enqueue a text frame for sending to the host.

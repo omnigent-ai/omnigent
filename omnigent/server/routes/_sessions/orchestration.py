@@ -204,7 +204,12 @@ from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
-from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.host_registry import (
+    HostConnection,
+    HostRegistry,
+    RunnerExitReports,
+    launch_admissions,
+)
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
     _spec_routes_its_own_harness,
@@ -215,6 +220,7 @@ from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
+    ManagedLaunch,
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
@@ -253,6 +259,7 @@ from omnigent.server.project_session_cleanup import (
     invalidate_cleared_runner_receipt,
     project_fence_options,
     query_session_stop_status,
+    restore_unlaunched_receipt,
     runner_binding_options,
     runner_stop_receipt_host,
 )
@@ -366,6 +373,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
+    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -593,6 +601,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    ClearedRunnerReceiptVoid,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SessionActivity,
@@ -7623,6 +7632,8 @@ async def _maybe_relaunch_managed_sandbox(
         return False
     if conv.host_id is None:
         return False
+    voided: ClearedRunnerReceiptVoid | None = None
+    admitted: set[str] = set()
     # Opened before the first await: a launch that succeeds leaves the tracker, so
     # only the watch tells "no launch" from "one finished while this request waited".
     with tracker.watch(session_id) as watch:
@@ -7654,8 +7665,11 @@ async def _maybe_relaunch_managed_sandbox(
             # wake meanwhile; join it, even once it has finished, rather than start another.
             launch = watch.joinable()
             if launch is None:
-                await invalidate_cleared_runner_receipt(conversation_store, conv)
+                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
                 launch = watch.joinable()
+                if launch is not None:
+                    # Another flight's launches are not this request's to judge.
+                    voided = None
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
@@ -7663,40 +7677,52 @@ async def _maybe_relaunch_managed_sandbox(
         # uses (host_resume_supported). Both run in the background through this
         # same tracker, so the message parks on the rendezvous either way; only
         # the provision step differs.
-        if host_resume_supported(host, sandbox_config):
-            _kick_managed_wake(
-                session_id=session_id,
-                conv=conv,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                provider=host.sandbox_provider,
-                keyed_wake=keyed_wake,
-                # A wake no request started skips a running sandbox whose host is live elsewhere,
-                # unless the row may read online only through a tunnel this replica held.
-                skip_if_running=not (
-                    held_local_tunnel
-                    or (isinstance(request, Request) if request_driven is None else request_driven)
-                ),
-            )
-        else:
-            _kick_managed_relaunch(
-                session_id=session_id,
-                conv=conv,
-                host=host,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                keyed_wake=keyed_wake,
-            )
+        # The background launch inherits this attempt's admission record.
+        with launch_admissions() as admitted:
+            if host_resume_supported(host, sandbox_config):
+                _kick_managed_wake(
+                    session_id=session_id,
+                    conv=conv,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    provider=host.sandbox_provider,
+                    keyed_wake=keyed_wake,
+                    # A wake no request started skips a running sandbox whose host is live
+                    # elsewhere, unless the row may read online only through a tunnel this
+                    # replica held.
+                    skip_if_running=not (
+                        held_local_tunnel
+                        or (
+                            isinstance(request, Request)
+                            if request_driven is None
+                            else request_driven
+                        )
+                    ),
+                )
+            else:
+                _kick_managed_relaunch(
+                    session_id=session_id,
+                    conv=conv,
+                    host=host,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    keyed_wake=keyed_wake,
+                )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(
-            launch, conv, conversation_store, timeout_s=launch_wait_s
+        await _await_kicked_managed_launch(
+            launch,
+            conv,
+            conversation_store,
+            launch_wait_s=launch_wait_s,
+            voided=voided,
+            admitted=admitted,
         )
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
@@ -7708,32 +7734,41 @@ async def _maybe_relaunch_managed_sandbox(
     ):
         # This request joined a wake no request started, which left the running sandbox
         # alone, and still has no tunnel to it here: start the wake it would have started.
+        voided = None
         with tracker.watch(session_id) as watch:
             await _raise_if_managed_wake_misses_host_tunnel(
                 conv=conv, host=host, request=request, app_state=app_state
             )
             launch = watch.joinable()
             if launch is None:
-                await invalidate_cleared_runner_receipt(conversation_store, conv)
+                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
                 launch = watch.joinable()
+                if launch is not None:
+                    voided = None
         if launch is None:
-            _kick_managed_wake(
-                session_id=session_id,
-                conv=conv,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                provider=host.sandbox_provider,
-                keyed_wake=(
-                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
-                ),
-            )
+            with launch_admissions() as admitted:
+                _kick_managed_wake(
+                    session_id=session_id,
+                    conv=conv,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    provider=host.sandbox_provider,
+                    keyed_wake=(
+                        _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                    ),
+                )
             launch = tracker.get(session_id)
         if launch is not None:
-            await _await_settled_managed_launch(
-                launch, conv, conversation_store, timeout_s=launch_wait_s
+            await _await_kicked_managed_launch(
+                launch,
+                conv,
+                conversation_store,
+                launch_wait_s=launch_wait_s,
+                voided=voided,
+                admitted=admitted,
             )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
@@ -7761,6 +7796,30 @@ async def _maybe_relaunch_managed_sandbox(
             host_id=conv.host_id,
         )
     return True
+
+
+async def _await_kicked_managed_launch(
+    launch: ManagedLaunch,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    launch_wait_s: float | None,
+    voided: ClearedRunnerReceiptVoid | None,
+    admitted: set[str],
+) -> None:
+    """Wait for a managed launch; restore this request's void if it failed before admission.
+
+    A timed-out launch is still running, so its void stays.
+    """
+    try:
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
+        )
+    except ManagedLaunchWaitTimeoutError:
+        raise
+    except OmnigentError:
+        await restore_unlaunched_receipt(conversation_store, voided, admitted)
+        raise
 
 
 def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
@@ -8446,13 +8505,20 @@ async def _recover_side_chat_runner_via_source(
                     binding_options = await runner_binding_options(
                         getattr(app_state, "factory", None), side_chat
                     )
-                    await invalidate_cleared_runner_receipt(conversation_store, side_chat)
-                    await asyncio.to_thread(
-                        conversation_store.set_runner_id,
-                        side_chat.id,
-                        source.runner_id,
-                        **binding_options,
-                    )
+                    voided = await invalidate_cleared_runner_receipt(conversation_store, side_chat)
+                    # Joining the source's runner launches nothing, and a refusal binds nothing.
+                    try:
+                        bound = await asyncio.to_thread(
+                            conversation_store.set_runner_id,
+                            side_chat.id,
+                            source.runner_id,
+                            **binding_options,
+                        )
+                    except Exception:
+                        await restore_unlaunched_receipt(conversation_store, voided, ())
+                        raise
+                    if not bound:
+                        await restore_unlaunched_receipt(conversation_store, voided, ())
                     refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, side_chat.id
                     )
@@ -8983,6 +9049,7 @@ async def _run_managed_wake(
                 conversation_store,
                 host_registry,
                 host_conn,
+                **({"original_project_id": conv.project_id} if conv.project_id else {}),
             )
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"
