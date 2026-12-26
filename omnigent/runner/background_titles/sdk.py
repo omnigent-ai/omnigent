@@ -38,6 +38,16 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         )
         spawn_env.pop(f"{prefix}AGENT_NAME", None)
         spawn_env.pop(f"{prefix}BUNDLE_DIR", None)
+    elif context.harness == "pi":
+        spawn_env.update(
+            {
+                "HARNESS_PI_SKILLS_FILTER": json.dumps("none"),
+                "HARNESS_PI_CONTEXT_FILES": "false",
+                "HARNESS_PI_SYSTEM_PROMPT_MODE": "replace",
+            }
+        )
+        spawn_env.pop("HARNESS_PI_AGENT_NAME", None)
+        spawn_env.pop("HARNESS_PI_BUNDLE_DIR", None)
     else:
         spawn_env["HARNESS_CLAUDE_SDK_SKILLS_FILTER"] = json.dumps("none")
         spawn_env.pop("HARNESS_CLAUDE_SDK_AGENT_NAME", None)
