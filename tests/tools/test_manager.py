@@ -168,6 +168,26 @@ def _non_lifecycle_schemas(
     ]
 
 
+@pytest.mark.parametrize("async_enabled", [True, False])
+def test_session_create_points_to_the_delegate_skill_only_when_it_is_offered(
+    async_enabled: bool,
+) -> None:
+    """An in-process agent (claude-sdk) loads ``delegate``, which needs the inbox to collect."""
+    spec = _make_spec(spaces=False)
+    spec.spawn = True
+    spec.async_enabled = async_enabled
+    manager = ToolManager(spec)
+    [create] = [
+        schema["function"]
+        for schema in manager.get_tool_schemas()
+        if schema["function"]["name"] == "sys_session_create"
+    ]
+
+    assert ("Load the delegate skill" in create["description"]) is async_enabled
+    loaded = manager.call_tool("load_skill", json.dumps({"name": "delegate"}), _TEST_CTX)
+    assert ("# Delegate to Omnigent child sessions" in loaded) is async_enabled
+
+
 @pytest.mark.parametrize("peer_messaging", [True, False])
 @pytest.mark.parametrize("spawn", [True, False])
 def test_session_tools_are_registered_for_every_agent(

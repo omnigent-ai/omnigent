@@ -158,6 +158,22 @@ def test_memory_import_skill_loads_only_with_the_memory_tool_group(
         assert "not found" in result
 
 
+def test_an_agent_that_can_create_sessions_loads_the_delegate_skill(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    """Pi and other relayed harnesses load ``delegate`` whatever their host-skill filter."""
+    spec = AgentSpec(spec_version=1, skills_filter="none", spawn=True)
+
+    result = _execute_skill_tool(
+        "load_skill",
+        {"name": "delegate"},
+        agent_spec=spec,
+        runner_workspace=tmp_path,
+    )
+
+    assert "# Delegate to Omnigent child sessions" in result
+
+
 @pytest.mark.parametrize("name", ["example", "workflow"])
 def test_read_skill_file_resolves_host_scope_skill(
     tmp_path: Path,

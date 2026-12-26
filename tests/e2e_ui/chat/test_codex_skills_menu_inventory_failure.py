@@ -176,8 +176,9 @@ def test_failed_plugin_inventory_is_not_shown_as_an_empty_catalog(
     assert plugin_rows == 0, f"{observed}: a plugin skill was listed despite the failed inventory"
     assert api.status_code == 200, observed
     body = api.json()
-    # Framework skills do not come from Codex's inventory, and require the server feature.
-    expected = ["save-workflow", "workflow"] if workflows_enabled else []
+    # Framework skills do not come from Codex's inventory. Codex can create sessions, so
+    # it gets `delegate`; the workflow skills also need the server feature.
+    expected = ["delegate", *(["save-workflow", "workflow"] if workflows_enabled else [])]
     assert [skill["name"] for skill in body["skills"]] == expected, observed
     assert [w for w in body["warnings"] if _WARNING_ROW in w and _EXIT_SUMMARY in w], (
         f"{observed}: a failed plugin inventory was answered as a successful empty catalog"

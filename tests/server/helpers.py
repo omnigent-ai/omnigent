@@ -915,6 +915,7 @@ def build_agent_bundle(
     include_llm: bool = True,
     tool_groups: dict[str, bool] | None = None,
     os_env: dict[str, Any] | None = None,
+    spawn: bool = False,
 ) -> bytes:
     """
     Build a minimal valid agent bundle (tar.gz) for testing.
@@ -956,6 +957,7 @@ def build_agent_bundle(
         Set ``False`` for model-less harness tests.
     :param tool_groups: Optional ``tool_groups:`` block written verbatim,
         e.g. ``{"user_inbox": True}``. ``None`` omits it.
+    :param spawn: Whether to write ``spawn: true``, which lets the agent create sessions.
     :returns: A gzipped tar archive containing the generated
         ``config.yaml`` plus optional sub-agent and skill files.
     """
@@ -983,6 +985,8 @@ def build_agent_bundle(
         config["terminals"] = terminals
     if tool_groups is not None:
         config["tool_groups"] = tool_groups
+    if spawn:
+        config["spawn"] = True
     if executor is not None:
         config["executor"] = dict(executor)
         config["executor"].setdefault("config", {}).setdefault("harness", "claude-sdk")

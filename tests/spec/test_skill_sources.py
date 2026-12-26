@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -2061,6 +2063,31 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
             "sys_session_message",
         ):
             assert tool_name in skill.content
+
+
+def test_delegate_framework_skill_comes_with_every_tool_it_names(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``delegate`` is offered only to an agent that has the tools it tells the agent to call."""
+    from omnigent.tools.manager import ToolManager
+
+    groups = ToolGroupsConfig(memory=False, spaces=False)
+    spec = AgentSpec(spec_version=1, spawn=True, tool_groups=groups)
+
+    [skill] = framework_skills(spec)
+    assert skill.name == "delegate" and skill.user_invocable is True
+    monkeypatch.setenv("OMNIGENT_FEATURES", "")
+    named = set(re.findall(r"\bsys_[a-z_]+", skill.content))
+    assert {"sys_agent_list", "sys_session_create", "sys_read_inbox"} <= named
+    registered = {schema["function"]["name"] for schema in ToolManager(spec).get_tool_schemas()}
+    assert named <= registered
+    # Without the tool that creates the child, finds its agent, or collects its result.
+    for missing in (
+        replace(spec, spawn=False),
+        replace(spec, tool_groups=replace(groups, agent_discovery=False)),
+        replace(spec, async_enabled=False),
+    ):
+        assert framework_skills(missing) == []
 
 
 def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:

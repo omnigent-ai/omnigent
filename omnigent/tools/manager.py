@@ -586,7 +586,11 @@ class ToolManager:
         # explicit ``spawn: true`` grant — declaring tools.agents
         # alone only permits the specified sub-agent types.
         if self._spec.spawn:
-            self._tools[SysSessionCreateTool.name()] = SysSessionCreateTool()
+            from omnigent.spec.skill_sources import framework_skill_names
+
+            self._tools[SysSessionCreateTool.name()] = SysSessionCreateTool(
+                delegate_skill="delegate" in framework_skill_names(self._spec)
+            )
 
     def _register_session_tools(self) -> None:
         """Register framework-owned tools for the current session."""

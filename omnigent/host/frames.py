@@ -111,6 +111,8 @@ CAP_MEMORY_IMPORT_SKILL = "memory_import_skill"
 # The host's runners ship the ``orchestrator`` framework skill and the
 # ``sys_trigger_subscription_update`` tool, so the server may list the skill:
 CAP_ORCHESTRATOR_SKILL = "orchestrator_skill"
+# The host's runners ship the ``delegate`` framework skill, so the server may list it:
+CAP_DELEGATE_SKILL = "delegate_skill"
 # The host's runners keep the framework skills a session-init offers its session,
 # such as ``setup-project``, so the server may list them for that session:
 CAP_SESSION_SKILLS = "session_skills"
@@ -164,6 +166,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
     CAP_ORCHESTRATOR_SKILL,
+    CAP_DELEGATE_SKILL,
     CAP_SESSION_SKILLS,
     CAP_CHROME_PROFILE_SETUP,
     CAP_CHROME_PROFILE_SETUP_FLOW,
