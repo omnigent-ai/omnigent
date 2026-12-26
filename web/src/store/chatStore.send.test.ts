@@ -2093,6 +2093,51 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(errorCards()[0]).not.toHaveProperty("unansweredSend");
   });
 
+  it("says calmly that a send whose host connection is moving wasn't sent", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+    });
+    // The body the server sends once the fetch layer's re-address also missed.
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
+        return mockResponse(
+          {
+            error: {
+              code: "wrong_replica",
+              message:
+                "session runner re-tunnelled to another replica; resend with header " +
+                "X-Databricks-Omnigent-Slice-Key: a1b2c3d4e5f60718293a4b5c6d7e8f90",
+              slice_key_header: "X-Databricks-Omnigent-Slice-Key",
+              slice_key: "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+            },
+          },
+          { ok: false, status: 400 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+
+    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+
+    const state = useChatStore.getState();
+    expect(state.failedSendDraft).toMatchObject({
+      text: "summarize the deploy status",
+      serverRefused: true,
+    });
+    const notice =
+      "Not sent: the host's connection is moving to another server. Try again in a few seconds.";
+    expect(errorCards()).toEqual([
+      expect.objectContaining({
+        code: "wrong_replica",
+        level: "info",
+        title: notice,
+        message: notice,
+      }),
+    ]);
+    expect(latestActivityErrorState(state.blocks, null, state.sessionStatus)).not.toBe("error");
+  });
+
   it("still hands back a server-refused draft whose persisted item is in the transcript", async () => {
     const stableId = "e".repeat(32);
     useChatStore.setState({
