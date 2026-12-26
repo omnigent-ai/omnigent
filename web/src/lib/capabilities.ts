@@ -94,6 +94,7 @@ export type FeatureKey =
   | "floating_composer"
   | "factory_home_ideas"
   | "workspace_sidebar_v2"
+  | "google_docs"
   | "chrome_browser"
   | "spaces"
   | "pull_requests_v2"
