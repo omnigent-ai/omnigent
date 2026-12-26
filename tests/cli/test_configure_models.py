@@ -4733,6 +4733,7 @@ def test_copilot_menu_and_overview_flag_a_selected_provider_without_a_credential
     from rich.text import Text
 
     monkeypatch.delenv("ROUTER_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_ROUTER_KEY", raising=False)
     monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
     (isolated_config / "config.yaml").write_text(
         yaml.safe_dump(

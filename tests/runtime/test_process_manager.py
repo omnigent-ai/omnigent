@@ -103,6 +103,82 @@ async def test_get_client_respawns_only_when_model_changes(
 
 
 @pytest.mark.asyncio
+async def test_copilot_model_switch_replaces_the_client_with_the_resolved_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Copilot ``/model`` switch makes ``get_client`` close the old client and spawn a new one.
+
+    The Copilot executor keeps the model it was launched with over a per-turn
+    value, which is only safe because the respawn happens. The spawn env comes
+    from the runner's builder (so a provider alias is already a concrete id) and
+    only the subprocess boundary is faked.
+    """
+    from omnigent.runner.app import _build_spawn_env_from_spec
+    from omnigent.spec.types import AgentSpec, ExecutorSpec, ProviderAuth
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+        "      models:\n"
+        "        default: sonnet\n"
+        "        sonnet: claude-sonnet-4-6\n"
+        "        opus: claude-opus-4-8\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_KEY\n"
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="x",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "copilot"}, auth=ProviderAuth(name="router")
+        ),
+    )
+    pm = HarnessProcessManager()
+    pm._started = True
+    spawned_models: list[str | None] = []
+
+    async def _fake_spawn(conv: str, harness: str, env: dict[str, str] | None) -> _SubprocessEntry:
+        model = (env or {}).get(_model_env_key(harness))
+        spawned_models.append(model)
+        return _SubprocessEntry(
+            process=_AliveProc(),  # type: ignore[arg-type]  # stand-in process
+            client=httpx.AsyncClient(),
+            endpoint=_HarnessEndpoint(socket_path=Path("/tmp/fake-copilot.sock")),
+            harness=harness,
+            model=model,
+        )
+
+    async def _fake_close(entry: _SubprocessEntry) -> None:
+        await entry.client.aclose()
+
+    monkeypatch.setattr(pm, "_spawn_entry", _fake_spawn)
+    monkeypatch.setattr(pm, "_close_entry", _fake_close)
+
+    async def turn(model_override: str) -> httpx.AsyncClient:
+        env = _build_spawn_env_from_spec(spec, "copilot", model_override=model_override)
+        assert env is not None
+        return await pm.get_client("conv_copilot", "copilot", env=env)
+
+    sonnet = await turn("sonnet")
+    assert await turn("sonnet") is sonnet and not sonnet.is_closed  # same model: cache hit
+    opus = await turn("opus")  # alias -> alias
+    assert opus is not sonnet and sonnet.is_closed and not opus.is_closed
+    unlisted = await turn("vendor/unlisted-model")  # alias -> id the provider does not alias
+    assert unlisted is not opus and opus.is_closed and not unlisted.is_closed
+    # Each spawn carried the provider's concrete id, never the raw alias.
+    assert spawned_models == ["claude-sonnet-4-6", "claude-opus-4-8", "vendor/unlisted-model"]
+    await unlisted.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["qwen", "acp"])
 async def test_live_acp_model_change_keeps_process(
     monkeypatch: pytest.MonkeyPatch,

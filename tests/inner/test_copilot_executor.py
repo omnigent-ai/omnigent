@@ -1709,21 +1709,6 @@ async def test_compatible_provider_resumes_only_when_the_bearer_changes(
 
 
 @pytest.mark.asyncio
-async def test_compatible_provider_keeps_its_launch_model_over_a_per_turn_alias(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The launch model is already resolved against the provider's aliases."""
-    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
-    provider = CopilotProviderConfig(
-        type="anthropic", base_url="https://llm.example.com", auth_command="printf fixture-key"
-    )
-    ex = CopilotExecutor(model="claude-sonnet-4-6", provider=provider)
-    _ = [e async for e in ex.run_turn([_user("hi")], [], "SYS", ExecutorConfig(model="sonnet"))]
-    assert state["create_kwargs"][0]["model"] == "claude-sonnet-4-6"
-    await ex.close()
-
-
-@pytest.mark.asyncio
 async def test_compatible_provider_token_failure_names_the_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
