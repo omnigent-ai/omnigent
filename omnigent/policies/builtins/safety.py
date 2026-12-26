@@ -1175,6 +1175,7 @@ def role_automation_review(
     owner: str | None,
     fallback: Callable[[PolicyEvent], PolicyResponse],
     stored_task: Any = None,
+    active_project: Callable[[], Any] | None = None,
     automation_delete_review: bool = False,
 ) -> PolicyCallable:
     """Combine live Factory role authorization with requested delete consent."""
@@ -1227,7 +1228,11 @@ def role_automation_review(
         ):
             return fallback_review(event)
         try:
-            project = active_automation_project(factory, source)
+            project = (
+                active_project()
+                if active_project is not None
+                else active_automation_project(factory, source)
+            )
             if project is None:
                 return fallback_review(event)
             data = event.get("data")

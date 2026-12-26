@@ -69,7 +69,7 @@ def active_automation_project(factory: Any, source: Conversation, project: Any =
 
 
 def role_automation_default_project(
-    factory: Any, source: Conversation, arguments: Mapping[str, Any]
+    source: Conversation, arguments: Mapping[str, Any], active_project: Callable[[], Any]
 ) -> str | None:
     """A Factory role's create without a project files its runs into the role's project."""
     from omnigent.entities.scheduled_task import create_uses_default_automation_project
@@ -78,7 +78,7 @@ def role_automation_default_project(
         return None
     if not create_uses_default_automation_project(arguments):
         return None
-    project = active_automation_project(factory, source)
+    project = active_project()
     return project.id if project is not None else None
 
 

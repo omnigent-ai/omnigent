@@ -20,7 +20,7 @@ import uuid
 from collections import deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from functools import partial
+from functools import cache, partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import httpx
@@ -13868,6 +13868,7 @@ def _build_policy_engine_for_context(
         automation_kwargs["automation_factory"] = automation_factory
         automation_kwargs["automation_owner"] = automation_owner
         automation_kwargs["automation_task"] = ctx.automation_task
+        automation_kwargs["automation_project"] = ctx.automation_project
     if automation_delete_review:
         automation_kwargs["automation_delete_review"] = True
     engine = _build_policy_engine_from_spec(
@@ -17835,6 +17836,7 @@ async def _handle_mcp_tools_call(
     from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 
     automation_context: dict[str, Any] = {}
+    automation_project: Callable[[], Any] | None = None
     if automation_delete_review:
         automation_context["automation_delete_review"] = True
     if (
@@ -17849,14 +17851,18 @@ async def _handle_mcp_tools_call(
             }
         )
         if namespaced_name == "sys_scheduled_task_create" and isinstance(arguments, dict):
-            from omnigent.automation_permissions import role_automation_default_project
+            from omnigent.automation_permissions import (
+                active_automation_project,
+                role_automation_default_project,
+            )
 
+            # One activation read serves both this default and the role review.
+            automation_project = cache(
+                partial(active_automation_project, automation_context["automation_factory"], conv)
+            )
             # Before review, so the first call and its retry carry the same arguments.
             role_project = await asyncio.to_thread(
-                role_automation_default_project,
-                automation_context["automation_factory"],
-                conv,
-                arguments,
+                role_automation_default_project, conv, arguments, automation_project
             )
             if role_project is not None:
                 arguments = {**arguments, "project_id": role_project}
@@ -17930,6 +17936,7 @@ async def _handle_mcp_tools_call(
             automation_task=getattr(request.state, "automation_task", None)
             if request is not None
             else None,
+            automation_project=automation_project,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
@@ -17993,6 +18000,7 @@ async def _handle_mcp_tools_call(
             automation_task=getattr(request.state, "automation_task", None)
             if request is not None
             else None,
+            automation_project=automation_project,
             claude_sdk_preapproved=task_protocol == GUARDED_TASK_CHANGE_SDK_V1,
             content={"name": namespaced_name, "arguments": arguments},
             tool_name=namespaced_name,
