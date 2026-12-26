@@ -23552,6 +23552,19 @@
               "title": "Runner Id",
               "type": "string"
             }
+          },
+          {
+            "description": "Seconds to hold the answer while the runner is offline and has not exited, e.g. `5.0`; `0` answers at once.",
+            "in": "query",
+            "name": "wait",
+            "required": false,
+            "schema": {
+              "default": 0.0,
+              "maximum": 10.0,
+              "minimum": 0.0,
+              "title": "Wait",
+              "type": "number"
+            }
           }
         ],
         "responses": {
