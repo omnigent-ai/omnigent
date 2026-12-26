@@ -60,7 +60,7 @@ from ._errors import (
     ToolCallDenied,
 )
 from ._events import MCP_ELICITATION_METHOD, ElicitationRequest
-from ._query import QueryResult, QueryStream
+from ._query import AwaitTurnResult, QueryResult, QueryStream
 from ._server import LocalServer
 from ._session import Session
 from ._sessions import LaunchHost, RegisteredAgent, SessionsNamespace
@@ -87,6 +87,7 @@ __all__ = [
     "TERMINAL_TASK_STATUSES",
     "AgentCatalogEntry",
     "AnyBlock",
+    "AwaitTurnResult",
     "BlockContext",
     "BlockStream",
     "CompactionBlock",
