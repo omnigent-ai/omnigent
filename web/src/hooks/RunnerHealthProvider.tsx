@@ -29,17 +29,79 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { isTempConvId } from "@/store/chatStore";
 import { type RunnerHealthInput, useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSession } from "@/hooks/useSession";
 
+/**
+ * One liveness map that a reader subscribes to by session id, so publishing a
+ * map with one changed session re-renders only that session's readers.
+ */
+interface LivenessStore<V> {
+  get: (sessionId: string) => V | undefined;
+  subscribe: (sessionId: string, listener: () => void) => () => void;
+  publish: (next: Map<string, V>) => void;
+}
+
+function createLivenessStore<V>(initial: Map<string, V>): LivenessStore<V> {
+  let current = initial;
+  const listeners = new Map<string, Set<() => void>>();
+  return {
+    get: (sessionId) => current.get(sessionId),
+    subscribe(sessionId, listener) {
+      const forSession = listeners.get(sessionId) ?? new Set<() => void>();
+      forSession.add(listener);
+      listeners.set(sessionId, forSession);
+      return () => {
+        forSession.delete(listener);
+        if (forSession.size === 0) listeners.delete(sessionId);
+      };
+    },
+    publish(next) {
+      const previous = current;
+      if (previous === next) return;
+      current = next;
+      for (const [sessionId, forSession] of listeners) {
+        if (previous.get(sessionId) === next.get(sessionId)) continue;
+        for (const listener of forSession) listener();
+      }
+    },
+  };
+}
+
+/** Keep `store` holding `map`, telling only the readers whose session's value moved. */
+function usePublishedStore<V>(map: Map<string, V>): LivenessStore<V> {
+  const [store] = useState(() => createLivenessStore(map));
+  useLayoutEffect(() => store.publish(map), [store, map]);
+  return store;
+}
+
+function useStoredLiveness<V>(
+  store: LivenessStore<V>,
+  sessionId: string | undefined,
+): V | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => (sessionId ? store.subscribe(sessionId, listener) : () => {}),
+    [store, sessionId],
+  );
+  return useSyncExternalStore(subscribe, () => (sessionId ? store.get(sessionId) : undefined));
+}
+
+// The whole runner map, for registrants that look up many sessions at once.
 const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
-const HostHealthContext = createContext<Map<string, boolean | null>>(new Map());
+const RunnerOnlineStoreContext = createContext<LivenessStore<boolean>>(
+  createLivenessStore(new Map()),
+);
+const HostOnlineStoreContext = createContext<LivenessStore<boolean | null>>(
+  createLivenessStore(new Map()),
+);
 // Bound-host version per session, for the info popover's version footer.
 // Sourced from the `/health` poll only — that poll always covers the open
 // session (the only place the popover is shown), so the stream/sidebar
@@ -186,6 +248,8 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
   // Host version is poll-only: the version doesn't ride the sidebar stream,
   // and the popover that reads it only ever shows the open session, which is
   // always in the fallback poll set above.
+  const runnerOnlineStore = usePublishedStore(runnerHealth);
+  const hostOnlineStore = usePublishedStore(hostHealth);
   const hostVersion = useMemo(() => {
     const map = new Map<string, string | null>();
     for (const [id, liveness] of polledHealth) map.set(id, liveness.host_version);
@@ -195,9 +259,13 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
   return (
     <RunnerHealthRegistryContext.Provider value={register}>
       <RunnerHealthContext.Provider value={runnerHealth}>
-        <HostHealthContext.Provider value={hostHealth}>
-          <HostVersionContext.Provider value={hostVersion}>{children}</HostVersionContext.Provider>
-        </HostHealthContext.Provider>
+        <RunnerOnlineStoreContext.Provider value={runnerOnlineStore}>
+          <HostOnlineStoreContext.Provider value={hostOnlineStore}>
+            <HostVersionContext.Provider value={hostVersion}>
+              {children}
+            </HostVersionContext.Provider>
+          </HostOnlineStoreContext.Provider>
+        </RunnerOnlineStoreContext.Provider>
       </RunnerHealthContext.Provider>
     </RunnerHealthRegistryContext.Provider>
   );
@@ -205,10 +273,9 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
 
 // `undefined` = not yet polled. Callers must treat it as "unknown" and
 // not block — only `false` means "known offline, skip the request".
+// Each reader re-renders only when its own session's value changes.
 export function useSessionRunnerOnline(sessionId: string | undefined): boolean | undefined {
-  const map = useContext(RunnerHealthContext);
-  if (!sessionId) return undefined;
-  return map.get(sessionId);
+  return useStoredLiveness(useContext(RunnerOnlineStoreContext), sessionId);
 }
 
 /**
@@ -225,9 +292,7 @@ export function useSessionRunnerOnline(sessionId: string | undefined): boolean |
  * "host down".
  */
 export function useSessionHostOnline(sessionId: string | undefined): boolean | null | undefined {
-  const map = useContext(HostHealthContext);
-  if (!sessionId) return undefined;
-  return map.get(sessionId);
+  return useStoredLiveness(useContext(HostOnlineStoreContext), sessionId);
 }
 
 /**

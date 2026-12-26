@@ -715,3 +715,62 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
     _background_status(chat, 1, [_MONITOR_TASK])
     expect(_pill(page, 1)).to_have_attribute("aria-expanded", "false", timeout=10_000)
     expect(composer).to_have_value(draft)
+
+
+def test_disconnected_banner_follows_the_health_poll(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+) -> None:
+    """A runner that drops and returns updates the open chat on the next health polls."""
+    chat = chat_session_contract
+    chat.update_session(host_id=None)
+    chat.set_health(runner_online=True, host_online=None)
+    chat.seed_sidebar_sessions(["Another idle session"])
+    page.goto(chat.url)
+    chat.wait_for_stream()
+    banner = page.get_by_test_id("disconnected-indicator")
+    expect(page.get_by_label("Message the agent")).to_be_visible()
+    expect(banner).to_have_count(0)
+
+    chat.set_health(runner_online=False)
+    expect(banner).to_have_text("Agent disconnected — click to reconnect", timeout=25_000)
+
+    chat.set_health(runner_online=True)
+    expect(banner).to_have_count(0, timeout=25_000)
+
+
+def _row_offers_stop(page: Page, row: Locator) -> bool:
+    """Open the row's actions menu, report whether it lists Stop session, and close it."""
+    row.hover()
+    page.get_by_test_id("conversation-actions").first.click()
+    menu = page.get_by_role("menu")
+    expect(menu).to_be_visible()
+    offered = menu.get_by_test_id("stop-conversation").count() == 1
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    return offered
+
+
+def test_sidebar_stop_item_follows_the_health_poll(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+) -> None:
+    """The open session's sidebar row drops and restores Stop as polled liveness flips."""
+    chat = chat_session_contract
+    chat.update_session(runner_id="runner-live")
+    chat.set_health(runner_online=True, host_online=True)
+    page.goto(chat.url)
+    chat.wait_for_stream()
+    row = page.locator(f'a[href="/c/{chat.session_id}"]').first
+    expect(row).to_be_visible()
+    assert _row_offers_stop(page, row)
+
+    # The open session's /health poll runs every 10 s; retry the menu until it reflects each flip.
+    for runner_online in (False, True):
+        chat.set_health(runner_online=runner_online)
+        for _ in range(25):
+            if _row_offers_stop(page, row) is runner_online:
+                break
+            page.wait_for_timeout(1_000)
+        else:
+            raise AssertionError(f"Stop session never tracked runner_online={runner_online}")
