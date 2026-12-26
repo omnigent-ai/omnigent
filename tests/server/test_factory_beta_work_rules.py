@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -261,6 +262,9 @@ async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
     cleanup = work_rules_tools._replace_proposals
     monkeypatch.setattr(work_rules_tools, "_replace_proposals", lambda *_args: None)
     if same_moment:
+        # At one moment the id breaks the tie, so the later proposal gets the higher id.
+        ids = iter(("1" * 32, "2" * 32))
+        monkeypatch.setattr(work_rules_tools, "uuid4", lambda: SimpleNamespace(hex=next(ids)))
         monkeypatch.setattr(work_rules_tools.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     revision = await _revision(app, project)
     for _ in range(2):
@@ -268,7 +272,15 @@ async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
             client, session, "work_rules_set", _added_approval(revision, "Owner approval")
         )
         assert not error, output
+    # After the clock moves back, a proposal that sorts first replaces nothing and isn't kept.
+    monkeypatch.setattr(work_rules_tools, "uuid4", lambda: SimpleNamespace(hex="0" * 32))
+    monkeypatch.setattr(work_rules_tools.time, "time_ns", lambda: 1)
+    error, output = await _tool(
+        client, session, "work_rules_set", _added_approval(revision, "Owner approval")
+    )
+    assert error and "A later proposal from this session already exists" in output
     both = runtime.beta.list_docs(project, "work_rules_proposal").items
+    assert "0" * 32 not in {doc.key for doc in both}
     newer, older = sorted(both, key=proposal_order, reverse=True)
     other_id = "b" * 32
     _publish(app, project, other_id, {**older.payload, "source_session_id": "another-session"})
@@ -554,6 +566,64 @@ async def test_replaced_proposal_stays_unacceptable_after_failed_cleanup_and_exp
     assert (await client.get(f"{path}/{older.key}")).status_code == 404
     assert (await client.post(f"{path}/{older.key}/accept")).status_code == 404
     assert await _revision(app, project) == before
+
+
+@pytest.mark.asyncio
+async def test_later_proposal_stays_current_when_the_purge_and_it_overtake_a_publication(
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str
+) -> None:
+    app, client, project, session = await make("factory", opted_in=True)
+    beta, clock = _use_fake_clock(app, db_uri)
+    runtime = app.state.factory
+    await asyncio.to_thread(_lead, app, project, session)
+    before = await _revision(app, project)
+    error, output = await _tool(
+        client, session, "work_rules_set", _added_approval(before, "Owner approval")
+    )
+    assert not error, output
+    (expired,) = beta.list_docs(project, "work_rules_proposal").items
+    clock.now += 91 * 86_400  # The session's row is past its time to live, not yet purged.
+    shape = expired.payload
+    earlier, later = (
+        Doc(project, "work_rules_proposal", key * 32, {**shape, "proposed_ns": ns}, 0, None)
+        for key, ns in (("a", shape["proposed_ns"] + 1), ("b", shape["proposed_ns"] + 2))
+    )
+    script = {"armed": True, "calls": 0, "later_published": False}
+
+    def overtake(name: str) -> None:
+        real = getattr(beta, name)
+
+        def call(project_id: str, kind: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            result = real(project_id, kind, key, *args, **kwargs)
+            if not script["armed"] or kind != "work_rules_current":
+                return result
+            script["armed"] = False
+            script["calls"] += 1
+            if script["calls"] == 1:
+                # The purge deletes the expired row once the earlier publication has looked.
+                beta.purge_steps()[0]()
+            elif name == "get_doc" and result is None:
+                work_rules_tools._publish(runtime, project, later)
+                script["later_published"] = True
+            script["armed"] = True
+            return result
+
+        monkeypatch.setattr(beta, name, call)
+
+    for name in ("put_doc", "update_doc", "get_doc"):
+        overtake(name)
+    assert await asyncio.to_thread(work_rules_tools._publish, runtime, project, earlier)
+    script["armed"] = False
+    assert beta.get_doc(project, "work_rules_proposal", expired.key) is None
+    if not script["later_published"]:
+        _publish(app, project, later.key, later.payload)
+    named = beta.get_doc(project, "work_rules_current", session)
+    assert named is not None and named.payload["id"] == later.key
+    path = f"/v1/projects/{project}/factory/work-rules-proposals"
+    assert (await client.get(f"{path}/{earlier.key}")).json()["state"] == "replaced"
+    assert (await client.post(f"{path}/{earlier.key}/accept")).status_code == 409
+    assert await _revision(app, project) == before
+    assert (await client.get(f"{path}/{later.key}")).json()["state"] == "pending"
 
 
 @pytest.mark.asyncio

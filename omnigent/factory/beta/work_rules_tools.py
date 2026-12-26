@@ -248,33 +248,37 @@ def _replaced_by(named: dict[str, Any] | None, doc: Doc) -> str | None:
 
 def _publish(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> bool:
     """Save *doc*, then name it its session's current proposal, which replaces older ones
-    in one row. A failed save leaves the current one waiting; ``False`` when gated off."""
+    in one row. A failed save leaves the current one waiting, and a proposal that can't be
+    named is deleted with an error; ``False`` when gated off."""
     if not runtime.beta.put_doc(project_id, "work_rules_proposal", doc.key, doc.payload):
         return False
     try:
-        _name_current(runtime, project_id, doc)
+        named = _name_current(runtime, project_id, doc)
     except Exception:
         _delete_proposal(runtime, project_id, doc.key)
         raise
+    if not named:
+        _delete_proposal(runtime, project_id, doc.key)
+        raise OmnigentError(
+            "A later proposal from this session already exists, so this one wasn't saved",
+            code=ErrorCode.CONFLICT,
+        )
     return True
 
 
-def _name_current(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> None:
+def _name_current(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> bool:
+    """Name *doc* its session's current proposal unless a later one is, in one locked
+    write that also covers a missing or unreadable row."""
     session_id, order = doc.payload["source_session_id"], proposal_order(doc)
     named = {"v": 1, "proposed_ns": order[0], "id": order[1], "waiting": True}
-    if runtime.beta.put_doc(project_id, _CURRENT, session_id, named, insert_only=True):
-        return
-    if runtime.beta.update_doc(
+    return runtime.beta.update_doc(
         project_id,
         _CURRENT,
         session_id,
         lambda existing: named if _named_order(existing) < order else None,
         renew=True,
-    ):
-        return
-    if runtime.beta.get_doc(project_id, _CURRENT, session_id) is None:
-        # Purged since the insert, or unreadable.
-        runtime.beta.put_doc(project_id, _CURRENT, session_id, named)
+        create=named,
+    )
 
 
 def _set_waiting(runtime: "FactoryRuntime", project_id: str, doc: Doc, waiting: bool) -> bool:

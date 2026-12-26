@@ -1376,19 +1376,25 @@ class SqlAlchemyBetaFactoryStore:
         *,
         matches: Callable[[dict[str, Any]], bool] | None = None,
         renew: bool = False,
+        create: dict[str, Any] | None = None,
     ) -> bool:
         """Change an existing payload under its row lock, keeping its original expiry
         unless ``renew`` restarts its kind's time to live from now.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
-        left untouched. Returns whether it changed a document; False when gated off.
+        left untouched, unless ``create`` is written in their place in the same
+        transaction. Returns whether it wrote a document; False when gated off.
         ``matches`` compares the current payload under the same lock before changing it.
+
+        :raises BetaCapError: When ``create`` would pass a cap. Don't retry it in a loop.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
         _refuse_paired(kind)
+        if create is not None:
+            _require_version(create)
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
@@ -1398,7 +1404,15 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
-                return False
+                if create is None:
+                    return False
+                # A concurrent insert of this key replays the transaction, which then
+                # finds that row and runs the change against it.
+                exists = current is not None
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, create, exists=exists
+                )
+                return True
             if matches is not None and not matches(current):
                 return False
             changed = change(current)
