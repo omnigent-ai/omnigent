@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 // Guards real PDF annotation permissions, replacement lifetimes and project submissions.
 import { factoryKeys } from "@/lib/factoryApi";
+import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import type * as OpenLinkInAppModule from "@/lib/openLinkInApp";
 import { serve, mount, comment } from "@/projectHome/projectFileViewerTestUtils";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { useEffect, useRef, type ReactNode } from "react";
@@ -13,6 +15,10 @@ vi.hoisted(() => {
 const { renderedPdfFiles, pdfText } = vi.hoisted(() => ({
   renderedPdfFiles: [] as unknown[],
   pdfText: { value: "Selected PDF text", elementBoundary: false },
+}));
+vi.mock("@/lib/openLinkInApp", async (importOriginal) => ({
+  ...(await importOriginal<typeof OpenLinkInAppModule>()),
+  followLinkWithPopupFallback: vi.fn((event: Event) => event.preventDefault()),
 }));
 vi.mock("react-pdf", () => ({
   pdfjs: { GlobalWorkerOptions: {} },
@@ -138,6 +144,25 @@ it.each([1, 2])("gates workspace PDF annotations with HTTP permission level=%s",
   selectPdfRange(text, [new DOMRect(10, 20, 100, 15)]);
   const add = screen.queryByRole("button", { name: "Add comment" });
   expect(add !== null).toBe(level === 2);
+});
+
+it.each([
+  ["session", <PdfViewer key="session" data={data} conversationId="session" />, "session"],
+  ["project", <PdfDocumentViewer key="project" data={data} canComment={false} />, undefined],
+])("sends %s PDF web link clicks through the shared link handler", async (_, viewer, session) => {
+  await serve();
+  mount(viewer);
+  const page = (await screen.findByText("Selected PDF text")).closest("[data-page-number]")!;
+  page.insertAdjacentHTML(
+    "beforeend",
+    '<div class="annotationLayer"><a href="https://review.example.test/pulls/1">Open pull request</a></div>',
+  );
+  fireEvent.click(screen.getByText("Open pull request"));
+  expect(followLinkWithPopupFallback).toHaveBeenCalledWith(
+    expect.objectContaining({ type: "click" }),
+    "https://review.example.test/pulls/1",
+    session,
+  );
 });
 
 it.each([
