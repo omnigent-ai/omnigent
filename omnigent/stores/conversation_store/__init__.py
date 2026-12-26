@@ -18,6 +18,7 @@ from omnigent.entities import (
     ConversationItem,
     NewConversationItem,
     PagedList,
+    SessionPermission,
 )
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
@@ -91,10 +92,24 @@ class DeliveryClaim:
 
 @dataclass(frozen=True)
 class BoundedSessionOwner:
-    """Owner resolution from a bounded grant scan."""
+    """Owner resolution and the reusable prefix of a bounded grant scan."""
 
     user_id: str | None
     complete: bool
+    grants: tuple[SessionPermission, ...] | None = None
+    cursor_viewer: str | None = None
+    cursor_granted: bool | None = None
+
+
+@dataclass(frozen=True)
+class SessionListCursor:
+    """A cursor's owner anchor and ordering values from one conversation read."""
+
+    id: str
+    root_conversation_id: str
+    created_at: float
+    updated_at: float
+    tiebreaker: str | int
 
 
 # Pending inputs share the item store, but are not harness transcript history yet.
@@ -1232,6 +1247,11 @@ class ConversationStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        """Read a list cursor's root and ordering values without loading metadata."""
+        ...
+
     def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
         """Return where the session sits, or ``None`` if it does not exist.
 
@@ -1711,6 +1731,8 @@ class ConversationStore(ABC):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1725,6 +1747,10 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param before: Cursor conversation ID; return conversations
             appearing before this one in sort order.
+        :param cursor_positions: Already-read cursor projections from this request.
+            None keeps the raw-cursor order; any mapping, even empty, validates cursors
+            before prefetching.
+        :param cursor_grants: Bounded grant snapshots already read for cursor sessions.
         :param kind: Filter to conversations of this kind. Exact
             match. ``"default"`` returns only user-initiated.
             ``"sub_agent"`` returns only sub-agent conversations.
@@ -1927,7 +1953,8 @@ class ConversationStore(ABC):
             the first turn).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share, ``False``
-            clears it (edit-only again), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -2574,8 +2601,19 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
-        """Return the explicit owner and whether the bounded grant scan was complete."""
+    def get_session_owner_bounded(
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
+    ) -> BoundedSessionOwner:
+        """Read bounded owner grants and an optional cursor decision using database collation.
+
+        ``include_grants`` opts into an ordered snapshot and the optional
+        ``cursor_viewer`` decision. An indeterminate decision requires a point
+        read beyond the prefix. The default preserves the owner-only statement.
+        """
         ...
 
     @abstractmethod

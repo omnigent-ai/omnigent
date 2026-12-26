@@ -50,23 +50,38 @@ export function remarkFactoryTicketReferences() {
       const matches = [...value.matchAll(TICKET_REFERENCE)];
       if (matches.length === 0) continue;
       // A failed URL must not restart at every dotted label or alphanumeric suffix.
-      const urls = [
-        ...value.matchAll(
-          /(^|[^a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|www\.|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?[/?#])[^\s<>]+/gi,
-        ),
-      ];
+      const urlPattern =
+        /(^|[^a-z0-9+.-])(?:[a-z][a-z0-9+.-]*:\/\/|www\.|((?:[a-z0-9-]+\.)+[a-z0-9-]+|localhost)(?::[0-9]+)?[/?#])/gi;
+      const urls: { start: number; end: number }[] = [];
+      let candidate: RegExpExecArray | null;
+      while ((candidate = urlPattern.exec(value)) !== null) {
+        const start = candidate.index + candidate[1]!.length;
+        const host = candidate[2];
+        if (host && host.toLowerCase() !== "localhost") {
+          const labels = host.split(".");
+          if (
+            !/[a-z]/i.test(labels.at(-1)!) &&
+            !(labels.length === 4 && labels.every((label) => /^[0-9]+$/.test(label)))
+          ) {
+            // Reject before reading the body: another URL may follow this host.
+            urlPattern.lastIndex = start + host.length;
+            continue;
+          }
+        }
+        let end = urlPattern.lastIndex;
+        while (end < value.length && !/[\s<>]/.test(value[end]!)) end += 1;
+        if (end === urlPattern.lastIndex) continue;
+        urlPattern.lastIndex = end;
+        urls.push({ start, end });
+      }
       const replacements: MarkdownNode[] = [];
       let offset = 0;
       let urlIndex = 0;
       for (let matchIndex = 0; matchIndex < matches.length; matchIndex += 1) {
         const match = matches[matchIndex]!;
-        while (
-          urlIndex < urls.length &&
-          urls[urlIndex]!.index + urls[urlIndex]![0].length <= match.index
-        )
-          urlIndex += 1;
+        while (urlIndex < urls.length && urls[urlIndex]!.end <= match.index) urlIndex += 1;
         const url = urls[urlIndex];
-        if (url && match.index >= url.index + url[1]!.length) continue;
+        if (url && match.index >= url.start) continue;
         if (match.index > offset)
           replacements.push({ type: "text", value: value.slice(offset, match.index) });
         replacements.push({
