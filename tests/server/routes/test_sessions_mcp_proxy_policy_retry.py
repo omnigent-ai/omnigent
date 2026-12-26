@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -21,7 +22,9 @@ import pytest
 
 from omnigent.entities.conversation import Conversation
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runner.mcp_execution_registry import MCP_LOCAL_EXECUTE_PARAM
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.server import mcp_identity
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import (
@@ -836,7 +839,7 @@ async def test_unbound_pending_entry_is_rejected_before_policy_or_dispatch(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("execution", ["runner", "callback"])
+@pytest.mark.parametrize("execution", ["runner", "callback", "local"])
 @pytest.mark.parametrize(
     ("retry_action", "reviewed_transform", "retry_transform", "changed_arguments", "approval"),
     [
@@ -917,6 +920,11 @@ async def test_retry_dispatches_policy_owned_arguments(
     monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "spec")
     monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", evaluate)
     monkeypatch.setattr(orchestration, "_register_policy_elicitation", register)
+    monkeypatch.setattr(mcp_identity, "runner_authorized", lambda *args, **kwargs: True)
+    local = execution == "local"
+    runner_request = SimpleNamespace(
+        headers={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace())
+    )
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(execute), base_url="http://runner.test"
@@ -936,13 +944,16 @@ async def test_retry_dispatches_policy_owned_arguments(
                 agent_store=_StubAgentStore(),  # type: ignore[arg-type]
                 runner_router=None,
                 actor=actor,
+                request=runner_request if local else None,  # type: ignore[arg-type]
                 execute_tool=execute_callback if execution == "callback" else None,
             )
             return json.loads(bytes(response.body))
 
         try:
+            opt_in = {MCP_LOCAL_EXECUTE_PARAM: True} if local else {}
             initial = await call(
-                {"name": "example__lookup", "arguments": original_arguments}, initial_actor
+                {"name": "example__lookup", "arguments": original_arguments, **opt_in},
+                initial_actor,
             )
             assert "result" in initial, initial
             assert not dispatched
@@ -956,6 +967,7 @@ async def test_retry_dispatches_policy_owned_arguments(
                     "arguments": {"value": "changed"} if changed_arguments else original_arguments,
                     "requestState": json.dumps(state),
                     "inputResponses": {eid: {"action": approval}},
+                    **opt_in,
                 },
                 retry_actor,
             )

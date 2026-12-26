@@ -20,6 +20,7 @@ import random
 import re
 import uuid
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -27,10 +28,15 @@ import pytest
 from starlette.responses import JSONResponse, StreamingResponse
 
 from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runner.mcp_execution_registry import (
+    MCP_LOCAL_EXECUTE_PARAM,
+    MCP_LOCAL_EXECUTE_RESULT_TYPE,
+)
 from omnigent.runtime import _globals, telemetry
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.builder import invalidate_session_policy_specs_cache
 from omnigent.runtime.policies.engine import PolicyEngine
+from omnigent.server import mcp_identity
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions.orchestration import (
     _mcp_ok_text_json_response,
@@ -219,6 +225,50 @@ async def test_parses_when_a_tool_result_policy_can_see_the_result(
     assert payload["result"]["content"][0]["text"] == _OUTPUT.upper()
     assert call.parses == 1
     assert [content for _, content in call.tool_results] == [{"result": _OUTPUT}]
+
+
+@pytest.mark.parametrize(
+    ("spec", "reviewed"),
+    [(_spec(), False), (_spec(_upper_policy([PhaseSelector(Phase.TOOL_RESULT, _TOOL)])), True)],
+    ids=["no-tool-result-policy", "tool-result-policy"],
+)
+async def test_the_bound_runner_executes_locally_only_when_no_result_policy_can_see_it(
+    monkeypatch: pytest.MonkeyPatch, db_uri: str, spec: AgentSpec, reviewed: bool
+) -> None:
+    """A result a policy may read still executes through the server, which reviews it."""
+    call = _Call(monkeypatch, db_uri, spec)
+    monkeypatch.setattr(mcp_identity, "runner_authorized", lambda *args, **kwargs: True)
+    runner_request = SimpleNamespace(
+        headers={}, state=SimpleNamespace(), app=SimpleNamespace(state=SimpleNamespace())
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=_runner_reply(_OUTPUT))
+        ),
+        base_url="http://runner.test",
+    ) as client:
+
+        async def get_runner(*args: object) -> httpx.AsyncClient:
+            return client
+
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", get_runner)
+        response = await _handle_mcp_tools_call(
+            rpc_id=7,
+            session_id=call.session_id,
+            params={"name": _TOOL, "arguments": dict(_ARGUMENTS), MCP_LOCAL_EXECUTE_PARAM: True},
+            conversation_store=call.store,
+            agent_store=object(),  # type: ignore[arg-type]
+            runner_router=None,
+            request=runner_request,  # type: ignore[arg-type]
+        )
+    result = json.loads(bytes(response.body))["result"]
+
+    if reviewed:
+        assert result["content"][0]["text"] == _OUTPUT.upper()
+    else:
+        assert result["resultType"] == MCP_LOCAL_EXECUTE_RESULT_TYPE
+        assert result["execute"]["params"] == {"name": _TOOL, "arguments": _ARGUMENTS}
 
 
 async def test_large_result_streams_after_policy_transformation(

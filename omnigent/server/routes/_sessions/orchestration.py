@@ -127,6 +127,8 @@ from omnigent.policies.types import (
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
 from omnigent.runner.mcp_execution_registry import (
+    MCP_LOCAL_EXECUTE_PARAM,
+    MCP_LOCAL_EXECUTE_RESULT_TYPE,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
@@ -17690,7 +17692,9 @@ async def _handle_mcp_tools_call(
     5. Delegate execution to the runner's ``POST
        /v1/sessions/{id}/mcp/execute`` endpoint via the WS tunnel so
        that stdio MCP subprocesses and runner-local tools execute on the
-       runner's machine (correct ``cwd``, environment, and tooling).
+       runner's machine (correct ``cwd``, environment, and tooling). When the
+       session's bound runner opted in and no TOOL_RESULT policy may read the
+       output, return the execution for it to run in process instead.
     6. Evaluate the TOOL_RESULT policy phase on the returned output;
        replace with a redaction notice on DENY.
     7. Return the result in MCP ``content`` format.
@@ -18102,6 +18106,26 @@ async def _handle_mcp_tools_call(
         # The runner owns stdio subprocess spawning (correct machine, cwd,
         # and env). We call its /mcp/execute endpoint through the same WS
         # tunnel the runner already opened to the Omnigent server at startup.
+        exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
+        if namespaced_name == "sys_watch_set":
+            exec_params["watchApprovalChecked"] = True
+        if guarded_change:
+            # An older runner sees no arguments and cannot write.
+            exec_params["guardedTaskChange"] = exec_params.pop("arguments")
+        if (
+            params.get(MCP_LOCAL_EXECUTE_PARAM) is True
+            and not is_retry
+            and request is not None
+            and runner_authorized(request, conv, bound_only=True)
+            and not _tool_result_policy_may_fire(engine, namespaced_name)
+        ):
+            return _mcp_ok_response(
+                rpc_id,
+                {
+                    "resultType": MCP_LOCAL_EXECUTE_RESULT_TYPE,
+                    "execute": _runner_execute_body(exec_params, step="initial"),
+                },
+            )
         runner_client = await _get_runner_client(session_id, runner_router)
         if runner_client is None:
             from omnigent.runtime import get_runner_client
@@ -18112,12 +18136,6 @@ async def _handle_mcp_tools_call(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
         try:
-            exec_params: dict[str, Any] = {"name": namespaced_name, "arguments": arguments}
-            if namespaced_name == "sys_watch_set":
-                exec_params["watchApprovalChecked"] = True
-            if guarded_change:
-                # An older runner sees no arguments and cannot write.
-                exec_params["guardedTaskChange"] = exec_params.pop("arguments")
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
                 json=_runner_execute_body(

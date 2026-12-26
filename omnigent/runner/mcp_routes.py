@@ -107,16 +107,35 @@ def register_mcp_routes(
     wake_on_async_result: AsyncResultWake | None,
     request_compaction: Callable[[str], _JsonObject] | None = None,
     memory_dispatch_spec: Callable[[str, _SpecEntry | None, AgentSpec], AgentSpec] | None = None,
-) -> None:
+) -> Callable[[str, _JsonObject], Coroutine[Any, Any, McpExecutionResult]]:
     """Register ``/mcp/execute``, ``/v1/summarize``, and ``/v1/elicitations`` on *app*.
 
     The keyword arguments are the runner app's shared session state and helpers.
+
+    :returns: Runs one ``/mcp/execute`` request body in process.
     """
 
     def _forwarded_caller_user_id(body: _JsonObject) -> str | None:
         # The server forwards the call's policy actor; deferred work names it in its wakes.
         caller = body.get("caller_user_id")
         return caller if isinstance(caller, str) and caller else None
+
+    async def execute_mcp_body(session_id: str, body: _JsonObject) -> McpExecutionResult:
+        """
+        Run one ``/mcp/execute`` request body in process.
+
+        :param session_id: The session id, e.g. ``"conv_abc123"``.
+        :param body: The request body the server would have sent.
+        :returns: The response status and JSON object the route would return.
+        """
+        response = await mcp_execute(session_id, cast("Request", _BodyRequest(body)))
+        content = json.loads(bytes(response.body))
+        if not isinstance(content, dict):
+            raise RuntimeError("Runner MCP execution returned a non-object response")
+        return McpExecutionResult(
+            status_code=response.status_code,
+            content=cast("_JsonObject", content),
+        )
 
     @app.post("/v1/sessions/{session_id}/mcp/execute")
     async def mcp_execute(session_id: str, request: Request) -> JSONResponse:
@@ -155,17 +174,7 @@ def register_mcp_routes(
             nested_body.pop("_omnigent_operation")
 
             async def _run_retained_mcp_execution() -> McpExecutionResult:
-                nested_response = await mcp_execute(
-                    session_id,
-                    cast("Request", _BodyRequest(nested_body)),
-                )
-                nested_content = json.loads(bytes(nested_response.body))
-                if not isinstance(nested_content, dict):
-                    raise RuntimeError("Runner MCP execution returned a non-object response")
-                return McpExecutionResult(
-                    status_code=nested_response.status_code,
-                    content=cast("_JsonObject", nested_content),
-                )
+                return await execute_mcp_body(session_id, nested_body)
 
             try:
                 retained = await mcp_execution_registry.execute(
@@ -646,3 +655,5 @@ def register_mcp_routes(
                     "detail": _client_safe_error_detail(exc, context="elicitation forward"),
                 },
             )
+
+    return execute_mcp_body

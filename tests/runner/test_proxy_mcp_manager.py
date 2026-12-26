@@ -29,6 +29,8 @@ from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
 from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
+    MCP_LOCAL_EXECUTE_PARAM,
+    MCP_LOCAL_EXECUTE_RESULT_TYPE,
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     McpExecutionRegistry,
@@ -1293,3 +1295,61 @@ async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(
         assert transport.calls[1].body["params"]["inputResponses"] == {
             elicitation_id: {"action": "accept"}
         }
+
+
+def _text_result(text: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}
+
+
+def _local_directive() -> dict[str, Any]:
+    execute = {"method": "tools/call", "params": {"name": "sys_os_read", "arguments": {"p": "b"}}}
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "resultType": MCP_LOCAL_EXECUTE_RESULT_TYPE,
+            "execute": execute,
+        },
+    }
+
+
+class _RecordingLocalExecutor:
+    def __init__(self) -> None:
+        self.bodies: list[dict[str, Any]] = []
+
+    async def __call__(self, session_id: str, body: dict[str, Any]) -> McpExecutionResult:
+        assert session_id == "conv_test"
+        self.bodies.append(body)
+        return McpExecutionResult(status_code=200, content={"result": {"output": "file text"}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool", "server", "expected"),
+    [
+        ("sys_os_read", "older", "server ran it"),
+        ("sys_os_read", "local", "file text"),
+        ("github__search", "older", "server ran it"),
+    ],
+)
+async def test_call_tool_runs_a_returned_local_execution_in_process(
+    tool: str, server: str, expected: str
+) -> None:
+    """Runner-local tools opt in; only a server's directive runs them here."""
+    responses = {
+        "older": [_json_resp(_text_result("server ran it"))],
+        "local": [_json_resp(_local_directive())],
+    }[server]
+    transport = _StubTransport(responses)
+    executor = _RecordingLocalExecutor()
+    client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
+    manager = ProxyMcpManager(session_id="conv_test", ap_client=client, local_executor=executor)
+
+    assert await manager.call_tool(None, tool, {"p": "a"}) == expected
+
+    first = transport.calls[0].body["params"]
+    assert first.get(MCP_LOCAL_EXECUTE_PARAM) is (True if "__" not in tool else None)
+    assert executor.bodies == (
+        [] if server == "older" else [_local_directive()["result"]["execute"]]
+    )
+    assert len(transport.calls) == len(responses)
