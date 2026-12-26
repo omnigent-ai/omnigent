@@ -9070,6 +9070,146 @@ def session_create(
     _report(text is not None)
 
 
+@session.command("send")
+@click.option(
+    "--server",
+    default=None,
+    help=(
+        "Omnigent server URL. Defaults to the configured server "
+        "(OMNIGENT_SERVER or the URL from `omnigent login`)."
+    ),
+)
+@click.option(
+    "--wait/--no-wait",
+    "wait",
+    default=False,
+    help="Poll the session until the turn completes, then print the reply.",
+)
+@click.option(
+    "--timeout",
+    "timeout_s",
+    default=180,
+    metavar="SECONDS",
+    help="Max seconds to wait when --wait is set (default 180).",
+)
+@click.argument("session_id", metavar="SESSION_ID")
+@click.argument("text", metavar="TEXT", nargs=-1, required=True)
+def session_send(
+    server: str | None,
+    wait: bool,
+    timeout_s: int,
+    session_id: str,
+    text: tuple[str, ...],
+) -> None:
+    """Send a user message to a RUNNING session and steer its next turn.
+
+    The message is queued on the server (the same path the web UI uses),
+    so the session's harness picks it up on its next turn boundary. Use
+    --wait to block until the session goes idle, then print the assistant
+    reply that landed after the message.
+
+    \b
+    Examples:
+      omnigent session send conv_abc123 "run the tests and summarize"
+      omnigent session send --wait conv_abc123 "what changed?"
+    """
+    import os as _os
+    import time as _time
+
+    import httpx
+
+    from omnigent.chat import _remote_headers
+    from omnigent.native.native_terminal import url_component
+    from omnigent.session_create_cli import queue_message_for_send
+
+    message = " ".join(text)
+    resolved = (
+        server or _os.environ.get("OMNIGENT_SERVER") or _load_effective_config().get("server")
+    )
+    if not resolved:
+        raise click.ClickException(
+            "No Omnigent server configured. Pass --server, set OMNIGENT_SERVER, "
+            "or run `omnigent login <url>`."
+        )
+    base = str(resolved).rstrip("/")
+    headers = _remote_headers(base, host_id=None)
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+
+    session_path = url_component(session_id)
+    with httpx.Client(
+        base_url=base, headers=headers, timeout=30, trust_env=_trust_env_for(base)
+    ) as client:
+        # Record the transcript cursor BEFORE sending, so --wait only reads
+        # items that arrive after this message. A stale prior assistant reply
+        # (from before the send) can never be mistaken for the new one.
+        cursor = ""
+        try:
+            probe = send_waiting_out_rate_limits(
+                lambda: client.get(
+                    f"/v1/sessions/{session_path}/items",
+                    params={"limit": 1, "order": "desc"},
+                    timeout=15,
+                ),
+                method="GET",
+            )
+            if probe.status_code == 200:
+                cursor = probe.json().get("first_id") or ""
+        except (httpx.HTTPError, ValueError):
+            cursor = ""
+
+        queue_message_for_send(client, session_path, message)
+        click.echo(f"queued: {session_id}")
+        if not wait:
+            return
+
+        deadline = _time.monotonic() + timeout_s
+        while _time.monotonic() < deadline:
+            _time.sleep(3)
+            try:
+                # Finish on the session's status, not on the first assistant
+                # text: the turn is done when the session leaves the mid-turn
+                # statuses ("running" / "waiting") for "idle" or "failed".
+                snap = send_waiting_out_rate_limits(
+                    lambda: client.get(f"/v1/sessions/{session_path}", timeout=15),
+                    method="GET",
+                )
+                snap.raise_for_status()
+                status = snap.json().get("status")
+                if status in ("idle", "failed"):
+                    break
+            except (httpx.HTTPError, KeyError, ValueError):
+                continue
+
+        # Read only the items after the pre-send cursor and print the last
+        # assistant message among them.
+        try:
+            params = {"limit": 1000, "order": "asc", "type": "message"}
+            if cursor:
+                params["after"] = cursor
+            resp = send_waiting_out_rate_limits(
+                lambda: client.get(
+                    f"/v1/sessions/{session_path}/items", params=params, timeout=15
+                ),
+                method="GET",
+            )
+            resp.raise_for_status()
+            items = resp.json().get("data", [])
+        except (httpx.HTTPError, KeyError, ValueError):
+            items = []
+        reply = None
+        for item in items:
+            if item.get("role") == "assistant":
+                reply = item
+        if reply is not None:
+            for block in reply.get("content") or []:
+                if isinstance(block, dict) and block.get("text"):
+                    click.echo(block["text"])
+            return
+    raise click.ClickException(
+        f"the session did not settle with an assistant reply within {timeout_s}s"
+    )
+
+
 # Shared option help for ``run`` and the harness commands. These are the same
 # flags the legacy argparse CLI exposed — keeping them on the unified
 # click CLI so users don't regress when a YAML declares no executor
