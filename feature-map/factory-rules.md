@@ -70,9 +70,8 @@ Only project owners can edit **Approvals**.
   with that choice, including an explicit marker when both role and project modes were
   unset. With that marker, changes to the agent definition's pin or the Factory default
   do not discard the choice. An unrelated role edit does not discard it. An Editor's or admin's
-  approval or switch changes only the live session. If the fresh-start mode was unknown
-  when the choice was recorded, its time must be later than the end of the role's last
-  edit (or its creation for an untouched role). Otherwise the saved order applies: the role's
+  approval or switch changes only the live session. If the fresh-start mode can't be read
+  at the switch, no choice is recorded. Otherwise the saved order applies: the role's
   saved permission mode, then the eligible project default, then the agent definition's
   harness-matched mode or launch settings, then the Factory default. A mode
   that skips approval is never used. An incompatible saved role mode or agent pin leaves
