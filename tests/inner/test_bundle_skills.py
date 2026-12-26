@@ -412,7 +412,7 @@ def test_claude_agents_skill_args_copy_fallback_isolates_failures(
 
 
 @pytest.mark.parametrize(
-    "skills_filter", ["all", ["Deploy", "deploy", "Native", "native", "label"]]
+    "skills_filter", ["all", ["Deploy", "deploy", "Native", "native", "label", "packed"]]
 )
 def test_claude_agents_skill_args_case_collisions_match_menu(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, skills_filter: str | list[str]
@@ -422,7 +422,8 @@ def test_claude_agents_skill_args_case_collisions_match_menu(
     home, workspace = tmp_path / "home", tmp_path / "workspace"
     monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
-    # Collisions compare directory names; a native skill's label reserves nothing.
+    # Collisions compare directory names; a native skill's label reserves nothing,
+    # and neither does a namespaced .claude skill, which Claude Code does not load.
     for root, tier, directory, name in (
         (workspace, ".agents", "Deploy", "upper"),
         (home, ".agents", "deploy", "lower"),
@@ -430,6 +431,8 @@ def test_claude_agents_skill_args_case_collisions_match_menu(
         (workspace, ".agents", "native", "alias"),
         (workspace, ".claude", "Other", "label"),
         (workspace, ".agents", "label", "label"),
+        (workspace, ".claude", "pack/packed", "packed"),
+        (workspace, ".agents", "packed", "packed"),
     ):
         skill = root / tier / "skills" / directory / "SKILL.md"
         skill.parent.mkdir(parents=True)
@@ -437,14 +440,14 @@ def test_claude_agents_skill_args_case_collisions_match_menu(
 
     args = claude_agents_skill_args(tmp_path / "bridge", (workspace,), skills_filter)
     exposed = Path(args[1]) / ".claude" / "skills"
-    assert {path.name for path in exposed.iterdir()} == {"Deploy", "label"}
+    assert {path.name for path in exposed.iterdir()} == {"Deploy", "label", "packed"}
     ctx = skill_source_context_from_env(
         roots=(workspace,), harness="claude-native", skills_filter=skills_filter
     )
     menu = resolve_harness_skills(ctx, "claude-native")
     assert {
         skill.name for skill in menu if skill.skill_dir and ".agents" in skill.skill_dir.parts
-    } == {"Deploy", "label"}
+    } == {"Deploy", "label", "packed"}
     assert "Native" in {skill.name for skill in menu}
 
 
