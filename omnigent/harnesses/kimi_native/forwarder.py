@@ -1581,7 +1581,7 @@ async def forward_kimi_wire_to_session(
     # host_id reads OMNIGENT_RUNNER_SLICE_KEY; emitted only on the workspace
     # mount). One point covers the client default + every helper POST below,
     # which all forward this same dict.
-    from omnigent.cli_auth import databricks_request_headers
+    from omnigent.cli_auth import databricks_request_headers, open_server_client
 
     headers = {**headers, **databricks_request_headers(base_url)}
     state = _read_state(bridge_dir)
@@ -1659,7 +1659,7 @@ async def forward_kimi_wire_to_session(
     # time it was alerted on (both monotonic).
     edge_failing_since: float | None = None
     last_edge_alert = 0.0
-    async with httpx.AsyncClient(timeout=15.0, auth=auth) as client:
+    async with open_server_client(base_url, auth=auth, timeout=15.0) as client:
 
         def _persist() -> None:
             _write_state(
