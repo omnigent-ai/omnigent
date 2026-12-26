@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import re
+import sqlite3
 import threading
 import uuid
 from collections.abc import Callable, Iterator
@@ -66,6 +67,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     _MAX_EXTERNAL_ID_PROBES,
     SqlAlchemyConversationStore,
     _external_session_probe,
+    _fetch_search_snippets,
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -4190,9 +4192,6 @@ def test_list_conversations_search_snippet_uses_earliest_match(
     """
     With multiple matching turns, the snippet comes from the earliest one.
 
-    Exercises the ``MIN(position)`` join path: two turns match the query;
-    the snippet must be built from the first turn's text, not a later one.
-
     :param conversation_store: The conversation store fixture.
     """
     conv = conversation_store.create_conversation()
@@ -4226,6 +4225,62 @@ def test_list_conversations_search_snippet_uses_earliest_match(
     assert snippet is not None
     assert "first mention" in snippet
     assert "second mention" not in snippet
+
+
+def test_sqlite_search_snippets_stop_at_each_first_match(tmp_path: Path) -> None:
+    """Later messages and other conversations must not add work to a page of previews."""
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path}/search.db")
+    first, second, other = [store.create_conversation().id for _ in range(3)]
+    store.append(first, [_message("no hit"), _message("first Match")])
+    store.append(second, [_message("second match")])
+
+    def snippet_steps() -> int:
+        # Count SQLite VM instructions, not elapsed time or version-specific plan text.
+        steps = 0
+
+        def count_step() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        with store._conv_session("list_conversations") as session:
+            driver = session.connection().connection.driver_connection
+            driver.set_progress_handler(count_step, 1)
+            try:
+                snippets = _fetch_search_snippets(session, [first, second], "match")
+            finally:
+                driver.set_progress_handler(None, 0)
+        assert snippets == {first: "first Match", second: "second match"}
+        return steps
+
+    before = snippet_steps()
+    for conversation_id in (first, other):
+        store.append(conversation_id, [_message(f"later match {i}") for i in range(500)])
+    assert snippet_steps() < 2 * before
+
+
+def test_sqlite_search_snippets_fit_a_large_page_in_one_workspace(tmp_path: Path) -> None:
+    """The page can use 996 of SQLite's original 999 bind slots for conversation IDs."""
+    from omnigent.db.db_models import workspace_scope
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path}/metadata.db", f"sqlite:///{tmp_path}/conversations.db"
+    )
+    shared_id = store.create_conversation().id
+    store.append(shared_id, [_message("outside match")])
+    with workspace_scope(17):
+        store.create_conversation(conversation_id=shared_id)
+        store.append(shared_id, [_message("no hit"), _message("inside match")])
+        page = [shared_id, *(uuid.uuid4().hex for _ in range(995))]
+        with store._conv_session("list_conversations") as session:
+            driver = session.connection().connection.driver_connection
+            previous = driver.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 999)
+            try:
+                assert _fetch_search_snippets(session, page, "match") == {
+                    shared_id: "inside match"
+                }
+            finally:
+                driver.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
 
 
 def test_list_conversations_excludes_archived_by_default(

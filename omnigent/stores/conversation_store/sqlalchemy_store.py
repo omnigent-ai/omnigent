@@ -1598,12 +1598,9 @@ def _fetch_search_snippets(
     match so the search UI can show *where* the session matched. The
     earliest matching item per conversation wins.
 
-    Bulk (no N+1) *and* bounded to one row per conversation: a grouped
-    subquery finds the min matching ``position`` per conversation, then the
-    outer query materializes only those rows. Without the ``MIN(position)``
-    join, the plain ``LIKE`` would stream every matching item's full
-    ``search_text`` body — potentially thousands per long conversation —
-    just to keep the first.
+    One query returns at most one body per conversation. SQLite probes the
+    page in position order; other engines join back on the minimum matching
+    position rather than returning every matching item's full body.
 
     :param session: The active SQLAlchemy session.
     :param conversation_ids: Conversation IDs to build snippets for,
@@ -1617,44 +1614,48 @@ def _fetch_search_snippets(
         return {}
     pattern = _like_contains_pattern(query)
     workspace_id = current_workspace_id()
-    # workspace_id leads the (workspace_id, conversation_id, position) index.
-    # Both the aggregate and the join-back below must include it or Postgres
-    # can't use that index and falls back to a full table scan of every item.
-    # ILIKE on the raw column rather than ``lower(search_text) LIKE`` for the
-    # same reason as the content match in ``list_conversations``: the lower()
-    # form matches the pg_trgm index expression, and the planner then scans the
-    # whole workspace even though this is already scoped to one page of ids.
-    match_pred = and_(
-        SqlConversationItem.workspace_id == workspace_id,
-        SqlConversationItem.conversation_id.in_(conversation_ids),
-        SqlConversationItem.search_text.ilike(pattern, escape=_LIKE_ESCAPE),
-    )
-    # Earliest matching position per conversation — a small (conv_id, position)
-    # aggregate, no bodies materialized.
-    earliest = (
-        select(
-            SqlConversationItem.conversation_id.label("cid"),
-            func.min(SqlConversationItem.position).label("pos"),
+    # Use ILIKE on the raw column for the same reason as in list_conversations.
+    item = SqlConversationItem
+    matches = item.search_text.ilike(pattern, escape=_LIKE_ESCAPE)
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite can drive the aggregate join from every item in the workspace.
+        # Probe (workspace_id, conversation_id, position) from each page ID instead.
+        # A SQLite scalar subquery stops at the first row without extra LIMIT/OFFSET binds.
+        first_match = (
+            select(item.search_text)
+            .where(
+                item.workspace_id == workspace_id,
+                item.conversation_id == SqlConversation.id,
+                matches,
+            )
+            .order_by(item.position)
+            .scalar_subquery()
         )
-        .where(match_pred)
-        .group_by(SqlConversationItem.conversation_id)
-        .subquery()
-    )
-    # Join back to pull exactly one search_text body per conversation. The
-    # workspace_id predicate keeps this on the composite index.
-    rows = session.execute(
-        select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.search_text,
-        ).join(
+        stmt = select(SqlConversation.id, first_match).where(
+            SqlConversation.workspace_id == workspace_id,
+            SqlConversation.id.in_(conversation_ids),
+        )
+    else:
+        # Both sides need the workspace prefix of the position index.
+        earliest = (
+            select(item.conversation_id.label("cid"), func.min(item.position).label("pos"))
+            .where(
+                item.workspace_id == workspace_id,
+                item.conversation_id.in_(conversation_ids),
+                matches,
+            )
+            .group_by(item.conversation_id)
+            .subquery()
+        )
+        stmt = select(item.conversation_id, item.search_text).join(
             earliest,
             and_(
-                SqlConversationItem.workspace_id == workspace_id,
-                SqlConversationItem.conversation_id == earliest.c.cid,
-                SqlConversationItem.position == earliest.c.pos,
+                item.workspace_id == workspace_id,
+                item.conversation_id == earliest.c.cid,
+                item.position == earliest.c.pos,
             ),
         )
-    ).all()
+    rows = session.execute(stmt).all()
     out: dict[str, str] = {}
     for conv_id, search_text in rows:
         if not search_text:
