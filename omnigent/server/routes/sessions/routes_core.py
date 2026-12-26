@@ -5166,8 +5166,8 @@ def register_core_routes(
                     "An agent can't switch a session to a mode that skips approval",
                     code=ErrorCode.INVALID_INPUT,
                 )
-        # A session shared with edit access must not let collaborators refile,
-        # rename, pin or archive the owner's other sessions through agent tools.
+        # Agent tools refile, rename, pin or archive only from a calling session the
+        # caller owns, on its bound runner; sharing that session doesn't block them.
         # Only those tools name a calling session, so other PATCHes are unaffected.
         await asyncio.to_thread(
             require_named_source_private,
