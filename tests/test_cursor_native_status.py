@@ -29,6 +29,7 @@ import pytest
 
 from omnigent.harnesses.cursor_native import forwarder as fwd
 from omnigent.harnesses.cursor_native import status
+from tests._helpers.file_access import count_bytes_read
 
 # --- status store: markers + poster state ------------------------------------
 
@@ -39,6 +40,24 @@ def test_record_and_count_turn_ends(tmp_path: Path) -> None:
     status.record_turn_end(bridge)
     status.record_turn_end(bridge, {"generation_id": "gen-2"})
     assert status.count_turn_ends(bridge) == 2
+
+
+def test_count_turn_ends_cursor_reads_only_appended_markers(tmp_path: Path) -> None:
+    cursor = status.TurnEndCursor()
+    status.record_turn_end(tmp_path)
+    assert status.count_turn_ends(tmp_path, cursor) == 1
+    marker_file = tmp_path / status.TURN_END_FILE
+    with marker_file.open("a", encoding="utf-8") as handle:
+        handle.write('\n{"status": "abort')
+    assert status.count_turn_ends(tmp_path, cursor) == 2
+    with marker_file.open("a", encoding="utf-8") as handle:
+        handle.write('ed"}\n')
+    assert status.count_turn_ends(tmp_path, cursor) == 2
+    assert cursor.byte_offset == marker_file.stat().st_size
+    status.clear_cursor_status_state(tmp_path)
+    assert status.count_turn_ends(tmp_path, cursor) == 0
+    status.record_turn_end(tmp_path)
+    assert status.count_turn_ends(tmp_path, cursor) == 1
 
 
 def test_record_turn_end_fires_without_usage(tmp_path: Path) -> None:
@@ -242,9 +261,9 @@ async def test_stop_outcome_snapshot_survives_append_and_retry(
     count_turn_ends = status.count_turn_ends
     first_count = True
 
-    def count_then_append(bridge: Path) -> int:
+    def count_then_append(bridge: Path, *args: object) -> int:
         nonlocal first_count
-        count = count_turn_ends(bridge)
+        count = count_turn_ends(bridge, *args)
         if first_count:
             status.record_turn_end(bridge, {"status": "completed"})
             first_count = False
@@ -334,14 +353,21 @@ async def test_idle_dedupes_and_posts_per_new_turn(tmp_path: Path, monkeypatch) 
 
 @pytest.mark.asyncio
 async def test_idle_restart_safe_does_not_rewake(tmp_path: Path, monkeypatch) -> None:
-    """A restart whose posted-count already covers every marker posts no idle."""
+    """A restart whose posted-count covers every marker posts no idle or re-reads the log."""
     bridge = tmp_path / "cursor-native" / "sess"
     bridge.mkdir(parents=True)
     status.record_turn_end(bridge)
     status.write_posted_count(bridge, 1)  # already reported this turn before the "restart"
+    log_size = (bridge / status.TURN_END_FILE).stat().st_size
     recorder = _StatusRecorder()
-    monkeypatch.setattr(fwd, "_discover_store", lambda *a, **k: None)
+    polls: list[tuple[object, ...]] = []
+
+    def discover_nothing(*args: object) -> None:
+        polls.append(args)
+
+    monkeypatch.setattr(fwd, "_discover_store", discover_nothing)
     monkeypatch.setattr(fwd, "_post_external_session_status", recorder)
+    bytes_read = count_bytes_read(monkeypatch, bridge)
     task = asyncio.create_task(
         fwd.forward_cursor_store_to_session(
             base_url="http://test",
@@ -355,12 +381,16 @@ async def test_idle_restart_safe_does_not_rewake(tmp_path: Path, monkeypatch) ->
         )
     )
     try:
-        await asyncio.sleep(0.05)  # let several polls run
+        await _wait_until(lambda: len(polls) >= 20)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert recorder.statuses == []
     assert status.read_posted_count(bridge) == 1
+    reread = bytes_read.get(status.TURN_END_FILE, 0)
+    assert reread < 3 * log_size, (
+        f"idle polls read {reread} bytes of an unchanged {log_size}-byte turn-end log"
+    )
 
 
 @pytest.mark.asyncio

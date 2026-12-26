@@ -4057,6 +4057,8 @@ function AppShellImpl() {
                         showTasksTab={railTabsAvailable.tasks}
                         showContentSearch={railTabsAvailable["content-search"]}
                         showBrowserTab={railTabsAvailable.browser}
+                        showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                        chromeBrowserPending={serverInfo === "loading"}
                         onReveal={revealRightPanel}
                         // The drawer's own Close puts it away.
                         onHide={!tabsInDrawer && rightPanelOpen ? toggleRightPanel : undefined}
