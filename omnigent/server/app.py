@@ -1372,6 +1372,17 @@ class _HttpMetricsMiddleware:
                 ] + [(b"x-request-id", request_id.encode("ascii"))]
             await send(message)
 
+        def book_client_closed() -> None:
+            """Book a request torn down before any response as a benign 499."""
+            nonlocal status_code
+            status_code = _HTTP_CLIENT_CLOSED_REQUEST
+            _logger.info(
+                "Request cancelled before a response was sent "
+                "(client disconnect / request teardown): %s %s",
+                request.method,
+                request.url.path,
+            )
+
         async def answer_client_closed() -> None:
             """
             Book and answer a request the app ended without a response.
@@ -1383,14 +1394,7 @@ class _HttpMetricsMiddleware:
             ``BaseHTTPMiddleware`` "No response returned." arm did, instead of
             letting the catch-all log it as an unhandled 500.
             """
-            nonlocal status_code
-            status_code = _HTTP_CLIENT_CLOSED_REQUEST
-            _logger.info(
-                "Request cancelled before a response was sent "
-                "(client disconnect / request teardown): %s %s",
-                request.method,
-                request.url.path,
-            )
+            book_client_closed()
             response = Response(
                 status_code=_HTTP_CLIENT_CLOSED_REQUEST,
                 headers={"X-Request-Id": request_id},
@@ -1405,16 +1409,15 @@ class _HttpMetricsMiddleware:
                 # E.g. a single-flight poll whose caller left returns unanswered.
                 await answer_client_closed()
         except asyncio.CancelledError:
-            # A cancellation after the response started keeps the status it
-            # captured and propagates. So does a pending cancel request on this
-            # task (the server tearing the request down): the connection is
-            # gone, and the cancellation propagated through the former
-            # middleware untouched too. A bare CancelledError that escaped a
-            # handler (an inner task it awaited was cancelled) leaves the
-            # caller connected: answer it, without re-raising.
-            task = asyncio.current_task()
-            if status_code is not None or (task is not None and task.cancelling()):
+            # A cancel after the response started keeps its status.
+            if status_code is not None:
                 raise
+            # A cancel request on this task (proxy sever, server teardown): the client is gone.
+            task = asyncio.current_task()
+            if task is not None and task.cancelling():
+                book_client_closed()
+                raise
+            # A bare CancelledError from an inner task leaves the caller connected: answer it.
             await answer_client_closed()
         except Exception:
             # Only a failure before any response started counts the request

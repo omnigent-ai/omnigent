@@ -285,10 +285,14 @@ async def test_a_client_disconnecting_mid_stream_is_booked_once_and_not_as_faile
     assert len(_for(recorded["ends"], _ENDLESS)) == 1
 
 
-async def test_a_cancelled_request_task_propagates_and_is_booked_once_not_failed(
-    runtime_init: None, db_uri: str, tmp_path: Path, recorded: dict[str, list[dict[str, Any]]]
+async def test_a_cancelled_request_task_propagates_and_is_booked_once_as_client_closed(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    recorded: dict[str, list[dict[str, Any]]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The server tearing a request down mid-handler: the cancellation propagates."""
+    """A proxy sever or server teardown mid-handler propagates and is booked as a 499."""
     app = _make_app(db_uri, tmp_path)
     app.state.hang_started = asyncio.Event()
     sent: list[dict[str, Any]] = []
@@ -305,6 +309,7 @@ async def test_a_cancelled_request_task_propagates_and_is_booked_once_not_failed
     async def send(message: dict[str, Any]) -> None:
         sent.append(message)
 
+    caplog.set_level(logging.INFO, logger="omnigent.server.app")
     request = asyncio.create_task(app(_get_scope(_HANGS), receive, send))
     await asyncio.wait_for(app.state.hang_started.wait(), timeout=10)
     request.cancel()
@@ -313,9 +318,14 @@ async def test_a_cancelled_request_task_propagates_and_is_booked_once_not_failed
 
     assert sent == []
     [duration] = _for(recorded["durations"], _HANGS)
-    assert duration["failed"] is False
+    assert duration["status_code"] == 499 and duration["failed"] is False
     [end] = _for(recorded["ends"], _HANGS)
-    assert end["phase"] == "ok"
+    assert end["phase"] == "ok" and end["status"] == "499"
+    assert any(
+        record.levelno == logging.INFO and record.getMessage().endswith(f": GET {_HANGS}")
+        for record in caplog.records
+        if record.name == "omnigent.server.app"
+    ), [record.getMessage() for record in caplog.records]
 
 
 async def test_an_exception_after_the_response_started_keeps_its_status(
