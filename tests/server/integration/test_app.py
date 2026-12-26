@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import gzip
+import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -160,6 +164,161 @@ async def test_web_ui_static_files_send_cache_control_headers(
     assert root_not_modified.headers["cache-control"] == app_module._WEB_UI_HTML_CACHE_CONTROL
     assert fallback_not_modified.headers["cache-control"] == app_module._WEB_UI_HTML_CACHE_CONTROL
     assert asset_not_modified.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
+
+
+async def test_web_ui_assets_gzip_once_off_the_event_loop(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Static assets are gzipped once, in a worker thread, and the bytes reused.
+
+    Concurrent requests for one file share a single compression, and an
+    edited file is compressed again, even while the old version's
+    compression is still running. The encoded response keeps the file's
+    headers with a matching ``Content-Length``; ``HEAD``, ranged and
+    identity requests (including a ranged shell request) are served
+    unencoded as before.
+
+    :param runtime_init: Fixture that initializes the runtime with a mock LLM.
+    :param db_uri: Test database URI.
+    :param tmp_path: Pytest temporary directory fixture.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: None.
+    """
+    web_ui_dist = tmp_path / "web-ui"
+    assets_dir = web_ui_dist / "assets"
+    assets_dir.mkdir(parents=True)
+    (web_ui_dist / "index.html").write_text(
+        "<!doctype html>" + "<link rel='modulepreload' href='/assets/x.js'>" * 64
+    )
+    asset = assets_dir / "chunk-AbCd1234.js"
+    asset.write_text("export const v = '" + ("y" * 4096) + "';")
+    compressions: list[tuple[str, int]] = []
+    compress = app_module._gzip_web_ui_file
+    # Compressions finish only once released, so the test controls which
+    # requests overlap while one is still in flight.
+    release = threading.Event()
+
+    def gated_compress(path: str) -> bytes:
+        body = compress(path)
+        compressions.append((path, threading.get_ident()))
+        assert release.wait(timeout=30)
+        return body
+
+    entered: list[int] = []
+    gzip_file = app_module._SPAStaticFiles._gzip_file
+
+    async def counting_gzip_file(self: object, path: str, stat_result: os.stat_result) -> bytes:
+        # The in-flight lookup runs before the first await, so a request
+        # counted here has already joined or started a compression.
+        entered.append(stat_result.st_mtime_ns)
+        return await gzip_file(self, path, stat_result)  # type: ignore[arg-type]
+
+    async def until(condition: Callable[[], bool]) -> None:
+        for _ in range(3000):
+            if condition():
+                return
+            await asyncio.sleep(0.01)
+        raise AssertionError("condition not reached")
+
+    def bump(text: str, ns: int) -> None:
+        stat = asset.stat()
+        asset.write_text(text)
+        os.utime(asset, ns=(stat.st_atime_ns, stat.st_mtime_ns + ns))
+
+    monkeypatch.setattr(app_module, "_gzip_web_ui_file", gated_compress)
+    monkeypatch.setattr(app_module._SPAStaticFiles, "_gzip_file", counting_gzip_file)
+    monkeypatch.setattr(app_module, "_WEB_UI_DIST", web_ui_dist)
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    app = app_module.create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(
+            artifact_store=artifact_store,
+            cache_dir=tmp_path / "cache",
+        ),
+    )
+    gzip_headers = {"Accept-Encoding": "gzip"}
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        first_task = asyncio.create_task(
+            client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        )
+        second_task = asyncio.create_task(
+            client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        )
+        await until(lambda: len(entered) == 2)
+        release.set()
+        first, second = await asyncio.gather(first_task, second_task)
+        assert len(compressions) == 1, compressions
+        again = await client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        # Another path to the same physical file reuses its compression.
+        os.link(asset, assets_dir / "chunk-alias.js")
+        alias = await client.get("/assets/chunk-alias.js", headers=gzip_headers)
+        assert len(compressions) == 1, compressions
+        head = await client.head("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        identity = await client.get(
+            "/assets/chunk-AbCd1234.js", headers={"Accept-Encoding": "identity"}
+        )
+        ranged = await client.get(
+            "/assets/chunk-AbCd1234.js", headers={**gzip_headers, "Range": "bytes=0-5"}
+        )
+        shell = await client.get("/", headers=gzip_headers)
+        ranged_shell = await client.get("/", headers={**gzip_headers, "Range": "bytes=0-5"})
+        # Edit the file while the old version's compression is in flight:
+        # the request that stat'ed the new version must not take its bytes.
+        release.clear()
+        bump("export const v = '" + ("z" * 4096) + "';", 1_000_000_000)
+        edited_task = asyncio.create_task(
+            client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        )
+        await until(lambda: len(compressions) == 2)
+        bump("export const v = '" + ("w" * 4096) + "';", 1_000_000_000)
+        newer_task = asyncio.create_task(
+            client.get("/assets/chunk-AbCd1234.js", headers=gzip_headers)
+        )
+        await until(lambda: len(entered) == 6)
+        release.set()
+        edited, newer = await asyncio.gather(edited_task, newer_task)
+        newer_identity = await client.get(
+            "/assets/chunk-AbCd1234.js", headers={"Accept-Encoding": "identity"}
+        )
+
+    loop_thread = threading.get_ident()
+    assert len(compressions) == 3, compressions
+    assert all(thread != loop_thread for _path, thread in compressions)
+    for response in (first, second, again, alias):
+        assert response.status_code == 200
+        assert response.headers["content-encoding"] == "gzip"
+        assert response.headers["vary"] == "Accept-Encoding"
+        assert response.headers["content-type"].startswith("text/javascript")
+        assert response.headers["cache-control"] == app_module._WEB_UI_ASSET_CACHE_CONTROL
+        assert response.headers["etag"] == identity.headers["etag"]
+        assert int(response.headers["content-length"]) == len(gzip.compress(identity.content))
+        assert response.content == identity.content
+    assert "y" * 4096 in identity.text
+    assert "content-encoding" not in identity.headers
+    assert head.status_code == 200
+    assert "content-encoding" not in head.headers
+    assert ranged.status_code == 206
+    assert "content-encoding" not in ranged.headers
+    assert ranged.content == b"export"
+    assert shell.headers["content-encoding"] == "gzip"
+    assert shell.headers["cache-control"] == app_module._WEB_UI_HTML_CACHE_CONTROL
+    assert shell.text.startswith("<!doctype html>")
+    assert "content-encoding" not in ranged_shell.headers
+    assert ranged_shell.text.startswith("<!doctype html>")
+    assert edited.headers["content-encoding"] == "gzip"
+    assert "z" * 4096 in edited.text
+    assert newer.headers["content-encoding"] == "gzip"
+    assert newer.headers["etag"] == newer_identity.headers["etag"]
+    assert newer.content == newer_identity.content
+    assert "w" * 4096 in newer.text
 
 
 async def test_host_routes_not_mounted_without_host_store(
