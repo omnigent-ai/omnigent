@@ -12,3 +12,18 @@ services:
       token_url: http://127.0.0.1:18782/token
       client_id: omnigent-local-demo
       scopes: [tickets:read, offline_access]
+  - id: floo
+    title: Floo
+    description: "Floo - build and run production web apps with your agent: hosting, Postgres, auth, scheduled jobs and storage, managed through MCP."
+    url: https://api.getfloo.com/mcp
+    auth: bearer
+    tools: [list_orgs, list_apps, plan_deploy, create_app, set_app_source,
+      get_app_status, list_deploys, get_deploy, list_deploy_steps,
+      create_deploy, get_logs, list_releases, promote_app, rollback_deploy,
+      get_spend_cap, get_paygo_balance, create_git_token, list_files,
+      read_file, write_files, begin_github_setup, poll_github_setup,
+      set_env_var, restart_app, invite_to_app, list_sandboxes,
+      create_sandbox, run_in_sandbox, list_sandbox_files, read_sandbox_file,
+      write_sandbox_file, get_sandbox_logs, set_sandbox_tags,
+      terminate_sandbox, search_api, read_api, write_api, search_app_api,
+      read_app_api, write_app_api]
