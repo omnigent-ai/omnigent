@@ -88,7 +88,7 @@ jobs:
         uses: ./.github/actions/dependency-ci-scope
 
   pytest:
-    name: Pytest (${{ matrix.group }})
+    name: Pytest (${{ matrix.group }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
@@ -181,11 +181,11 @@ jobs:
           PYTHONFAULTHANDLER: "1"
           DEPENDENCY: ${{ needs.scope.outputs.dependency }}
           PYTEST_PROGRESS_LOG_DIR: artifacts/progress
-          OMNIGENT_TOKEN_USAGE_JSON: artifacts/tokens-${{ matrix.group }}.json
+          OMNIGENT_TOKEN_USAGE_JSON: artifacts/tokens-${{ matrix.group }}${{ matrix.shard_suffix }}.json
           # Outside the repo: coverage.py's transient `.coverage.*` files
           # under the ro-bound cwd raced the sandbox's dotfile masker. Staged
           # back into artifacts/ below for the coverage-report job.
-          COVERAGE_FILE: ${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}
+          COVERAGE_FILE: ${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}
           # sysmon: the default C-trace coverage backend pushed the heaviest
           # shard past its timeout; only line coverage is collected.
           COVERAGE_CORE: sysmon
@@ -203,14 +203,16 @@ jobs:
               -m "${{ matrix.markexpr || 'not databricks' }}" \
               -n ${{ matrix.workers || '4' }} \
               --dist=${{ matrix.dist || 'loadfile' }} \
+              --shard-id=${{ matrix.shard_id || 0 }} \
+              --num-shards=${{ matrix.num_shards || 1 }} \
               --timeout=300 \
-              --junitxml=artifacts/pytest-${{ matrix.group }}.xml \
+              --junitxml=artifacts/pytest-${{ matrix.group }}${{ matrix.shard_suffix }}.xml \
               --cov=omnigent --cov-report= \
               -v --tb=long --showlocals --log-level=INFO -r a \
               || { rc=$?; [ "$rc" -eq 5 ] && [ "$DEPENDENCY" != "true" ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
 
       - name: Test installed sandbox profile example
-        if: ${{ !cancelled() && matrix.group == 'server-rest' }}
+        if: ${{ !cancelled() && matrix.group == 'server-rest' && !matrix.shard_id }}
         run: |
           trap 'uv pip uninstall --python .venv/bin/python omnigent-sandbox-profile-example' EXIT
           uv pip install --python .venv/bin/python --no-deps -e examples/sandbox-profile-provider
@@ -220,9 +222,9 @@ jobs:
         if: always()
         shell: bash
         run: |
-          cov_file="${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}"
+          cov_file="${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}"
           if [[ -f "$cov_file" ]]; then
-            cp "$cov_file" "artifacts/.coverage.${{ matrix.group }}"
+            cp "$cov_file" "artifacts/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}"
           else
             echo "::notice::No coverage data file at $cov_file; nothing to stage."
           fi
@@ -231,7 +233,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: pytest-${{ matrix.group }}-${{ github.run_id }}
+          name: pytest-${{ matrix.group }}${{ matrix.shard_suffix }}-${{ github.run_id }}
           # A retry must replace the failed attempt's partial coverage.
           overwrite: true
           path: artifacts/
