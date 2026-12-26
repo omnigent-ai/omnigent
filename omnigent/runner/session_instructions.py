@@ -3,10 +3,11 @@
 Every session-init envelope updates the saved text, so each native launch of a
 session adds the same text. That includes the first launch, a terminal re-created
 from the Terminal view or after it was closed for being idle, and a launch started
-by a turn when the session has no terminal yet. An envelope with ``""`` clears the
-saved text. An envelope without the field leaves it as it was; the server leaves
-the field out when it could not read a provider. The framework skills the server
-offers a session (``session_skills``) are kept the same way.
+by a turn when the session has no terminal yet. Turns of other harnesses compose it
+into their instructions, which each harness reads as its delivery mode allows. An
+envelope with ``""`` clears the saved text. An envelope without the field leaves it
+as it was; the server leaves the field out when it could not read a provider. The
+framework skills the server offers a session (``session_skills``) are kept the same way.
 Processes without a launch record after a runner restart wait until their next launch.
 Unknown removals are not announced, avoiding removal notices for non-Factory sessions.
 Terminal-only users receive edits on the next routed message or relaunch.
@@ -22,6 +23,7 @@ from pathlib import Path
 
 import cachetools
 
+from omnigent.harness_aliases import is_native_harness
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
@@ -71,6 +73,15 @@ def forget_session_instructions(session_id: str) -> None:
 def latest_session_instructions(session_id: str) -> str | None:
     """Return the saved text that each native launch of *session_id* adds, or ``None``."""
     return _latest.get(session_id) or None
+
+
+def turn_session_instructions(session_id: str, harness: str | None) -> tuple[str, ...]:
+    """The saved text a turn on *harness* appends after its framework instructions.
+
+    Native harnesses add it at launch instead, so their turns compose none.
+    """
+    text = None if is_native_harness(harness) else latest_session_instructions(session_id)
+    return (text,) if text else ()
 
 
 def latest_session_skills(session_id: str) -> frozenset[str]:
