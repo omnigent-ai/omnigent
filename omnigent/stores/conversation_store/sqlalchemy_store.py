@@ -386,6 +386,22 @@ _LIST_ITEMS_MAX_RAW_ROWS_PER_CALL = 10_000
 _CHILD_IDS_UNION_PARENTS = 20
 _CHILD_IDS_MAX_ROWS_PER_STATEMENT = 500
 
+# Bounds for ``find_conversation_by_external_session_id`` behind ``bounded_store_reads``:
+# 500-row keyset pages over ``ix_conversation_metadata_external_session_id`` and
+# <=200-id ``get_conversations(..., label_keys=())`` candidate chunks (<=99 on Cloudflare D1
+# to stay within D1's 100-bind parameter limit). Labels are paged only for the winning row.
+_EXTERNAL_SESSION_ID_PAGE_SIZE = 500
+_EXTERNAL_SESSION_HYDRATE_CHUNK_SIZE = 200
+_EXTERNAL_SESSION_HYDRATE_D1_CHUNK_SIZE = 99
+
+
+def _external_session_hydrate_chunk_size(dialect_name: str) -> int:
+    """Return the per-chunk ``get_conversations`` batch cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_EXTERNAL_SESSION_HYDRATE_CHUNK_SIZE, _EXTERNAL_SESSION_HYDRATE_D1_CHUNK_SIZE)
+    return _EXTERNAL_SESSION_HYDRATE_CHUNK_SIZE
+
+
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
 _SCHEDULED_RUN_ACTIVITY_LABEL_KEYS = (
@@ -2096,6 +2112,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._engine,
             query_name_prefix="omnigent.conversation_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
+        )
         # Immediate session: used for read-modify-write operations that must be
         # atomic. On SQLite, ``BEGIN IMMEDIATE`` acquires the write lock before
         # the first read, preventing ``SQLITE_BUSY_SNAPSHOT`` under concurrent
@@ -2742,6 +2763,61 @@ class SqlAlchemyConversationStore(ConversationStore):
         session alike. Returns the earliest-created match when more than one row
         carries the id (the historical duplicate a fixed dedup should collapse).
         """
+        if bounded_store_reads_enabled():
+            workspace_id = current_workspace_id()
+            meta_dialect_name = self._engine.dialect.name
+            hydrate_chunk = _external_session_hydrate_chunk_size(self._conv_engine.dialect.name)
+            # Release any ambient shared_read_scope() checkout before opening sequential
+            # per-page transactions so pool_size=1, max_overflow=0 never deadlocks.
+            release_shared_read_session(self._engine)
+            release_shared_read_session(self._conv_engine)
+            earliest: Conversation | None = None
+            after_id: str | None = None
+            while True:
+                stmt = (
+                    select(SqlConversationMetadata.id)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_external_session_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.external_session_id == external_session_id,
+                    )
+                )
+                if after_id is not None:
+                    stmt = stmt.where(
+                        keyset_after(meta_dialect_name, (SqlConversationMetadata.id,), (after_id,))
+                    )
+                stmt = stmt.order_by(SqlConversationMetadata.id).limit(
+                    _EXTERNAL_SESSION_ID_PAGE_SIZE
+                )
+                with self._unshared_session(
+                    "select_conversation_by_external_session_id"
+                ) as session:
+                    page = list(session.execute(stmt).scalars().all())
+                for start in range(0, len(page), hydrate_chunk):
+                    chunk = page[start : start + hydrate_chunk]
+                    for conv in self.get_conversations(chunk, label_keys=()).values():
+                        if earliest is None or (conv.created_at, conv.id) < (
+                            earliest.created_at,
+                            earliest.id,
+                        ):
+                            earliest = conv
+                    # Release any shared checkout opened by get_conversations before the next
+                    # chunk or unshared metadata page.
+                    release_shared_read_session(self._engine)
+                    release_shared_read_session(self._conv_engine)
+                if len(page) < _EXTERNAL_SESSION_ID_PAGE_SIZE:
+                    if earliest is not None:
+                        earliest = replace(
+                            earliest,
+                            labels=self._fetch_labels_independent_pages(workspace_id, earliest.id),
+                        )
+                    return earliest
+                after_id = page[-1]
+
         with self._session("select_conversation_by_external_session_id") as session:
             ids = list(
                 session.execute(
@@ -2756,6 +2832,36 @@ class SqlAlchemyConversationStore(ConversationStore):
             key=lambda c: (c.created_at, c.id),
         )
         return matches[0] if matches else None
+
+    def _fetch_labels_independent_pages(
+        self, workspace_id: int, conversation_id: str
+    ) -> dict[str, str]:
+        """Page all ordinary labels for one conversation in independent unshared transactions."""
+        params: dict[str, Any] = {
+            "workspace_id": workspace_id,
+            "conversation_id": conversation_id,
+        }
+        dialect_name = self._conv_engine.dialect.name
+        collected: list[tuple[str, str]] = []
+        for key_range, first_stmt in _SELECT_LABEL_RANGE_FIRST_PAGES:
+            with self._conv_unshared_session("select_conversation_labels") as session:
+                page = session.execute(first_stmt, params).tuples().all()
+            collected.extend(page)
+            while len(page) == _LABEL_PAGE_SIZE:
+                later = (
+                    _SELECT_LABELS_BOUNDED_BASE.where(
+                        key_range,
+                        keyset_after(dialect_name, (_CONVERSATION_LABELS.c.key,), (page[-1][0],)),
+                    )
+                    .order_by(_CONVERSATION_LABELS.c.key)
+                    .limit(_LABEL_PAGE_SIZE)
+                )
+                with self._conv_unshared_session("select_conversation_labels") as session:
+                    page = session.execute(later, params).tuples().all()
+                collected.extend(page)
+        return {
+            key: value for key, value in collected if not key.startswith(RECOVERY_LABEL_PREFIX)
+        }
 
     def existing_external_session_ids(self, external_session_ids: list[str]) -> set[str]:
         """Which of these external ids a live conversation still records.
