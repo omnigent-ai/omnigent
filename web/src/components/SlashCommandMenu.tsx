@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { defaultRangeExtractor, useVirtualizer, type Range } from "@tanstack/react-virtual";
 import {
   CircleAlertIcon,
   CircleXIcon,
@@ -700,6 +701,16 @@ interface MenuRow {
   isBuiltin: boolean;
 }
 
+/** One line of the menu's scrolling list: a section header, a status notice, or a row. */
+type MenuEntry =
+  | { kind: "header"; key: string; label: string }
+  | { kind: "status"; key: string; content: ReactNode }
+  | { kind: "row"; key: string; row: MenuRow };
+
+// Starting guesses before an entry is measured, close to their rendered heights.
+const ENTRY_HEIGHT_ESTIMATE = { header: 24, status: 28, row: 30 } as const;
+const MENU_OVERSCAN = 8;
+
 function RetrySkillsButton({ onClick }: { onClick: () => void }) {
   return (
     <button
@@ -946,13 +957,80 @@ export function SlashCommandMenu({
   const builtinRows = rows.filter((r) => r.isBuiltin);
   const skillRows = rows.filter((r) => !r.isBuiltin);
 
-  const sectionHeader = (label: string) => (
-    <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">{label}</div>
-  );
+  // The flat list the virtualizer windows. Built-in rows come first, so the visual order matches
+  // the keyboard order.
+  const entries: MenuEntry[] = [];
+  if (builtinRows.length > 0)
+    entries.push({ kind: "header", key: "header:commands", label: "Commands" });
+  for (const row of builtinRows) entries.push({ kind: "row", key: `row:${row.name}`, row });
+  if (skillRows.length > 0 || skillsStatus != null)
+    entries.push({ kind: "header", key: "header:skills", label: "Skills" });
+  if (skillsStatus === "loading")
+    entries.push({
+      kind: "status",
+      key: "status:loading",
+      content: (
+        <div
+          role="status"
+          className="flex items-center gap-2 px-1.5 py-1 text-ui text-muted-foreground"
+        >
+          <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
+          Loading skills…
+        </div>
+      ),
+    });
+  if (skillsStatus === "error")
+    entries.push({
+      kind: "status",
+      key: "status:error",
+      content: (
+        <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
+          Couldn’t load skills. {onRetrySkills && <RetrySkillsButton onClick={onRetrySkills} />}
+        </div>
+      ),
+    });
+  if (skillsStatus === "unavailable")
+    entries.push({
+      kind: "status",
+      key: "status:unavailable",
+      content: (
+        <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
+          {skillsUnavailableMessage}
+        </div>
+      ),
+    });
+  // An incomplete catalog explains itself; "No skills available" is only claimed when complete.
+  if (skillsStatus === "ready" && skillsWarnings.length > 0)
+    entries.push({
+      kind: "status",
+      key: "status:warnings",
+      content: (
+        <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
+          {skillsWarnings.map((warning) => (
+            <span key={warning} className="block break-words">
+              {warning}
+            </span>
+          ))}
+          {onRetrySkills && <RetrySkillsButton onClick={onRetrySkills} />}
+        </div>
+      ),
+    });
+  if (
+    skillsStatus === "ready" &&
+    skillRows.length === 0 &&
+    (query !== "" || skillsWarnings.length === 0)
+  )
+    entries.push({
+      kind: "status",
+      key: "status:empty",
+      content: (
+        <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
+          {query ? "No matching skills" : "No skills available"}
+        </div>
+      ),
+    });
+  for (const row of skillRows) entries.push({ kind: "row", key: `row:${row.name}`, row });
 
-  // Grouped-tray layout (matching the composer "+" tray): a single wide panel
-  // with section headers and icon + name + inline description rows. No separate
-  // detail card — each row is self-describing.
   return (
     <TooltipProvider>
       <ComposerFloatingTray
@@ -963,12 +1041,12 @@ export function SlashCommandMenu({
             : "top-11 flex max-h-[calc(100%-2.75rem)] flex-col overflow-hidden"
         }
       >
-        {/* The list is the only scroller, also when the menu is capped below the prompt. */}
-        <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
-          {builtinRows.length > 0 && sectionHeader("Commands")}
-          {builtinRows.map((row) => (
+        <VirtualMenuEntries
+          entries={entries}
+          listRef={listRef}
+          activeIndex={activeIndex}
+          renderRow={(row) => (
             <MenuRowButton
-              key={row.name}
               row={row}
               active={row.flatIndex === activeIndex}
               activeIndex={activeIndex}
@@ -976,58 +1054,82 @@ export function SlashCommandMenu({
               onTooltipOpenChange={setRowTooltipOpen}
               onSelect={onSelect}
             />
-          ))}
-          {(skillRows.length > 0 || skillsStatus != null) && sectionHeader("Skills")}
-          {skillsStatus === "loading" && (
-            <div
-              role="status"
-              className="flex items-center gap-2 px-1.5 py-1 text-ui text-muted-foreground"
-            >
-              <LoaderCircleIcon aria-hidden="true" className="size-3.5 shrink-0 animate-spin" />
-              Loading skills…
-            </div>
           )}
-          {skillsStatus === "error" && (
-            <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
-              Couldn’t load skills. {onRetrySkills && <RetrySkillsButton onClick={onRetrySkills} />}
-            </div>
-          )}
-          {skillsStatus === "unavailable" && (
-            <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
-              {skillsUnavailableMessage}
-            </div>
-          )}
-          {/* An incomplete catalog explains itself; "No skills available" is only claimed when complete. */}
-          {skillsStatus === "ready" && skillsWarnings.length > 0 && (
-            <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
-              {skillsWarnings.map((warning) => (
-                <span key={warning} className="block break-words">
-                  {warning}
-                </span>
-              ))}
-              {onRetrySkills && <RetrySkillsButton onClick={onRetrySkills} />}
-            </div>
-          )}
-          {skillsStatus === "ready" &&
-            skillRows.length === 0 &&
-            (query !== "" || skillsWarnings.length === 0) && (
-              <div role="status" className="px-1.5 py-1 text-ui text-muted-foreground">
-                {query ? "No matching skills" : "No skills available"}
-              </div>
-            )}
-          {skillRows.map((row) => (
-            <MenuRowButton
-              key={row.name}
-              row={row}
-              active={row.flatIndex === activeIndex}
-              activeIndex={activeIndex}
-              tooltipOpen={tooltipRow === row.name}
-              onTooltipOpenChange={setRowTooltipOpen}
-              onSelect={onSelect}
-            />
-          ))}
-        </div>
+        />
       </ComposerFloatingTray>
     </TooltipProvider>
+  );
+}
+
+/**
+ * Mounts only the entries in and near the menu's scrolled window. A catalog of
+ * hundreds of skills otherwise mounts a row and tooltip per skill, and opening
+ * the menu or typing a character re-lays them all out. The highlighted row
+ * stays mounted wherever it is, so the menu's `scrollIntoView` can reach it
+ * and its tooltip has an anchor.
+ */
+function VirtualMenuEntries({
+  entries,
+  listRef,
+  activeIndex,
+  renderRow,
+}: {
+  entries: MenuEntry[];
+  listRef: RefObject<HTMLDivElement | null>;
+  activeIndex: number;
+  renderRow: (row: MenuRow) => ReactNode;
+}) {
+  const activeEntry = entries.findIndex(
+    (entry) => entry.kind === "row" && entry.row.flatIndex === activeIndex,
+  );
+  const virtualizer = useVirtualizer({
+    count: entries.length,
+    getScrollElement: () => listRef.current,
+    estimateSize: (index) => ENTRY_HEIGHT_ESTIMATE[entries[index]?.kind ?? "row"],
+    overscan: MENU_OVERSCAN,
+    getItemKey: (index) => entries[index]?.key ?? index,
+    rangeExtractor: useCallback(
+      (range: Range) => {
+        const indexes = defaultRangeExtractor(range);
+        if (activeEntry >= 0 && !indexes.includes(activeEntry)) {
+          indexes.push(activeEntry);
+          indexes.sort((a, b) => a - b);
+        }
+        return indexes;
+      },
+      [activeEntry],
+    ),
+  });
+  // The scroller lives here, not in the menu: a parent's ref attaches after this component's
+  // layout effects, so the virtualizer would mount with no scroll element and no rows.
+  return (
+    // The list is the only scroller, also when the menu is capped below the prompt.
+    <div ref={listRef} className="max-h-[22rem] min-h-0 overflow-y-auto">
+      <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+        {virtualizer.getVirtualItems().map((item) => {
+          const entry = entries[item.index];
+          if (!entry) return null;
+          return (
+            <div
+              key={item.key}
+              data-index={item.index}
+              ref={virtualizer.measureElement}
+              className="absolute top-0 right-0 left-0"
+              style={{ transform: `translateY(${item.start}px)` }}
+            >
+              {entry.kind === "header" ? (
+                <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">
+                  {entry.label}
+                </div>
+              ) : entry.kind === "status" ? (
+                entry.content
+              ) : (
+                renderRow(entry.row)
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
   );
 }
