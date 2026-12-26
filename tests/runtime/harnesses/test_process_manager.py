@@ -57,6 +57,7 @@ from omnigent.runtime.harnesses.process_manager import (
     _kill_orphan_runners,
     _model_env_key,
     _os_env_key,
+    _permission_identity,
     _pid_alive,
     _pids_holding_socket,
     _SubprocessEntry,
@@ -1350,6 +1351,18 @@ async def test_get_client_respawns_when_the_genie_permission_mode_changes(
         assert manager._entries["conv_a"].permission_identity == ("full-access", False)
     finally:
         await manager.shutdown()
+
+
+def test_an_acp_harness_with_session_modes_respawns_on_a_mode_change() -> None:
+    """agy reads its ACP mode once at spawn, so a role narrowed at init must respawn."""
+    key = "HARNESS_ACP_PERMISSION_MODE"
+    assert _permission_identity("antigravity-acp", {key: "plan"}) == ("plan", False)
+    assert _permission_identity("antigravity-acp", {key: "acceptEdits"}) == (
+        "acceptEdits",
+        False,
+    )
+    # ACP harnesses without session modes keep their warm process.
+    assert _permission_identity("grok", {key: "plan"}) is None
 
 
 async def test_get_client_respawns_genie_when_an_automation_continues_the_session(
