@@ -433,7 +433,7 @@ async def test_a_session_a_capped_lead_creates_starts_with_its_cap(
     from tests.server.routes.test_factory_identity_sessions import HEADERS, _message
     from tests.server.test_factory_tools import _call, _with_tools
 
-    # The Lead stays private: a project-shared session can't launch independent sessions.
+    # The Lead's project has no other members.
     client, lead_id, _role_id, lead_headers = await _factory_message_peers(
         factory_client_for, db_uri, shared=False
     )
@@ -1438,6 +1438,30 @@ async def test_child_is_not_blocked_by_source_sharing(auth_client, peers, db_uri
     captured.clear()
     assert (await _send(auth_client, child, target)).get("queued") is True
     assert "Please inspect the PR" in json.dumps(captured)
+
+
+async def test_codex_side_chat_messages_its_main_chat_as_itself(auth_client, peers, db_uri):
+    source, _target, captured = peers
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        source["id"], {WRAPPER_LABEL_KEY: "codex-native-ui"}
+    )
+    created = await auth_client.post(
+        f"/v1/sessions/{source['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    side_chat = {"id": created.json()["child_session_id"]}
+
+    refused = await _send(auth_client, source, source, "Side chat summary")
+    assert refused["delivery"] == "refused"
+    assert "Choose another session" in refused["detail"]
+    assert "Side chat summary" not in json.dumps(captured)
+    delivered = await _send(auth_client, side_chat, source, "Side chat summary")
+    assert delivered.get("queued") is True, delivered
+    assert f"[Message from session {side_chat['id']}]\\nSide chat summary" in json.dumps(captured)
 
 
 @pytest.mark.parametrize("descendant", ["side_chat", "nested_side_chat", "child"])

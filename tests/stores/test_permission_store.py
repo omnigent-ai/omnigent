@@ -14,18 +14,24 @@ import re
 import uuid
 
 import pytest
-from sqlalchemy import event, insert, update
+from sqlalchemy import and_, event, insert, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlUser, SqlWorkflowShare, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlSessionPermission,
+    SqlUser,
+    SqlWorkflowShare,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.entities import (
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
     WorkflowPermission,
 )
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -1421,8 +1427,9 @@ def test_set_admin_demotes_user(store: SqlAlchemyPermissionStore) -> None:
 # ── list_for_sessions (bulk) ──────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("keyset", [False, True], ids=["all", "keyset"])
 def test_list_for_sessions_returns_grouped_grants(
-    store: SqlAlchemyPermissionStore, db_uri: str
+    store: SqlAlchemyPermissionStore, db_uri: str, keyset: bool
 ) -> None:
     """list_for_sessions returns grants grouped by conversation_id."""
     _ensure_user(store, "alice")
@@ -1437,6 +1444,86 @@ def test_list_for_sessions_returns_grouped_grants(
     assert len(result[conv_a]) == 2
     assert len(result[conv_b]) == 1
     assert result[conv_b][0].user_id == "alice"
+
+    if keyset:
+        conversations = SqlAlchemyConversationStore(db_uri)
+        for index in range(100):
+            store.grant(f"Reader-{index:03}@example.com", conv_a, LEVEL_READ)
+        with recorded_statements(db_uri) as owner_statements:
+            conversations.get_session_owner_bounded(conv_a)
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conv_a)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(101)
+            .subquery()
+        )
+        expected_owner_statement = select(
+            grants.c.user_id, grants.c.level, SqlUser.deleted_at
+        ).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        owner_reads = [sql for sql in owner_statements if sql.lstrip().startswith("SELECT")]
+        assert owner_reads == [
+            str(expected_owner_statement.compile(dialect=store._engine.dialect))
+        ], owner_reads
+        snapshot = conversations.get_session_owner_bounded(conv_a, include_grants=True)
+        assert not snapshot.complete and snapshot.grants is not None
+        with recorded_statements(db_uri) as statements:
+            remaining = store.list_for_sessions(
+                [conv_a, conv_b], after_user_ids={conv_a: snapshot.grants[-1].user_id}
+            )
+        reads = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+        assert len(reads) == 1 and "NOT IN" not in reads[0], reads
+        assert "session_permissions.user_id >" in reads[0]
+        assert len(remaining[conv_a]) == 1
+        assert remaining[conv_b] == result[conv_b]
+        assert {grant.user_id for grant in remaining[conv_a]}.isdisjoint(
+            grant.user_id for grant in snapshot.grants
+        )
+        assert {grant.user_id for grant in (*snapshot.grants, *remaining[conv_a])} == {
+            grant.user_id for grant in store.list_for_sessions([conv_a])[conv_a]
+        }
+        for viewer in (
+            "Reader-000@example.com",
+            "reader-000@example.com",
+            "Reader-050a@example.com",
+            "zz-reader@example.com",
+            remaining[conv_a][0].user_id,
+        ):
+            cursor_snapshot = conversations.get_session_owner_bounded(
+                conv_a, include_grants=True, cursor_viewer=viewer
+            )
+            granted = store.get(viewer, conv_a) is not None
+            with recorded_statements(db_uri) as cursor_reads:
+                if granted:
+                    conversations.list_conversations(
+                        after=conv_a,
+                        accessible_by=viewer,
+                        cursor_positions={},
+                        cursor_grants={conv_a: cursor_snapshot},
+                    )
+                else:
+                    with pytest.raises(StaleCursorError):
+                        conversations.list_conversations(
+                            after=conv_a,
+                            accessible_by=viewer,
+                            cursor_positions={},
+                            cursor_grants={conv_a: cursor_snapshot},
+                        )
+            point_reads = [
+                sql
+                for sql in cursor_reads
+                if sql.lstrip().startswith("SELECT session_permissions.conversation_id")
+                and "session_permissions.conversation_id =" in sql
+            ]
+            assert len(point_reads) == (cursor_snapshot.cursor_granted is None), point_reads
+        return
 
     for user_id in {grant.user_id for grants in result.values() for grant in grants}:
         assert store.list_for_sessions([conv_a, conv_b], user_id=user_id) == {

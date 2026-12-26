@@ -26,6 +26,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     update_last_applied_model,
 )
 from omnigent.harnesses.opencode_native.client import OpenCodeClient
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.native.native_server_transport import (
     NativeEvent,
     NativeLaunchConfig,
@@ -177,10 +178,20 @@ class OpenCodeHttpTransport:
         if self._bridge_dir is not None:
             state = read_bridge_state(self._bridge_dir)
             if state is not None:
+                directory = self._directory or state.workspace
+                server_pid = getattr(state, "server_pid", None)
+                if server_pid is not None:
+                    return client_for_state(
+                        base_url=state.server_base_url,
+                        auth_secret=state.auth_secret,
+                        directory=directory,
+                        server_pid=server_pid,
+                        server_start_id=getattr(state, "server_start_id", None),
+                    )
                 return client_for_state(
                     base_url=state.server_base_url,
                     auth_secret=state.auth_secret,
-                    directory=self._directory or state.workspace,
+                    directory=directory,
                 )
         raise RuntimeError("OpenCodeHttpTransport has no server/client/bridge state")
 
@@ -264,7 +275,8 @@ class OpenCodeHttpTransport:
         )
         self._last_applied_model = model
         if self._bridge_dir is not None:
-            update_last_applied_model(self._bridge_dir, model)
+            # Joined: a cancelled turn must not let a later switch land before this write.
+            await to_thread_joined(update_last_applied_model, self._bridge_dir, model)
 
     async def abort(self, session_id: str) -> bool:
         """Interrupt active work via ``POST /api/session/{id}/interrupt``."""
