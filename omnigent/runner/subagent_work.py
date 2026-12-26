@@ -1291,11 +1291,109 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class _ChildDispatchState:
+    """The server's view of one dispatched child, as the launch reaper reads it.
+
+    :param status: The child's ``current_task_status``, e.g. ``"in_progress"``
+        or ``"completed"``; ``None`` when the listing omitted it.
+    :param dispatch_id: The child's undelivered dispatch id, or ``None`` when
+        its result was already drained or it carries no dispatch label.
+    """
+
+    status: str | None
+    dispatch_id: str | None
+
+
+# Reads every tracked child of one parent from the sessions API, keyed by child
+# session id. The reaper calls it only for dispatches that already expired.
+ChildDispatchStatesReader = Callable[[str], Awaitable[Mapping[str, _ChildDispatchState]]]
+
+
+def _launch_timeout_is_judgeable(
+    entry: _SubagentWorkEntry, state: _ChildDispatchState | None
+) -> bool:
+    """
+    Whether a local launch timeout is still the best available verdict.
+
+    A missing start acknowledgment does not prove the child never started, so
+    the expired dispatch is only failed when the server gives no better answer.
+    When the server still holds this dispatch's undrained result, recovery can
+    deliver the real outcome and the local timeout must stand aside, exactly as
+    :func:`_recover_subagent_results_from_server` already does for a dispatch
+    interrupted by a runner restart.
+
+    :param entry: The expired work entry.
+    :param state: The server's view of the child, or ``None`` when it is not
+        listed or could not be read.
+    :returns: True when the sweep should fail the entry itself.
+    """
+    if state is None or state.status is None:
+        return True
+    # A different dispatch's receipt, or none at all: recovery would skip it.
+    return state.dispatch_id is None or state.dispatch_id != entry.work_id
+
+
+def _launch_stall(
+    entry: _SubagentWorkEntry, current: float, budget: float
+) -> tuple[float, str, str] | None:
+    """
+    Describe an expired launch stall, or ``None`` when the entry is not stalled.
+
+    :param entry: The work entry under examination.
+    :param current: The sweep's clock reading, e.g. ``time.time()``.
+    :param budget: The liveness budget in seconds, e.g. ``180.0``.
+    :returns: ``(waited, stall, failure)`` once the budget is spent, else ``None``.
+    """
+    if entry.status == "launching":
+        waited = current - entry.created_at
+        stall = "stuck in launching"
+        failure = (
+            f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
+            f"title {entry.title!r} within {budget:.0f}s of dispatch."
+        )
+    elif entry.status == "running" and entry.awaiting_child_start_since is not None:
+        waited = current - entry.awaiting_child_start_since
+        stall = "accepted its prompt but reported no turn start"
+        failure = (
+            f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
+            f"prompt but reported no turn start within {budget:.0f}s."
+        )
+    else:
+        return None
+    return None if waited < budget else (waited, stall, failure)
+
+
+def expired_subagent_launches(
+    *,
+    now: float | None = None,
+    timeout_s: float | None = None,
+) -> list[_SubagentWorkEntry]:
+    """
+    Return the tracked dispatches whose liveness budget is spent.
+
+    :param now: Clock override for tests, e.g. ``time.time()``.
+    :param timeout_s: Budget override for tests; defaults to
+        :func:`resolve_subagent_launch_timeout_s`.
+    :returns: The expired entries, in tracking order.
+    """
+    budget = resolve_subagent_launch_timeout_s() if timeout_s is None else timeout_s
+    if budget <= 0:
+        return []
+    current = time.time() if now is None else now
+    return [
+        entry
+        for entry in list(_subagent_work_by_child.values())
+        if _launch_stall(entry, current, budget) is not None
+    ]
+
+
 def reap_stalled_subagent_launches(
     *,
     now: float | None = None,
     timeout_s: float | None = None,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
+    child_states: Mapping[str, _ChildDispatchState] | None = None,
 ) -> list[_SubagentWorkEntry]:
     """
     Fail sub-agent dispatches stuck in ``launching`` beyond the liveness budget.
@@ -1316,6 +1414,12 @@ def reap_stalled_subagent_launches(
         also schedules the parent wake POST — the sole signal that rouses an
         idle parent to drain its inbox. Defaults to the inbox-only
         :func:`mark_subagent_work_terminal`.
+    :param child_states: The server's view of the expired dispatches, keyed by
+        child session id, as :data:`ChildDispatchStatesReader` returns it. An
+        expired dispatch the server still holds an undrained result for is
+        handed to recovery as ``waiting`` rather than failed, so a lost start
+        acknowledgment no longer fails a child that is in fact running. Omitted
+        (or missing the child), the sweep judges from local timestamps alone.
     :returns: The entries that were failed by this sweep.
     """
     budget = resolve_subagent_launch_timeout_s() if timeout_s is None else timeout_s
@@ -1325,23 +1429,26 @@ def reap_stalled_subagent_launches(
     current = time.time() if now is None else now
     reaped: list[_SubagentWorkEntry] = []
     for entry in list(_subagent_work_by_child.values()):
-        if entry.status == "launching":
-            waited = current - entry.created_at
-            stall = "stuck in launching"
-            failure = (
-                f"Error: no start acknowledgment for sub-agent {entry.agent!r} "
-                f"title {entry.title!r} within {budget:.0f}s of dispatch."
-            )
-        elif entry.status == "running" and entry.awaiting_child_start_since is not None:
-            waited = current - entry.awaiting_child_start_since
-            stall = "accepted its prompt but reported no turn start"
-            failure = (
-                f"Error: sub-agent {entry.agent!r} title {entry.title!r} accepted its "
-                f"prompt but reported no turn start within {budget:.0f}s."
-            )
-        else:
+        stalled = _launch_stall(entry, current, budget)
+        if stalled is None:
             continue
-        if waited < budget:
+        waited, stall, failure = stalled
+        if child_states is not None and not _launch_timeout_is_judgeable(
+            entry, child_states.get(entry.child_session_id)
+        ):
+            _logger.info(
+                "Sub-agent dispatch %s for %.0fs but the server still holds its result; "
+                "leaving it to recovery: parent=%s child=%s",
+                stall,
+                waited,
+                entry.parent_session_id,
+                entry.child_session_id,
+            )
+            # Recovery delivers a ``waiting`` dispatch's real outcome, and a late
+            # start edge still promotes it to running.
+            entry.status = "waiting"
+            entry.child_start_reported = True
+            entry.awaiting_child_start_since = None
             continue
         _logger.warning(
             "Sub-agent dispatch %s for %.0fs; failing it: parent=%s child=%s",
@@ -1363,11 +1470,44 @@ def reap_stalled_subagent_launches(
     return reaped
 
 
+async def _expired_child_states(
+    child_states: ChildDispatchStatesReader | None,
+    *,
+    now: float | None = None,
+    timeout_s: float | None = None,
+) -> Mapping[str, _ChildDispatchState] | None:
+    """
+    Read the server's view of every expired dispatch, one call per parent.
+
+    :param child_states: The reader, or ``None`` when the caller supplies none.
+    :param now: Clock override for tests; pass the same reading the sweep gets,
+        so both halves of one pass agree on which dispatches have expired.
+    :param timeout_s: Budget override for tests, as for the sweep.
+    :returns: Child states keyed by child session id, or ``None`` when there is
+        no reader; a parent whose read fails contributes no entries, leaving its
+        children to be judged locally.
+    """
+    if child_states is None:
+        return None
+    states: dict[str, _ChildDispatchState] = {}
+    expired = expired_subagent_launches(now=now, timeout_s=timeout_s)
+    for parent_id in {entry.parent_session_id for entry in expired}:
+        try:
+            states.update(await child_states(parent_id))
+        except (_SubagentRecoveryReadError, httpx.HTTPError):
+            # An unreadable parent falls back to the local verdict.
+            _logger.warning(
+                "Could not read sub-agent dispatch state for parent %s", parent_id, exc_info=True
+            )
+    return states
+
+
 async def run_subagent_launch_reaper(
     *,
     interval_s: float = SUBAGENT_LAUNCH_REAP_INTERVAL_S,
     mark_terminal: MarkSubagentTerminalAndWake | None = None,
     reconcile_pending: Callable[[], Awaitable[None]] | None = None,
+    child_states: ChildDispatchStatesReader | None = None,
 ) -> None:
     """
     Periodically fail stalled sub-agent dispatches via :func:`reap_stalled_subagent_launches`.
@@ -1380,12 +1520,20 @@ async def run_subagent_launch_reaper(
         the entrypoint passes the app's wake-scheduling seam so a reaped
         failure wakes the parent, not just its inbox.
     :param reconcile_pending: Refresh recovered work awaiting remote completion.
+    :param child_states: Reader for the server's view of expired dispatches.
+        Called once per parent that has one, so a sweep with nothing expired
+        makes no server calls at all. A read failure leaves those children
+        unknown, which judges them locally exactly as before.
     :returns: None.
     """
     while True:
         await asyncio.sleep(interval_s)
         try:
-            reap_stalled_subagent_launches(mark_terminal=mark_terminal)
+            states = await _expired_child_states(child_states)
+            reap_stalled_subagent_launches(mark_terminal=mark_terminal, child_states=states)
+            # Reconcile after the sweep, not before: a dispatch the sweep just
+            # handed over is ``waiting``, which is the only status recovery acts
+            # on, so it is delivered in this same pass.
             if reconcile_pending is not None:
                 await reconcile_pending()
         except Exception:  # the sweep is a backstop; never die.

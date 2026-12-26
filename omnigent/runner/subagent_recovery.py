@@ -16,8 +16,10 @@ from fastapi import FastAPI
 
 from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
+    _ChildDispatchState,
     _deliver_subagent_completion,
     _drained_delivered_subagent_children,
+    _list_child_sessions,
     _recover_subagent_results_from_server,
     _subagent_recovery_done,
     _subagent_recovery_locks,
@@ -27,6 +29,7 @@ from omnigent.runner.subagent_work import (
     get_subagent_work,
     list_subagent_work,
     register_subagent_work,
+    undelivered_subagent_dispatch_id,
 )
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -244,6 +247,27 @@ def build_subagent_recovery(
             await _recover_undrained_subagent_results(parent_id)
 
     app.state.reconcile_pending_subagent_results = _reconcile_pending_subagent_results
+
+    async def _subagent_child_dispatch_states(parent_id: str) -> dict[str, _ChildDispatchState]:
+        """Read the server's view of a parent's dispatched children.
+
+        The launch reaper asks for this only once a dispatch has already spent
+        its liveness budget, so an expired-free sweep costs no server call.
+        """
+        return {
+            child_id: _ChildDispatchState(
+                status=child.get("current_task_status")
+                if isinstance(child.get("current_task_status"), str)
+                else None,
+                dispatch_id=undelivered_subagent_dispatch_id(
+                    child["labels"] if isinstance(child.get("labels"), dict) else {}
+                ),
+            )
+            for child in await _list_child_sessions(server_client, parent_id)
+            if isinstance(child_id := child.get("id"), str)
+        }
+
+    app.state.subagent_child_dispatch_states = _subagent_child_dispatch_states
 
     return SubagentRecovery(
         cancel_subagent_recovery=_cancel_subagent_recovery,
