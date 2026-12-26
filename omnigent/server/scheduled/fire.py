@@ -4744,8 +4744,8 @@ async def _fire_timer(
     new route to claim at its next poll; one handed back already waits for its next
     occurrence instead. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
-    arrive. A wake that finds its host's tunnel on another replica, before its prompt
-    is sent, gets the firing back the same way.
+    arrive. A wake that finds its host's tunnel on another replica's route, before its
+    prompt is sent, gets the firing back the same way.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -4815,8 +4815,14 @@ async def _fire_timer(
         return
     except Exception as exc:
         progress = _PROMPT_SEND_PROGRESS.get()
-        if isinstance(exc, WrongReplicaError) and progress is not None and not progress.started:
-            # Unsent, so the replica that holds the host's tunnel claims it.
+        if (
+            isinstance(exc, WrongReplicaError)
+            and exc.host_id != task.host_id
+            and progress is not None
+            and not progress.started
+        ):
+            # Unsent, so the replica that holds the host's tunnel claims it; a firing
+            # already on that route fails instead of handing back to itself.
             _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
             return

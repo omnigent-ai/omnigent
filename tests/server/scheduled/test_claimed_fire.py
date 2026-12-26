@@ -3851,21 +3851,32 @@ async def test_a_timer_wake_reads_the_sandboxs_host_row_after_its_policy_check(
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
-@pytest.mark.parametrize("prompt_begun", [False, True], ids=["prompt_unsent", "prompt_begun"])
+@pytest.mark.parametrize(
+    ("claimed_route", "prompt_begun"),
+    [("workspace", False), ("workspace", True), ("host", False)],
+    ids=["prompt_unsent", "prompt_begun", "already_on_the_host_route"],
+)
 async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent(
-    store, monkeypatch, caplog, repeat, prompt_begun
+    store, monkeypatch, caplog, repeat, claimed_route, prompt_begun
 ) -> None:
     """The host's tunnel came up on another replica mid-wake, so that replica claims the firing.
 
-    Once the prompt may be on its way, the firing fails as any other would.
+    Once the prompt may be on its way, or the firing already is on the host's route, it
+    fails as any other would rather than handing back to itself.
     """
     import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
     caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     monkeypatch.setattr(host_launch, "_host_sharded", True)
-    # The host is offline here, so the workspace route runs the firing itself.
-    claimed = _claim_timer(store, repeat=repeat, host_id=None)
-    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
+    if claimed_route == "workspace":
+        # The host is offline here, so the workspace route runs the firing itself.
+        claimed = _claim_timer(store, repeat=repeat, host_id=None)
+        labels: dict[str, str] = {}
+    else:
+        claimed = _claim_timer(store, repeat=repeat, host_id=_SANDBOX_HOST_ID)
+        labels = {REQUESTED_HOST_ID_LABEL_KEY: _SANDBOX_HOST_ID}
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels=labels))
     hosts = FakeHostStore(
         {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
     )
@@ -3883,15 +3894,19 @@ async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent
         _timer_deps(store, conversation_store=sessions, host_store=hosts), launch_dispatch=dispatch
     ).fire(claimed.task, claimed.lease)
     assert woken == [_CONV_ID]
-    if prompt_begun:
+    saved = store.get(claimed.task.id)
+    if prompt_begun or claimed_route == "host":
         assert _startup_outcomes(caplog) == [("failed", "launch_failed")]
-        saved = store.get(claimed.task.id)
-        assert saved is None or saved.host_id is None
+        # A one-shot timer is spent; a repeating one moves to its next slot on its route.
+        if not repeat:
+            assert saved is None
+            return
+        assert (saved.state, saved.host_id) == ("active", claimed.task.host_id)
+        assert saved.next_run_at == claimed.task.next_run_at + 30
         return
     assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]
-    handed_back = store.get(claimed.task.id)
-    assert (handed_back.state, handed_back.host_id) == ("active", _SANDBOX_HOST_ID)
-    assert handed_back.next_run_at == claimed.task.next_run_at + 1
+    assert (saved.state, saved.host_id) == ("active", _SANDBOX_HOST_ID)
+    assert saved.next_run_at == claimed.task.next_run_at + 1
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
