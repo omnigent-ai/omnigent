@@ -1,6 +1,7 @@
 """Conversation store — manages conversations and their items."""
 
 import hashlib
+import json
 import logging
 import math
 import time
@@ -31,6 +32,26 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 # Ten cleanup batches; the extra row is a truncation sentinel, never an exact total.
 PROJECT_MEMBER_COUNT_CAP = 2560
+PROJECT_CLEANUP_CLEARED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.cleared.v1"
+
+
+def cleared_runner_receipt_value(
+    session_id: str, host_id: str | None, workspace: str | None, git_branch: str | None
+) -> str:
+    binding = [session_id, host_id, workspace, git_branch]
+    return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
+
+
+def has_cleared_runner_receipt(conversation: Conversation) -> bool:
+    return (
+        conversation.runner_id is None
+        and conversation.host_id is not None
+        and conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        == cleared_runner_receipt_value(
+            conversation.id, conversation.host_id, conversation.workspace, conversation.git_branch
+        )
+    )
+
 
 _logger = logging.getLogger(__name__)
 
@@ -546,6 +567,7 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     # The launch choice belongs to the source session, not its fork.
     "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
@@ -1095,6 +1117,7 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
+        self.cleared_runner_receipts_enabled: Callable[[Conversation], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -2462,6 +2485,7 @@ class ConversationStore(ABC):
         expected_project_id: str | None = None,
         require_archived: bool = False,
         expected_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
+        expected_cleared_receipts: Mapping[str, str] | None = None,
         expected_member_ids: frozenset[str] | None = None,
         fence_project: ProjectFence = False,
     ) -> bool:
@@ -2476,6 +2500,7 @@ class ConversationStore(ABC):
         :param expected_project_id: Required source project for every updated member.
         :param require_archived: Detach only if every member remains archived through commit.
         :param expected_runner_bindings: Runner and host generations whose stops were verified.
+        :param expected_cleared_receipts: Empty-binding receipts rechecked under the locks.
         :param expected_member_ids: Require the authorized family membership under its lock.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
@@ -2687,8 +2712,22 @@ class ConversationStore(ABC):
         """
         ...
 
+    def record_cleared_runner_receipt(
+        self, conversation: Conversation, *, explicit_clear: bool = False
+    ) -> Conversation:
+        """Record an empty binding only when this server's project gate opts in."""
+        del explicit_clear
+        return conversation
+
+    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> None:
+        """Invalidate an already-loaded receipt before claiming launch work."""
+        if PROJECT_CLEANUP_CLEARED_LABEL_KEY in conversation.labels:
+            raise NotImplementedError
+
     @abstractmethod
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def set_runner_id(
+        self, conversation_id: str, runner_id: str, *, expected_project_id: str | None = None
+    ) -> bool:
         """
         Atomically pin ``conversations.runner_id`` only if currently NULL.
 
@@ -2702,6 +2741,7 @@ class ConversationStore(ABC):
             ``"conv_abc123"``.
         :param runner_id: Runner id to bind to, e.g.
             ``"runner_abc123"``.
+        :param expected_project_id: Require this placement and an unarchived history row.
         :returns: ``True`` if this call won the bind (NULL → runner_id);
             ``False`` if already bound or the row doesn't exist.
         """
@@ -3047,6 +3087,7 @@ class ConversationStore(ABC):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_project_id: str | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.

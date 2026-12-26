@@ -38,10 +38,12 @@ from omnigent.server.project_cleanup_walks import (
 from omnigent.server.session_orchestration import require_archive_outside_source_lineage
 from omnigent.stores.conversation_store import (
     MAX_SESSION_FAMILY_MEMBERS,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     ConversationNotFoundError,
     ConversationStore,
     ProjectFenceOptions,
+    has_cleared_runner_receipt,
 )
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
@@ -68,12 +70,48 @@ def project_fence_options(
     return {}
 
 
+def runner_binding_project(factory: FactoryRuntime | None, member: Conversation) -> str | None:
+    """Read only an opted-in launch's project, retaining its placement through admission."""
+    if factory is None or not factory.may_be_enabled() or member.project_id is None:
+        return None
+    project = factory.project(member.project_id, refresh_gate=False)
+    return (
+        member.project_id
+        if project is not None and project_requires_session_cleanup(project, factory)
+        else None
+    )
+
+
+async def runner_binding_options(
+    factory: FactoryRuntime | None, member: Conversation
+) -> dict[str, str]:
+    if factory is None or not factory.may_be_enabled() or member.project_id is None:
+        return {}
+    project_id = await asyncio.to_thread(runner_binding_project, factory, member)
+    return {"expected_project_id": project_id} if project_id is not None else {}
+
+
+async def invalidate_cleared_runner_receipt(
+    conversation_store: ConversationStore, member: Conversation
+) -> None:
+    if PROJECT_CLEANUP_CLEARED_LABEL_KEY in member.labels:
+        await asyncio.to_thread(conversation_store.invalidate_cleared_runner_receipt, member)
+
+
 # This prefix is already protected from client writes by older replicas.
 _STOP_RECEIPT_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.stopped_runner.v2"
 _MEMBER_TEARDOWN_LABEL = PROJECT_CLEANUP_MEMBER_LABEL_KEY
 _COMPLETION_CERTIFICATE_LABEL = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
-CLEANUP_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _COMPLETION_CERTIFICATE_LABEL)
-STOP_EVIDENCE_LABEL_KEYS = (*ROUTING_LABEL_KEYS, _STOP_RECEIPT_LABEL)
+CLEANUP_LABEL_KEYS = (
+    *ROUTING_LABEL_KEYS,
+    _COMPLETION_CERTIFICATE_LABEL,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+)
+STOP_EVIDENCE_LABEL_KEYS = (
+    *ROUTING_LABEL_KEYS,
+    _STOP_RECEIPT_LABEL,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+)
 
 # An orphan's binding and host probe fit the existing cheap-check allowance.
 assert len(PROFILE_LABEL_KEYS) + 3 <= CLEANUP_CERTIFICATE_KEYS
@@ -234,6 +272,8 @@ async def cleanup_descendant_stop_confirmed(
     from omnigent.server.routes._sessions.orchestration import _query_host_runner_status
 
     routed: Conversation | None = target
+    if has_cleared_runner_receipt(target):
+        return True
     if target.runner_id is None:
         if target.host_id is not None:
             routed = (
@@ -409,6 +449,7 @@ async def query_session_stop_status(
     *,
     target_session_id: str | None = None,
     record_receipt: bool = False,
+    deferred_receipts: dict[str, dict[str, str]] | None = None,
     require_exit_evidence: bool = False,
     ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
@@ -514,15 +555,15 @@ async def query_session_stop_status(
                 if budget is not None:
                     # The receipt reuses the generation's already-counted key.
                     budget.take(0)
-                await asyncio.to_thread(
-                    conversation_store.set_labels,
-                    owner.id,
-                    {
-                        _STOP_RECEIPT_LABEL: _stop_receipt_value(
-                            owner.id, owner.host_id, member.runner_id
-                        )
-                    },
-                )
+                labels = {
+                    _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                        owner.id, owner.host_id, member.runner_id
+                    )
+                }
+                if deferred_receipts is not None:
+                    deferred_receipts[owner.id] = labels
+                else:
+                    await asyncio.to_thread(conversation_store.set_labels, owner.id, labels)
             return status
     except (TimeoutError, ConnectionError):
         return None
@@ -680,6 +721,11 @@ async def unfile_archived_project_family(
             **(missing_runner_bindings or {}),
             **{member.id: (member.runner_id, member.host_id) for member in snapshots},
         },
+        expected_cleared_receipts={
+            member.id: member.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY]
+            for member in snapshots
+            if has_cleared_runner_receipt(member)
+        },
     ):
         raise OmnigentError("Session unfile failed", code=ErrorCode.CONFLICT)
 
@@ -690,6 +736,7 @@ async def preflight_project_family_archive(
     conversation_store: ConversationStore,
     *,
     reconcile_archived: bool = False,
+    deferred_receipts: dict[str, dict[str, str]] | None = None,
 ) -> tuple[list[Conversation], list[tuple[Conversation, WrongReplicaError]]]:
     """Verify stop evidence before any archive or placement writes."""
     from omnigent.server.routes.sessions.routes_core import (
@@ -733,7 +780,12 @@ async def preflight_project_family_archive(
                         "retryable": False,
                     },
                 )
-        if reconcile_archived and member.host_id is not None and member.runner_id is None:
+        if (
+            reconcile_archived
+            and member.host_id is not None
+            and member.runner_id is None
+            and not has_cleared_runner_receipt(member)
+        ):
             raise OmnigentError(
                 "Session runner generation is missing; have the session owner archive "
                 "and unfile it in one update, then retry project cleanup.",
@@ -807,7 +859,11 @@ async def preflight_project_family_archive(
                 registry = getattr(request.app.state, "host_registry", None)
                 if (
                     await query_session_stop_status(
-                        member, conversation_store, registry, record_receipt=True
+                        member,
+                        conversation_store,
+                        registry,
+                        record_receipt=True,
+                        deferred_receipts=deferred_receipts,
                     )
                     == "stopped"
                 ):
@@ -912,17 +968,15 @@ def factory_project_resolver(
 ) -> Callable[[Project], bool]:
     """Resolve Factory lazily, caching deployment and owner flags for one request."""
     may_be_enabled: bool | None = None
+    tables_ready: bool | None = None
     enabled_owners: dict[str | None, bool] = {}
 
     def uses_factory(project: Project) -> bool:
-        nonlocal may_be_enabled
+        nonlocal may_be_enabled, tables_ready
         settings = project.config.get(FACTORY_CONFIG_KEY)
-        cleanup_started = (
-            include_cleanup
-            and isinstance(settings, dict)
-            and settings.get(PROJECT_SESSION_CLEANUP_STARTED) is True
-        )
-        if not (factory_config_enabled(project.config) or cleanup_started) or factory is None:
+        if factory is None or not isinstance(settings, dict):
+            return False
+        if not include_cleanup and not factory_config_enabled(project.config):
             return False
         if may_be_enabled is None:
             may_be_enabled = factory.may_be_enabled()
@@ -930,7 +984,16 @@ def factory_project_resolver(
             return False
         if project.user_id not in enabled_owners:
             enabled_owners[project.user_id] = factory.enabled_for(project.user_id)
-        return enabled_owners[project.user_id] and (not include_cleanup or factory.tables_ready())
+        if not enabled_owners[project.user_id]:
+            return False
+        if include_cleanup and not (
+            factory_config_enabled(project.config)
+            or settings.get(PROJECT_SESSION_CLEANUP_STARTED) is True
+        ):
+            return False
+        if include_cleanup and tables_ready is None:
+            tables_ready = factory.tables_ready()
+        return not include_cleanup or bool(tables_ready)
 
     return uses_factory
 

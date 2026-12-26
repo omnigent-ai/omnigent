@@ -19,6 +19,7 @@ from sqlalchemy import (
     Select,
     asc,
     delete,
+    func,
     select,
     text,
     type_coerce,
@@ -52,6 +53,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.stores.conversation_store import PROJECT_MEMBER_COUNT_CAP
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -467,14 +469,28 @@ def require_project_empty(session: Session, project_id: str) -> None:
         )
         is not None
     ):
+        remaining = (
+            session.scalar(
+                select(func.count()).select_from(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.project_id == project_id,
+                    )
+                    .limit(PROJECT_MEMBER_COUNT_CAP + 1)
+                    .subquery()
+                )
+            )
+            or 0
+        )
         raise OmnigentError(
             "Factory project sessions remain. Upgrade your client and run "
             "session cleanup before deleting the project.",
             code=ErrorCode.CONFLICT,
             fields={
                 "cleanup_code": "members_remaining",
-                "remaining_members": 1,
-                "remaining_members_truncated": True,
+                "remaining_members": remaining,
+                "remaining_members_truncated": remaining > PROJECT_MEMBER_COUNT_CAP,
             },
         )
 

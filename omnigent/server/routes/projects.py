@@ -518,13 +518,18 @@ def create_projects_router(
         ] = []
         local: dict[str, list[Conversation]] = {}
         remote: dict[str, list[tuple[Conversation, WrongReplicaError]]] = {}
+        deferred_receipts: dict[str, dict[str, str]] = {}
         try:
             for session_id, members in batches:
                 bindings = await verify_missing_project_members(
                     request, missing_members[session_id], conversation_store
                 )
                 local[session_id], remote[session_id] = await preflight_project_family_archive(
-                    request, members, conversation_store, reconcile_archived=True
+                    request,
+                    members,
+                    conversation_store,
+                    reconcile_archived=True,
+                    deferred_receipts=deferred_receipts,
                 )
                 preflighted.append((session_id, members, bindings))
         except CleanupPending:
@@ -556,6 +561,9 @@ def create_projects_router(
         progressed = False
         failure: Exception | None = None
         try:
+            # Routing must finish before any write can invalidate a replay certificate.
+            for receipt_id, labels in deferred_receipts.items():
+                await asyncio.to_thread(conversation_store.set_labels, receipt_id, labels)
             for session_id, _members, bindings in preflighted:
                 await apply_project_family_cleanup(
                     request,

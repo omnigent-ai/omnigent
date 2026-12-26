@@ -175,9 +175,11 @@ from omnigent.server.project_cleanup_walks import (
 from omnigent.server.project_session_cleanup import (
     _completion_certificate_value,
     factory_project_resolver,
+    invalidate_cleared_runner_receipt,
     project_cleanup_available,
     project_fence_options,
     project_uses_factory,
+    runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -1482,6 +1484,7 @@ def register_core_routes(
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
+        conversation: Conversation | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1599,6 +1602,8 @@ def register_core_routes(
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
             requested_host_id = uuid.uuid4().hex
+        if conversation is not None and held_runner_id is None:
+            await invalidate_cleared_runner_receipt(conversation_store, conversation)
         managed_labels: dict[str, str] = {}
         if requested_host_id is not None:
             managed_labels[REQUESTED_HOST_ID_LABEL_KEY] = requested_host_id
@@ -2069,6 +2074,9 @@ def register_core_routes(
                 sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
             )
         conn = target.conn
+        binding_options = await runner_binding_options(
+            getattr(request.app.state, "factory", None), target.conv
+        )
         await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
@@ -2077,6 +2085,7 @@ def register_core_routes(
             conversation_store.set_runner_id,
             session_id,
             runner_id,
+            **binding_options,
         )
         if not bound:
             raise OmnigentError(
@@ -2868,6 +2877,7 @@ def register_core_routes(
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
+                        conversation=conv,
                         agent_id=conv.agent_id if conv is not None else None,
                         user_id=user_id,
                         sandbox_provider=resolved_body.sandbox_provider,
@@ -5773,13 +5783,12 @@ def register_core_routes(
             project = await asyncio.to_thread(factory.project, project_id) if project_id else None
             if project is None or not project_uses_factory(project, factory):
                 raise error
-            grants = await asyncio.to_thread(
-                permission_store.list_for_sessions, list(placements), user_id=user_id
+            levels = await asyncio.to_thread(
+                permission_store.get_permission_levels, user_id, list(placements)
             )
             if any(
-                not any(level_satisfies(grant.level, LEVEL_OWNER) for grant in grants[member_id])
-                for member_id in placements
-            ) and not effective_admin(await asyncio.to_thread(permission_store.is_admin, user_id)):
+                not level_satisfies(levels[member_id], LEVEL_OWNER) for member_id in placements
+            ):
                 raise error
             if not await asyncio.to_thread(
                 conversation_store.set_conversation_project,
@@ -8138,6 +8147,7 @@ def register_core_routes(
                 await _schedule_managed_launch(
                     request,
                     session_id=new_conv.id,
+                    conversation=new_conv,
                     agent_id=new_conv.agent_id,
                     user_id=user_id,
                     sandbox_provider=body.sandbox_provider,

@@ -393,7 +393,14 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             # failure, so open panels on the project reread once however this ends.
             try:
                 if caller.is_owner:
-                    factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+                    factory.settings.disable_for_cleanup(
+                        project_id,
+                        actor_user_id=caller.user_id,
+                        mark_session_cleanup=(
+                            factory.may_be_enabled()
+                            and factory.enabled_for(caller.project.user_id)
+                        ),
+                    )
                 started = time.monotonic()
                 progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
                 for _ in range(DELETE_BATCHES_PER_REQUEST):

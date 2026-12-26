@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
@@ -19,6 +20,7 @@ from omnigent.server.provider_sandbox_profiles import (
     select_provider_profile,
 )
 from omnigent.stores.conversation_store import (
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
@@ -425,6 +427,8 @@ class SandboxProfileCatalog:
         profile_snapshot: dict[str, Any] | None = None,
     ) -> None:
         try:
+            if runner_id is not None and PROJECT_CLEANUP_CLEARED_LABEL_KEY in conversation.labels:
+                conversation_store.invalidate_cleared_runner_receipt(conversation)
             conversation_store.reassign_runner_with_host(
                 conversation.id,
                 host_id,
@@ -433,6 +437,12 @@ class SandboxProfileCatalog:
                 keep_hostless=keep_hostless,
                 profile_snapshot=profile_snapshot,
             )
+            if runner_id is None and getattr(
+                conversation_store, "cleared_runner_receipts_enabled", None
+            ):
+                conversation_store.record_cleared_runner_receipt(
+                    replace(conversation, runner_id=None), explicit_clear=True
+                )
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 

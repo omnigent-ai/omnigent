@@ -1305,7 +1305,9 @@ def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
                 assert factory_settings(project.config)["mandate"] == "Warm reads stay local."
         assert cipher.decrypts == 1
         with workspace_scope(1):
-            settings.disable_for_cleanup(project_id, actor_user_id=OWNER)
+            settings.disable_for_cleanup(
+                project_id, actor_user_id=OWNER, mark_session_cleanup=True
+            )
             settings.update(project_id, actor_user_id=OWNER, changes={"mandate": "Updated"})
             project = projects.get(project_id, user_id=OWNER)
             assert project is not None

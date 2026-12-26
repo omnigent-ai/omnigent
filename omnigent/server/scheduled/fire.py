@@ -127,7 +127,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    invalidate_cleared_runner_receipt,
+    project_fence_options,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -1360,6 +1363,7 @@ async def _run_fire_for_task(
     await recorder.check()
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
+        await invalidate_cleared_runner_receipt(deps.conversation_store, conv)
         await dispatch(conv, effective)
     except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a

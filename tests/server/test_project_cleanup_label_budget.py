@@ -1618,6 +1618,7 @@ async def test_cleanup_acknowledgements_preserve_default_stop_contract(
         "non_owner",
         "upgrade",
         "missing_runner",
+        "cleared_runner",
         "preflight_chains",
         "unrelated_busy_host",
         "pending_generation",
@@ -1899,6 +1900,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     "oversized_family",
                     "oversized_runner",
                     "missing_runner",
+                    "cleared_runner",
                     "unrelated_busy_host",
                     "pending_generation",
                 },
@@ -2018,7 +2020,7 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 connection.hello.capabilities = []
             elif state == "non_owner":
                 connection.host_id = "e" * 32
-            elif state == "missing_runner":
+            elif state in {"missing_runner", "cleared_runner"}:
                 from omnigent.entities import MessageData, NewConversationItem
 
                 history = store.append(
@@ -2034,10 +2036,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
                         )
                     ],
                 )
-                cleared = await client.patch(
-                    f"/v1/sessions/{root}", json={"runner_id": ""}, headers=AS_ALICE
-                )
-                assert cleared.status_code == 200, cleared.text
+                if state == "cleared_runner":
+                    cleared = await client.patch(
+                        f"/v1/sessions/{root}", json={"runner_id": ""}, headers=AS_ALICE
+                    )
+                    assert cleared.status_code == 200, cleared.text
+                else:
+                    # An older server clears the runner without issuing a receipt.
+                    store.clear_runner_id(root)
                 current = store.get_conversation(root)
                 assert current is not None and current.runner_id is None
                 assert current.host_id == host_id and current.project_id == project
@@ -2085,6 +2091,14 @@ async def test_cleanup_recovers_exact_session_stop_status(
                     assert not busy_task.done()
                     busy_released.set()
                     await asyncio.wait_for(busy_task, timeout=5)
+                return
+            if state == "cleared_runner":
+                assert response.status_code == 200, response.text
+                current = store.get_conversation(root)
+                assert current.archived and current.project_id is None
+                assert current.host_id == host_id and current.runner_id is None
+                assert store.list_items(root).data == history
+                assert not sent
                 return
             if state == "missing_runner":
                 assert response.status_code == 409, response.text

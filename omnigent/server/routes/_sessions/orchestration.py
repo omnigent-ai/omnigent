@@ -250,8 +250,10 @@ from omnigent.server.project_session_cleanup import (
     _stop_receipt_value,
     cleanup_descendant_stop_confirmed,
     cleanup_stop_bindings_unchanged,
+    invalidate_cleared_runner_receipt,
     project_fence_options,
     query_session_stop_status,
+    runner_binding_options,
     runner_stop_receipt_host,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -582,6 +584,7 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
@@ -594,6 +597,7 @@ from omnigent.stores.conversation_store import (
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    has_cleared_runner_receipt,
     muted_label_key,
     muted_labels,
     pinned_label_key,
@@ -1626,6 +1630,7 @@ async def _archive_stop(
         CREATED_BY_SESSION_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         WORKTREE_ROOT_LABEL_KEY,
+        *([PROJECT_CLEANUP_CLEARED_LABEL_KEY] if require_stop_ack else []),
     )
     lookup_options: dict[str, Any] = {"label_keys": label_keys} if require_stop_ack else {}
     conv: Any = None
@@ -1650,6 +1655,13 @@ async def _archive_stop(
     # Confirmed read: skip when the session is no longer archived (an Undo,
     # possibly on another replica) — it's live again, so leave its runner alone.
     if conv is None or not conv.archived:
+        return False
+    if (
+        require_stop_ack
+        and conv.host_id is not None
+        and conv.runner_id is None
+        and not has_cleared_runner_receipt(conv)
+    ):
         return False
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
@@ -7641,6 +7653,9 @@ async def _maybe_relaunch_managed_sandbox(
             # The guard can wait on the provider, so another request may have kicked a
             # wake meanwhile; join it, even once it has finished, rather than start another.
             launch = watch.joinable()
+            if launch is None:
+                await invalidate_cleared_runner_receipt(conversation_store, conv)
+                launch = watch.joinable()
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
@@ -7698,6 +7713,9 @@ async def _maybe_relaunch_managed_sandbox(
                 conv=conv, host=host, request=request, app_state=app_state
             )
             launch = watch.joinable()
+            if launch is None:
+                await invalidate_cleared_runner_receipt(conversation_store, conv)
+                launch = watch.joinable()
         if launch is None:
             _kick_managed_wake(
                 session_id=session_id,
@@ -8425,8 +8443,15 @@ async def _recover_side_chat_runner_via_source(
                 if side_chat.runner_id is None:
                     # Absent-only bind: a concurrent recovery wins the
                     # NULL → runner transition instead of being overwritten.
+                    binding_options = await runner_binding_options(
+                        getattr(app_state, "factory", None), side_chat
+                    )
+                    await invalidate_cleared_runner_receipt(conversation_store, side_chat)
                     await asyncio.to_thread(
-                        conversation_store.set_runner_id, side_chat.id, source.runner_id
+                        conversation_store.set_runner_id,
+                        side_chat.id,
+                        source.runner_id,
+                        **binding_options,
                     )
                     refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, side_chat.id
@@ -8565,9 +8590,8 @@ def _kick_managed_relaunch(
     re-stamped — resolved by the launch task through the same built-in gate the
     initial launch uses, never read from a stored label.
 
-    Stays synchronous so no ``await`` falls between the caller's
-    ``tracker.get`` check and the ``tracker.begin`` claim, and none falls
-    between that claim and the task that settles it.
+    Stays synchronous so the caller can check and claim the tracker without yielding.
+    The caller voids any cleared-runner receipt before this claim.
 
     :param session_id: Session/conversation identifier.
     :param conv: The session row (supplies the repo label and bound agent).

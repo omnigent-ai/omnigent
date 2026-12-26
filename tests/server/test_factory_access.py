@@ -620,6 +620,8 @@ async def test_ticketed_project_delete_leaves_sessions_untouched(
         "tickets",
         "tickets-only",
         "tickets-owner-off",
+        "tickets-flag-off-disabled",
+        "tickets-flag-off-enabled",
         "tables-not-ready",
     ],
 )
@@ -637,9 +639,13 @@ async def test_factory_project_session_cleanup_and_delete(
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
             return user_id in enabled_users if feature is Feature.FACTORY else False
 
-    projects = SqlAlchemyProjectStore(
-        db_uri, factory_tables_ready=lambda: cleanup_case != "tables-not-ready"
-    )
+    readiness_reads = []
+
+    def tables_ready():
+        readiness_reads.append(None)
+        return cleanup_case != "tables-not-ready"
+
+    projects = SqlAlchemyProjectStore(db_uri, factory_tables_ready=tables_ready)
     app = _build_app(
         db_uri, tmp_path, SqlProjectShareProvider(db_uri), LiveFlags(), project_store=projects
     )
@@ -650,6 +656,14 @@ async def test_factory_project_session_cleanup_and_delete(
             session_id, project_id = await _seed(db_uri, client, opted_in=True, level=LEVEL_MANAGE)
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
             delete_url = f"/v1/projects/{project_id}"
+            if cleanup_case == "live":
+                from omnigent.server.project_session_cleanup import factory_project_resolver
+
+                resolve = factory_project_resolver(app.state.factory, include_cleanup=True)
+                project = projects.get(project_id, user_id=ALICE)
+                before_reads = len(readiness_reads)
+                assert resolve(project) and resolve(project)
+                assert len(readiness_reads) == before_reads + 1
             if cleanup_case == "tables-not-ready":
                 before = sessions.get_conversation(session_id)
                 with recorded_statements(db_uri, own_work_only=True) as statements:
@@ -664,7 +678,13 @@ async def test_factory_project_session_cleanup_and_delete(
                 assert not any(map(is_write_statement, statements))
                 assert sessions.get_conversation(session_id) == before
                 return
-            if cleanup_case in {"tickets", "tickets-only", "tickets-owner-off"}:
+            if cleanup_case in {
+                "tickets",
+                "tickets-only",
+                "tickets-owner-off",
+                "tickets-flag-off-disabled",
+                "tickets-flag-off-enabled",
+            }:
                 from omnigent.entities import MessageData, NewConversationItem
                 from omnigent.factory.ticket_store import EventActor
 
@@ -686,6 +706,28 @@ async def test_factory_project_session_cleanup_and_delete(
                 app.state.factory.tickets.create_ticket(
                     project_id, title="Ticket", description="", stage_id="open", actor=EventActor()
                 )
+                if cleanup_case.startswith("tickets-flag-off-"):
+                    from copy import deepcopy
+
+                    initially_enabled = cleanup_case.endswith("-enabled")
+                    if not initially_enabled:
+                        _set_opt_in(db_uri, project_id, enabled=False)
+                    enabled_users.clear()
+                    expected_config = deepcopy(projects.get(project_id, user_id=ALICE).config)
+                    expected_config["factory"]["enabled"] = False
+                    with recorded_statements(db_uri, own_work_only=True) as statements:
+                        cleared = await client.post(
+                            f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE
+                        )
+                    assert cleared.status_code == 200 and cleared.json()["remaining"] == 0, (
+                        cleared.text
+                    )
+                    assert projects.get(project_id, user_id=ALICE).config == expected_config
+                    assert "session_cleanup_started" not in expected_config["factory"]
+                    assert sum(sql.startswith("UPDATE projects ") for sql in statements) == int(
+                        initially_enabled
+                    )
+                    return
                 strict = {"require_session_cleanup": "true"}
                 probe = await client.delete(delete_url, headers=AS_ALICE, params=strict)
                 assert probe.status_code == 409, probe.text
@@ -1506,8 +1548,8 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
             assert response.status_code == 409, response.text
             error = response.json()["error"]
             assert error["cleanup_code"] == "members_remaining"
-            assert error["remaining_members"] == (1 if file_during_delete else 2)
-            assert error["remaining_members_truncated"] is file_during_delete
+            assert error["remaining_members"] == 2
+            assert error["remaining_members_truncated"] is False
             assert error["cleanup_batch_size"] == 100
             assert error["tickets_remaining"] is False
             assert "upgrade" in error["message"].lower() and "cleanup" in error["message"]
@@ -1521,7 +1563,7 @@ async def test_legacy_project_delete_refuses_remaining_members_without_changes(
                 if name == "omnigent.factory.files.mark_project_files_deleting"
                 and "FROM omnigent_conversation_metadata" in sql
             ]
-            assert len(member_probes) == int(file_during_delete)
+            assert len(member_probes) == 2 * int(file_during_delete)
             assert all("LIMIT" in sql for sql in member_probes)
             assert {sid: sessions.get_conversation(sid) for sid in before} == before
             assert hosts.get_host(host_id) == host_before
@@ -1577,10 +1619,12 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
     if legacy_host:
         remote_tunnel.hello = SimpleNamespace(version="test", name="legacy", capabilities=[])
     stopped: set[str] = set()
+    status_probes: list[tuple[str, str]] = []
 
     def send(connection: Any, text: str) -> None:
         frame = json.loads(text)
         if frame["kind"] == "host.session_stop_status":
+            status_probes.append((frame["session_id"], frame["runner_id"]))
             connection.pending_session_stop_status[frame["request_id"]].set_result(
                 {
                     "session_id": frame["session_id"],
@@ -1676,13 +1720,29 @@ async def test_project_cleanup_routes_each_family_member_to_its_host(
                 assert stopped == {runner_a, runner_b}
                 return
             assert response.status_code == 200 and response.json()["remaining"] is True
-            response = await a.post(url, headers=AS_ALICE)
+            from omnigent.server.project_session_cleanup import (
+                _COMPLETION_CERTIFICATE_LABEL,
+                _STOP_RECEIPT_LABEL,
+            )
+
+            # A legacy archive can finish without persisting its host's receipt.
+            stores.delete_label(root, _STOP_RECEIPT_LABEL)
+            stores.delete_label(root, _COMPLETION_CERTIFICATE_LABEL)
+            status_probes.clear()
+            assert loaded(root).archived and loaded(root).runner_id == runner_a
+            with recorded_statements(db_uri, own_work_only=True) as routing_statements:
+                response = await a.post(url, headers=AS_ALICE)
             assert response.status_code == 400, response.text
             assert response.json()["error"]["slice_key"] == host_b
             assert response.json()["error"]["replay_safe"] is True
+            assert (root, runner_a) in status_probes
+            assert not any(map(is_write_statement, routing_statements)), routing_statements
+            assert _STOP_RECEIPT_LABEL not in loaded(root).labels
             response = await b.post(
                 url, headers={**AS_ALICE, "X-Databricks-Omnigent-Slice-Key": host_b}
             )
+            assert response.status_code == 200 and response.json()["remaining"] is True
+            response = await a.post(url, headers=AS_ALICE)
             assert response.status_code == 200 and response.json()["remaining"] is False, (
                 response.text
             )
