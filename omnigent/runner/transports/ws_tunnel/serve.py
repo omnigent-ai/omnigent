@@ -53,6 +53,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
     CAP_REQUEST_BODY_CHUNKS,
     CHUNKED_BODY_ENCODING,
     EVENT_INGEST_CAPABILITY,
@@ -1921,6 +1922,7 @@ async def _send_hello(
                 runner_version=runner_version,
                 frame_protocol_version=1,
                 capabilities=[
+                    CAP_NATIVE_STREAM_RECOVERY,
                     CAP_REQUEST_BODY_CHUNKS,
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,

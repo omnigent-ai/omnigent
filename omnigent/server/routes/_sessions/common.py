@@ -800,6 +800,14 @@ _read_state_revision: WorkspaceScopedCache[str, dict[str, int]] = WorkspaceScope
 
 
 _interrupt_fenced_sessions: WorkspaceScopedSet[str] = WorkspaceScopedSet()
+# A confirmed role Stop fences only the runner it validated; absent means every runner.
+_interrupt_fence_runners: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
+
+
+def _lift_interrupt_fence(session_id: str) -> None:
+    """Lift a session's Stop or interrupt fence together with its runner pin."""
+    _interrupt_fenced_sessions.discard(session_id)
+    _interrupt_fence_runners.pop(session_id, None)
 
 
 # Markers belong to one runner and expire after teardown plus disconnect grace.
@@ -1203,6 +1211,35 @@ def host_interactive_shells_for_request(
     return normalize_interactive_shells(host_registry.interactive_shells(host_id))
 
 
+def genie_permission_turn_fields(conv: Any, *, runs_genie: bool = False) -> dict[str, str]:
+    """Turn-body field with the Genie permission mode a session's launch args select.
+
+    Sent on every turn of a Genie session, so a mode the owner changed, or a flag they
+    cleared, reaches a warm runner. A turn without it, such as recovery, runs in the mode
+    the runner last knew for the session.
+
+    :param conv: The session's conversation, e.g. ``Conversation``.
+    :param runs_genie: Whether the caller resolved the session's agent spec to Genie.
+    :returns: ``{"genie_permission_mode": mode}`` when the session runs Genie or its args
+        name a mode, else ``{}``.
+    """
+    from omnigent.native.permission_modes import (
+        genie_permission_mode_from_launch_args,
+        genie_session_permission_mode,
+    )
+
+    if conv is None or conv.harness_override not in (None, "genie"):
+        return {}
+    args = conv.terminal_launch_args
+    if (
+        conv.harness_override is None
+        and not runs_genie
+        and genie_permission_mode_from_launch_args(args) is None
+    ):
+        return {}
+    return {"genie_permission_mode": genie_session_permission_mode(args)}
+
+
 def set_server_host_registry(host_registry: HostRegistry | None) -> None:
     """Stash the live host registry for asleep-session catalog refills.
 
@@ -1409,7 +1446,9 @@ __all__ = [
     "_deferred_elicitation_clear_tasks",
     "_intentional_runner_stop_locks",
     "_intentional_stop_sessions",
+    "_interrupt_fence_runners",
     "_interrupt_fenced_sessions",
+    "_lift_interrupt_fence",
     "_llm_response_denied_turns",
     "_logger",
     "_managed_launch_tasks",

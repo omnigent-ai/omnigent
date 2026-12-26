@@ -5,7 +5,7 @@
 
 import { randomUUID } from "@/lib/randomUUID";
 import { newPendingSideChatId } from "@/lib/sideChat";
-import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
+import { type DefaultWorkspaceTab, defaultWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
 import { isPinnedTab, withPinnedFirst } from "./pinnedTabs";
 import { createShellWaits } from "./shellWaits";
@@ -78,13 +78,11 @@ export type TerminalInventory =
 export const MISSING_TAB_REASON = "No workspace tab has that ID.";
 export const RECENT_GONE_REASON = "That place is no longer available.";
 
-/** A place the new-tab page offers to go back to: a closed tab, or another open one. */
+/** A place the new-tab page offers to go back to: a closed tab not open again. */
 export interface RecentPlace {
   /** `placeIdentity` of the place; stable while the list changes. */
   identity: string;
   place: WorkspacePlace;
-  /** The open tab showing it, when it's open. */
-  openTabId?: TabId;
 }
 
 /** How many recent places the new-tab page lists. */
@@ -281,6 +279,10 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const closingTerminals = new Set<string>();
   // Side-chat and sub-agent sessions, as their last lookup said.
   const sessionStates = new Map<string, ResourceState>();
+  const sessionIsLive = (binding: TabBinding) =>
+    (binding.kind !== "chat" && binding.kind !== "agent") ||
+    binding.id === undefined ||
+    sessionStates.get(binding.id) !== "gone";
   // Most recently selected first, for "the most recently selected tab showing that file".
   let recentlySelected: TabId[] = selectedTabId === null ? [] : [selectedTabId];
   const listeners = new Set<() => void>();
@@ -289,6 +291,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   const shownElsewhere = new Set<(tabId: TabId) => boolean>();
   const isShownElsewhere = (tabId: TabId) => [...shownElsewhere].some((shown) => shown(tabId));
   const sidebarTabs = () => tabs.filter((tab) => !isShownElsewhere(tab.id));
+  // What closed tabs hosts can show now, one check per host, such as the Chrome browser only
+  // with access: Reopen passes over the rest.
+  const showsClosed = new Set<(binding: TabBinding) => boolean>();
   // Inside a transaction, commits wait for its end, so a step and its landing publish once.
   let transactionDepth = 0;
   let commitPending = false;
@@ -318,7 +323,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     tabs,
     selectedTabId,
     revision,
-    canReopen: closed.some((entry) => closedEntryRefusal(entry, () => true) === null),
+    canReopen: reopenableIndex() !== null,
   });
   let snapshot = makeSnapshot();
 
@@ -990,14 +995,9 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     snapshot = makeSnapshot();
   }
 
-  const sessionIsLive = (binding: TabBinding) =>
-    (binding.kind !== "chat" && binding.kind !== "agent") ||
-    binding.id === undefined ||
-    sessionStates.get(binding.id) !== "gone";
-
   /**
    * Why closed entry `entry` can't come back: shells never do, nor a chat that's gone, nor a
-   * space that has a tab again (a space shows in one tab).
+   * space or the Chrome browser that has a tab again (each shows in one tab).
    */
   function closedEntryRefusal(
     entry: ClosedTab,
@@ -1006,6 +1006,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     const binding = entry.tab.binding;
     if (binding?.kind === "terminal") return RECENT_GONE_REASON;
     if (spaceTabOpen(binding)) return RECENT_GONE_REASON;
+    if (binding?.kind === "chrome" && knownTabs().some((tab) => tab.binding?.kind === "chrome"))
+      return RECENT_GONE_REASON;
     if (binding && binding.kind !== "browser-view" && !isLive(binding)) return RECENT_GONE_REASON;
     return null;
   }
@@ -1038,13 +1040,32 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     return tab.id;
   }
 
-  /** Bring back the last closed tab at its position; shells and gone resources are skipped. */
-  function reopenClosed(isLive: (binding: TabBinding) => boolean = sessionIsLive): TabId | null {
+  /**
+   * The newest closed tab Reopen would bring back, skipping shells, gone resources and those a
+   * host can't show now; null when there's none or the strip is full.
+   */
+  function reopenableIndex(): number | null {
     if (tabs.length >= MAX_WORKSPACE_TABS) return null;
+    const isLive = (binding: TabBinding) =>
+      sessionIsLive(binding) && [...showsClosed].every((shows) => shows(binding));
     for (let index = closed.length - 1; index >= 0; index -= 1) {
-      if (closedEntryRefusal(closed[index], isLive) === null) return reopenClosedEntry(index);
+      if (closedEntryRefusal(closed[index], isLive) === null) return index;
     }
     return null;
+  }
+
+  /** Bring back the closed tab the snapshot's `canReopen` counts on, at its position. */
+  function reopenClosed(): TabId | null {
+    const index = reopenableIndex();
+    return index === null ? null : reopenClosedEntry(index);
+  }
+
+  /** Publish whether Reopen can bring a tab back, after what hosts can show changed. */
+  function refreshCanReopen() {
+    const canReopen = reopenableIndex() !== null;
+    if (canReopen === snapshot.canReopen) return;
+    snapshot = { ...snapshot, canReopen };
+    for (const listener of [...listeners]) listener();
   }
 
   function spaceTabOpen(binding: TabBinding | undefined): boolean {
@@ -1055,29 +1076,22 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   }
 
   /**
-   * Places the new-tab page `pageTabId` offers: closed tabs (newest first), then other
-   * open tabs (most recently selected first). Only places with an identity, each once,
-   * never a shell or a new-tab page; browser pages and draft chats have no identity.
+   * Places the new-tab page `pageTabId` offers: closed tabs, newest first, each place once.
+   * A place an open tab shows is left out, as the strip already has it; so are places
+   * without an identity, such as browser pages and draft chats.
    */
   function recentPlaces(pageTabId: TabId): RecentPlace[] {
-    const openTabs = recentTabsOrder(pageTabId);
+    // Same open-tab set openRecent searches, so a listed row is never already open.
+    const seen = new Set(recentTabsOrder(pageTabId).map((tab) => placeIdentity(tab.place)));
     const recents: RecentPlace[] = [];
-    const seen = new Set<string>();
-    const offer = (place: WorkspacePlace) => {
-      const identity = placeIdentity(place);
-      if (identity === null || seen.has(identity) || recents.length >= MAX_RECENT_PLACES) return;
-      seen.add(identity);
-      // A place still open somewhere is that tab, title and all, wherever it's listed.
-      const openTab = openTabs.find((tab) => placeIdentity(tab.place) === identity);
-      recents.push(
-        openTab ? { identity, place: openTab.place, openTabId: openTab.id } : { identity, place },
-      );
-    };
     for (let index = closed.length - 1; index >= 0; index -= 1) {
       const entry = closed[index];
-      if (closedEntryRefusal(entry) === null) offer(entry.tab.place);
+      const identity = placeIdentity(entry.tab.place);
+      if (identity === null || seen.has(identity) || closedEntryRefusal(entry) !== null) continue;
+      seen.add(identity);
+      recents.push({ identity, place: entry.tab.place });
+      if (recents.length >= MAX_RECENT_PLACES) break;
     }
-    for (const tab of openTabs) offer(tab.place);
     return recents;
   }
 
@@ -1101,7 +1115,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function openRecent(pageTabId: TabId, identity: string): { ok: true; tabId: TabId } | Refusal {
     const page = findTab(pageTabId);
     if (!page || page.place.kind !== "new") return { ok: false, reason: MISSING_TAB_REASON };
-    // The tab its Recent row stands for, in the order recentPlaces offers them.
+    // Recent rows are closed places, but one may have been opened again since it was listed.
     const openTab = recentTabsOrder(pageTabId).find((tab) => placeIdentity(tab.place) === identity);
     const closedIndex = closed.findLastIndex(
       (entry) => placeIdentity(entry.tab.place) === identity,
@@ -1153,6 +1167,11 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     if (page === "files") return knownTabs().find((tab) => tab.role === "files");
     const identity = placeIdentity(settingsPagePlace(page));
     return knownTabs().find((tab) => !tab.binding && placeIdentity(tab.place) === identity);
+  }
+
+  /** The settings page `tabId` shows, the one its setting pins and unpins; none for other tabs. */
+  function settingsPageOf(tabId: TabId): DefaultWorkspaceTab | undefined {
+    return defaultWorkspaceTabs.find((page) => settingsPageTab(page)?.id === tabId);
   }
 
   function addSettingsPageTab(page: DefaultWorkspaceTab, pinned: boolean): WorkspaceTab {
@@ -1265,7 +1284,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
   function resourceState(tabId: TabId): ResourceState {
     const tab = findTab(tabId);
     const binding = tab?.binding;
-    if (!binding || binding.kind === "browser-view") return "live";
+    if (!binding || binding.kind === "browser-view" || binding.kind === "chrome") return "live";
     if (binding.kind === "terminal")
       return resourceStateOfPlace({ kind: "terminal", key: binding.key });
     if (binding.kind === "chat" && binding.id === undefined) return "live";
@@ -1458,8 +1477,8 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
       place,
       openedBy: "user",
       ...(binding ? { binding } : {}),
-      // A pinned New tab stays pinned as whatever it turns into.
-      ...(isPinnedTab(tab) ? { pinned: true as const } : {}),
+      // A pinned New tab stays pinned as whatever it turns into, but the Chrome browser can't be.
+      ...(isPinnedTab(tab) && place.kind !== "chrome" ? { pinned: true as const } : {}),
       ...(place.kind === "files" && place.path === undefined ? { role: "files" as const } : {}),
     };
     tabs = tabs.map((candidate) => (candidate.id === tabId ? next : candidate));
@@ -1510,6 +1529,19 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
         shownElsewhere.delete(check);
       };
     },
+    /**
+     * Name the closed tabs a host can show now, until the returned call; Reopen passes over a
+     * tab any host refuses, such as the Chrome browser without access.
+     */
+    setShowsClosed(predicate: (binding: TabBinding) => boolean): () => void {
+      const check = (binding: TabBinding) => predicate(binding);
+      showsClosed.add(check);
+      refreshCanReopen();
+      return () => {
+        showsClosed.delete(check);
+        refreshCanReopen();
+      };
+    },
     select,
     selectAmong,
     go,
@@ -1519,6 +1551,7 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     closeMany,
     setPinned,
     applyTabSettings,
+    settingsPageOf,
     invalidate,
     noteDirtyChange,
     askToLeave,
@@ -1533,6 +1566,14 @@ export function createWorkspaceTabsStore(options: WorkspaceTabsStoreOptions) {
     shellWaits,
     removeSpaceTabs: (spaceIds: readonly (string | undefined)[]) =>
       transact(() => removeSpaceTabs(spaceIds)),
+    /** Take `tabId` away as its resource went, landing as a close would; Reopen can't bring it back. */
+    discard(tabId: TabId) {
+      if (indexOf(tabId) === -1) return;
+      transact(() => {
+        removeTab(tabId, false);
+        commit();
+      });
+    },
     restoreClosedSpaceTab: (spaceId: string) => transact(() => restoreClosedSpaceTab(spaceId)),
     setTerminalInventory: (inventory: TerminalInventory) =>
       transact(() => setTerminalInventory(inventory)),

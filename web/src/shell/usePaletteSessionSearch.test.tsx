@@ -9,7 +9,7 @@ const useConversations = vi.fn();
 const useSessionSearch = vi.fn();
 const useProjects = vi.fn();
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ session_search_scope: true }),
+  useServerInfo: () => ({ session_search_scope: true, session_pull_requests: true }),
 }));
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: (...args: unknown[]) => useConversations(...args),
@@ -103,6 +103,38 @@ describe("usePaletteSessionSearch", () => {
     expect(result.current.olderSessionsAvailable).toBe(false);
     expect(fetchNextPage).toHaveBeenCalledTimes(1);
   });
+
+  it.each([false, true])(
+    "checks older PR links one page at a time on demand (matchLoaded=%s)",
+    (matchLoaded) => {
+      const fetchNextPage = vi.fn();
+      const pages = [{ data: [conv("c1", "Recent")] }];
+      useConversations.mockReturnValue({ data: { pages }, hasNextPage: true, fetchNextPage });
+      const props = { open: true, sessionsOnly: false, matchLoaded };
+      const { result, rerender } = renderSearch(props);
+      act(() => result.current.setQuery("PR 42"));
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(result.current.visibleSessions).toEqual([]);
+      expect(result.current.olderSessionsAvailable).toBe(true);
+      expect(result.current.searching).toBe(false);
+      expect(fetchNextPage).not.toHaveBeenCalled();
+      act(() => result.current.searchOlderSessions());
+      expect(fetchNextPage).toHaveBeenCalledTimes(1);
+
+      const older = { ...conv("c2", "Older"), additional_pull_request_numbers: [42] };
+      useConversations.mockReturnValue({
+        data: { pages: [...pages, { data: [older] }] },
+        hasNextPage: false,
+      });
+      rerender(props);
+      expect(result.current.visibleSessions.map((row) => row.id)).toEqual(["c2"]);
+      expect(result.current.olderSessionsAvailable).toBe(false);
+      act(() => result.current.setQuery("notes"));
+      expect(result.current.searching).toBe(false);
+    },
+  );
 
   it.each([false, true])(
     "does not rescan the projects as the user types in the session switcher (matchLoaded=%s)",

@@ -562,6 +562,7 @@ class ClaudeNativeExecutor(Executor):
             )
             yield ExecutorError(message=describe_exception(exc))
             return
+        # Terminal submission does not acknowledge consumption of the prompt-hook output.
         yield TurnComplete(response=None)
 
     async def _inject(self, operation: Callable[[], None]) -> None:

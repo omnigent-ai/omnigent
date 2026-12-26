@@ -366,7 +366,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -479,7 +479,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
@@ -544,7 +544,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
@@ -657,7 +657,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
@@ -1078,7 +1078,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
@@ -1191,7 +1191,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
@@ -1256,7 +1256,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
@@ -1369,7 +1369,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
@@ -1790,7 +1790,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -1903,7 +1903,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
@@ -1968,7 +1968,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
@@ -2081,7 +2081,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
@@ -2502,7 +2502,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
@@ -2615,7 +2615,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
@@ -2680,7 +2680,7 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
@@ -2793,7 +2793,7 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
