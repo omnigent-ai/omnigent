@@ -335,10 +335,12 @@ def _launch_options(session: Conversation) -> list[str]:
 def codex_confirmed_permission_mode(session: Conversation) -> str | None:
     """The Codex preset *session* runs in, when its launch settings don't contradict it.
 
-    The reported preset keeps its last value when Codex switches to settings that match
-    none, such as a custom profile, while the launch args follow the switch. So it counts
-    only when every setting the args name agrees with it, and a mode that skips approval
-    comes only from the launch settings, as :func:`session_permission_mode` reads it.
+    Codex reports ``unknown`` for settings that match no preset, such as a structured
+    policy, which its launch args cannot express; the session then has no mode. Older
+    runners keep the last preset instead while the launch args follow the switch, so a
+    preset counts only when every setting the args name agrees with it. A mode that
+    skips approval comes only from the launch settings, as
+    :func:`session_permission_mode` reads it.
 
     :param session: A Codex session, e.g. a sub-agent's parent.
     :returns: A mode of :data:`PERMISSION_LAUNCH_ARGS` for Codex, e.g. ``"approve-for-me"``,
@@ -348,6 +350,8 @@ def codex_confirmed_permission_mode(session: Conversation) -> str | None:
 
     presets = PERMISSION_LAUNCH_ARGS["codex-native"]
     reported = session.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
+    if reported == "unknown":
+        return None
     launched = _launch_permission_mode(session, "codex-native")
     if reported is None or not presets.get(reported):
         return launched
@@ -379,8 +383,9 @@ def session_permission_mode(session: Conversation, harness: str) -> str | None:
         ``"full-access"``, or ``None`` when it cannot be told.
     """
     reported = session.labels.get(_REPORTED_PERMISSION_MODE_LABEL_KEYS.get(harness, ""))
-    # An unreadable Claude Code pane reports no mode, since its saved args may not be what runs.
-    if harness == "claude-native" and reported == "unknown":
+    # An unreadable Claude Code pane or unrecognized Codex settings report no mode, since
+    # the saved args may not be what runs.
+    if reported == "unknown":
         return None
     if (
         reported in PERMISSION_LAUNCH_ARGS.get(harness, {})

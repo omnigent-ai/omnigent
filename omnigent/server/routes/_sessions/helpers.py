@@ -3589,7 +3589,8 @@ async def _persist_external_codex_approval_mode_change(
     ``terminal_launch_args`` (the create/fork/resume vocabulary, merged into the
     row) and ``approval_mode`` (the runtime ``/permissions`` preset, stamped on
     the read-back label + published live so the web picker tracks the TUI). Both
-    are optional but at least one must be present.
+    are optional but at least one must be present. ``approval_mode`` is ``unknown``
+    when Codex runs settings that match no preset, such as a structured policy.
     """
     raw_args = body.data.get("terminal_launch_args")
     raw_mode = body.data.get("approval_mode")
@@ -3611,7 +3612,8 @@ async def _persist_external_codex_approval_mode_change(
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
     is_role = role_requires_approval(conv.labels)
-    if is_role and raw_mode is not None:
+    # ``unknown`` is not a launch mode, so it derives no role args.
+    if is_role and raw_mode is not None and raw_mode != "unknown":
         role_permission_args("codex-native", raw_mode)
         if (
             raw_args is None
@@ -3688,10 +3690,10 @@ async def _persist_external_codex_approval_mode_change(
         ):
             await asyncio.to_thread(conversation_store.set_labels, session_id, launch_labels)
         return
-    if raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
+    if raw_mode != "unknown" and raw_mode not in CODEX_NATIVE_PERMISSION_VALUES:
         raise OmnigentError(
             "external_codex_approval_mode_change data.approval_mode must be one of "
-            f"{sorted(CODEX_NATIVE_PERMISSION_VALUES)}; got {raw_mode!r}",
+            f"{sorted(CODEX_NATIVE_PERMISSION_VALUES | {'unknown'})}; got {raw_mode!r}",
             code=ErrorCode.INVALID_INPUT,
         )
     if conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY) == raw_mode and all(

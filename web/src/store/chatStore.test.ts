@@ -2690,6 +2690,16 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().codexApprovalMode).toBe("approve-for-me");
     });
 
+    it("clears the picker when Codex reports settings no preset matches", () => {
+      useChatStore.setState({ conversationId: "conv_abc", codexApprovalMode: "approve-for-me" });
+      handleSessionEvent({
+        type: "session_codex_approval_mode",
+        conversationId: "conv_abc",
+        approvalMode: "unknown",
+      });
+      expect(useChatStore.getState().codexApprovalMode).toBe("");
+    });
+
     it("ignores an approval-mode event from a different session", () => {
       useChatStore.setState({ conversationId: "conv_open", codexApprovalMode: "ask-for-approval" });
       handleSessionEvent({

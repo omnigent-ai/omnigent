@@ -13826,17 +13826,20 @@ async def test_patch_approval_mode_rejects_unknown_mode(
     assert "approval_mode must be one of" in resp.text
 
 
+@pytest.mark.parametrize("mode", ["full-access", "unknown"])
 async def test_post_external_codex_approval_mode_change_sets_label_and_publishes(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    mode: str,
 ) -> None:
     """
     A /permissions change inside the Codex TUI reaches the web picker (TUI→UI).
 
     The forwarder posts ``external_codex_approval_mode_change`` with the runtime
-    preset it read from ``thread/settings/updated``. The server stamps the
-    read-back label and publishes ``session.codex_approval_mode`` so a connected
-    picker tracks the TUI without a reload.
+    preset it read from ``thread/settings/updated``, or ``unknown`` for settings
+    no preset matches. The server stamps the read-back label and publishes
+    ``session.codex_approval_mode`` so a connected picker tracks the TUI without
+    a reload.
     """
     published: list[tuple[str, dict[str, Any]]] = []
     _capture_published(monkeypatch, published)
@@ -13847,15 +13850,15 @@ async def test_post_external_codex_approval_mode_change_sets_label_and_publishes
         f"/v1/sessions/{session['id']}/events",
         json={
             "type": "external_codex_approval_mode_change",
-            "data": {"approval_mode": "full-access"},
+            "data": {"approval_mode": mode},
         },
     )
 
     assert resp.status_code == 202, resp.text
     assert [event["type"] for _, event in published] == ["session.codex_approval_mode"]
-    assert published[0][1]["approval_mode"] == "full-access"
+    assert published[0][1]["approval_mode"] == mode
     snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
-    assert snapshot["labels"]["omnigent.codex_native.approval_mode"] == "full-access"
+    assert snapshot["labels"]["omnigent.codex_native.approval_mode"] == mode
 
 
 async def test_post_external_codex_approval_mode_change_requires_a_field(

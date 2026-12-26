@@ -17,12 +17,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from omnigent.harnesses.codex_native import forwarder as fwd
 from omnigent.harnesses.codex_native.bridge import (
     codex_home_for_bridge_dir,
 )
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.util.json_types import JsonObject, JsonValue
 from tests.harnesses.codex_native.forwarder._support import (
     _RecordingClient,
@@ -390,9 +392,10 @@ def test_thread_settings_updated_records_effort_and_collaboration_mode() -> None
     App-server sends the public ``ThreadSettings`` shape with ``effort`` and
     ``collaborationMode``. If this parser regresses, the later sync helpers have
     no state to mirror, so Omnigent would keep stale ``reasoning_effort`` and
-    mode metadata even though Codex changed them.
+    mode metadata even though Codex changed them. Without an approval policy the
+    update says nothing about the preset, so it keeps the last one.
     """
-    state = fwd._CodexForwarderState()
+    state = fwd._CodexForwarderState(approval_preset="approve-for-me")
 
     state.note_thread_settings_updated(
         {
@@ -414,6 +417,7 @@ def test_thread_settings_updated_records_effort_and_collaboration_mode() -> None
     assert state.model == "gpt-5.4-codex"
     assert state.effort == "medium"
     assert state.collaboration_mode == "plan"
+    assert state.approval_preset == "approve-for-me"
 
 
 def test_thread_settings_updated_records_approval_preset() -> None:
@@ -442,17 +446,17 @@ def test_thread_settings_updated_records_approval_preset() -> None:
 
 @pytest.mark.parametrize(
     ("sandbox_type", "expected"),
-    [("dangerFullAccess", "full-access"), ("workspaceWrite", None)],
+    [("dangerFullAccess", "full-access"), ("workspaceWrite", "unknown")],
 )
 def test_resume_response_records_approval_preset_from_its_sandbox(
-    sandbox_type: str, expected: str | None
+    sandbox_type: str, expected: str
 ) -> None:
     """A thread/resume result names its sandbox ``sandbox``, not ``sandboxPolicy``.
 
     A session launched with Full Access flags reports no permission profile, so
-    the preset must come from that field.
+    the preset must come from that field. ``never`` in the workspace is no preset.
     """
-    state = fwd._CodexForwarderState()
+    state = fwd._CodexForwarderState(approval_preset="approve-for-me")
 
     state.note_resume_response(
         {
@@ -703,12 +707,17 @@ def test_codex_permission_launch_args_ignore_unsupported_settings(
 
 
 @pytest.mark.parametrize("source", ["resume", "settings_update"])
-async def test_object_approval_policy_preserves_settings_and_model_forwarding(source: str) -> None:
-    """An unsupported policy must not terminate resume or later model mirroring."""
+async def test_object_approval_policy_reports_unknown_mode_and_keeps_model_forwarding(
+    source: str,
+) -> None:
+    """A structured policy leaves no known preset and must not stop later model mirroring.
+
+    Launch args can't express the policy, so they keep their last value.
+    """
     client = _RecordingClient()
     state = fwd._CodexForwarderState(
-        terminal_launch_args=["--sandbox", "read-only", "--ask-for-approval", "on-request"],
-        approval_preset="read-only",
+        terminal_launch_args=list(PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]),
+        approval_preset="approve-for-me",
     )
     state.posted_terminal_launch_args = list(state.terminal_launch_args or [])
     state.posted_approval_preset = state.approval_preset
@@ -726,16 +735,64 @@ async def test_object_approval_policy_preserves_settings_and_model_forwarding(so
     await fwd._sync_codex_approval_mode_change(client, session_id="conv_x", forwarder_state=state)
     await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
 
-    assert state.terminal_launch_args == [
-        "--sandbox",
-        "read-only",
-        "--ask-for-approval",
-        "on-request",
-    ]
-    assert state.approval_preset == "read-only"
+    assert state.terminal_launch_args == PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
+    assert state.approval_preset == "unknown"
     assert client.posts == [
         (
             "/v1/sessions/conv_x/events",
+            {
+                "type": "external_codex_approval_mode_change",
+                "data": {"approval_mode": "unknown"},
+            },
+        ),
+        (
+            "/v1/sessions/conv_x/events",
             {"type": "external_model_change", "data": {"model": "synthetic-model"}},
-        )
+        ),
     ]
+
+
+class _RejectsUnknownModeClient(_RecordingClient):
+    """A server from before Codex reported ``unknown``, which rejects that mode."""
+
+    async def post(self, url: str, *, json: dict, timeout: float | None = None) -> httpx.Response:
+        await super().post(url, json=json, timeout=timeout)
+        status = 400 if json["data"].get("approval_mode") == "unknown" else 200
+        return httpx.Response(status, request=httpx.Request("POST", url))
+
+
+@pytest.mark.parametrize("client_type", [_RecordingClient, _RejectsUnknownModeClient])
+async def test_unknown_mode_posts_apart_from_launch_args(
+    client_type: type[_RecordingClient],
+) -> None:
+    """Args for a policy no preset matches still reach a server that rejects ``unknown``."""
+    client = client_type()
+    state = fwd._CodexForwarderState(approval_preset="approve-for-me")
+    state.posted_approval_preset = "approve-for-me"
+    state.note_thread_settings_updated(
+        {
+            "threadSettings": {
+                "approvalPolicy": "never",
+                "approvalsReviewer": "user",
+                "sandboxPolicy": {"type": "workspace-write"},
+            }
+        }
+    )
+
+    await fwd._sync_codex_approval_mode_change(client, session_id="conv_x", forwarder_state=state)
+
+    never_args = [
+        "--sandbox",
+        "workspace-write",
+        "--ask-for-approval",
+        "never",
+        "-c",
+        'approvals_reviewer="user"',
+    ]
+    assert [body["data"] for _, body in client.posts] == [
+        {"approval_mode": "unknown"},
+        {"terminal_launch_args": never_args},
+    ]
+    assert state.posted_terminal_launch_args == never_args
+    rejected = client_type is _RejectsUnknownModeClient
+    assert state.posted_approval_preset == ("approve-for-me" if rejected else "unknown")

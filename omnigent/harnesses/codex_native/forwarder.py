@@ -1602,10 +1602,11 @@ class _CodexForwarderState:
         if args is not None:
             self.terminal_launch_args = args
         # Also resolve the /permissions preset for the web read-back label. A
-        # payload that maps to no preset (e.g. a custom permission profile) has no
-        # preset value to show, so the last-known one stays put — the picker keeps
-        # its prior value rather than blanking. Known limitation for custom profiles.
+        # policy that maps to no preset, such as a structured one, is ``unknown``
+        # so the last preset can't outlive it; a payload without one keeps it.
         preset = codex_permission_preset_from_thread_settings(payload)
+        if preset is None and payload.get("approvalPolicy") is not None:
+            preset = "unknown"
         if preset is not None:
             self.approval_preset = preset
 
@@ -4874,6 +4875,21 @@ async def _sync_codex_approval_mode_change(
     preset_changed = preset is not None and preset != forwarder_state.posted_approval_preset
     if not args_changed and not preset_changed:
         return
+    # Older servers reject ``unknown``, so it goes alone and can't block the args.
+    if preset == "unknown":
+        if preset_changed:
+            response = await _post_session_event(
+                client,
+                session_id,
+                event_type="external_codex_approval_mode_change",
+                data={"approval_mode": preset},
+            )
+            _log_failed_session_event_post("external_codex_approval_mode_change", response)
+            if response is not None and response.status_code < 400:
+                forwarder_state.posted_approval_preset = preset
+        if not args_changed:
+            return
+        preset = None
     data: _JsonObject = {}
     if args is not None:
         data["terminal_launch_args"] = args

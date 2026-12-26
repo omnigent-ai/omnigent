@@ -5032,7 +5032,8 @@ class SessionCodexApprovalModeEvent(_SSEEventBase):
     :param type: Always ``"session.codex_approval_mode"``.
     :param conversation_id: Session identifier, e.g. ``"conv_abc123"``.
     :param approval_mode: The active mode, one of ``"ask-for-approval"``,
-        ``"approve-for-me"``, ``"full-access"``, ``"read-only"``.
+        ``"approve-for-me"``, ``"full-access"``, ``"read-only"``, or ``"unknown"``
+        when Codex runs settings that match no preset.
 
     Category: **transient** (SSE-only). The server also writes
     ``omnigent.codex_native.approval_mode`` on the conversation labels (and

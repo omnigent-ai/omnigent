@@ -11079,8 +11079,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "session_codex_approval_mode":
       // A Codex approval switch made in the web picker or the native TUI's
       // /permissions popup; the server has confirmed it's the live mode.
+      // "unknown" (settings no preset matches) maps to the unset state a reload shows.
       applyToNamedConversation(event.conversationId, {
-        codexApprovalMode: event.approvalMode,
+        codexApprovalMode: event.approvalMode === "unknown" ? "" : event.approvalMode,
       });
       return;
     case "session_presence":
