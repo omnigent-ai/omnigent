@@ -72,8 +72,11 @@ from omnigent.server.auth import (
     local_single_user_enabled,
 )
 from omnigent.server.bundles import (
+    agent_needs_own_copy,
     bundle_location,
     bundle_without_tool_groups,
+    credential_free_agent_bundle,
+    owner_only_agent_credentials_enabled,
     redacted_agent_bundle,
     validate_agent_bundle,
 )
@@ -392,6 +395,7 @@ def register_agent_routes(
 
         managed_token = request.headers.get(MANAGED_HOST_TOKEN_HEADER)
         redacted = False
+        user_id: str | None = None
         if managed_token:
             # A sandbox host can read only bundles for sessions bound to it.
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -409,9 +413,8 @@ def register_agent_routes(
                 else None
             )
         else:
-            conv, redacted, agent = await asyncio.to_thread(
-                _read_for_user, _require_user(request, auth_provider)
-            )
+            user_id = _require_user(request, auth_provider)
+            conv, redacted, agent = await asyncio.to_thread(_read_for_user, user_id)
         if conv.agent_id is None:
             raise OmnigentError(
                 "Session has no agent binding",
@@ -430,6 +433,27 @@ def register_agent_routes(
                 "Agent bundle not found in artifact store",
                 code=ErrorCode.INTERNAL_ERROR,
             )
+        # Another user's custom agent can carry its author's credentials, so an EDIT caller
+        # who neither owns the session nor wrote the agent gets it without them. Managed
+        # hosts authenticate with the launch token and are not subject to this check.
+        credential_free = (
+            owner_only_agent_credentials_enabled()
+            and not redacted
+            and not managed_token
+            and permission_store is not None
+            and agent_needs_own_copy(agent, user_id)
+            and not await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                session_id,
+                LEVEL_OWNER,
+                permission_store,
+                conversation_store,
+                conversation=conv,
+            )
+        )
+        if credential_free:
+            redacted = True
         if role_requires_approval(conv.labels):
             from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
 
@@ -441,7 +465,9 @@ def register_agent_routes(
                 sub_agent_name=conv.sub_agent_name,
                 harness_override=conv.harness_override,
             )
-        if redacted:
+        if credential_free:
+            bundle_bytes = await asyncio.to_thread(credential_free_agent_bundle, bundle_bytes)
+        elif redacted:
             bundle_bytes = await asyncio.to_thread(
                 redacted_agent_bundle,
                 agent.name,

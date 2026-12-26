@@ -182,6 +182,7 @@ from omnigent.server.activity_logging import log_activity
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
+    LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
@@ -16637,8 +16638,29 @@ async def _create_session_from_existing_agent(
     # below keeps the copy: it is listed to its owner from the start, so another of
     # their requests may already be using it.
     if _parent_for_routing is None or _parent_for_routing.agent_id != agent.id:
+        source_agent = agent
+
+        def caller_owns_source() -> bool:
+            # The OWNER of the agent's session keeps its bundle verbatim.
+            return (
+                permission_store is not None
+                and source_agent.session_id is not None
+                and check_session_access(
+                    user_id,
+                    source_agent.session_id,
+                    LEVEL_OWNER,
+                    permission_store,
+                    conversation_store,
+                )
+            )
+
         agent = await asyncio.to_thread(
-            agent_for_user, agent_store, artifact_store, agent, user_id
+            agent_for_user,
+            agent_store,
+            artifact_store,
+            agent,
+            user_id,
+            caller_owns_source=caller_owns_source,
         )
 
     async def remove_created_worktree() -> None:

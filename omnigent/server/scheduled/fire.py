@@ -114,7 +114,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
 )
-from omnigent.server.bundles import agent_for_user
+from omnigent.server.bundles import bind_agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
@@ -1235,7 +1235,7 @@ async def _run_fire_for_task(
     await _free_earlier_run_sandboxes(deps, task, recorder.run_id)
     try:
         start_fire_stage("session_create")
-        effective, agent = await _own_task_agent(deps, effective)
+        effective, agent, persisted_agent_id = await _own_task_agent_binding(deps, effective)
         mcp_selection = await _run_mcp_selection(
             deps, task, effective.host_id or recorder.managed_host_id
         )
@@ -1299,7 +1299,7 @@ async def _run_fire_for_task(
         return
     # Recorded only once its owner can use it, so another run that finds it can continue it.
     # Compared as stored: ``effective`` carries this fire's resolved host.
-    stored = replace(task, agent_id=effective.agent_id, updated_at=effective.updated_at)
+    stored = replace(task, agent_id=persisted_agent_id, updated_at=effective.updated_at)
     try:
         # A connected-host session pins its host, so every later run routes there.
         start_fire_stage("session_record", session_id=conv.id)
@@ -1647,6 +1647,10 @@ async def _continue_session(
     MANAGER_RECOVERY.set(None)
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    if conv is not None and conv.agent_id == _task_credential_free_copy_id(task):
+        # The first run's session runs the task's credential-free copy while the task keeps
+        # naming the source agent, so this run continues that copy.
+        task = replace(task, agent_id=conv.agent_id)
     agent = (
         await asyncio.to_thread(deps.agent_store.get, task.agent_id)
         if conv is not None and conv.agent_id == task.agent_id
@@ -2837,14 +2841,59 @@ async def _own_task_agent(
 
     Tasks get the copy when created; this covers ones saved before that.
     """
+    run_task, agent, _ = await _own_task_agent_binding(deps, task)
+    return run_task, agent
+
+
+def _task_credential_free_copy_id(task: ScheduledTask) -> str:
+    """The id of the one credential-free copy of the task's agent that its fires share."""
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"omnigent-redacted-agent-copy:{task.id}:{task.agent_id}"
+    ).hex
+
+
+async def _own_task_agent_binding(
+    deps: FireDeps, task: ScheduledTask
+) -> tuple[ScheduledTask, Agent | None, str]:
+    """:func:`_own_task_agent`, also returning the agent id the store holds for the task.
+
+    A credential-free copy (``OMNIGENT_OWNER_ONLY_AGENT_CREDENTIALS``) is used for this run
+    only and never recorded, so turning the setting off makes the next run take the owner's
+    verbatim copy, as before.
+    """
     agent = await asyncio.to_thread(deps.agent_store.get, task.agent_id)
     if agent is None:
-        return task, None
-    bound = await asyncio.to_thread(
-        agent_for_user, deps.agent_store, deps.artifact_store, agent, task.user_id
+        return task, None, task.agent_id
+
+    def caller_owns_source() -> bool:
+        # The OWNER of the agent's session keeps its bundle verbatim.
+        return (
+            deps.permission_store is not None
+            and agent.session_id is not None
+            and check_session_access(
+                task.user_id,
+                agent.session_id,
+                LEVEL_OWNER,
+                deps.permission_store,
+                deps.conversation_store,
+            )
+        )
+
+    bound, redacted = await asyncio.to_thread(
+        bind_agent_for_user,
+        deps.agent_store,
+        deps.artifact_store,
+        agent,
+        task.user_id,
+        caller_owns_source=caller_owns_source,
+        # A credential-free copy serves every fire of this task, so fires reuse it rather
+        # than add an agent.
+        redacted_copy_id=_task_credential_free_copy_id(task),
     )
     if bound.id == agent.id:
-        return task, bound
+        return task, bound, task.agent_id
+    if redacted:
+        return replace(task, agent_id=bound.id), bound, task.agent_id
     stored = await asyncio.to_thread(deps.scheduled_task_store.update, task.id, agent_id=bound.id)
     # The write moved updated_at; later checks of the snapshot compare against it.
     moved = replace(
@@ -2852,7 +2901,7 @@ async def _own_task_agent(
         agent_id=bound.id,
         updated_at=stored.updated_at if stored is not None else task.updated_at,
     )
-    return moved, bound
+    return moved, bound, bound.id
 
 
 async def _agent_revision(deps: FireDeps, conv: Conversation) -> str | None:

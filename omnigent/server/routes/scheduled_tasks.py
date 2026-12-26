@@ -69,6 +69,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, A
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
 from omnigent.server.managed_hosts import parse_repo_workspace
+from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_IDS,
     is_proactive_task,
@@ -1424,8 +1425,29 @@ def create_scheduled_tasks_router(
 
     async def _bind_agent(agent: Agent, owner_id: str | None) -> Agent:
         """A task runs another user's agent from its owner's own copy, taken now."""
+
+        def caller_owns_source() -> bool:
+            # The OWNER of the agent's session keeps its bundle verbatim.
+            return (
+                permission_store is not None
+                and agent.session_id is not None
+                and owner_id is not None
+                and check_session_access(
+                    owner_id,
+                    agent.session_id,
+                    LEVEL_OWNER,
+                    permission_store,
+                    conversation_store,
+                )
+            )
+
         return await asyncio.to_thread(
-            agent_for_user, agent_store, artifact_store, agent, owner_id
+            agent_for_user,
+            agent_store,
+            artifact_store,
+            agent,
+            owner_id,
+            caller_owns_source=caller_owns_source,
         )
 
     def _require_owned(scheduled_task_id: str, owner: str | None) -> ScheduledTask:

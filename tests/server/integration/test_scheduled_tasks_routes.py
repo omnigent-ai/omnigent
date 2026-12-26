@@ -623,7 +623,9 @@ async def test_failed_create_joins_queued_agent_cleanup(auth_client, auth_app, m
         deleted_agents.append(agent_id)
 
     monkeypatch.setattr(
-        scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
+        scheduled_tasks_routes,
+        "agent_for_user",
+        lambda *args, **_ownership: SimpleNamespace(id=copy_id),
     )
     monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
     monkeypatch.setattr(store, "create", fail_create)
@@ -3046,7 +3048,11 @@ async def test_a_refused_reminder_update_deletes_the_agent_copy_it_took(
     copied: list[str] = []
 
     def _copy(
-        agent_store: object, artifact_store: object, agent: SimpleNamespace, user_id: object
+        agent_store: object,
+        artifact_store: object,
+        agent: SimpleNamespace,
+        user_id: object,
+        **_ownership: object,
     ) -> SimpleNamespace:
         # Stands in for an agent shared by another user, which binding copies;
         # this app has no fixture for one.
@@ -4689,7 +4695,9 @@ async def test_update_writes_off_the_event_loop_and_a_cancel_waits_for_it(
 
     # Stands in for another user's agent, which binding copies for the task.
     monkeypatch.setattr(
-        scheduled_tasks_routes, "agent_for_user", lambda *args: SimpleNamespace(id=copy_id)
+        scheduled_tasks_routes,
+        "agent_for_user",
+        lambda *args, **_ownership: SimpleNamespace(id=copy_id),
     )
     monkeypatch.setattr(SqlAlchemyAgentStore, "delete", delete_copy)
     monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "update", slow_update)
@@ -4759,7 +4767,7 @@ async def test_cancelling_an_update_waiting_for_the_registration_lock_keeps_no_c
         assert release.wait(15)
         return original_update(scheduled_task_id, **kwargs)
 
-    def fake_agent_for_user(*args):
+    def fake_agent_for_user(*args, **_ownership):
         copy_ids.append(uuid.uuid4().hex)
         bound.set()
         return SimpleNamespace(id=copy_ids[-1])
@@ -8269,7 +8277,11 @@ async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
     copies: list[str] = []
 
     def _copy(
-        agent_store: object, artifact_store: object, agent: SimpleNamespace, user_id: object
+        agent_store: object,
+        artifact_store: object,
+        agent: SimpleNamespace,
+        user_id: object,
+        **_ownership: object,
     ) -> SimpleNamespace:
         # Stands in for an agent shared by another user, which binding copies;
         # this app has no fixture for one.

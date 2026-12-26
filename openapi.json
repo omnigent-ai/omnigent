@@ -5556,6 +5556,12 @@
             "description": "Executable path for `transport=\"stdio\"` servers, e.g. `\"uvx\"`. `None` for http servers.",
             "title": "Command"
           },
+          "credentials_removed": {
+            "default": false,
+            "description": "Whether this server lost its headers or env when it was copied from another user's agent, so it needs the caller's own.",
+            "title": "Credentials Removed",
+            "type": "boolean"
+          },
           "description": {
             "anyOf": [
               {

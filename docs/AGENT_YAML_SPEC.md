@@ -1168,6 +1168,31 @@ environment. Shell command sources remain startup-only: a sandbox might otherwis
 replace a script or dependency before the trusted parent executes it again. Use
 a private broker for renewable credentials instead.
 
+## Sharing an agent with collaborators
+
+A custom agent's bundle can carry its author's MCP `headers`, `env`, `auth` values and
+connection blocks. Set `OMNIGENT_OWNER_ONLY_AGENT_CREDENTIALS=1` on the server to keep them
+from other users. When it is on, a caller who is neither the session's owner nor the agent's
+author gets a copy without those values when they:
+
+- read the agent bundle of a session they can edit (`GET /v1/sessions/{id}/agent/contents`);
+- fork a session that uses the agent without owning the source session;
+- start a session or automation from another user's agent, unless they own the agent's session.
+
+The copy keeps the servers, skills and other configuration. Header and `env` values that only
+name a variable (`${NAME}`, `$NAME`, optionally after `Bearer `) are kept. Other values are
+dropped. A server that lost values is marked `credentials_removed: true`. If a marked server
+fails to connect, the runner reports that it needs the caller's own credentials along with the
+error, and the `/mcp` panel shows a note on its row until it connects. A stdio server that
+lost `env` entries gets `OMNIGENT_CREDENTIALS_REMOVED: "1"` in its `env`, so it still starts
+with the runner's environment. Read-only callers keep the name-and-harness stub they already
+get. Unset, `""`, `0`, or any other value leaves these paths unchanged. The variable is read
+on each request, so turning it on or off takes effect without a restart. A copy made while it is on
+is stored and keeps its removed values after the variable is turned off; the adopter re-selects the
+source agent to get a verbatim copy. A scheduled task saved on another user's agent is the
+exception: each run uses one copy without credentials, reused across runs, and the task keeps
+naming the source agent, so its next run after the variable is turned off gets a verbatim copy.
+
 ## Tools
 
 Tools are declared under `tools` by name.

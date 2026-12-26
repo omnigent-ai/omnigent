@@ -6307,7 +6307,14 @@ describe("Composer MCP status command", () => {
     const agent = {
       id: "agent_sdk",
       name: "SDK agent",
-      mcp_servers: [{ name: "glean", transport: "http" as const, description: "Agent glean" }],
+      mcp_servers: [
+        {
+          name: "glean",
+          transport: "http" as const,
+          description: "Agent glean",
+          credentials_removed: true,
+        },
+      ],
     };
     sessionAgentQueryMock.mockReturnValue({ data: agent, isError: false });
     hostMcpQueryMock.mockReturnValue({
@@ -6378,6 +6385,10 @@ describe("Composer MCP status command", () => {
     // An agent server sharing a host name is a different endpoint and gets no live state.
     expect(screen.getByTestId("mcp-server-row-glean")).toHaveTextContent("Agent glean");
     expect(screen.queryByTestId("mcp-live-status-glean")).toBeNull();
+    // A copied agent server keeps its note: the connected host "glean" is another endpoint.
+    expect(screen.getByTestId("mcp-needs-credentials-glean")).toHaveTextContent(
+      "Copied without credentials",
+    );
     // A signed-in host server the CLI did not load is not shown as simply connected.
     expect(screen.getByTestId("mcp-server-row-mail")).toHaveTextContent("Account: Connected");
     expect(screen.getByTestId("mcp-live-status-mail")).toHaveTextContent("Not loaded");

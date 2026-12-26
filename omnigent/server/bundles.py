@@ -8,13 +8,17 @@ import hashlib
 import io
 import json
 import logging
+import os
 import posixpath
+import re
 import tarfile
 import tempfile
 import zlib
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
+import yaml
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
@@ -354,6 +358,172 @@ def redacted_agent_bundle(
     return output.getvalue()
 
 
+# Header and env entries can hold another user's credentials. A copy handed to a caller who
+# is neither the session's owner nor the agent's author drops them, so the caller's own
+# headers and environment apply instead. A server that lost any is marked.
+_CREDENTIAL_VALUE_KEYS = frozenset({"headers", "env"})
+CREDENTIALS_REMOVED_KEY = "credentials_removed"
+# A value that only names a variable holds no secret, so it is kept: the copy then reads it
+# from wherever the verbatim copy would.
+_VARIABLE_REFERENCE = re.compile(
+    r"(?:Bearer )?\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)"
+)
+# Put in the env of a stdio server that lost env entries. The runner starts a server with a
+# non-empty env on its own environment, where the caller's variables are, but one with an
+# empty env on the MCP SDK's minimal default environment (``tools/mcp.py``). Servers whose
+# env was already empty keep it empty, and HTTP servers get none.
+CREDENTIALS_REMOVED_ENV_MARKER = "OMNIGENT_CREDENTIALS_REMOVED"
+# Blocks that carry a credential or a credential source, removed whole.
+_CREDENTIAL_BLOCK_KEYS = frozenset({"connection", "credential_proxy"})
+# An auth block keeps only the reference that names the caller's own profile or provider.
+_AUTH_REFERENCE_FIELDS = {"databricks": ("type", "profile"), "provider": ("type", "name")}
+
+
+def _auth_reference(auth: object) -> dict[object, object] | None:
+    if not isinstance(auth, dict):
+        return None
+    auth_type = auth.get("type")
+    fields = _AUTH_REFERENCE_FIELDS.get(auth_type) if isinstance(auth_type, str) else None
+    if fields is None:
+        return None
+    return {name: auth[name] for name in fields if name in auth}
+
+
+def _is_mcp_server(node: dict[object, object]) -> bool:
+    return node.get("type") == "mcp" or "url" in node or "command" in node or "transport" in node
+
+
+def _is_stdio_mcp_server(node: dict[object, object]) -> bool:
+    transport = node.get("transport")
+    return transport == "stdio" or (transport is None and "command" in node)
+
+
+def _variable_references(values: object) -> tuple[dict[object, object], bool]:
+    """The headers or env entries that only name a variable, and whether any other was dropped."""
+    if not isinstance(values, dict):
+        return {}, bool(values)
+    kept: dict[object, object] = {
+        name: value
+        for name, value in values.items()
+        if isinstance(value, str) and _VARIABLE_REFERENCE.fullmatch(value)
+    }
+    return kept, len(kept) < len(values)
+
+
+def _without_credentials(node: object) -> object:
+    if isinstance(node, dict):
+        kept: dict[object, object] = {}
+        dropped: set[object] = set()
+        for key, value in node.items():
+            if key in _CREDENTIAL_BLOCK_KEYS:
+                continue
+            if key == "auth":
+                reference = _auth_reference(value)
+                if reference is not None:
+                    kept["auth"] = reference
+                continue
+            if key in _CREDENTIAL_VALUE_KEYS:
+                references, dropped_any = _variable_references(value)
+                if references:
+                    kept[key] = references
+                if dropped_any:
+                    dropped.add(key)
+                continue
+            kept[key] = _without_credentials(value)
+        if dropped and _is_mcp_server(node):
+            kept[CREDENTIALS_REMOVED_KEY] = True
+            if "env" in dropped and _is_stdio_mcp_server(node):
+                env = kept.get("env")
+                kept["env"] = {
+                    **(env if isinstance(env, dict) else {}),
+                    CREDENTIALS_REMOVED_ENV_MARKER: "1",
+                }
+        return kept
+    if isinstance(node, list):
+        return [_without_credentials(item) for item in node]
+    return node
+
+
+def _is_mcp_definition(path: str) -> bool:
+    """Whether *path* is a ``tools/mcp/<name>.yaml`` server file, which the loader also reads."""
+    parts = path.split("/")
+    return (
+        len(parts) >= 3
+        and parts[-3:-1] == ["tools", "mcp"]
+        and parts[-1].endswith((".yaml", ".yml"))
+    )
+
+
+# Set to "1" on the server to hand another user's agent to non-owners without its author's
+# credentials. Read on each call, so it takes effect without a restart; any other value is off.
+OWNER_ONLY_AGENT_CREDENTIALS_ENV = "OMNIGENT_OWNER_ONLY_AGENT_CREDENTIALS"
+
+
+def owner_only_agent_credentials_enabled() -> bool:
+    """Whether :data:`OWNER_ONLY_AGENT_CREDENTIALS_ENV` turns the credential-free copies on."""
+    return os.environ.get(OWNER_ONLY_AGENT_CREDENTIALS_ENV) == "1"
+
+
+def credential_free_agent_bundle(source_bundle: bytes) -> bytes:
+    """A copy of *source_bundle* without its credentials, keeping its servers, skills and shape.
+
+    In every spec the loader reads and every ``tools/mcp`` server file, header and env entries
+    are dropped unless they only name a variable (their servers marked, see
+    :data:`CREDENTIALS_REMOVED_KEY` and :data:`CREDENTIALS_REMOVED_ENV_MARKER`), an auth block
+    keeps only its profile or provider reference, and connection and credential proxy blocks
+    are removed. Other files, skills included, are copied unchanged.
+    """
+
+    def unredactable() -> OmnigentError:
+        return OmnigentError("Agent bundle cannot be redacted", code=ErrorCode.INTERNAL_ERROR)
+
+    with (
+        gzip.GzipFile(fileobj=io.BytesIO(source_bundle)) as source,
+        tarfile.open(fileobj=source, mode="r") as archive,
+    ):
+        members = [
+            (member, archive.extractfile(member).read() if member.isfile() else None)  # type: ignore[union-attr]
+            for member in archive.getmembers()
+        ]
+    specs = _spec_member_names(members)
+    if not specs:
+        raise unredactable()
+    from omnigent.spec.parser import _ConfigYamlLoader
+
+    rewritten = []
+    for member, data in members:
+        path = _member_path(member.name)
+        server_file = path not in specs and _is_mcp_definition(path)
+        if data is not None and (path in specs or server_file):
+            try:
+                text = data.decode("utf-8")
+                # Specs are read with _ConfigYamlLoader, which keeps on/off as strings;
+                # tools/mcp files with safe_load, which reads them as booleans.
+                config = (
+                    yaml.safe_load(text)
+                    if server_file
+                    else yaml.load(text, Loader=_ConfigYamlLoader)
+                )
+            except (UnicodeDecodeError, yaml.YAMLError):
+                raise unredactable() from None
+            if not isinstance(config, dict):
+                raise unredactable()
+            data = yaml.safe_dump(
+                _without_credentials(config), sort_keys=False, allow_unicode=True
+            ).encode("utf-8")
+            member = copy.copy(member)
+            member.size = len(data)
+        rewritten.append((member, data))
+    output = io.BytesIO()
+    with (
+        gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w") as archive,
+    ):
+        for member, data in rewritten:
+            archive.addfile(member, io.BytesIO(data) if data is not None else None)
+    return output.getvalue()
+
+
 def bundle_without_tool_groups(source_bundle: bytes, groups: frozenset[str]) -> bytes:
     """*source_bundle* with *groups* taken out of every agent spec's ``tool_groups``.
 
@@ -576,10 +746,14 @@ def copy_agent_bundle(
     *,
     redacted_name: str | None = None,
     operator_authored: bool = False,
+    credentials_removed: bool = False,
     cross_user: bool = False,
     data: bytes | None = None,
 ) -> str:
     """Store a copy of the bundle at *location* under *new_agent_id*; return its location.
+
+    With *redacted_name* the copy is the READ-level stub; with *credentials_removed* it is the
+    copy without credentials (:func:`credential_free_agent_bundle`).
 
     *data* supplies the bundle bytes a caller already read, so one read can
     serve a check made before the copy; the store is still used for the put.
@@ -588,6 +762,8 @@ def copy_agent_bundle(
         data = _read_bundle_for_copy(artifact_store, location)
     if redacted_name is not None:
         data = redacted_agent_bundle(redacted_name, data, operator_authored=operator_authored)
+    elif credentials_removed:
+        data = credential_free_agent_bundle(data)
     elif cross_user:
         _validate_credential_proxy_for_adoption(data)
     new_location = bundle_location(new_agent_id, data)
@@ -600,29 +776,83 @@ def agent_for_user(
     artifact_store: ArtifactStore | None,
     agent: Agent,
     user_id: str | None,
+    *,
+    caller_owns_source: Callable[[], bool] | None = None,
 ) -> Agent:
     """Return the agent a new session or schedule of *user_id* binds: *agent* itself,
     or a new copy *user_id* owns (see :func:`agent_needs_own_copy`).
 
+    With :func:`owner_only_agent_credentials_enabled`, another user's agent is copied without
+    its author's credentials (:func:`credential_free_agent_bundle`), unless *caller_owns_source*
+    says the adopter is OWNER of the agent's session; that adopter keeps the verbatim copy.
+
     Without an artifact store or user agent support there is nowhere to put a
     copy, so *agent* is returned as is.
+    """
+    return bind_agent_for_user(
+        agent_store, artifact_store, agent, user_id, caller_owns_source=caller_owns_source
+    )[0]
+
+
+def bind_agent_for_user(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore | None,
+    agent: Agent,
+    user_id: str | None,
+    *,
+    caller_owns_source: Callable[[], bool] | None = None,
+    redacted_copy_id: str | None = None,
+) -> tuple[Agent, bool]:
+    """:func:`agent_for_user`, also returning whether the copy is credential-free.
+
+    *caller_owns_source* says whether *user_id* is OWNER of the agent's session; such a caller
+    keeps the verbatim bundle, as ``agent/contents`` and fork do. Callers that rebind
+    persisted state use the returned flag to keep the credential-free copy out of it.
+    *redacted_copy_id* names the credential-free copy, so a caller that binds again and again
+    (a scheduled task's fires) reuses the one it already made instead of adding an agent each
+    time.
     """
     if (
         artifact_store is None
         or not agent_store.supports_user_agents
         or not agent_needs_own_copy(agent, user_id)
     ):
-        return agent
-    copy_id = generate_agent_id()
-    location = copy_agent_bundle(artifact_store, agent.bundle_location, copy_id, cross_user=True)
-    return agent_store.create_user_agent(
-        copy_id,
-        agent.name,
-        location,
-        owner=user_id,
-        # The copy is its new owner's own personal agent, out of every project.
-        description=agent.description,
+        return agent, False
+    redacted = owner_only_agent_credentials_enabled() and not (
+        caller_owns_source is not None and caller_owns_source()
     )
+    reuse_copy = False
+    if redacted and redacted_copy_id is not None:
+        existing = agent_store.get(redacted_copy_id)
+        if existing is not None:
+            return existing, True
+        copy_id = redacted_copy_id
+        reuse_copy = True
+    else:
+        copy_id = generate_agent_id()
+    location = copy_agent_bundle(
+        artifact_store,
+        agent.bundle_location,
+        copy_id,
+        credentials_removed=redacted,
+        cross_user=True,
+    )
+    try:
+        bound = agent_store.create_user_agent(
+            copy_id,
+            agent.name,
+            location,
+            owner=user_id,
+            # The copy is its new owner's own personal agent, out of every project.
+            description=agent.description,
+        )
+    except IntegrityError:
+        # Two first fires of one task race on its copy's id; the loser binds the winner's.
+        existing = agent_store.get(copy_id) if reuse_copy else None
+        if existing is None:
+            raise
+        return existing, True
+    return bound, redacted
 
 
 def bundle_location(agent_id: str, bundle_bytes: bytes) -> str:

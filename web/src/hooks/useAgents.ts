@@ -21,6 +21,11 @@ export interface McpServerSummary {
   command?: string | null;
   /** Arguments passed to command. Only present when transport === "stdio". */
   args?: string[];
+  /**
+   * True when the server was copied from another user's agent without its headers and env,
+   * so it needs the caller's own. Absent otherwise.
+   */
+  credentials_removed?: boolean;
 }
 
 export interface PolicySummary {

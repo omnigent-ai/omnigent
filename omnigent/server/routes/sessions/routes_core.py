@@ -138,6 +138,7 @@ from omnigent.server.background_session_titles import (
 from omnigent.server.bundles import (
     agent_needs_own_copy,
     copy_agent_bundle,
+    owner_only_agent_credentials_enabled,
     validate_agent_bundle,
     validate_cross_user_agent,
 )
@@ -7140,6 +7141,39 @@ def register_core_routes(
         cross_user = agent_needs_own_copy(base_agent, user_id)
         if not redacted_fork:
             await asyncio.to_thread(validate_cross_user_agent, base_agent, user_id, artifact_store)
+        # A copy of another user's custom agent keeps its author's credentials only for the
+        # caller who owns the source: a fork that keeps the agent needs OWNER on the source, and
+        # switching to another user's agent needs OWNER on the agent's own session.
+        credential_free_fork = False
+        if (
+            owner_only_agent_credentials_enabled()
+            and not redacted_fork
+            and cross_user
+            and permission_store is not None
+        ):
+            if switching_agent:
+                adopter_owns_source = (
+                    base_agent.session_id is not None
+                    and await asyncio.to_thread(
+                        check_session_access,
+                        user_id,
+                        base_agent.session_id,
+                        LEVEL_OWNER,
+                        permission_store,
+                        conversation_store,
+                    )
+                )
+                credential_free_fork = not adopter_owns_source
+            else:
+                credential_free_fork = not await asyncio.to_thread(
+                    check_session_access,
+                    user_id,
+                    source_id,
+                    LEVEL_OWNER,
+                    permission_store,
+                    conversation_store,
+                    conversation=source,
+                )
         needs_own_copy = redacted_fork or cross_user
         if needs_own_copy and artifact_store is None:
             raise OmnigentError("artifact store is not configured", code=ErrorCode.INTERNAL_ERROR)
@@ -7631,6 +7665,7 @@ def register_core_routes(
                 fork_agent_id,
                 redacted_name=base_agent.name if redacted_fork else None,
                 operator_authored=base_agent.operator_authored,
+                credentials_removed=credential_free_fork,
                 cross_user=cross_user,
             )
 

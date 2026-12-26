@@ -4333,6 +4333,7 @@ function ComposerImpl(
         name: server.name,
         description:
           server.description ?? (hostKeys[0] ? rows.get(hostKeys[0])?.description : undefined),
+        needsCredentials: server.credentials_removed === true,
       };
       // Only a read from this open: a stale row would offer a needless popup.
       if (hasRegistryServers && server.transport === "registry" && catalogLoaded) {

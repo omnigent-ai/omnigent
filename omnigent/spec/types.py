@@ -1069,6 +1069,9 @@ class MCPServerConfig:
     # tools.timeout / tools.retry.
     timeout: int | None = None
     retry: RetryPolicy | None = None
+    # Set on a copy of another user's agent whose headers or env were removed, so a failed
+    # connection says the credentials are needed instead of reporting a bare 401.
+    credentials_removed: bool = False
     # Stdio-only: an operator-declared working directory for the server process. For an isolated
     # agent it must be absolute and outside the workspace; otherwise a relative path is taken from
     # the workspace and ``~`` is expanded. ``None`` uses the runner's default.
