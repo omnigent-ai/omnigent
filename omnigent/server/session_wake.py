@@ -19,12 +19,16 @@ _logger = logging.getLogger(__name__)
 
 
 class SessionWakeOutcome(StrEnum):
-    """The completed wake's action, including starts deliberately left alone."""
+    """The completed wake's action, including starts deliberately left alone.
+
+    RUNNER_CHANGED means another start bound a runner first.
+    """
 
     DEFERRED = "deferred"
     LAUNCHED = "launched"
     HOST_NOT_READY = "host_not_ready"
     HOST_CHANGED = "host_changed"
+    RUNNER_CHANGED = "runner_changed"
     FAILED = "failed"
     ALREADY_RUNNING = "already_running"
 
@@ -142,10 +146,8 @@ def start_session_wake(
                 return SessionWakeOutcome.DEFERRED
             outcome = SessionWakeOutcome.FAILED
             _logger.info(failure_message, conv.id, exc_info=True)
-        if (
-            outcome == SessionWakeOutcome.HOST_CHANGED
-            or (expected_host_id is not None and outcome == SessionWakeOutcome.DEFERRED)
-            or (runner_only and outcome == SessionWakeOutcome.HOST_NOT_READY)
+        if outcome in (SessionWakeOutcome.HOST_CHANGED, SessionWakeOutcome.RUNNER_CHANGED) or (
+            runner_only and outcome == SessionWakeOutcome.HOST_NOT_READY
         ):
             return outcome
         if started:

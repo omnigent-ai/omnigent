@@ -7779,7 +7779,7 @@ async def ensure_runner_connected(
                 report(
                     SessionWakeOutcome.HOST_CHANGED
                     if conv.host_id != expected_host_id
-                    else SessionWakeOutcome.DEFERRED
+                    else SessionWakeOutcome.RUNNER_CHANGED
                 )
                 return None, conv
             attempted_launch = True

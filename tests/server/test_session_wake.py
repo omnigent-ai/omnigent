@@ -406,7 +406,7 @@ async def test_runner_only_resolves_a_session_without_a_host(
 
 
 async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri: str) -> None:
-    """Losing runner admission to another binding on the same host is a neutral deferral."""
+    """Another start's winning runner binding must not increase the failure streak."""
     async with wake_environment(db_uri) as env:
         entered, release = threading.Event(), threading.Event()
         engine = get_or_create_engine(db_uri)
@@ -433,7 +433,7 @@ async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri
             assert await asyncio.to_thread(entered.wait, 5)
             assert await asyncio.to_thread(env.store.set_runner_id, env.conv.id, "winner-runner")
             release.set()
-            assert await asyncio.wait_for(task, 10) == "deferred"
+            assert await asyncio.wait_for(task, 10) == "runner_changed"
         finally:
             release.set()
             await asyncio.gather(task, return_exceptions=True)
@@ -444,6 +444,27 @@ async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri
         assert env.provider.resumed == []
         assert session_wake.wake_start_failures.get(env.conv.id) is None
         assert session_wake.wake_due(env.conv.id)
+
+
+@pytest.mark.parametrize("checked_host", [False, True], ids=["default", "expected-host"])
+async def test_unavailable_host_deferral_retains_failure_backoff(
+    db_uri: str, checked_host: bool
+) -> None:
+    """An ordinary unsuccessful wake must back off even when its host binding was checked."""
+    async with wake_environment(db_uri) as env:
+        env.stop_host()
+        env.state.sandbox_config = None
+        options = {"expected_host_id": env.host_id} if checked_host else {}
+        began = session_wake.wake_clock()
+        assert await _start(env, "background", **options) == "deferred"
+        failed = session_wake.wake_start_failures.get(env.conv.id)
+        assert failed is not None
+        assert failed[0] == 1 and failed[1] > began
+        current = env.session()
+        assert (current.host_id, current.runner_id) == (env.host_id, None)
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
 
 
 async def test_runner_launch_exception_completes_once_with_failure_backoff(db_uri: str) -> None:
