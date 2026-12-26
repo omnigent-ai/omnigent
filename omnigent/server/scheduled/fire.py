@@ -3802,6 +3802,7 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
 # launch; a run continuing the session meanwhile waits this long for it.
 _LAUNCH_START_WAIT_S = 30.0
 _LAUNCH_START_POLL_S = 0.25
+_LAUNCH_START_MAX_POLL_S = 2.0
 
 
 async def _await_launch_start(
@@ -3809,19 +3810,32 @@ async def _await_launch_start(
 ) -> tuple[Conversation, ManagedLaunch | None]:
     """Wait for a hostless sandbox session's launch to begin, or its host to bind.
 
-    Returns the session as last read and its launch, if one is in flight.
+    Returns the session as last read and any local launch observed during the wait.
     """
-    if deps.managed_launches is None:
+    tracker = deps.managed_launches
+    if tracker is None:
         return conv, None
+    # A retained failure also belongs to the continuing run, even though it isn't joinable.
+    launch = tracker.get(conv.id)
+    if launch is not None:
+        return conv, launch
     deadline = time.monotonic() + _LAUNCH_START_WAIT_S
-    while True:
-        launch = deps.managed_launches.get(conv.id)
-        if launch is not None or time.monotonic() >= deadline:
-            return conv, launch
-        await asyncio.sleep(_LAUNCH_START_POLL_S)
-        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id) or conv
-        if conv.host_id is not None:
-            return conv, None
+    delay = _LAUNCH_START_POLL_S
+    with tracker.watch(conv.id) as watch:
+        while watch.seen is None and (remaining := deadline - time.monotonic()) > 0:
+            try:
+                async with asyncio.timeout(min(delay, remaining)):
+                    await watch.started.wait()
+            except TimeoutError:
+                # Another replica can bind the host without notifying this tracker.
+                conv = (
+                    await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
+                    or conv
+                )
+                if conv.host_id is not None:
+                    return conv, None
+                delay = min(delay * 2, _LAUNCH_START_MAX_POLL_S)
+        return conv, watch.seen
 
 
 def _relaunch_backing_off(deps: FireDeps, session_id: str) -> bool:

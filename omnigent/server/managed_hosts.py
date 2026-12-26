@@ -743,6 +743,8 @@ class ManagedLaunchWatch:
     tracker: ManagedLaunchTracker
     session_id: str
     seen: ManagedLaunch | None = None
+    # A launch begun during this watch can settle and leave the tracker before we wake.
+    started: asyncio.Event = dataclass_field(default_factory=asyncio.Event, init=False)
 
     def joinable(self) -> ManagedLaunch | None:
         """
@@ -841,6 +843,7 @@ class ManagedLaunchTracker:
         self._by_session[session_id] = launch
         for watch in self._watches.get(session_id, ()):
             watch.seen = launch
+            watch.started.set()
 
     @contextmanager
     def watch(self, session_id: str) -> Iterator[ManagedLaunchWatch]:
