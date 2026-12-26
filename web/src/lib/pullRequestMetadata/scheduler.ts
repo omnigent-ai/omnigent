@@ -37,6 +37,7 @@ import {
   BACKSTOP_MS,
   confirmationInterval,
   DUE_STEP_MS,
+  HOVER_COOLDOWN_MS,
   IDLE_AFTER_MS,
   readsCi,
   roundDue,
@@ -66,6 +67,8 @@ export const SCHEDULER_CHANNEL = "omnigent-pr-metadata-scheduler";
 export const FIRST_COALESCE_MS = 50;
 /** And within this long, after the first pass. */
 export const COALESCE_MS = 250;
+/** Hovers within this long of each other go in one call. */
+export const HOVER_COALESCE_MS = 1000;
 /** A hidden tab that hasn't heard a leader for this long may lead. */
 const LEADER_SILENCE_MS = 30_000;
 
@@ -144,6 +147,10 @@ interface TargetState {
   reviewsRetryAt?: number;
   coldTriedAt?: number;
   inFlight: boolean;
+  /** The user hovered it: this tab reads it soon, with a revalidation, unless a read does. */
+  hovered?: boolean;
+  /** When this tab last recorded an answer for it, on the browser's clock. */
+  recordedAt?: number;
 }
 
 interface HostState {
@@ -331,6 +338,9 @@ export class PullRequestMetadataScheduler {
   private pumpAgain = false;
   private closed = false;
   private nextNeed = 1;
+  private hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When the hover timer fires, on this tab's clock. */
+  private hoverTimerAt: number | null = null;
   private readonly stopActivity: () => void;
   private readonly stopPacers: () => void;
   private readonly hostListeners = new Set<() => void>();
@@ -362,9 +372,9 @@ export class PullRequestMetadataScheduler {
     };
     // A budget refilling, a cooldown ending or the window regaining focus lets held keys go.
     const stops = [
-      this.pacers.budgets.subscribe(() => this.schedule()),
-      this.pacers.cooldowns.subscribe(() => this.schedule()),
-      this.pacers.focus.subscribe(() => this.schedule()),
+      this.pacers.budgets.subscribe(() => this.onPacers()),
+      this.pacers.cooldowns.subscribe(() => this.onPacers()),
+      this.pacers.focus.subscribe(() => this.onPacers()),
     ];
     this.stopPacers = () => {
       for (const stop of stops) stop();
@@ -446,6 +456,8 @@ export class PullRequestMetadataScheduler {
 
   close(): void {
     this.closed = true;
+    if (this.hoverTimer) clearTimeout(this.hoverTimer);
+    this.hoverTimer = null;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
     if (this.coalesceTimer) clearTimeout(this.coalesceTimer);
@@ -478,6 +490,134 @@ export class PullRequestMetadataScheduler {
       this.targets.set(key, state);
     }
     return state;
+  }
+
+  /**
+   * The user rested on these shown rows. This tab reads each one it keeps soon, with others
+   * hovered within a second in one conditional REST call that asks no CI, unless it recorded an
+   * answer for it within a minute. Any read of the row answers the hover; a failed one drops it.
+   * Hovers are never forwarded: another tab may read the same row. A hidden tab takes none.
+   */
+  hover(targets: readonly Target[]): void {
+    if (!this.activity.current().visible) return;
+    const now = this.now();
+    let queued = false;
+    for (const target of targets) {
+      const state = this.targets.get(targetKey(target));
+      // A read already out answers it.
+      if (!state || state.inFlight || this.hostDisabled(target.sessionId)) continue;
+      if (this.answeredRecently(state, now)) continue;
+      state.hovered = true;
+      queued = true;
+    }
+    if (queued) this.scheduleHovers(HOVER_COALESCE_MS);
+  }
+
+  /** A budget refilling, a cooldown ending or the window's focus: held keys and hovers may go. */
+  private onPacers(): void {
+    this.schedule();
+    this.scheduleHoversIfQueued();
+  }
+
+  private scheduleHoversIfQueued(): void {
+    if ([...this.targets.values()].some((state) => state.hovered)) this.scheduleHovers(0);
+  }
+
+  /** Send the hovers `delay` from now, or sooner where the timer already fires sooner. */
+  private scheduleHovers(delay: number): void {
+    if (this.closed) return;
+    const at = this.now() + delay;
+    if (this.hoverTimer && this.hoverTimerAt !== null && this.hoverTimerAt <= at) return;
+    if (this.hoverTimer) clearTimeout(this.hoverTimer);
+    this.hoverTimerAt = at;
+    this.hoverTimer = setTimeout(() => {
+      this.hoverTimer = null;
+      this.hoverTimerAt = null;
+      void this.sendHovers();
+    }, delay);
+  }
+
+  /** Whether this tab recorded an answer for it within a hover's cooldown. */
+  private answeredRecently(state: TargetState, now: number): boolean {
+    return state.recordedAt !== undefined && now - state.recordedAt < HOVER_COOLDOWN_MS;
+  }
+
+  /**
+   * Whether a hovered row can be read now, or why not: dropped (answered since, or no longer
+   * readable with a revalidation), or held by the pacers.
+   */
+  private hoverReadable(state: TargetState, now: number): "read" | "drop" | "hold" {
+    const { sessionId, githubHost, url } = state.target;
+    if (this.answeredRecently(state, now)) return "drop";
+    if (this.hostDisabled(sessionId) || !this.serves(state, REVALIDATE_CAPABILITY, now))
+      return "drop";
+    if (!this.client.lookup(sessionId, githubHost, url)) return "drop";
+    return automaticReadsAllowed(this.cooldownKey(state), this.pacers) ? "read" : "hold";
+  }
+
+  /** Send this tab's hovers, at most 25 a call per reader, within the reader's minute. */
+  private async sendHovers(): Promise<void> {
+    if (this.closed || !this.options.enabled()) return;
+    const now = this.now();
+    let wake: number | null = null;
+    const byReader = new Map<string, TargetState[]>();
+    for (const state of [...this.targets.values()]) {
+      if (!state.hovered || state.inFlight) continue;
+      const readable = this.hoverReadable(state, now);
+      if (readable === "drop") state.hovered = false;
+      if (readable === "hold") {
+        // Held, not dropped: the pacers' change, or the hold's end, sends it.
+        const resumeAt = automaticReadsResumeAt(this.cooldownKey(state), this.pacers);
+        if (resumeAt !== null) wake = wake === null ? resumeAt : Math.min(wake, resumeAt);
+      }
+      if (readable !== "read") continue;
+      const key = readerKey(state.target);
+      byReader.set(key, [...(byReader.get(key) ?? []), state]);
+    }
+    const retries = await Promise.all(
+      [...byReader].map(([key, states]) => this.startHoverCall(key, states)),
+    );
+    for (const retry of retries)
+      if (retry !== null) wake = wake === null ? retry : Math.min(wake, retry);
+    if (wake !== null) this.scheduleHovers(Math.max(0, wake - this.now()));
+  }
+
+  /**
+   * Reserve a slot for one reader's hovered rows and send up to 25 of them. The reader is
+   * claimed before the reservation, so it has one call out at a time; the rest go when it
+   * answers.
+   *
+   * @returns When to try again where the reader's minute is spent; else null.
+   */
+  private async startHoverCall(key: string, states: TargetState[]): Promise<number | null> {
+    // The reader's call out, or being reserved, may finish without asking for hovers again.
+    if (this.inFlight.has(key)) return roundDue(this.now() + DUE_STEP_MS);
+    this.inFlight.add(key);
+    if (!(await this.reserve(key))) {
+      this.unclaim(key);
+      return roundDue(this.now() + DUE_STEP_MS);
+    }
+    // The tab may have hidden while the slot was reserved, before its listener ran.
+    if (!this.activity.current().visible) for (const state of states) state.hovered = false;
+    const now = this.now();
+    const batch = states
+      .filter(
+        (state) => state.hovered && !state.inFlight && this.hoverReadable(state, now) === "read",
+      )
+      .slice(0, MAX_PULL_REQUESTS_PER_CALL);
+    if (this.closed || !this.options.enabled() || batch.length === 0) {
+      // A hover cancelled once its slot is reserved spends that slot until the minute rolls.
+      this.unclaim(key);
+      return null;
+    }
+    void this.send(key, "revalidate", batch, { hover: true });
+    return null;
+  }
+
+  /** Let a reader whose reserved call won't go have another. */
+  private unclaim(key: string): void {
+    this.inFlight.delete(key);
+    this.stepDownIfIdle();
   }
 
   private drop(state: TargetState): void {
@@ -525,6 +665,8 @@ export class PullRequestMetadataScheduler {
     if (this.role === "forwarder" && visible && !this.leaderVisible)
       this.post({ type: "want-leader", namespace: this.namespace, tabId: this.tabId });
     if (this.role === "leader" && visible) this.stepDownAsked = false;
+    // Hiding the tab ends the user's rest: a hover held for the reader's minute or a pause goes.
+    if (!visible) for (const state of this.targets.values()) state.hovered = false;
     this.schedule();
   }
 
@@ -809,18 +951,25 @@ export class PullRequestMetadataScheduler {
     key: string,
     list: { state: TargetState; mode: Mode; priority: number }[],
   ): Promise<number | null> {
-    if (this.inFlight.has(key)) return null;
+    // A hover's reservation may be refused without passing again: look again soon.
+    if (this.inFlight.has(key)) return roundDue(this.now() + DUE_STEP_MS);
     list.sort((left, right) => right.priority - left.priority);
     const mode = list[0].mode;
     const batch = list
       .filter((item) => item.mode === mode)
       .slice(0, MAX_PULL_REQUESTS_PER_CALL)
       .map((item) => item.state);
+    // Claimed before the reservation: a hover's call can't start for this reader meanwhile.
+    this.inFlight.add(key);
     if (!(await this.reserve(key))) {
+      this.unclaim(key);
       // The minute's calls are spent: try again when the window can have room.
       return roundDue(this.now() + DUE_STEP_MS);
     }
-    if (this.closed || !this.options.enabled()) return null;
+    if (this.closed || !this.options.enabled()) {
+      this.unclaim(key);
+      return null;
+    }
     void this.send(key, mode, batch);
     return null;
   }
@@ -841,16 +990,22 @@ export class PullRequestMetadataScheduler {
     this.timer = setTimeout(() => this.schedule(true), Math.max(0, time - this.now()));
   }
 
+  /**
+   * `hover`: a hover's read sends `readCi: false`, so it asks for no CI itself. The host may
+   * still read CI with GraphQL where the pull's head or base changed; the schedule reads it
+   * otherwise, when due.
+   */
   private validators(
     state: TargetState,
     entry: CatalogEntry,
     now: number,
+    hover = false,
   ): {
     init: ValidatorsInit;
     sent: SentValidators;
   } {
     const { pull } = entry.validators;
-    const readCi = readsCi(entry, { askedAt: state.ciAskedAt, owed: state.ciOwed }, now);
+    const readCi = !hover && readsCi(entry, { askedAt: state.ciAskedAt, owed: state.ciOwed }, now);
     return {
       init: {
         pull: pull?.etag ?? "",
@@ -863,7 +1018,12 @@ export class PullRequestMetadataScheduler {
     };
   }
 
-  private async send(key: string, mode: Mode, batch: TargetState[]): Promise<void> {
+  private async send(
+    key: string,
+    mode: Mode,
+    batch: TargetState[],
+    { hover = false }: { hover?: boolean } = {},
+  ): Promise<void> {
     const now = this.now();
     const { sessionId, githubHost } = batch[0].target;
     const sent = new Map<string, SentValidators>();
@@ -876,12 +1036,16 @@ export class PullRequestMetadataScheduler {
     const fields = new Set<PullRequestListField>();
     for (const state of batch) {
       state.inFlight = true;
+      // Any read of it answers a hover, whichever mode, and whoever sent it.
+      state.hovered = false;
       call.prUrls.push(state.target.url);
       const need = this.strongestNeed(state, now);
       if (mode === "revalidate") {
         const entry = this.client.lookup(sessionId, githubHost, state.target.url);
+        // A hover never moves the schedule's clock: pin it where it stood before the hover.
+        if (entry && hover) state.askedAt ??= Math.min(newestReadStamp(entry), state.trackedAt);
         if (entry) {
-          const { init, sent: validators } = this.validators(state, entry, now);
+          const { init, sent: validators } = this.validators(state, entry, now, hover);
           call.validators[state.target.url] = init;
           sent.set(state.target.url, validators);
           if (init.readCi) {
@@ -918,10 +1082,11 @@ export class PullRequestMetadataScheduler {
     }
     this.inFlight.delete(key);
     if (!this.closed && !failed)
-      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt);
+      this.recordAnswer(mode, sessionId, githubHost, answer, batch, sent, sentAt, hover);
     for (const state of batch) {
       state.inFlight = false;
-      if (failed) state.askedAt = this.now();
+      // A failed hover paces nothing: neither the schedule nor the next hover.
+      if (failed && !hover) state.askedAt = this.now();
       if (failed && mode === "cold_fill") state.coldTriedAt = this.now();
       if (state.refresh) {
         state.refresh = false;
@@ -931,8 +1096,9 @@ export class PullRequestMetadataScheduler {
       this.drop(state);
     }
     this.stepDownIfIdle();
-    // The reader's next batch goes as soon as this one answered.
+    // The reader's next batch goes as soon as this one answered, and any hover it held back.
     this.schedule(true);
+    this.scheduleHoversIfQueued();
   }
 
   private recordAnswer(
@@ -943,6 +1109,7 @@ export class PullRequestMetadataScheduler {
     batch: TargetState[],
     sent: Map<string, SentValidators>,
     sentAt: number,
+    hover = false,
   ): void {
     const stamp = answerStamp(answer);
     const rows = answerRows(answer, mode);
@@ -983,7 +1150,12 @@ export class PullRequestMetadataScheduler {
         );
         outcome = recorded.outcome;
         // A deferred or failed CI read never stands for unchanged: the next one asks again.
-        if (outcome === "recorded") state.ciOwed = recorded.ciOwed;
+        // A hover asks no CI; where the host read it anyway (a new head or base), that read is
+        // the schedule's confirmation, so one due next doesn't read the same CI again.
+        const ciAnswered = outcome === "recorded" && (!hover || recorded.ciAnswered);
+        if (ciAnswered) state.ciOwed = recorded.ciOwed;
+        if (hover && ciAnswered) state.ciAskedAt = this.now();
+        if (hover && ciAnswered && !recorded.ciOwed) state.askedAt = this.now();
         const after = this.client.lookup(sessionId, githubHost, state.target.url)?.data;
         if (
           after?.updatedAt !== before?.updatedAt ||
@@ -991,7 +1163,9 @@ export class PullRequestMetadataScheduler {
         )
           state.reviewsDue = true;
         const observedCi =
-          outcome === "recorded" && sent.get(state.target.url)?.readCi === true && !recorded.ciOwed;
+          outcome === "recorded" &&
+          (sent.get(state.target.url)?.readCi === true || recorded.ciAnswered) &&
+          !recorded.ciOwed;
         state.pending = pendingAfter(state.pending, before, after, observedCi);
       }
       outcomes.push(outcome);
@@ -1001,8 +1175,11 @@ export class PullRequestMetadataScheduler {
         state.reviewsDue = false;
         state.reviewsRetryAt = undefined;
       }
+      // What a hover's cooldown counts from: an answer recorded, never a failed attempt.
+      if (outcome === "recorded" || outcome === "missing") state.recordedAt = this.now();
       if (outcome === "deferred") continue;
-      state.askedAt = this.now();
+      // A hover's answer moves the schedule only where the host read CI for it (set above).
+      if (!hover) state.askedAt = this.now();
       if (mode === "cold_fill") state.coldTriedAt = this.now();
     }
     this.notePacing(githubHost, mode, answer, rows);

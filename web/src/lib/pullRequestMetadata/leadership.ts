@@ -53,7 +53,10 @@ export const browserChannel: ChannelFactory = (name) => {
   return scheduler;
 };
 
-/** Counts calls per reader key over the last minute, recording each one when it's sent. */
+/**
+ * Counts the reservations it accepted per reader key over the last minute, including one for a
+ * hover cancelled before it was sent.
+ */
 export interface RateWindow {
   /** Whether a call for `readerKey` may go now; if so, it's counted. */
   reserve: (readerKey: string, now: number) => Promise<boolean>;

@@ -104,13 +104,22 @@ describe("answers", () => {
     expect(answered({ read_at: 11, state: "passing" })).toEqual({
       outcome: "recorded",
       ciOwed: false,
+      ciAnswered: true,
     });
     const entry = client.lookup("conv_1", "github.com", URL);
     expect(entry?.data.ci).toEqual({ rollup: "passing", headSha: HEAD, source: "graphql" });
 
     // Held back or failed: nothing is recorded, nothing reads as unchanged, and it's still owed.
-    expect(answered({ deferred: true })).toEqual({ outcome: "recorded", ciOwed: true });
-    expect(answered({ failed: true })).toEqual({ outcome: "recorded", ciOwed: true });
+    expect(answered({ deferred: true })).toEqual({
+      outcome: "recorded",
+      ciOwed: true,
+      ciAnswered: true,
+    });
+    expect(answered({ failed: true })).toEqual({
+      outcome: "recorded",
+      ciOwed: true,
+      ciAnswered: true,
+    });
     expect(client.lookup("conv_1", "github.com", URL)?.setAt.ci?.readAt).toBe(11);
     client.close();
   });

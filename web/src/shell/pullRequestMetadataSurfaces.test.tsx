@@ -24,7 +24,12 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
   pullRequestMetadataClient: () => (gate.on ? gate.client : null),
 }));
 // The session's capability probe: a reload starts with it in flight, then it says what's served.
-const route = vi.hoisted(() => ({ decided: true, served: true }));
+const route = vi.hoisted(() => ({
+  decided: true,
+  served: true,
+  // The metadata capabilities served, where a test names them; else all of them.
+  metadataCapabilities: null as Set<string> | null,
+}));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   usePullRequestPageRoute: () =>
@@ -34,7 +39,10 @@ vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
         ? { route: "server", key: "k", served: new Set() }
         : null,
   usePullRequestCapabilityServed: (_sessionId: string, capability: string) =>
-    route.decided && route.served && capability.startsWith("pull_request_metadata."),
+    route.decided &&
+    route.served &&
+    (route.metadataCapabilities?.has(capability) ??
+      capability.startsWith("pull_request_metadata.")),
   usePullRequestMethodServed: (_sessionId: string, method: string) =>
     route.decided &&
     route.served &&
@@ -68,7 +76,12 @@ import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 import { PullRequestMetadataScheduler } from "@/lib/pullRequestMetadata/scheduler";
 import { setSessionHost } from "@/lib/sessionHost";
 import type { Namespace } from "@/lib/pullRequestMetadata/store";
-import type { ListStatsCall, MetadataTransport } from "@/lib/pullRequestMetadata/transport";
+import {
+  COLD_FILL_CAPABILITY,
+  REVALIDATE_CAPABILITY,
+  type ListStatsCall,
+  type MetadataTransport,
+} from "@/lib/pullRequestMetadata/transport";
 import { useReferencedPullRequest } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import type { PullRequestReferenceScopeValue } from "@/lib/pullRequestReferences/scope";
 import type { PullRequestAssociation } from "@/newPullRequestPage/hooks/usePullRequests";
@@ -225,7 +238,10 @@ function wrapper({ children }: { children: ReactNode }) {
   );
 }
 
-function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
+function renderList(
+  options?: Parameters<typeof usePullRequestListEntries>[1],
+  props: Partial<Parameters<typeof usePullRequestListEntries>[0]> = {},
+) {
   return renderHook(
     () =>
       usePullRequestListEntries(
@@ -238,6 +254,7 @@ function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
           onSelect: () => {},
           unlinkPending: false,
           managesSessionLinks: false,
+          ...props,
         },
         options,
       ),
@@ -289,6 +306,7 @@ beforeEach(() => {
   gate.schedulerAsked = 0;
   route.decided = true;
   route.served = true;
+  route.metadataCapabilities = null;
   setSessionHost(SESSION, READER.hostId);
   reads.infoOptions = [];
   reads.lookups = [];
@@ -334,6 +352,52 @@ describe("the Pull Requests list on the catalog", () => {
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls[0].revalidate).toBe(true);
     expect(result.current.rows[0].title).toBe("Kept title");
+  });
+
+  it("reads a row the user rests on with one REST revalidation, asking no CI", async () => {
+    await keptEntry();
+    const transport = new FakeTransport();
+    transport.answer = unchanged;
+    await openCatalog(transport);
+    const { result } = renderList();
+    await settle();
+    // Read a minute after load, as a kept row is: past that, a hover reads it.
+    await settle(2 * 60_000);
+    const before = transport.calls.length;
+
+    act(() => result.current.hoverRow?.(URL));
+    await settle(2000);
+
+    const hovered = transport.calls.slice(before);
+    expect(hovered).toHaveLength(1);
+    expect(hovered[0].revalidate).toBe(true);
+    expect(hovered[0].validators[URL]?.readCi).toBe(false);
+  });
+
+  it("takes no hovers while the list is inactive, with the flag off, or where the host serves only cold fills", async () => {
+    const off = renderList();
+    expect(off.result.current.hoverRow).toBeNull();
+    off.unmount();
+
+    await keptEntry();
+    await openCatalog(new FakeTransport());
+    const inactive = renderList(undefined, { active: false });
+    await settle();
+    expect(inactive.result.current.hoverRow).toBeNull();
+    inactive.unmount();
+
+    // The catalog serves the list's rows, but a rest's revalidation has nowhere to go.
+    route.metadataCapabilities = new Set([COLD_FILL_CAPABILITY]);
+    const coldFillOnly = renderList();
+    await settle();
+    expect(coldFillOnly.result.current.rows).toHaveLength(1);
+    expect(coldFillOnly.result.current.hoverRow).toBeNull();
+    coldFillOnly.unmount();
+
+    route.metadataCapabilities = new Set([COLD_FILL_CAPABILITY, REVALIDATE_CAPABILITY]);
+    const both = renderList();
+    await settle();
+    expect(both.result.current.hoverRow).not.toBeNull();
   });
 
   it("never reads a merged row again on its own", async () => {

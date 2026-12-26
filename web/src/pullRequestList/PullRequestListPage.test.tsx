@@ -507,6 +507,8 @@ const fixture = vi.hoisted(() => ({
   windowFlag: true,
   /** What the list asked its rows' reads to follow, render by render. */
   readWindows: [] as ({ visible: readonly string[]; exceptions: readonly string[] } | undefined)[],
+  /** The catalog's hover hook, where a test serves it; null as with the catalog off. */
+  hoverRow: null as null | ((url: string) => void),
 }));
 
 vi.mock("@/hooks/useDesktopFeatureFlag", async () =>
@@ -647,6 +649,7 @@ vi.mock("@/shell/usePullRequestListEntries", () => ({
       rowCommands: [],
       mergeDialog: null,
       changeInFlightFor: () => null,
+      hoverRow: fixture.hoverRow,
     };
   },
 }));
@@ -1558,6 +1561,101 @@ describe("PullRequestListPage", () => {
     expect(rowNamed("Try a new layout")).toHaveClass("active");
     await user.keyboard("k{Enter}");
     expect(onSelect).toHaveBeenLastCalledWith("https://github.com/acme/app/pull/1", "here");
+  });
+
+  describe("asking the catalog to read a rested row", () => {
+    afterEach(() => {
+      fixture.hoverRow = null;
+      vi.useRealTimers();
+    });
+
+    it("asks for the row the pointer rests on for 300 ms", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const hoverRow = vi.fn();
+      fixture.hoverRow = hoverRow;
+      fixture.rows = [row()];
+      renderList();
+
+      fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(299));
+      expect(hoverRow).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+
+      expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
+    it("asks for the row the pointer already rests on once the catalog starts serving the list", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      fixture.rows = [row()];
+      const { rerender } = renderList();
+      fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
+
+      const hoverRow = vi.fn();
+      fixture.hoverRow = hoverRow;
+      rerender();
+      act(() => vi.advanceTimersByTime(299));
+      expect(hoverRow).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+
+      expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
+    it("starts no rest for the keyboard's row when the catalog turns on in a hidden tab", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const { grid, rerender } = renderList();
+      act(() => grid.focus());
+      const setVisibility = (state: "hidden" | "visible") => {
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => state,
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      };
+
+      try {
+        setVisibility("hidden");
+        const hoverRow = vi.fn();
+        fixture.hoverRow = hoverRow;
+        rerender();
+        act(() => vi.advanceTimersByTime(100));
+        setVisibility("visible");
+        act(() => vi.advanceTimersByTime(1000));
+
+        expect(hoverRow).not.toHaveBeenCalled();
+      } finally {
+        setVisibility("visible");
+      }
+    });
+
+    it("asks for the keyboard's row once it rests there, and nothing once the list loses focus first", () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const hoverRow = vi.fn();
+      fixture.hoverRow = hoverRow;
+      const { grid } = renderList();
+
+      // Focus leaves the list before the rest's 300 ms: nothing.
+      act(() => grid.focus());
+      act(() => vi.advanceTimersByTime(100));
+      act(() => grid.blur());
+      act(() => vi.advanceTimersByTime(1000));
+      expect(hoverRow).not.toHaveBeenCalled();
+
+      act(() => grid.focus());
+      act(() => vi.advanceTimersByTime(300));
+      expect(hoverRow).toHaveBeenCalledWith("https://github.com/acme/app/pull/1");
+    });
+
+    it("tracks no rest, and starts no timer, where the catalog doesn't serve the list", () => {
+      fixture.rows = [row()];
+      renderList();
+      const timers = vi.spyOn(globalThis, "setTimeout");
+
+      fireEvent.pointerOver(rowNamed("Change 1"), { pointerType: "mouse" });
+
+      // No rest's 300 ms timer: nothing tracks rests at all.
+      expect(timers.mock.calls.some(([, ms]) => ms === 300)).toBe(false);
+      timers.mockRestore();
+    });
   });
 
   describe("reading rows ahead", () => {
