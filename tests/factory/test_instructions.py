@@ -48,6 +48,7 @@ from omnigent.factory.role_launch import (
     ROLE_PERMISSION_MODE_LABELS,
     role_permission_args,
     role_permission_config_labels,
+    role_person_permission_choice,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -1094,7 +1095,6 @@ async def test_role_init_reapplies_saved_mode(
                 )
 
             from omnigent.factory import identity_store as identity_module
-            from omnigent.factory import role_launch
 
             for role_at, person_at, edit, expected in (
                 (0, 0, "created-at", "auto"),
@@ -1102,6 +1102,7 @@ async def test_role_init_reapplies_saved_mode(
                 (30, 20, None, "plan"),
                 (30, 40, None, "auto"),
                 (10, 20, "new-writer-edit", "auto"),
+                (10, 20, "base-forged-label", "plan"),
                 (10, 20, "stale-before", "plan"),
                 (10, 20, "stale-after", "auto"),
                 (10, 20, "missing-before", "plan"),
@@ -1167,18 +1168,32 @@ async def test_role_init_reapplies_saved_mode(
                     settings = factory_settings(projects.get(project_id, user_id=None).config)
                     assert permission_mode_changed_at(settings, target) == fallback_at
                     person_at = fallback_at + (1 if edit.endswith("after") else -1)
-                store.set_labels(
-                    session.id,
-                    {
-                        PROJECT_IDENTITY_LABEL_KEY: target.id,
-                        role_launch.ROLE_PERSON_PERMISSION_LABEL_KEY: json.dumps(
-                            {"mode": "auto", "at": person_at}
-                        ),
-                    },
-                )
+                person = {"mode": "auto", "at": person_at}
+                updates = {
+                    PROJECT_IDENTITY_LABEL_KEY: target.id,
+                    **role_permission_config_labels(
+                        harness,
+                        "plan",
+                        role_permission_args(harness, None),
+                        person=person if edit != "base-forged-label" else None,
+                    ),
+                }
+                if edit == "base-forged-label":
+                    updates["omnigent.role_person_permission"] = json.dumps(
+                        {"mode": "auto", "at": 10**30}
+                    )
+                    store.update_conversation(
+                        session.id, terminal_launch_args=role_permission_args(harness, "auto")
+                    )
+                store.set_labels(session.id, updates)
                 sent = await initialize()
                 assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
                     role_permission_args(harness, expected)
+                )
+                resumed = store.get_conversation(session.id)
+                assert resumed is not None
+                assert role_person_permission_choice(resumed.labels) == (
+                    person if edit != "base-forged-label" else None
                 )
                 if edit == "created-at":
                     edited = identities.update_identity(

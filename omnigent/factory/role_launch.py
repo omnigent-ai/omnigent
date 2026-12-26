@@ -36,7 +36,6 @@ if TYPE_CHECKING:
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 ROLE_PERMISSION_CONFIG_LABEL_KEY = "omnigent.role_permission_config"
 ROLE_PERMISSION_MODE_LABEL_KEY = "omnigent.role_permission_mode"
-ROLE_PERSON_PERMISSION_LABEL_KEY = "omnigent.role_person_permission"
 ROLE_PERMISSION_MODE_LABELS = {
     "claude-native": "omnigent.claude_native.permission_mode",
     "codex-native": "omnigent.codex_native.approval_mode",
@@ -237,13 +236,29 @@ def role_saved_permission_mode(
     return next(name for name, flags in modes.items() if flags == args)
 
 
-def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any] | None:
-    """Read a server-owned person selection, ignoring malformed legacy label values."""
+def _role_permission_record(labels: Mapping[str, str]) -> dict[str, Any] | None:
     try:
-        choice = json.loads(labels.get(ROLE_PERSON_PERMISSION_LABEL_KEY, "null"))
+        record = json.loads(labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY, "null"))
     except (TypeError, ValueError, RecursionError):
         return None
-    return choice if isinstance(choice, dict) else None
+    return record if isinstance(record, dict) else None
+
+
+def _valid_person_permission_choice(person: object) -> dict[str, Any] | None:
+    if (
+        isinstance(person, dict)
+        and isinstance(person.get("mode"), str)
+        and type(person.get("at")) is int
+        and 0 < person["at"] <= now_epoch_us() + 60_000_000
+    ):
+        return person
+    return None
+
+
+def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any] | None:
+    """Read a timestamped person choice from the server-owned permission record."""
+    record = _role_permission_record(labels)
+    return _valid_person_permission_choice(record.get("person")) if record is not None else None
 
 
 def is_top_level_role_session(conversation: Conversation) -> bool:
@@ -262,9 +277,12 @@ def role_person_permission_labels(conversation: Conversation, mode: str) -> dict
     if harness not in ROLE_PERMISSION_MODE_LABELS:
         return {}
     role_create_permission_args(harness, mode)
+    record = _role_permission_record(conversation.labels)
+    if record is None or record.get("harness") != harness:
+        return {}
     return {
-        ROLE_PERSON_PERMISSION_LABEL_KEY: json.dumps(
-            {"mode": mode, "at": now_epoch_us()}, sort_keys=True
+        ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(
+            {**record, "person": {"mode": mode, "at": now_epoch_us()}}, sort_keys=True
         )
     }
 
@@ -328,19 +346,25 @@ def role_permission_harness(conversation: Conversation) -> str | None:
 
 
 def role_permission_config_labels(
-    harness: str, configured_mode: str | None, default_args: list[str] | None
+    harness: str,
+    configured_mode: str | None,
+    default_args: list[str] | None,
+    *,
+    person: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Record the configured choice separately from the session's running mode."""
     default_args = role_relaunch_args(harness, {PROJECT_IDENTITY_LABEL_KEY: ""}, default_args)
     default_mode = next(
         mode for mode, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == default_args
     )
-    return {
-        ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(
-            {"harness": harness, "configured_mode": configured_mode, "default_mode": default_mode},
-            sort_keys=True,
-        )
+    record: dict[str, Any] = {
+        "harness": harness,
+        "configured_mode": configured_mode,
+        "default_mode": default_mode,
     }
+    if (choice := _valid_person_permission_choice(person)) is not None:
+        record["person"] = choice
+    return {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(record, sort_keys=True)}
 
 
 def role_permission_launch_labels(
@@ -364,6 +388,7 @@ def role_permission_launch_labels(
         harness,
         configured_mode if configured_mode is not None else project_mode,
         role_permission_args(harness, None),
+        person=role_person_permission_choice(labels),
     )
     if harness == "claude-native":
         # Launch memory follows the validated selection, never an observed escalation.

@@ -6861,9 +6861,9 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
 ) -> None:
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
         role_permission_args,
         role_permission_config_labels,
+        role_person_permission_choice,
         role_session_permission_args,
     )
     from tests.server.helpers import install_recording_runner
@@ -6911,7 +6911,8 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
-        person_choice = json.loads(resumed.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])
+        person_choice = role_person_permission_choice(resumed.labels)
+        assert person_choice is not None
         assert person_choice["mode"] == selected and person_choice["at"] > 0
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
@@ -7062,13 +7063,22 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
     assert refused.status_code == 400, refused.text
 
     if native:
-        from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+        from omnigent.factory.role_launch import (
+            ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+            role_person_permission_choice,
+            role_person_permission_labels,
+        )
         from omnigent.native._native_supersession import clear_replacement_create_body
 
         conversations = SqlAlchemyConversationStore(db_uri)
         identities = client._transport.app.state.factory.identities
         set_active = identities.set_active_session
         old_id = session.id
+        person_labels = role_person_permission_labels(session, "default")
+        assert person_labels
+        conversations.set_labels(session.id, person_labels)
+        person = role_person_permission_choice(person_labels)
+        assert person is not None
         # The unchanged installed clients copy all labels from a real snapshot.
         for turn in range(2):
             conversations.set_labels(
@@ -7140,6 +7150,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
             assert active is not None and active.terminal_launch_args == expected_args
             assert active.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             assert active.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
+            assert role_person_permission_choice(active.labels) == person
             assert ROLE_CONTINUATION_SOURCE_LABEL_KEY not in active.labels
             assert FACTORY_STARTED_BY_LABEL_KEY not in active.labels
             assert FACTORY_STOPPED_BY_LABEL_KEY not in active.labels

@@ -74,6 +74,10 @@ from omnigent.errors import (
     StaleCursorError,
     WrongReplicaError,
 )
+from omnigent.factory.role_launch import (
+    ROLE_PERMISSION_CONFIG_LABEL_KEY,
+    role_person_permission_labels,
+)
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
@@ -5650,6 +5654,7 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
+        person_permission_mode: str | None = None
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -6596,8 +6601,7 @@ def register_core_routes(
                 16
             )
             if not request_from_agent(request):
-                from omnigent.factory.role_launch import role_person_permission_labels
-
+                person_permission_mode = _confirmed_permission_mode
                 labels_to_set.update(
                     role_person_permission_labels(updated, _confirmed_permission_mode)
                 )
@@ -6661,8 +6665,7 @@ def register_core_routes(
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
             if not request_from_agent(request):
-                from omnigent.factory.role_launch import role_person_permission_labels
-
+                person_permission_mode = requested_codex_approval_mode
                 labels_to_set.update(
                     role_person_permission_labels(updated, requested_codex_approval_mode)
                 )
@@ -6712,6 +6715,41 @@ def register_core_routes(
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
+        person_record = labels_to_set.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
+        if person_record is not None and person_permission_mode is not None:
+            if not await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    ROLE_PERMISSION_CONFIG_LABEL_KEY: updated.labels.get(
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY
+                    )
+                },
+                {ROLE_PERMISSION_CONFIG_LABEL_KEY: person_record},
+            ):
+                fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                retry = (
+                    role_person_permission_labels(fresh, person_permission_mode)
+                    if fresh is not None
+                    else {}
+                )
+                if (
+                    fresh is None
+                    or not retry
+                    or not await asyncio.to_thread(
+                        conversation_store.set_labels_if_match,
+                        session_id,
+                        {
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY: fresh.labels.get(
+                                ROLE_PERMISSION_CONFIG_LABEL_KEY
+                            )
+                        },
+                        retry,
+                    )
+                ):
+                    _logger.info(
+                        "Permission record changed for %s; live switch stands", session_id
+                    )
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         # Only when the switch was forwarded: a silent PATCH writes no label,

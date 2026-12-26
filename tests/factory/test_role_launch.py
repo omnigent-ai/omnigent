@@ -1,5 +1,6 @@
 """Factory role modes remain explicit across creation, reports and restarts."""
 
+import json
 from typing import Any
 from unittest.mock import Mock
 
@@ -10,7 +11,6 @@ from omnigent.factory.role_launch import (
     ROLE_PERMISSION_CONFIG_LABEL_KEY,
     ROLE_PERMISSION_MODE_LABEL_KEY,
     ROLE_PERMISSION_MODE_LABELS,
-    ROLE_PERSON_PERMISSION_LABEL_KEY,
     require_role_launch_flags,
     role_chosen_permission_mode,
     role_codex_report_args,
@@ -18,6 +18,7 @@ from omnigent.factory.role_launch import (
     role_permission_args,
     role_permission_config_labels,
     role_permission_launch_labels,
+    role_person_permission_choice,
     role_relaunch_args,
     role_saved_permission_mode,
     role_session_permission_args,
@@ -104,6 +105,7 @@ def test_role_defaults_keep_approval_review(
         ("claude-native", "plan", None, "plan", "auto", 20, None, "plan"),
         ("claude-native", "plan", None, "plan", "auto", 2_999_999, 3_000_000, "plan"),
         ("claude-native", "plan", None, "auto", "auto", 3_000_001, 3_000_000, "auto"),
+        ("claude-native", "plan", None, "plan", "auto", 70_000_001, 10, "plan"),
     ],
 )
 def test_role_saved_permission_mode(
@@ -115,13 +117,22 @@ def test_role_saved_permission_mode(
     person_at: int | None,
     role_at: int | None,
     chosen: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr("omnigent.factory.role_launch.now_epoch_us", lambda: 10_000_000)
+    choice = role_person_permission_choice(
+        {
+            ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(
+                {"person": {"mode": person_mode, "at": person_at}}
+            )
+        }
+    )
     assert (
         role_chosen_permission_mode(
             harness,
             role_mode,
             project_mode,
-            person_choice={"mode": person_mode, "at": person_at} if person_mode else None,
+            person_choice=choice,
             role_changed_at=role_at,
         )
         == chosen
@@ -131,7 +142,7 @@ def test_role_saved_permission_mode(
             harness,
             role_mode,
             project_mode,
-            person_choice={"mode": person_mode, "at": person_at} if person_mode else None,
+            person_choice=choice,
             role_changed_at=role_at,
         )
         == expected
@@ -236,7 +247,10 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
         {
             **ROLE,
             **role_permission_config_labels(
-                harness, initial, role_permission_args(harness, initial)
+                harness,
+                initial,
+                role_permission_args(harness, initial),
+                person={"mode": "plan", "at": 1} if not initial_observation else None,
             ),
             ROLE_PERMISSION_MODE_LABELS[harness]: initial,
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
@@ -244,8 +258,6 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
         if identity_role
         else {}
     )
-    if identity_role and not initial_observation:
-        labels[ROLE_PERSON_PERMISSION_LABEL_KEY] = '{"mode": "plan", "at": 1}'
     session = store.create_conversation(
         terminal_launch_args=role_permission_args(harness, initial), labels=labels
     )
@@ -276,9 +288,7 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
         role_permission_args(harness, expected)
     )
     assert (ROLE_PERMISSION_CONFIG_LABEL_KEY in resumed.labels) == identity_role
-    assert resumed.labels.get(ROLE_PERSON_PERMISSION_LABEL_KEY) == labels.get(
-        ROLE_PERSON_PERMISSION_LABEL_KEY
-    )
+    assert role_person_permission_choice(resumed.labels) == role_person_permission_choice(labels)
     if identity_role:
         assert resumed.labels[ROLE_PERMISSION_MODE_LABELS[harness]] == changed
         assert resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == changed
@@ -357,7 +367,6 @@ def test_role_readback_cannot_bypass_launch_refusals(harness: str, mode: str) ->
     [
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        "omnigent.role_person_permission",
     ],
 )
 def test_role_permission_provenance_is_server_owned(key: str) -> None:
@@ -392,7 +401,10 @@ def test_clearing_role_mode_ignores_untrusted_recorded_default(
         labels={
             **ROLE,
             **role_permission_config_labels(
-                harness, configured, role_permission_args(harness, agent_default)
+                harness,
+                configured,
+                role_permission_args(harness, agent_default),
+                person={"mode": configured, "at": 1},
             ),
             ROLE_PERMISSION_MODE_LABEL_KEY: configured,
         },
@@ -400,7 +412,12 @@ def test_clearing_role_mode_ignores_untrusted_recorded_default(
     updates = role_permission_launch_labels(
         session, None, resolved_mode=role_saved_permission_mode(harness, None, None)
     )
-    expected = role_permission_config_labels(harness, None, role_permission_args(harness, None))
+    expected = role_permission_config_labels(
+        harness,
+        None,
+        role_permission_args(harness, None),
+        person={"mode": configured, "at": 1},
+    )
     if harness == "claude-native":
         expected["omnigent.claude_native.launch_permission_mode"] = "auto"
     # The old default field cannot replace the next-start Factory harness default.
@@ -564,6 +581,8 @@ async def test_codex_reports_persist_explicit_role_permissions(
         "null",
         "[]",
         '{"harness": []}',
+        '{"harness": "claude-native", "person": {"mode": "auto", "at": true}}',
+        '{"harness": "codex-native", "person": {"mode": 1, "at": 1}}',
         '{"harness": "foreign", "configured_mode": "auto", "default_mode": "bypass"}',
         '{"harness": "claude-native", "configured_mode": "acceptEdits", "default_mode": "auto"}',
         '{"harness": "codex-native", "configured_mode": "ask-for-approval", '
@@ -589,6 +608,7 @@ def test_forged_permission_provenance_never_selects_mode_or_breaks_init(
             ROLE_PERMISSION_MODE_LABEL_KEY: forged,
         },
     )
+    assert role_person_permission_choice(session.labels) is None
     updates = role_permission_launch_labels(
         session, configured, resolved_mode=role_saved_permission_mode(harness, configured, None)
     )

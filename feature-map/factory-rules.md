@@ -75,7 +75,8 @@ Only project owners can edit **Approvals**.
   that skips approval is never used. Team shows this saved order for a fresh start;
   the session's own picker shows its live mode. A reconnect keeps the live pane and its
   mode; it isn't a harness restart. Agent plan toggles and observations never become
-  person choices. Other settings apply at the next start.
+  person choices. The owner's choice is stored in the role's server-owned permission
+  record. Other settings apply at the next start.
   Unset agents inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or

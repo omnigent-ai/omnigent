@@ -749,8 +749,6 @@ policies:
         "Omnigent.Project_Identity_Id",
         "omnigent.role_permission_config",
         "omnigent.role_permission_mode",
-        "omnigent.role_person_permission",
-        "Omnigent.Role_Person_Permission",
         CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
         FOREIGN_INPUT_LABEL_KEY,
         # Every key under the Chrome browser's prefix, in any letter case.

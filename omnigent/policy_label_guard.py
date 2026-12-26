@@ -20,14 +20,12 @@ def reject_policy_label_writes(keys: Iterable[str]) -> None:
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
     )
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEYS
 
     role_permission_keys = {
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
     }
     present = set(keys)
     reject_level_cap_labels(present)

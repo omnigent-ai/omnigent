@@ -894,7 +894,8 @@ async def test_permission_request_hook_auto_mode_round_trip(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.factory.role_launch import (
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
+        role_permission_config_labels,
+        role_person_permission_choice,
         role_person_permission_labels,
     )
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
@@ -915,6 +916,9 @@ async def test_permission_request_hook_auto_mode_round_trip(
             {
                 PROJECT_IDENTITY_LABEL_KEY: "reviewer",
                 "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
+                **role_permission_config_labels(
+                    "claude-native", "default", ["--permission-mode", "default"]
+                ),
             },
         )
         store.update_conversation(
@@ -964,7 +968,8 @@ async def test_permission_request_hook_auto_mode_round_trip(
         conflicted = store.get_conversation(session_id)
         assert conflicted is not None
         assert conflicted.terminal_launch_args == before.terminal_launch_args
-        assert json.loads(conflicted.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "plan"
+        person = role_person_permission_choice(conflicted.labels)
+        assert person is not None and person["mode"] == "plan"
         # Retry the still-pending prompt with the current snapshot to release its hook.
         verdict = await _post_approval(
             client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
@@ -980,9 +985,10 @@ async def test_permission_request_hook_auto_mode_round_trip(
     }
     saved = store.get_conversation(session_id)
     assert saved is not None
-    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == (role and not editor)
+    person = role_person_permission_choice(saved.labels)
+    assert (person is not None) == (role and not editor)
     if role and not editor:
-        assert json.loads(saved.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "auto"
+        assert person is not None and person["mode"] == "auto"
         assert saved.terminal_launch_args == ["--permission-mode", "auto"]
     elif role:
         assert saved.terminal_launch_args == before.terminal_launch_args

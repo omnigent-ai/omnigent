@@ -3573,7 +3573,7 @@ async def _resolve_elicitation(
                 )
             ):
                 from omnigent.factory.role_launch import (
-                    ROLE_PERSON_PERMISSION_LABEL_KEY,
+                    ROLE_PERMISSION_CONFIG_LABEL_KEY,
                     role_permission_args,
                     role_person_permission_labels,
                 )
@@ -3586,8 +3586,8 @@ async def _resolve_elicitation(
                     conversation_store.set_labels_if_match,
                     session_id,
                     {
-                        ROLE_PERSON_PERMISSION_LABEL_KEY: conversation.labels.get(
-                            ROLE_PERSON_PERMISSION_LABEL_KEY
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY
                         )
                     },
                     updates,
@@ -16513,8 +16513,8 @@ async def _create_session_from_existing_agent(
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABELS,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
         role_permission_config_labels,
+        role_person_permission_choice,
     )
 
     permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
@@ -16522,7 +16522,6 @@ async def _create_session_from_existing_agent(
         for key in (
             ROLE_PERMISSION_CONFIG_LABEL_KEY,
             ROLE_PERMISSION_MODE_LABEL_KEY,
-            ROLE_PERSON_PERMISSION_LABEL_KEY,
         ):
             if key in continuation.labels:
                 initial_labels[key] = continuation.labels[key]
@@ -16546,7 +16545,14 @@ async def _create_session_from_existing_agent(
         )
         initial_labels.update(
             role_permission_config_labels(
-                selected_harness, json.loads(permission_record)["configured_mode"], default_args
+                selected_harness,
+                json.loads(permission_record)["configured_mode"],
+                default_args,
+                person=(
+                    role_person_permission_choice(continuation.labels)
+                    if continuation is not None
+                    else None
+                ),
             )
         )
         initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(

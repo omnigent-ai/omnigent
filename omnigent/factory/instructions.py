@@ -367,7 +367,6 @@ class FactoryInstructionsProvider:
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABELS,
-                ROLE_PERSON_PERMISSION_LABEL_KEY,
                 role_permission_args,
                 role_permission_harness,
                 role_permission_launch_labels,
@@ -441,7 +440,6 @@ class FactoryInstructionsProvider:
                         for key in (
                             ROLE_PERMISSION_CONFIG_LABEL_KEY,
                             ROLE_PERMISSION_MODE_LABEL_KEY,
-                            ROLE_PERSON_PERMISSION_LABEL_KEY,
                             *ROLE_PERMISSION_MODE_LABELS.values(),
                             revision_key,
                             "omnigent.claude_native.launch_permission_mode",

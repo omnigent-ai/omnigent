@@ -12834,13 +12834,11 @@ def _reject_server_reserved_label_seed(
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
     )
 
     server_permission_keys = (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
-        ROLE_PERSON_PERMISSION_LABEL_KEY,
         _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
     )
