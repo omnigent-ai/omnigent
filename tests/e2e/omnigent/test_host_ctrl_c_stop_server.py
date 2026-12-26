@@ -88,6 +88,8 @@ def _connect_env(base_env: Mapping[str, str], home: Path) -> dict[str, str]:
     # The suite-level pytest data directory would otherwise override this
     # test's deliberately isolated HOME in the spawned CLI process.
     env.pop("OMNIGENT_DATA_DIR", None)
+    # These tests read the single-tree layout, which an existing ~/.omnigent selects.
+    (home / ".omnigent").mkdir(parents=True, exist_ok=True)
     # Browser processes can inherit the PTY and interfere with shutdown input.
     env["OMNIGENT_HOST_NO_OPEN"] = "1"
     env["HOME"] = str(home)

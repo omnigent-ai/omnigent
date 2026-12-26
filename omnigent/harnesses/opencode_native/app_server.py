@@ -74,6 +74,7 @@ from omnigent.harnesses.opencode_native.provider import build_opencode_config_ga
 from omnigent.inner._proc import process_create_time
 from omnigent.inner.agent_env import forwarded_session_env_names
 from omnigent.process_logging import harness_stderr_capture_enabled
+from omnigent.state_layout import data_dir, default_config_dir, single_tree
 
 _logger = logging.getLogger(__name__)
 
@@ -484,6 +485,11 @@ def filtered_server_env(
     env["OPENCODE_CONFIG_CONTENT"] = build_opencode_config_gate_content(
         env.get("OPENCODE_CONFIG_CONTENT")
     )
+    # The per-session XDG dirs below would hide Omnigent's own files from an
+    # `omnigent` command the agent runs.
+    if single_tree() is None:
+        env.setdefault("OMNIGENT_CONFIG_HOME", str(default_config_dir()))
+        env.setdefault("OMNIGENT_DATA_DIR", str(data_dir()))
     env["XDG_DATA_HOME"] = str(xdg_data_home_for_bridge_dir(bridge_dir))
     env["XDG_CONFIG_HOME"] = str(xdg_config_home_for_bridge_dir(bridge_dir))
     env["XDG_STATE_HOME"] = str(xdg_state_home_for_bridge_dir(bridge_dir))

@@ -49,6 +49,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from omnigent.state_layout import cache_dir, single_tree
+
 if TYPE_CHECKING:
     # Imported only for type hints; the heavy/optional imports remain lazy
     # at runtime so importing this module stays cheap.
@@ -59,8 +61,26 @@ if TYPE_CHECKING:
     from rich.console import Console
 
 _ENV_SKIP = "OMNIGENT_NO_UPDATE_CHECK"
-_CACHE_DIR = Path.home() / ".omnigent"
-_CACHE_FILE = _CACHE_DIR / ".update_check.json"
+
+
+def _cache_dir() -> Path:
+    """Return the directory holding the update-check cache file.
+
+    Honors ``OMNIGENT_DATA_DIR`` so a throwaway data dir (a test, an
+    isolated second instance) never writes into the user's real
+    ``~/.omnigent``. Resolved at call time so the env override wins even
+    when it is set after import.
+
+    :returns: ``$OMNIGENT_DATA_DIR`` when set, else ``~/.omnigent``.
+    """
+    return single_tree() or cache_dir()
+
+
+def _cache_file() -> Path:
+    """Return the update-check cache file path; see :func:`_cache_dir`."""
+    return _cache_dir() / ".update_check.json"
+
+
 _STALENESS_SECONDS = 4 * 60 * 60  # 4 hours
 _GIT_TIMEOUT_SECONDS = 5
 _DIST_NAME = "omnigent"
@@ -731,7 +751,7 @@ def _read_cache() -> _CacheEntry | None:
         JSON, otherwise ``None``.
     """
     try:
-        raw = _CACHE_FILE.read_text()
+        raw = _cache_file().read_text()
         data = json.loads(raw)
         return _CacheEntry(
             last_check_epoch=float(data["last_check_epoch"]),
@@ -764,7 +784,7 @@ def _write_cache(entry: _CacheEntry) -> None:
 
     :param entry: The check result to persist.
     """
-    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _cache_dir().mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {
             "last_check_epoch": entry.last_check_epoch,
@@ -776,13 +796,13 @@ def _write_cache(entry: _CacheEntry) -> None:
         }
     )
     # ``dir=`` on the same filesystem guarantees atomic replace.
-    fd, tmp_path = tempfile.mkstemp(dir=_CACHE_DIR, suffix=".tmp")
+    fd, tmp_path = tempfile.mkstemp(dir=_cache_dir(), suffix=".tmp")
     closed = False
     try:
         os.write(fd, payload.encode())
         os.close(fd)
         closed = True
-        Path(tmp_path).replace(_CACHE_FILE)
+        Path(tmp_path).replace(_cache_file())
     except OSError:
         if not closed:
             with contextlib.suppress(OSError):

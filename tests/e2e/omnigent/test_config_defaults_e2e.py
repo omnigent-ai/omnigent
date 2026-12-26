@@ -16,6 +16,8 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from tests.e2e.conftest import configure_mock_llm, reset_mock_llm
 
 _RUN_TIMEOUT_SEC = 60
@@ -61,10 +63,15 @@ def _run_omnigent(
     )
 
 
+@pytest.mark.parametrize(
+    ("existing", "config_dir"), [(".omnigent", ".omnigent"), (None, ".config/omnigent")]
+)
 def test_global_config_write_then_list_roundtrips(
     omnigent_python: Path,
     omnigent_repo_root: Path,
     tmp_path: Path,
+    existing: str | None,
+    config_dir: str,
 ) -> None:
     """
     ``config set --global KEY=VALUE`` writes the file; ``config list``
@@ -74,6 +81,8 @@ def test_global_config_write_then_list_roundtrips(
     """
     home = tmp_path / "home"
     home.mkdir()
+    if existing is not None:
+        (home / existing).mkdir()
     env = _bare_env(home, omnigent_repo_root)
 
     write = _run_omnigent(
@@ -93,7 +102,7 @@ def test_global_config_write_then_list_roundtrips(
         f"config set --global write failed: stdout={write.stdout!r} stderr={write.stderr!r}"
     )
 
-    config_path = home / ".omnigent" / "config.yaml"
+    config_path = home / config_dir / "config.yaml"
     assert config_path.is_file(), f"Expected config at {config_path} after write; not found."
 
     listed = _run_omnigent(
@@ -171,7 +180,7 @@ def test_global_config_unknown_key_rejected_at_subprocess_boundary(
         f"Expected the unknown key name in the error message; "
         f"got stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    config_path = home / ".omnigent" / "config.yaml"
+    config_path = home / ".config" / "omnigent" / "config.yaml"
     assert not config_path.exists() or "bogus_key" not in config_path.read_text(), (
         f"Invalid key was persisted to {config_path}; write should "
         f"have been rejected before touching the file."

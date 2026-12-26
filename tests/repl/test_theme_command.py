@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from omnigent_ui_sdk.terminal import RichBlockFormatter, TerminalHost
+from omnigent_ui_sdk.terminal import RichBlockFormatter, TerminalHost, user_config_path
 from omnigent_ui_sdk.terminal._theme import DARK_THEME, LIGHT_THEME
 
 from omnigent.repl._repl import COMMANDS, _load_startup_theme, handle_slash_command
@@ -92,6 +92,7 @@ async def test_theme_light_updates_host_and_formatter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     host = DummyHost()
     fmt = RichBlockFormatter()
 
@@ -105,7 +106,7 @@ async def test_theme_light_updates_host_and_formatter(
     rendered = _text(host)
     assert "light" in rendered
     assert "mode (saved)" in rendered
-    assert (tmp_path / ".omnigent" / "config.yaml").read_text(encoding="utf-8") == (
+    assert user_config_path().read_text(encoding="utf-8") == (
         "# Omnigent user configuration\ntui:\n  theme: light\n"
     )
 
@@ -116,6 +117,7 @@ async def test_theme_dark_and_default_reset_to_default_theme(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     host = DummyHost()
     fmt = RichBlockFormatter(theme=LIGHT_THEME)
     host.set_theme(LIGHT_THEME)
@@ -130,9 +132,7 @@ async def test_theme_dark_and_default_reset_to_default_theme(
     rendered = _text(host)
     assert "light" in rendered
     assert "mode (saved)" in rendered
-    assert (tmp_path / ".omnigent" / "config.yaml").read_text(encoding="utf-8") == (
-        "# Omnigent user configuration\n"
-    )
+    assert user_config_path().read_text(encoding="utf-8") == ("# Omnigent user configuration\n")
 
 
 @pytest.mark.asyncio

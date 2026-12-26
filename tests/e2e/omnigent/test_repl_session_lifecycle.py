@@ -170,6 +170,8 @@ def _repl_env(
     env = dict(base_env)
     # This process uses its per-test HOME for daemon state and logs.
     env.pop("OMNIGENT_DATA_DIR", None)
+    # These tests read the single-tree layout, which an existing ~/.omnigent selects.
+    (home / ".omnigent").mkdir(parents=True, exist_ok=True)
     env["HOME"] = str(home)
     env["TERM"] = "xterm-256color"
     env["LINES"] = "40"

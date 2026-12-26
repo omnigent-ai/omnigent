@@ -280,8 +280,22 @@ def foreground_kill_command(pidfile: str) -> str:
 _HOST_CONFIG_WRITE_SCRIPT: str = """\
 import base64, json, os, tempfile, yaml
 
-config_home = os.environ.get("OMNIGENT_CONFIG_HOME")
-config_dir = config_home if config_home else os.path.join(os.path.expanduser("~"), ".omnigent")
+home = os.path.expanduser("~")
+
+def xdg_dir(variable, default):
+    value = os.environ.get(variable, "")
+    return os.path.join(value if os.path.isabs(value) else os.path.join(home, default), "omnigent")
+
+config_dir = os.environ.get("OMNIGENT_CONFIG_HOME")
+if not config_dir:
+    # Same rule as omnigent/state_layout.py. A fresh sandbox gets ~/.omnigent,
+    # which every Omnigent version reads.
+    config_dir = xdg_dir("XDG_CONFIG_HOME", ".config")
+    if not (
+        os.path.isdir(xdg_dir("XDG_DATA_HOME", ".local/share"))
+        or os.path.isfile(os.path.join(config_dir, "config.yaml"))
+    ):
+        config_dir = os.path.join(home, ".omnigent")
 path = os.path.join(config_dir, "config.yaml")
 marker = os.path.join(config_dir, ".injected_host_config.json")
 existing = {}
@@ -1182,9 +1196,12 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
             ``None`` when no log exists.
         """
         tail = f'tail -n {_LOG_TAIL_LINES} "$f" | tail -c {_LOG_TAIL_MAX_BYTES}'
-        logs_root = '"${OMNIGENT_DATA_DIR:-$HOME/.omnigent}/logs"'
-        sections = [f"f={shlex.quote(HOST_STDOUT_LOG_PATH)}"] + [
-            f"f=$(ls -t {logs_root}/{destination}/*.log 2>/dev/null | head -n 1)"
+        find_logs = (
+            'd="${OMNIGENT_DATA_DIR:-$HOME/.omnigent}/logs"; '
+            '[ -d "$d" ] || d="${XDG_STATE_HOME:-$HOME/.local/state}/omnigent/logs"'
+        )
+        sections = [f"{find_logs}; f={shlex.quote(HOST_STDOUT_LOG_PATH)}"] + [
+            f'f=$(ls -t "$d"/{destination}/*.log 2>/dev/null | head -n 1)'
             for destination in _CAPTURED_PROCESS_LOG_DESTINATIONS
         ]
         command = "; ".join(

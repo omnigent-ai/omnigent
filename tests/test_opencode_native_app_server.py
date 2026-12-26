@@ -153,6 +153,21 @@ def test_filtered_server_env_sets_xdg_and_password(
     assert "RANDOM_UNRELATED" not in env  # unrelated env filtered out
 
 
+def test_filtered_server_env_keeps_omnigent_files_visible_on_an_xdg_install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The per-session XDG dirs would otherwise point ``omnigent`` at empty directories."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+
+    env = filtered_server_env(bridge_dir=tmp_path / "bridge", auth_secret="pw")
+
+    assert env["OMNIGENT_CONFIG_HOME"] == str(home / ".config" / "omnigent")
+    assert env["OMNIGENT_DATA_DIR"] == str(home / ".local" / "share" / "omnigent")
+
+
 def test_filtered_server_env_honors_runner_passthrough(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

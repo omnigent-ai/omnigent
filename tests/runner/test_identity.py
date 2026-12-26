@@ -5,18 +5,35 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from omnigent.runner.identity import (
     RUNNER_AUTH_SECRET_ENV_VARS,
     RUNNER_CONNECT_MARKER_ENV_VAR,
+    RUNNER_ID_ENV_VAR,
     RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
     RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+    get_stable_runner_id,
     strip_runner_auth_secrets,
     token_bound_runner_id,
     touch_connect_marker,
 )
+
+
+def test_stable_runner_id_is_kept_per_data_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Restarts reuse the id, and a second instance with its own data dir gets another one."""
+    monkeypatch.delenv(RUNNER_ID_ENV_VAR, raising=False)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "first"))
+    first = get_stable_runner_id()
+    assert get_stable_runner_id() == first
+    assert (tmp_path / "first" / "runners" / "runner_id").read_text() == first
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "second"))
+    assert get_stable_runner_id() != first
 
 
 def test_token_bound_runner_id_is_stable_and_token_scoped() -> None:

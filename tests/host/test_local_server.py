@@ -1531,7 +1531,9 @@ def test_local_data_dir_honors_data_dir_not_config_home(
     """
     monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
     monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
-    # Default: ~/.omnigent.
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    (tmp_path / "home" / ".omnigent").mkdir(parents=True)
+    # Default for an existing install: ~/.omnigent.
     assert local_server._local_data_dir() == Path.home() / ".omnigent"
     # CONFIG_HOME does NOT move the data dir — a failure here means config
     # isolation is leaking back into data-dir selection.
@@ -1688,9 +1690,11 @@ def test_clear_local_server_record_leaves_other_pids_alone(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("state_tree", [".omnigent", ".local/state/omnigent"])
 def test_ensure_local_omnigent_server_spawn_records_and_returns_log_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    state_tree: str,
 ) -> None:
     """A spawned server returns its captured-log path and records it for status.
 
@@ -1707,8 +1711,11 @@ def test_ensure_local_omnigent_server_spawn_records_and_returns_log_path(
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_LOG_REF_PATH", log_ref)
-    # Point the persistent data dir at tmp so logs/server lands under tmp.
-    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / ".omnigent"))
+    # Point the home at tmp so the database and logs/server land under tmp.
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if state_tree == ".omnigent":
+        (tmp_path / ".omnigent").mkdir()
 
     class _Proc:
         pid = 9001
@@ -1732,7 +1739,7 @@ def test_ensure_local_omnigent_server_spawn_records_and_returns_log_path(
     assert result.spawned is True
     assert result.log_path is not None
     # The captured log lives under the per-user server log dir as a .log file.
-    assert result.log_path.parent == tmp_path / ".omnigent" / "logs" / "server"
+    assert result.log_path.parent == tmp_path / state_tree / "logs" / "server"
     assert result.log_path.suffix == ".log"
     assert result.log_path.name.startswith("server-")
     # Recorded in the sidecar so a later status/reuse names the same file.
@@ -1919,6 +1926,7 @@ def test_process_runtime_ownership_uses_its_environment_and_working_directory(
     expected: bool,
 ) -> None:
     owner_home = tmp_path / "owner"
+    (owner_home / ".omnigent").mkdir(parents=True)
     monkeypatch.setattr(local_server, "_local_data_dir", lambda: owner_home / ".omnigent")
     environment = {"USERPROFILE": str(owner_home)} if os.name == "posix" else {}
     if home_name is not None:
@@ -1929,6 +1937,22 @@ def test_process_runtime_ownership_uses_its_environment_and_working_directory(
         process.return_value.environ.return_value = environment
         process.return_value.cwd.return_value = str(owner_home)
         assert local_server._process_uses_local_data_dir(93359) is expected
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows always uses ~/.omnigent")
+@pytest.mark.parametrize("same_data_home", [True, False])
+def test_process_runtime_ownership_follows_the_process_xdg_data_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, same_data_home: bool
+) -> None:
+    data_home = tmp_path / "data"
+    monkeypatch.setattr(local_server, "_local_data_dir", lambda: data_home / "omnigent")
+    environment = {
+        "HOME": str(tmp_path / "home"),
+        "XDG_DATA_HOME": str(data_home if same_data_home else tmp_path / "other"),
+    }
+    with patch.object(local_server.psutil, "Process") as process:
+        process.return_value.environ.return_value = environment
+        assert local_server._process_uses_local_data_dir(93359) is same_data_home
 
 
 @pytest.mark.parametrize("error_name", ["AccessDenied", "NoSuchProcess"])

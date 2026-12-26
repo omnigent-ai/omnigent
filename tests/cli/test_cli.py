@@ -411,6 +411,25 @@ def test_server_uvicorn_log_config_standardizes_timestamp_and_color(
     assert log_config["formatters"]["access_file"]["use_colors"] is False
 
 
+def test_bundled_agent_is_copied_to_the_data_dir_and_keeps_edits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent import cli as cli_module
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "agent.yaml").write_text("command: .venv/bin/python\n")
+    monkeypatch.setattr(cli_module.resources, "files", lambda _package: bundle)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+
+    agent = cli_module._materialize_bundled_example("agent.yaml")
+    assert agent == tmp_path / "data" / "agents" / "agent.yaml"
+    assert agent.read_text() == f"command: {sys.executable}\n"
+
+    agent.write_text("edited: true\n")
+    assert cli_module._materialize_bundled_example("agent.yaml").read_text() == "edited: true\n"
+
+
 def test_debug_logs_runner_session_reads_new_and_legacy_dirs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -433,6 +452,22 @@ def test_debug_logs_runner_session_reads_new_and_legacy_dirs(
     assert result.exit_code == 0, result.output
     assert "runner-conv_abc-new.log" in result.output
     assert "runner-conv_abc-old.log" in result.output
+
+
+def test_debug_logs_finds_the_logs_of_an_xdg_install(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Logs are in the state directory there, not next to the database."""
+    monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    log = tmp_path / ".local" / "state" / "omnigent" / "logs" / "server" / "server-1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("listening\n")
+
+    result = CliRunner().invoke(cli, ["debug", "logs", "--type", "server", "--list"])
+
+    assert result.exit_code == 0, result.output
+    assert log.name in result.output
 
 
 def test_debug_logs_host_daemon_alias_reads_host_destination(

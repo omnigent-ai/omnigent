@@ -235,6 +235,19 @@ def test_capture_logs_tails_host_stdout_and_newest_process_logs(
     assert runner_lines[-1] == "runner line 300"
 
 
+def test_capture_logs_finds_logs_of_an_xdg_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(base_module, "HOST_STDOUT_LOG_PATH", str(tmp_path / "missing.log"))
+    log = tmp_path / "home" / ".local" / "state" / "omnigent" / "logs" / "host" / "host-1.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("connecting\n")
+
+    captured = _ShellLauncher(tmp_path / "home").capture_logs("sb-1")
+
+    assert captured == f"## {log}\nconnecting"
+
+
 def test_capture_logs_keeps_only_the_last_bytes_of_each_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -505,6 +518,17 @@ def test_render_host_config_write_command_honors_omnigent_config_home(
     assert written == _GATEWAY_HOST_CONFIG
     assert (config_home / ".injected_host_config.json").exists()
     assert not (home / ".omnigent").exists()
+
+
+def test_render_host_config_write_command_updates_an_xdg_install(tmp_path: Path) -> None:
+    """The write lands where the sandbox's Omnigent reads, not in a new ``~/.omnigent``."""
+    (tmp_path / ".local" / "share" / "omnigent").mkdir(parents=True)
+
+    _run_write_command(render_host_config_write_command(_GATEWAY_HOST_CONFIG), tmp_path)
+
+    config = tmp_path / ".config" / "omnigent" / "config.yaml"
+    assert yaml.safe_load(config.read_text()) == _GATEWAY_HOST_CONFIG
+    assert not (tmp_path / ".omnigent").exists()
 
 
 def test_render_host_config_write_command_merges_providers_and_replaces_other_keys(

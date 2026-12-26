@@ -49,6 +49,7 @@ from rich.console import RenderableType as _RichRenderable
 from rich.text import Text
 from wcwidth import wcswidth
 
+from ._config import default_history_path
 from ._formatter import FormattedItem, StreamingText, StreamLive, StreamReplace
 from ._linkify import LinkifyingConsole, linkify_ansi
 from ._theme import LIGHT_THEME, TerminalTheme, get_theme
@@ -854,12 +855,9 @@ class TerminalHost:
     :param prompt_marker: Character shown before the cursor.
     :param accent_color: Color for prompt bars and marker.
     :param history_file: Path for persistent input history.
-        Defaults to ``"~/.omnigent_history"`` to match the
-        legacy ``omnigent run`` CLI's location
-        (``omnigent/inner/cli.py:_cli_history_file_path``) so
-        users who flip between legacy and Omnigent mode see the same
-        ↑ / Ctrl+R recall in both. SDK consumers outside
-        omnigent can override.
+        ``None`` uses ``~/.omnigent_history`` for installs that
+        already have it or ``~/.omnigent``, else ``history`` in
+        ``$XDG_STATE_HOME/omnigent``.
     :param model_name: Shown in the bottom toolbar.
     :param toolbar_hints: Right-side hint segment of the
         bottom toolbar — same shape ``welcome()`` accepts so
@@ -888,7 +886,7 @@ class TerminalHost:
         *,
         prompt_marker: str = "❯",
         accent_color: str = "#F43BA6",
-        history_file: str = "~/.omnigent_history",
+        history_file: str | None = None,
         model_name: str | None = None,
         toolbar_hints: list[str] | None = None,
         window_title: str | None = None,
@@ -1237,8 +1235,14 @@ class TerminalHost:
         # ``completer=None`` and ``complete_while_typing=True`` are
         # both prompt-toolkit defaults: no completer → no popup; if
         # a caller supplies one, the popup is live as they type.
+        if history_file is None:
+            history_path = default_history_path()
+            history_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            history_file = str(history_path)
+        else:
+            history_file = os.path.expanduser(history_file)
         self._prompt = PromptSession(
-            history=FileHistory(os.path.expanduser(history_file)),
+            history=FileHistory(history_file),
             style=self._style,
             erase_when_done=True,
             key_bindings=self._kb,

@@ -127,6 +127,8 @@ def _isolated_env(home: Path) -> dict[str, str]:
     for key in _ENV_TO_CLEAR:
         env.pop(key, None)
     env["HOME"] = str(home)
+    # An existing ~/.omnigent selects the single-tree layout these tests read.
+    (home / ".omnigent").mkdir(exist_ok=True)
     env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}"
     return env
 

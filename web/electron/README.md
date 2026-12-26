@@ -319,8 +319,9 @@ browser sign-in:
 - **Cancel** (the × beside **Authenticating…**) stops the attempt and the
   loopback listener. A browser tab that finishes later reaches nothing.
 
-The refresh grant is stored per server in `~/.omnigent/oidc_tokens.json`,
-encrypted with the OS keychain (`safeStorage`). Development builds also offer
+The refresh grant is stored per server in `oidc_tokens.json` in the data
+directory (see `docs/DATA_DIR_LAYOUT.md`), encrypted with the OS keychain
+(`safeStorage`). Development builds also offer
 **Debug → Authentication → Simulate Session Expiry** (clears the session cookie;
 the lifecycle renews it) and **Invalidate Cached Refresh Token** for OIDC
 windows.

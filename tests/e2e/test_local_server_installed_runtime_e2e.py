@@ -93,7 +93,7 @@ def _run_background_server(
 
 def _pidfile_path(home: Path) -> Path:
     """Return the server pidfile path under the isolated home."""
-    return home / ".omnigent" / "local_server.pid"
+    return home / ".local" / "share" / "omnigent" / "local_server.pid"
 
 
 def _read_pidfile(path: Path) -> tuple[int, int] | None:

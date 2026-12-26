@@ -6585,7 +6585,7 @@ def _build_github_issue_url(
         "## Console / terminal output",
         "",
         "<!-- Scroll up in your terminal for error output, or run with",
-        "     --debug-events for a JSONL event log in ~/.omnigent/debug/ -->",
+        "     --debug-events for a JSONL event log (Ctrl+O shows its path) -->",
     ]
 
     body = "\n".join(body_parts)

@@ -14,6 +14,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, TypeAlias
 
+from omnigent.process_logging import data_dir
+
 RUNNER_ID_ENV_VAR = "OMNIGENT_RUNNER_ID"
 ORCHESTRATION_SOURCE_HEADER = "X-Omnigent-Orchestration-Source"
 PROJECT_MOVE_TARGET_HEADER = "X-Omnigent-Project-Move-Target"
@@ -281,6 +283,8 @@ def load_or_create_runner_id(path: Path) -> str:
 def _default_runner_id_path() -> Path:
     """Return the default runner id cache path.
 
-    :returns: ``~/.omnigent/runners/runner_id``.
+    Honors ``OMNIGENT_DATA_DIR`` at call time; else ``~/.omnigent``.
+
+    :returns: ``<data-dir>/runners/runner_id``.
     """
-    return Path.home() / ".omnigent" / "runners" / "runner_id"
+    return data_dir() / "runners" / "runner_id"

@@ -403,7 +403,7 @@ def copilot_selected_provider(config: dict[str, object] | None = None) -> Provid
         raise OmnigentError(
             "copilot.backend is 'provider', but copilot.provider does not name a "
             "configured key, gateway or local provider with an anthropic or openai "
-            "endpoint. Fix copilot.provider in ~/.omnigent/config.yaml and retry.",
+            "endpoint. Fix copilot.provider in Omnigent's config.yaml and retry.",
             code=ErrorCode.INVALID_INPUT,
         )
     return entry

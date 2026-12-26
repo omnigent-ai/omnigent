@@ -75,8 +75,9 @@ describe(
     });
 
     it("signs in outside the app, renews silently, survives a relaunch, and signs out", async () => {
-      // A scratch HOME keeps the refresh grant (~/.omnigent) out of the real one.
+      // A scratch HOME keeps the refresh grant out of the real one.
       const home = path.join(tmpDir, "home");
+      const tokenFile = path.join(home, ".local", "share", "omnigent", "oidc_tokens.json");
       fs.mkdirSync(home, { recursive: true });
       const userDataDir = path.join(tmpDir, "user-data");
       const windowUrls = [];
@@ -107,10 +108,7 @@ describe(
         );
         const me = await app.window.evaluate(() => fetch("/v1/me").then((r) => r.json()));
         assert.equal(me.user_id, idp.email);
-        assert.ok(
-          fs.existsSync(path.join(home, ".omnigent", "oidc_tokens.json")),
-          "the refresh grant was not stored",
-        );
+        assert.ok(fs.existsSync(tokenFile), "the refresh grant was not stored");
 
         // 2. The session cookie disappears: the shell renews it without a browser.
         const first = await sessionCookie(app.electronApp, server.serverUrl);
@@ -147,9 +145,7 @@ describe(
         await app.window.locator("#connect").waitFor({ state: "visible", timeout: 15_000 });
         assert.equal(await app.window.locator("#err").textContent(), "");
         assert.equal(await sessionCookie(app.electronApp, server.serverUrl), null);
-        const tokens = JSON.parse(
-          fs.readFileSync(path.join(home, ".omnigent", "oidc_tokens.json"), "utf8"),
-        );
+        const tokens = JSON.parse(fs.readFileSync(tokenFile, "utf8"));
         assert.deepEqual(tokens, {});
         assert.deepEqual(await browserOpens(app.electronApp), []);
       } finally {

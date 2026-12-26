@@ -56,6 +56,7 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.state_layout import default_config_dir
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -595,7 +596,7 @@ def _config_path() -> str:
     config_home = os.environ.get("OMNIGENT_CONFIG_HOME")
     if config_home:
         return os.path.join(config_home, "config.yaml")
-    return os.path.join(os.path.expanduser("~"), ".omnigent", "config.yaml")
+    return str(default_config_dir() / "config.yaml")
 
 
 #: The last global config file parsed: ``(identity, mapping)``, where the identity is

@@ -130,7 +130,7 @@ def test_managed_claude_gateway_uses_native_catalog(
     monkeypatch.setattr(
         "omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed_settings,)
     )
-    monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(model_catalog_store, "_cache_dir", lambda: tmp_path)
     model_id = "system.ai.claude-sonnet-5-5[1m]"
     fingerprint = claude_catalog_fingerprint(None)
     if cache_state != "missing":
@@ -1338,7 +1338,7 @@ def test_codex_cli_config_uses_native_catalog(
     (source / "config.toml").write_text('model_provider = "Ambient"\n')
     monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
     monkeypatch.setattr(app_server, "_find_codex_cli", lambda: "/test-bin/codex")
-    monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(model_catalog_store, "_cache_dir", lambda: tmp_path / "data")
     spec = _worker_spec(
         "codex-native", **({"auth": ProviderAuth(name="codex-gateway")} if explicit else {})
     )
@@ -1465,7 +1465,7 @@ def _isolate_native_probe_store(monkeypatch: pytest.MonkeyPatch, tmp_path: Path)
     monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
     monkeypatch.setattr(app_server, "_find_codex_cli", lambda: str(cli_bin / "codex"))
     monkeypatch.setattr(app_server, "_codex_login_usable", lambda: True)
-    monkeypatch.setattr(model_catalog_store, "_data_dir", lambda: tmp_path / "data")
+    monkeypatch.setattr(model_catalog_store, "_cache_dir", lambda: tmp_path / "data")
 
 
 def _fake_cli_dir(path: Path, build: str) -> Path:

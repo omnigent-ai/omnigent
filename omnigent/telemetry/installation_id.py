@@ -14,6 +14,7 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from omnigent.state_layout import state_dir
 from omnigent.version import VERSION
 
 _KEY_INSTALLATION_ID = "installation_id"
@@ -56,10 +57,7 @@ def get_installation_id() -> str | None:
 
 def _telemetry_file_path() -> Path:
     """Return the path to the telemetry JSON file."""
-    # Late import to avoid a circular import at module load time.
-    from omnigent.host.local_server import _local_data_dir
-
-    return _local_data_dir() / "telemetry.json"
+    return state_dir() / "telemetry.json"
 
 
 def _load_from_disk() -> str | None:

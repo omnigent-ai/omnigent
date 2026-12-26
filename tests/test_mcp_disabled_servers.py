@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from omnigent._platform import IS_POSIX
 from omnigent.config import global_config_path
 from omnigent.mcp_disabled_servers import (
     FILENAME,
@@ -764,13 +765,19 @@ def test_unreadable_storage(config_home):
     assert error.value.code == "io"
 
 
-def test_default_config_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [(".omnigent", ".omnigent"), (None, ".config/omnigent" if IS_POSIX else ".omnigent")],
+)
+def test_default_config_home(tmp_path, existing, expected):
     import os
     import subprocess
     import sys
 
     env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
     env.pop("OMNIGENT_CONFIG_HOME", None)
+    if existing is not None:
+        (tmp_path / existing).mkdir()
     subprocess.run(
         [
             sys.executable,
@@ -781,7 +788,7 @@ def test_default_config_home(tmp_path, monkeypatch):
         env=env,
         check=True,
     )
-    assert json.loads((tmp_path / ".omnigent" / FILENAME).read_text())["disabled"] == [
+    assert json.loads((tmp_path / expected / FILENAME).read_text())["disabled"] == [
         {"harness": "claude", "server": "fixture"}
     ]
 
