@@ -32,6 +32,64 @@ let firstAppEntry = 0;
 /** The last entry Forward can reach; a push drops the entries after it. */
 let lastReachableIndex: number | null = null;
 
+/** How long requested steps have to land before the next one counts from the current entry. */
+const STEP_LANDING_TIMEOUT_MS = 1_000;
+
+interface PendingSteps {
+  /** The entry the last step landed on, or the current one when the first was requested. */
+  landedIndex: number;
+  /** The last entry known to exist, so Forward up to it moves. */
+  lastKnownIndex: number;
+  /** Requested steps that have not landed, in the order they land. */
+  steps: HistoryNavigationDirection[];
+  requestedAt: number;
+}
+let pendingSteps: PendingSteps | null = null;
+
+function unlandedSteps(): PendingSteps | null {
+  if (!pendingSteps || performance.now() - pendingSteps.requestedAt >= STEP_LANDING_TIMEOUT_MS) {
+    return null;
+  }
+  // A push moves to a new entry without a popstate and drops the entries after it.
+  const current = historyIndex();
+  if (current !== pendingSteps.landedIndex) {
+    pendingSteps.landedIndex = current;
+    pendingSteps.lastKnownIndex = current;
+  }
+  return pendingSteps;
+}
+
+/**
+ * The last entry Forward from `current` can reach, or `current` where the browser lists none.
+ * Not `lastReachableIndex`: a render can skip a push that Back undoes, keeping dropped entries.
+ */
+function lastEntryIndex(current: number): number {
+  const entry = "navigation" in window ? window.navigation.currentEntry : null;
+  if (!entry || entry.index < 0) return current;
+  return current + window.navigation.entries().length - 1 - entry.index;
+}
+
+/** The entry the requested steps reach at the least: Forward past the known entries may find none. */
+function lowestReach({ landedIndex, lastKnownIndex, steps }: PendingSteps): number {
+  let index = landedIndex;
+  for (const step of steps) if (step === -1 || index < lastKnownIndex) index += step;
+  return index;
+}
+
+/** Each step that moves lands with one popstate, before React renders it. */
+function recordLandedStep(): void {
+  if (!pendingSteps) return;
+  const landed = historyIndex();
+  const { steps } = pendingSteps;
+  // Steps land in order, so a Forward still ahead of a later landing found no entry.
+  while (steps[0] === 1 && landed !== pendingSteps.landedIndex + 1) steps.shift();
+  // A popstate from elsewhere moves the start of the remaining steps instead.
+  if (steps.length > 0 && landed === pendingSteps.landedIndex + steps[0]) steps.shift();
+  pendingSteps.landedIndex = landed;
+  pendingSteps.lastKnownIndex = Math.max(pendingSteps.lastKnownIndex, landed);
+  if (steps.length === 0) pendingSteps = null;
+}
+
 interface HistoryNavigationAvailability {
   canGoBack: boolean;
   canGoForward: boolean;
@@ -68,6 +126,7 @@ export function useHistoryNavigationAvailability(): HistoryNavigationAvailabilit
 export function resetHistoryNavigationForTests(): void {
   firstAppEntry = 0;
   lastReachableIndex = null;
+  pendingSteps = null;
   availability = NO_HISTORY;
 }
 
@@ -89,7 +148,18 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
   // Back stops at the first in-app entry rather than leaving for a sign-in or setup page.
   const go = useCallback(
     (delta: HistoryNavigationDirection) => {
-      if (delta === -1 && historyIndex() <= firstAppEntry) return;
+      // Steps land asynchronously, so a repeat counts from where the earlier ones go.
+      const pending = unlandedSteps();
+      const from = pending ? lowestReach(pending) : historyIndex();
+      if (delta === -1 && from <= firstAppEntry) return;
+      pendingSteps = pending ?? {
+        landedIndex: from,
+        lastKnownIndex: lastEntryIndex(from),
+        steps: [],
+        requestedAt: 0,
+      };
+      pendingSteps.steps.push(delta);
+      pendingSteps.requestedAt = performance.now();
       void navigate(delta);
     },
     [navigate],
@@ -121,12 +191,14 @@ export function useHistoryNavigation(isMac = isMacPlatform()): void {
     };
     const electron = isElectronShell();
     window.addEventListener(HISTORY_NAVIGATION_REQUEST_EVENT, onRequest);
+    window.addEventListener("popstate", recordLandedStep);
     if (electron) {
       window.addEventListener("keydown", onKeyDown);
       window.addEventListener("mouseup", onMouseUp);
     }
     return () => {
       window.removeEventListener(HISTORY_NAVIGATION_REQUEST_EVENT, onRequest);
+      window.removeEventListener("popstate", recordLandedStep);
       if (electron) {
         window.removeEventListener("keydown", onKeyDown);
         window.removeEventListener("mouseup", onMouseUp);
