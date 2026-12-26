@@ -130,22 +130,26 @@ async function fetchChildSessionRows(
   after: string | null,
   rows: ChildSessionWire[],
   restarted: boolean,
+  signal?: AbortSignal,
 ): Promise<ChildSessionWire[]> {
+  // A host transport can deliver a buffered page even after the refresh was cancelled.
+  signal?.throwIfAborted();
   // The first page keeps the plain URL; later pages continue after its last row.
   const query =
     after === null ? "" : `?${new URLSearchParams({ limit: CHILD_SESSIONS_PAGE_SIZE, after })}`;
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/child_sessions${query}`,
+    { signal },
   );
   // The list changed between pages: read it again once.
   if (after !== null && !restarted && (await isStaleCursorResponse(res))) {
-    return fetchChildSessionRows(sessionId, null, [], true);
+    return fetchChildSessionRows(sessionId, null, [], true, signal);
   }
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const json = (await res.json()) as ChildSessionsResponse;
   rows.push(...json.data);
   return json.has_more && json.last_id
-    ? fetchChildSessionRows(sessionId, json.last_id, rows, restarted)
+    ? fetchChildSessionRows(sessionId, json.last_id, rows, restarted, signal)
     : rows;
 }
 
@@ -292,13 +296,38 @@ interface UseChildSessionsResult {
  * Exported for unit testing of the HTTP-shape contract; production
  * code should call ``useChildSessions``.
  */
-export async function fetchChildSessions(sessionId: string): Promise<ChildSessionInfo[]> {
-  const rows = await fetchChildSessionRows(sessionId, null, [], false);
+export async function fetchChildSessions(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<ChildSessionInfo[]> {
+  const rows = await fetchChildSessionRows(sessionId, null, [], false, signal);
+  signal?.throwIfAborted();
   // Children run on this session's runner: record the link so their
   // session-scoped requests key by this session's host before their own
   // snapshot loads.
   for (const row of rows) setSessionParent(row.id, sessionId);
   return rows.map(childSessionInfoFromWire);
+}
+
+// Consuming Query's signal would also cancel on the last unmount. A push can
+// arrive just before navigation, and this list doesn't refresh on remount.
+const childListReads = new WeakMap<QueryClient, Map<string, AbortController>>();
+
+async function readChildList(client: QueryClient, parentId: string): Promise<ChildSessionInfo[]> {
+  let reads = childListReads.get(client);
+  if (!reads) {
+    reads = new Map();
+    childListReads.set(client, reads);
+  }
+  // Shared observers join one query. Only a replacement read supersedes it.
+  reads.get(parentId)?.abort();
+  const controller = new AbortController();
+  reads.set(parentId, controller);
+  try {
+    return await fetchChildSessions(parentId, controller.signal);
+  } finally {
+    if (reads.get(parentId) === controller) reads.delete(parentId);
+  }
 }
 
 /**
@@ -334,7 +363,7 @@ export function useChildSessions(
       sessionId === null
         ? ["conversation", null, "child_sessions"]
         : childSessionsQueryKey(sessionId),
-    queryFn: () => fetchChildSessions(sessionId as string),
+    queryFn: () => readChildList(queryClient, sessionId as string),
     enabled: (query) =>
       sessionId !== null &&
       (fetchWhenEmpty ||
