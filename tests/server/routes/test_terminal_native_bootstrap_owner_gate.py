@@ -375,7 +375,8 @@ async def test_native_bootstrap_launch_command_refused_for_role(
 
     assert resp.status_code == 400, resp.text
     assert resp.json()["error"]["code"] == "invalid_input"
-    assert "role" in resp.json()["error"]["message"]
+    # The refusal names how to restart it, since an older client can't.
+    assert "`omnigent resume`" in resp.json()["error"]["message"]
     assert runner_client.posts == []
 
 
