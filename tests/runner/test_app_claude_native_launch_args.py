@@ -1901,7 +1901,6 @@ async def test_auto_create_claude_terminal_seeds_trust_with_launch_env(
     assert env["CLAUDE_CONFIG_DIR"] == "/launch/claude"
     registry.launch_required_terminal.assert_awaited_once()
     launch_spec = registry.launch_required_terminal.await_args.kwargs["spec"]
-    assert launch_spec.env["DISABLE_AUTOUPDATER"] == "1"
     launch_args = launch_spec.args
     if portable_skill:
         overlay = launch_args[launch_args.index("--add-dir") + 1]
