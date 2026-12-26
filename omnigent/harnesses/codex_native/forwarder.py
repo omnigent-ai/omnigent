@@ -29,7 +29,10 @@ from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.claude_native.bridge import url_component
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_REMEDIATION,
+    UNREACHABLE_REMEDIATION,
+    ConnectionRetryStall,
     certificate_failure_message,
+    connection_stall_message,
     is_connection_retry,
 )
 from omnigent.harnesses.codex_native import side_chat
@@ -727,6 +730,8 @@ class _CodexForwarderState:
         absorbed instead of replacing it with idle.
     :param turn_failure_surfaced: Whether a failed status already went out for
         the current turn. A later thread-level failure for that turn is skipped.
+    :param connection_retry_stall: How long the forwarder thread's current turn
+        has only been retrying connection failures.
     :param goal_stop_surfaced: Whether the goal's current limit stop has been
         reported, by its own failure or the turn's. A goal read on subscription
         records the status without it, so the stop's live notification still
@@ -850,6 +855,7 @@ class _CodexForwarderState:
     background_work_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     goal_failure_awaits_turn: bool = False
     turn_failure_surfaced: bool = False
+    connection_retry_stall: ConnectionRetryStall = field(default_factory=ConnectionRetryStall)
     goal_stop_surfaced: bool = False
     background_terminals: list[_JsonObject] | None = None
     posted_background_tasks: list[_JsonObject] | None = None
@@ -4301,6 +4307,8 @@ async def _handle_event(
     )
     if route_session_id is None:
         return
+    if forwarder_state is not None:
+        forwarder_state.connection_retry_stall.note_event(method, params)
     event_state = forwarder_state
     event_bridge_dir = bridge_dir if not is_child else None
     child_usage_baseline: _UsageTotals | None = None
@@ -5337,7 +5345,7 @@ async def _clear_superseded_background_work(
         _log_failed_session_event_post(_EXTERNAL_BACKGROUND_WORK_TYPE, response)
 
 
-async def _maybe_fail_turn_on_certificate_failure(
+async def _maybe_fail_unreachable_turn(
     client: httpx.AsyncClient,
     *,
     session_id: str,
@@ -5349,10 +5357,12 @@ async def _maybe_fail_turn_on_certificate_failure(
     forwarder_state: _CodexForwarderState | None,
 ) -> bool:
     """
-    Fail a turn Codex keeps retrying when its launcher reported a bad TLS certificate.
+    Fail a turn Codex keeps retrying because it cannot reach its model endpoint.
 
-    Codex never ends such a turn on its own, so the forwarder interrupts it and
-    surfaces the launcher's certificate cause and the next step as the failure.
+    Codex never ends such a turn on its own. The forwarder interrupts it as soon
+    as the launcher has reported a bad TLS certificate, or once the turn has only
+    been reconnecting for the stall timeout, and surfaces the cause and the next
+    step as the failure.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
@@ -5366,17 +5376,21 @@ async def _maybe_fail_turn_on_certificate_failure(
     """
     if not is_connection_retry(params):
         return False
-    failure = read_certificate_failure(bridge_dir)
-    if failure is None:
-        return False
     turn_id = _turn_id_from_payload(params)
+    failure = read_certificate_failure(bridge_dir)
+    stalled = (
+        failure is None
+        and forwarder_state is not None
+        and forwarder_state.connection_retry_stall.outlasted(turn_id)
+    )
+    if failure is None and not stalled:
+        return False
     if forwarder_state is None or turn_id is None:
         # Without per-turn state the failure could be posted once per retry and
         # the interrupt's own boundary could flip it back to idle; leave the
         # retry to Codex.
         _logger.info(
-            "Codex forwarder cannot fail retrying turn on certificate failure "
-            "without turn state: turn_id=%s",
+            "Codex forwarder cannot fail retrying turn without turn state: turn_id=%s",
             turn_id,
         )
         return False
@@ -5392,15 +5406,27 @@ async def _maybe_fail_turn_on_certificate_failure(
             )
         except Exception:  # the failure is surfaced either way.
             _logger.warning(
-                "Codex turn interrupt after a certificate failure failed", exc_info=True
+                "Codex turn interrupt after an unreachable model endpoint failed", exc_info=True
             )
     clear_active_turn_id_if_matches(bridge_dir, turn_id)
-    _logger.warning(
-        "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",
-        turn_id,
-        failure.evidence,
-    )
     model = forwarder_state.model
+    if failure is not None:
+        _logger.warning(
+            "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",
+            turn_id,
+            failure.evidence,
+        )
+        source = "error:certificate"
+        message = (
+            f"{certificate_failure_message(failure, model=model)}\n\n{CERTIFICATE_REMEDIATION}"
+        )
+    else:
+        _logger.warning(
+            "Codex forwarder failing turn that only reconnected to its model endpoint: turn_id=%s",
+            turn_id,
+        )
+        source = "error:unreachable"
+        message = f"{connection_stall_message(params, model=model)}\n\n{UNREACHABLE_REMEDIATION}"
     async with _conversation_item_delivery_scope(session_id):
         if delta_coalescer is not None:
             await delta_coalescer.flush()
@@ -5410,14 +5436,8 @@ async def _maybe_fail_turn_on_certificate_failure(
             _CodexTurnStatusEdge(
                 status="failed",
                 turn_id=turn_id,
-                source="error:certificate",
-                error=_CodexTerminalError(
-                    message=(
-                        f"{certificate_failure_message(failure, model=model)}\n\n"
-                        f"{CERTIFICATE_REMEDIATION}"
-                    ),
-                    kind=_CODEX_ERROR_KIND_GENERIC,
-                ),
+                source=source,
+                error=_CodexTerminalError(message=message, kind=_CODEX_ERROR_KIND_GENERIC),
             ),
         )
         await usage_coalescer.flush()
@@ -5462,7 +5482,7 @@ async def _maybe_handle_turn_event(
                 _turn_id_from_payload(params),
             )
             if bridge_dir is not None:
-                await _maybe_fail_turn_on_certificate_failure(
+                await _maybe_fail_unreachable_turn(
                     client,
                     session_id=session_id,
                     bridge_dir=bridge_dir,

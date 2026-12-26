@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+from omnigent.harnesses import codex_egress
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_REMEDIATION,
+    ConnectionRetryStall,
     certificate_failure_message,
     connection_retry_detail,
     detect_certificate_failure,
@@ -160,6 +164,32 @@ def test_connection_retry_detail_names_codex_reason() -> None:
     assert connection_retry_detail({"willRetry": True}) == (
         "Codex is reconnecting to its model endpoint (no detail reported)"
     )
+
+
+def test_connection_retry_stall_times_unbroken_retries_of_one_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(codex_egress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    stall = ConnectionRetryStall()
+
+    for elapsed, outlasted in [(0.0, False), (60.0, False), (119.999, False), (120.0, True)]:
+        clock[0] = 1000.0 + elapsed
+        assert stall.outlasted("turn_1") is outlasted, elapsed
+    assert stall.outlasted("turn_2") is False
+
+    stall.note_event("thread/status/changed", {"threadId": "thread_1", "status": {}})
+    stall.note_event("item/agentMessage/delta", {"turnId": "turn_1", "delta": "late"})
+    stall.note_event("error", {**_retry(_CONNECTION_FAILED), "turnId": "turn_2"})
+    clock[0] += 120.0
+    assert stall.outlasted("turn_2") is True
+
+    stall.note_event("turn/completed", {"turn": {"id": "turn_2"}})
+    clock[0] += 120.0
+    assert stall.outlasted("turn_2") is False
+    stall.reset()
+    clock[0] += 120.0
+    assert stall.outlasted("turn_2") is False
 
 
 def test_certificate_failure_message_names_model_cause_and_evidence() -> None:
