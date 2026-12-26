@@ -851,6 +851,78 @@ async def test_start_launches_a_unity_catalog_pin_with_its_launch_catalog(
     ]
 
 
+async def test_start_aliases_a_profile_launch_model_the_config_pins_by_its_short_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alias names the ``-c model=`` Codex runs, not the codex spelling config.toml pins."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.inner import _proc
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    _disable_codex_startup_rpc(monkeypatch)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._find_codex_cli", lambda: sys.executable
+    )
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text(
+        "[oss]\nhost = https://workspace.example.com\nauth_type = databricks-cli\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+
+    def _discovery_offline(_profile: str | None) -> object:
+        raise RuntimeError("model discovery is offline in this test")
+
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        _discovery_offline,
+    )
+    listed = {"slug": "example_catalog.default.gpt-6-3-astra", "context_window": 500_000}
+    launched: list[list[str]] = []
+
+    def _run_isolated(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"models": [listed]}), "")
+
+    async def _spawn(server: object, listen: str) -> None:
+        del listen
+        launched.append(list(server.config_overrides))  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(_proc, "run_isolated", _run_isolated)
+    monkeypatch.setattr(
+        codex_native_app_server.CodexNativeAppServer, "_spawn_app_server_process", _spawn
+    )
+    codex_home = tmp_path / "codex-home"
+    server = build_codex_native_server(
+        socket_path=tmp_path / "codex.sock",
+        codex_home=codex_home,
+        cwd=tmp_path,
+        model="system.ai.gpt-6-3-astra",
+        profile="oss",
+        bridge_dir=tmp_path / "bridge",
+        ap_server_url=None,
+        ap_auth_headers={},
+    )
+
+    await server.start()
+    await server.close()
+
+    assert tomllib.loads((codex_home / "config.toml").read_text())["model"] == "gpt-6.3-astra"
+    assert 'model="system.ai.gpt-6-3-astra"' in launched[0]
+    catalog_path = codex_home / "launch_model_catalog.json"
+    assert f"model_catalog_json={json.dumps(str(catalog_path))}" in launched[0]
+    assert json.loads(catalog_path.read_text())["models"] == [
+        listed,
+        {
+            **listed,
+            "slug": "system.ai.gpt-6-3-astra",
+            "visibility": "hide",
+            "availability_nux": None,
+            "upgrade": None,
+        },
+    ]
+
+
 @pytest.mark.parametrize(
     ("requested", "inherited", "expected"),
     [

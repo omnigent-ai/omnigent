@@ -3248,7 +3248,15 @@ class CodexNativeAppServer:
         # its own launch-only `model_catalog_json` with live models, and our later
         # `-c` override would replace (not merge) it with a persisted-config-derived
         # catalog, dropping those live-only models.
-        if not model or self.app_server_command:
+        if self.app_server_command:
+            return
+        # Codex runs the last `-c model=`, which a Databricks profile writes in its
+        # Unity Catalog spelling while config.toml pins Codex's shorter one.
+        for override in self.config_overrides:
+            key, _, raw_value = override.partition("=")
+            if key.strip() == "model":
+                model = _codex_config_string(raw_value) or model
+        if not model:
             return
         launch_catalog = await asyncio.to_thread(
             write_launch_model_catalog,

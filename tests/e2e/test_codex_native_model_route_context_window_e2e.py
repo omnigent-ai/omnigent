@@ -56,9 +56,20 @@ def _bundled_model(codex: str, home: Path) -> dict[str, Any]:
 
 @pytest.mark.posix_only
 @pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    ("pinned_model", "launch_overrides"),
+    [
+        (_ROUTE_SLUG, []),
+        # A Databricks profile pins Codex's spelling but launches the route spelling.
+        ("gpt-6.1-sol", [f"model={json.dumps(_ROUTE_SLUG)}"]),
+    ],
+    ids=["pinned-route", "profile-launch"],
+)
 async def test_route_spelling_uses_the_context_window_its_provider_lists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    pinned_model: str,
+    launch_overrides: list[str],
 ) -> None:
     reason = cli_unavailable_reason("codex")
     if reason is not None:
@@ -89,14 +100,17 @@ async def test_route_spelling_uses_the_context_window_its_provider_lists(
         socket_path=bridge_dir / "app-server.sock",
         codex_home=codex_home,
         env=clean_codex_env(child_home),
-        config_overrides=loopback_provider_overrides(
-            provider.base_url,
-            # Command auth is what makes Codex read the provider's /models.
-            provider_auth='auth={command="sh",args=["-c","echo token"],timeout_ms=5000}',
-        ),
+        config_overrides=[
+            *launch_overrides,
+            *loopback_provider_overrides(
+                provider.base_url,
+                # Command auth is what makes Codex read the provider's /models.
+                provider_auth='auth={command="sh",args=["-c","echo token"],timeout_ms=5000}',
+            ),
+        ],
         cwd=workspace,
         bridge_dir=bridge_dir,
-        pinned_model=_ROUTE_SLUG,
+        pinned_model=pinned_model,
         reconcile_process_registry=False,
         session_id="conv_route_spelling_window",
     )
