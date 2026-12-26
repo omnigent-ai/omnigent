@@ -1917,6 +1917,25 @@
         "title": "CodexGoalResponse",
         "type": "object"
       },
+      "CodingAgentModeSettings": {
+        "additionalProperties": false,
+        "description": "Whether the caller's Claude Code and Codex sessions run in a terminal or on the SDK.",
+        "properties": {
+          "mode": {
+            "enum": [
+              "terminal",
+              "sdk"
+            ],
+            "title": "Mode",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mode"
+        ],
+        "title": "CodingAgentModeSettings",
+        "type": "object"
+      },
       "Comment": {
         "description": "A single review comment anchored to a text range in a file.",
         "properties": {
@@ -32024,6 +32043,68 @@
         "summary": "Fork Session",
         "tags": [
           "sessions"
+        ]
+      }
+    },
+    "/v1/settings/coding-agent-mode": {
+      "get": {
+        "description": "Read the caller's coding agent mode, settling it on first read.",
+        "operationId": "get_coding_agent_mode_v1_settings_coding_agent_mode_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodingAgentModeSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Coding Agent Mode",
+        "tags": [
+          "settings"
+        ]
+      },
+      "put": {
+        "description": "Save the caller's coding agent mode.",
+        "operationId": "save_coding_agent_mode_v1_settings_coding_agent_mode_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CodingAgentModeSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CodingAgentModeSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Coding Agent Mode",
+        "tags": [
+          "settings"
         ]
       }
     },

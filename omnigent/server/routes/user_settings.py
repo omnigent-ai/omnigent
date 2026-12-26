@@ -9,11 +9,13 @@ from fastapi import APIRouter, Request
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import AuthProvider
+from omnigent.server.feature_flags import Feature
 from omnigent.server.mcp_identity import runner_authorized
 from omnigent.server.permissions import session_memory_owner_id
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.memory import _MemoryPreferenceRoute
 from omnigent.server.schemas import (
+    CodingAgentModeSettings,
     ManagedMemorySettings,
     SessionTitleInstructionsRequest,
     SessionTitleInstructionsResponse,
@@ -21,7 +23,7 @@ from omnigent.server.schemas import (
 from omnigent.server.server_config import SESSION_TITLE_INSTRUCTIONS_MAX_CHARS
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.user_settings_store import UserSettingsStore
+from omnigent.stores.user_settings_store import CodingAgentMode, UserSettingsStore
 
 
 def create_user_settings_router(
@@ -77,6 +79,37 @@ def create_user_settings_router(
         return ManagedMemorySettings(enabled=enabled)
 
     router.include_router(memory_router)
+
+    def settle_coding_agent_mode(user_id: str | None, new_users_on_sdk: bool) -> CodingAgentMode:
+        saved = store.get_coding_agent_mode(user_id=user_id)
+        if saved is not None:
+            return saved
+        if not new_users_on_sdk:
+            return "terminal"
+        if permission_store is not None and user_id is not None:
+            existing = bool(permission_store.list_for_user(user_id, limit=1))
+        else:
+            existing = conversation_store is not None and conversation_store.has_conversations()
+        return store.settle_coding_agent_mode("terminal" if existing else "sdk", user_id=user_id)
+
+    @router.get("/settings/coding-agent-mode", response_model=CodingAgentModeSettings)
+    async def get_coding_agent_mode(request: Request) -> CodingAgentModeSettings:
+        """Read the caller's coding agent mode, settling it on first read."""
+        user_id = require_user(request, auth_provider)
+        new_users_on_sdk = request.app.state.feature_flags.enabled_for(
+            Feature.SDK_CODING_AGENTS_FOR_NEW_USERS, user_id
+        )
+        mode = await asyncio.to_thread(settle_coding_agent_mode, user_id, new_users_on_sdk)
+        return CodingAgentModeSettings(mode=mode)
+
+    @router.put("/settings/coding-agent-mode", response_model=CodingAgentModeSettings)
+    async def save_coding_agent_mode(
+        request: Request, body: CodingAgentModeSettings
+    ) -> CodingAgentModeSettings:
+        """Save the caller's coding agent mode."""
+        user_id = require_user(request, auth_provider)
+        mode = await asyncio.to_thread(store.save_coding_agent_mode, body.mode, user_id=user_id)
+        return CodingAgentModeSettings(mode=mode)
 
     @router.get(
         "/settings/session-title-instructions",

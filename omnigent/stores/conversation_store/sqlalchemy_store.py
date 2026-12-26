@@ -2730,6 +2730,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 is not None
             )
 
+    def has_conversations(self) -> bool:
+        """Whether any top-level conversation, archived or not, exists."""
+        with self._conv_session("select_any_conversation_exists") as session:
+            return (
+                session.scalar(
+                    select(SqlConversation.id)
+                    .where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.parent_conversation_id.is_(None),
+                    )
+                    .limit(1)
+                )
+                is not None
+            )
+
     def find_conversation_by_external_session_id(
         self,
         external_session_id: str,

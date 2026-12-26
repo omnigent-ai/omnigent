@@ -1092,6 +1092,10 @@ class ConversationStore(ABC):
         """
         return self.get_conversation(conversation_id) is not None
 
+    def has_conversations(self) -> bool:
+        """Whether any top-level conversation, archived or not, exists."""
+        return bool(self.list_conversations(limit=1, include_archived=True).data)
+
     def on_delete(
         self, callback: Callable[[Sequence[DeletedConversation]], None]
     ) -> Callable[[], None]:

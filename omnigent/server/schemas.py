@@ -6789,6 +6789,14 @@ class ManagedMemorySettings(BaseModel):
     enabled: bool = Field(strict=True)
 
 
+class CodingAgentModeSettings(BaseModel):
+    """Whether the caller's Claude Code and Codex sessions run in a terminal or on the SDK."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["terminal", "sdk"]
+
+
 class SessionTitleInstructionsRequest(BaseModel):
     """Replace the caller's title instructions; null or blank clears them.
 

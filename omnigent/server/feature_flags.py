@@ -125,6 +125,7 @@ class Feature(StrEnum):
     IMPORT_PROGRESS = "import_progress"
     IMPORT_CONCURRENT_SAVES = "import_concurrent_saves"
     IMPORT_SKIP_KNOWN = "import_skip_known"
+    SDK_CODING_AGENTS_FOR_NEW_USERS = "sdk_coding_agents_for_new_users"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
     COMMENT_SHARING = "comment_sharing"
@@ -935,6 +936,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Local session imports save several sessions at once, up to the deployment's "
             "import_save_concurrency"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SDK_CODING_AGENTS_FOR_NEW_USERS,
+        description=(
+            "A user with no saved coding agent mode and no sessions starts Claude Code "
+            "and Codex on their SDK harnesses"
         ),
         owner="server",
         review_by_release="0.34.0",
