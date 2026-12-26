@@ -461,13 +461,19 @@ def claim_question_resolution(
         if commit:
             handoff.state = "answered"
         return handoff.generation
-    if handoff.state == "answering":
+    require_no_parent_answer_in_flight(session_id, elicitation_id)
+    return handoff.generation if _transition(handoff, "human") is None else False
+
+
+def require_no_parent_answer_in_flight(session_id: str, elicitation_id: str) -> None:
+    """Report a competing parent without claiming a verdict for a losing UI request."""
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if handoff is not None and handoff.state == "answering":
         raise OmnigentError(
             "The parent is sending an answer. Retry your answer when that attempt finishes.",
             code=ErrorCode.PARENT_ANSWER_IN_FLIGHT,
             fields={"retryable": True},
         )
-    return handoff.generation if _transition(handoff, "human") is None else False
 
 
 async def release_question_claim(session_id: str, elicitation_id: str, claim: str) -> None:
