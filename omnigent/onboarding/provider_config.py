@@ -56,6 +56,7 @@ from typing import Literal
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.models.model_fallbacks import COPILOT_DEFAULT_MODELS
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -1175,8 +1176,86 @@ def load_providers(config: dict[str, object]) -> dict[str, ProviderEntry]:
                 sorted(_CLI_CONFIG_RECOGNIZED_CLIS),
             )
             continue
+        if raw.get("kind") == COPILOT_KIND:
+            raw = _copilot_provider_as_gateway(str(name), raw)
         result[str(name)] = _parse_provider(str(name), raw)
     return result
+
+
+COPILOT_KIND = "copilot"
+_COPILOT_DEFAULT_MODELS = dict(
+    zip((ANTHROPIC_FAMILY, OPENAI_FAMILY), COPILOT_DEFAULT_MODELS.model_ids, strict=True)
+)
+
+
+def _copilot_provider_as_gateway(name: str, raw: dict[str, object]) -> dict[str, object]:
+    """Rewrite a ``kind: copilot`` entry into a ``gateway`` entry on the local Copilot proxy.
+
+    Starts (once per process) the loopback proxy in
+    :mod:`omnigent.inner.copilot_proxy` and points both families at it, so every
+    harness consuming gateway entries works unchanged. The GitHub token never
+    leaves the proxy; the harness only gets the proxy's nonce.
+
+    Optional fields: ``github_token_ref`` / ``github_token`` (else the ambient
+    ``COPILOT_GITHUB_TOKEN`` / ``GH_TOKEN`` / ``GITHUB_TOKEN`` env var, the
+    ``copilot:`` config block, or ``gh auth token``) and ``models`` (``default``
+    plus tier keys; applied to the anthropic family, with ``openai_model`` for
+    the openai family).
+
+    :param name: Provider name, for error messages.
+    :param raw: The raw ``kind: copilot`` mapping.
+    :returns: An equivalent raw ``kind: gateway`` mapping.
+    """
+    from omnigent.inner.copilot_proxy import ensure_copilot_proxy
+
+    token_ref = raw.get("github_token_ref") or raw.get("github_token")
+    if token_ref is not None and not isinstance(token_ref, str):
+        raise OmnigentError(
+            f"provider {name!r}: 'github_token_ref' must be a string.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    def token_provider() -> str | None:
+        from omnigent.onboarding.copilot_auth import (
+            COPILOT_TOKEN_ENV_VARS,
+            gh_cli_github_token,
+            resolve_copilot_github_token,
+        )
+
+        if token_ref:
+            try:
+                return resolve_secret(token_ref)
+            except OmnigentError:
+                return None
+        for var in COPILOT_TOKEN_ENV_VARS:
+            if os.environ.get(var):
+                return os.environ[var]
+        return resolve_copilot_github_token() or gh_cli_github_token()
+
+    handle = ensure_copilot_proxy(token_provider)
+    models_raw = raw.get("models")
+    anthropic_models = {
+        "default": _COPILOT_DEFAULT_MODELS[ANTHROPIC_FAMILY],
+        **(models_raw if isinstance(models_raw, dict) else {}),
+    }
+    openai_model = raw.get("openai_model") or _COPILOT_DEFAULT_MODELS[OPENAI_FAMILY]
+    gateway: dict[str, object] = {
+        "kind": GATEWAY_KIND,
+        "anthropic": {
+            "base_url": handle.base_url,
+            "api_key": handle.nonce,
+            "models": anthropic_models,
+        },
+        "openai": {
+            "base_url": f"{handle.base_url}/v1",
+            "api_key": handle.nonce,
+            "wire_api": "responses",
+            "models": {"default": openai_model},
+        },
+    }
+    if "default" in raw:
+        gateway["default"] = raw["default"]
+    return gateway
 
 
 def provider_credential_env_vars(
@@ -1211,6 +1290,13 @@ def provider_credential_env_vars(
         ``frozenset({"MY_TOKEN", "OMNIGENT_MY_TOKEN"})``.
     """
     names: set[str] = set()
+    providers_raw = config.get("providers")
+    for raw in providers_raw.values() if isinstance(providers_raw, dict) else ():
+        # A ``kind: copilot`` entry holds its GitHub token in the runner too.
+        if isinstance(raw, dict) and raw.get("kind") == COPILOT_KIND:
+            token_ref = raw.get("github_token_ref")
+            if isinstance(token_ref, str) and token_ref.startswith("env:"):
+                names.update(env_names_with_omnigent_prefix(token_ref[len("env:") :]))
     for entry in load_providers(config).values():
         for family in entry.families.values():
             # api_key_ref: env:VAR — explicit env reference.
