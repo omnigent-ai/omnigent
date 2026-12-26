@@ -15911,6 +15911,46 @@ describe("starter card project mode", () => {
     );
   });
 
+  it("starts an Antigravity Lead in Ask every time, though agy's roles also offer Auto", async () => {
+    mockAgents([
+      testAgent("a_agy", "antigravity-native-ui", {
+        display_name: "Antigravity",
+        harness: "antigravity-native",
+      }),
+    ]);
+    authenticatedFetchMock.mockImplementation(((input: RequestInfo | URL) =>
+      String(input) === "/v1/harnesses"
+        ? Promise.resolve(
+            new Response(
+              JSON.stringify({
+                object: "list",
+                data: [],
+                factory_role_modes: { "antigravity-native": "request-review" },
+              }),
+            ),
+          )
+        : undefined) as unknown as typeof authenticatedFetch);
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "antigravity-native": { mode: "skip" } }),
+    );
+    factoryProject.create.mockResolvedValue(null);
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    const chip = screen.getByTestId("new-chat-landing-permission-chip");
+    await waitFor(() => expect(chip).toHaveAccessibleName("Permission mode: Ask every time"));
+
+    const submit = screen.getByTestId("new-chat-landing-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() => expect(factoryProject.create).toHaveBeenCalledTimes(1));
+    expect(factoryProject.create.mock.calls[0][0].launch).toMatchObject({
+      agentId: "a_agy",
+      harness: "antigravity-native",
+      permissionMode: "request-review",
+    });
+  });
+
   const MODES_INFO: Partial<ServerInfo> = {
     ...FACTORY_IDEAS_INFO,
     factory_project_permission_modes: true,
