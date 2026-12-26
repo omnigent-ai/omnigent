@@ -928,6 +928,92 @@ async def test_handle_event_deduplicates_error_then_terminal_boundary(tmp_path: 
     assert state.active_turn_id is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "turn_status,reply_after_tool,message_phase",
+    [
+        ("completed", False, None),
+        ("completed", True, None),
+        ("failed", False, None),
+        ("interrupted", False, None),
+        pytest.param("completed", True, "commentary", id="commentary"),
+    ],
+)
+async def test_handle_event_marks_tool_turn_without_reply(
+    tmp_path: Path, turn_status: str, reply_after_tool: bool, message_phase: str | None
+) -> None:
+    """A successful tool-only turn gets one durable reply before its idle edge."""
+    _seed_active_turn(tmp_path, "turn_123")
+    client = _RecordingClient()
+    state = fwd._CodexForwarderState()
+    items = [
+        {"type": "commandExecution", "id": "shell_1", "command": "pwd"},
+        {
+            "type": "mcpToolCall",
+            "id": "mcp_1",
+            "server": "tools",
+            "tool": "search",
+            "arguments": {"query": "example"},
+            "status": "completed",
+            "result": {"content": [{"type": "text", "text": "found"}]},
+        },
+    ]
+    if reply_after_tool:
+        items.append({"type": "agentMessage", "id": "reply_1", "text": "Done."})
+        if message_phase is not None:
+            items[-1]["phase"] = message_phase
+    for item in items:
+        await _deliver_to_parent(
+            client,
+            tmp_path,
+            state,
+            {
+                "method": "item/completed",
+                "params": {"threadId": "thread_123", "turnId": "turn_123", "item": item},
+            },
+        )
+    event = _turn_completed("turn_123", turn_status)
+    event["params"]["turn"]["items"] = items
+    for _ in range(2):
+        await _deliver_to_parent(client, tmp_path, state, event)
+
+    messages = [
+        body["data"]
+        for _, body in client.posts
+        if body["type"] == "external_conversation_item" and body["data"]["item_type"] == "message"
+    ]
+    if message_phase == "commentary":
+        assert messages.pop(0)["item_data"]["phase"] == "commentary"
+    if reply_after_tool and message_phase != "commentary":
+        assert [message["item_data"]["content"] for message in messages] == [
+            [{"type": "output_text", "text": "Done."}]
+        ]
+    elif turn_status == "completed":
+        assert messages == [
+            {
+                "item_type": "message",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "codex-native-ui",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Codex ended this turn without a reply after its last tool call."
+                            ),
+                        }
+                    ],
+                },
+                "response_id": "codex_turn_123",
+                "source_id": "thread_123:turn_123:missing-reply",
+            }
+        ]
+        assert client.posts[-3][1]["data"] == messages[0]
+        assert client.posts[-2][1]["data"]["status"] == "idle"
+    else:
+        assert messages == []
+
+
 def test_terminal_error_from_turn_none_for_clean_turn() -> None:
     """A turn with no ``error`` object or item yields ``None`` (no false positives)."""
     params = {
