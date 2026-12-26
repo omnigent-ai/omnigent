@@ -4964,21 +4964,26 @@ def register_core_routes(
         async def _ticker() -> None:
             """Emit deltas / heartbeats each rescan interval.
 
-            A rescan slower than the heartbeat interval waits in heartbeat-long
-            steps, and each step sends an idle stream its heartbeat without reading
-            any session, so a client's liveness check doesn't drop the socket.
+            A rescan slower than the heartbeat interval also wakes when an idle
+            stream's heartbeat falls due before it, a heartbeat interval after the
+            last frame, and sends that heartbeat without reading any session, so a
+            client's liveness check doesn't drop the socket.
             """
             from omnigent.server.routes import sessions as _sf
 
             while True:
                 wait_s = _session_updates_rescan_interval_s(websocket.app.state)
                 heartbeat_s = _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S
-                while wait_s > heartbeat_s:
-                    await asyncio.sleep(heartbeat_s)
-                    wait_s -= heartbeat_s
-                    async with emit_lock:
-                        if time.monotonic() - last_send_monotonic >= heartbeat_s:
-                            await _send({"type": "heartbeat"})
+                if wait_s > heartbeat_s:
+                    rescan_at = time.monotonic() + wait_s
+                    while last_send_monotonic + heartbeat_s < rescan_at:
+                        await asyncio.sleep(
+                            max(last_send_monotonic + heartbeat_s - time.monotonic(), 0)
+                        )
+                        async with emit_lock:
+                            if time.monotonic() - last_send_monotonic >= heartbeat_s:
+                                await _send({"type": "heartbeat"})
+                    wait_s = max(rescan_at - time.monotonic(), 0)
                 await asyncio.sleep(wait_s)
                 async with emit_lock:
                     try:

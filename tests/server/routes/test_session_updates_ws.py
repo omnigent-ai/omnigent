@@ -14,6 +14,7 @@ instead of after the production 4 s cadence.
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import math
@@ -753,6 +754,31 @@ def test_a_rescan_slower_than_the_heartbeat_still_sends_heartbeats_on_time(
         deadline = time.monotonic() + 5
         frames = [receive_json_before(ws, deadline) for _ in range(3)]
     assert [frame["type"] for frame in frames] == ["heartbeat"] * 3
+
+
+def test_heartbeats_keep_their_own_deadline_across_slow_rescans(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle stream's heartbeat falls due a heartbeat interval after its last frame,
+    also across the rescans in between: no gap between frames grows past it."""
+    s1 = _seed_session(stores, owner=ALICE, title="static")
+    heartbeat_s = 0.3
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_HEARTBEAT_INTERVAL_S", heartbeat_s)
+    # 1.9 heartbeats per rescan: a heartbeat timer that restarted at each rescan
+    # would leave gaps of almost two heartbeat intervals.
+    app.state.session_updates_rescan_interval_s = lambda: 1.9 * heartbeat_s
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+    ) as ws:
+        ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+        _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 5)
+        arrivals = [time.monotonic()]
+        deadline = time.monotonic() + 10
+        for _ in range(6):
+            assert receive_json_before(ws, deadline)["type"] == "heartbeat"
+            arrivals.append(time.monotonic())
+    gaps = [later - earlier for earlier, later in itertools.pairwise(arrivals)]
+    assert max(gaps) < 1.5 * heartbeat_s, gaps
 
 
 def _failing_rescan_hook() -> float:
