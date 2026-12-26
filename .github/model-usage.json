@@ -126,6 +126,7 @@
     "setup-harness-cli-test.yml",
     "setup-uv-test.yml",
     "stale.yml",
+    "standing-invariants.yml",
     "sync-openapi-to-site.yml",
     "sync-pr-priority-test.yml",
     "sync-pr-priority.yml",
