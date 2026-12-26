@@ -170,6 +170,9 @@ def test_refresh_adopts_changed_config_over_settings_model(tmp_path: Path) -> No
     fwd._refresh_model_from_config(tmp_path, state)
 
     assert state.model == "gpt-5.6-sol"
+    # The next turn's re-read of the unchanged file keeps the pick.
+    fwd._refresh_model_from_config(tmp_path, state)
+    assert state.model == "gpt-5.6-sol"
 
 
 def test_refresh_launch_race_ends_on_routed_model(tmp_path: Path) -> None:
@@ -196,6 +199,51 @@ def test_refresh_launch_race_ends_on_routed_model(tmp_path: Path) -> None:
     # Later turns stay on the routed model (no reversion churn).
     fwd._refresh_model_from_config(tmp_path, state)
     assert state.model == "databricks-gpt-5-6-luna"
+
+
+@pytest.mark.asyncio
+async def test_unpinned_launch_reports_the_model_its_thread_runs(tmp_path: Path) -> None:
+    """A launch that pinned no model reports what Codex runs, not the copied config line.
+
+    The session's config.toml is a copy of the user's, which can name a model Codex
+    does not run (one its catalog lists no row for). A fresh thread's first
+    ``turn/started`` read precedes its subscription, whose ``thread/resume`` names the
+    running model, and that model must replace the copied one on Omnigent.
+    """
+    _write_codex_config(tmp_path, 'model = "gpt-5.6-sol"\n')
+    client = _RecordingClient()
+    state = fwd._CodexForwarderState()
+    fwd._refresh_model_from_config(tmp_path, state)
+    await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
+
+    state.note_resume_response({"result": {"model": "databricks-gpt-6-1-sol"}})
+    fwd._refresh_model_from_config(tmp_path, state)
+    await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
+    # A later turn re-reads the unchanged copy without reverting.
+    fwd._refresh_model_from_config(tmp_path, state)
+    await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
+    # An in-TUI /model rewrites the file, wins, and holds on the next unchanged read.
+    _write_codex_config(tmp_path, 'model = "databricks-gpt-6-luna"\n')
+    for _ in range(2):
+        fwd._refresh_model_from_config(tmp_path, state)
+        await fwd._sync_model_change(client, session_id="conv_x", forwarder_state=state)
+
+    assert [body["data"]["model"] for _, body in client.posts] == [
+        "gpt-5.6-sol",
+        "databricks-gpt-6-1-sol",
+        "databricks-gpt-6-luna",
+    ]
+
+
+def test_resumed_thread_model_beats_a_first_read_of_the_copied_config(tmp_path: Path) -> None:
+    """A subscription's first config read defers to the model ``thread/resume`` names."""
+    _write_codex_config(tmp_path, 'model = "gpt-5.6-sol"\n')
+    state = fwd._CodexForwarderState()
+
+    state.note_resume_response({"result": {"model": "databricks-gpt-6-1-sol"}})
+    fwd._refresh_model_from_config(tmp_path, state)
+
+    assert state.model == "databricks-gpt-6-1-sol"
 
 
 def test_refresh_effort_from_config_adopts_changed_value(tmp_path: Path) -> None:

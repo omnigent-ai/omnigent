@@ -123,7 +123,7 @@ def agent_caller(
             home = factory.project(source.project_id, refresh_gate=False)
         identity = factory.identities.get_identity(home.id, identity_id) if home else None
         live = (
-            factory.live_identity_session(home, identity, read_only=True, conversation=source)
+            factory.read_live_identity_session(home, identity, conversation=source)
             if home is not None and identity
             else None
         )
