@@ -173,6 +173,9 @@ _HERMES_NATIVE_HARNESSES: frozenset[str] = frozenset({"hermes-native", "native-h
 # inside the executor.
 _DEVIN_NATIVE_HARNESSES: frozenset[str] = frozenset({"devin-native", "native-devin"})
 
+# The native Genie TUI wraps the same ``genie`` binary as the headless harness.
+_GENIE_NATIVE_HARNESSES: frozenset[str] = frozenset({"genie-native", "native-genie"})
+
 # CLI-wrapping qwen harnesses. ``qwen`` / ``qwen-code`` (the ACP harness) and
 # ``qwen-native`` / ``native-qwen`` (the native TUI via ``omni qwen``) all resolve
 # to the same ``qwen`` binary (canonicalize_harness folds ``qwen-code`` → ``qwen``
@@ -268,7 +271,7 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         return _installer_only_availability(HERMES_KEY)
     if canonical in _DEVIN_NATIVE_HARNESSES:
         return _installer_only_availability(DEVIN_KEY)
-    if canonical == "genie":
+    if canonical in _GENIE_NATIVE_HARNESSES or canonical == "genie":
         # Must agree with the picker map's genie branch: the host's quick probe
         # uses this function, and a True here against a "binary-missing" map
         # entry makes every readiness tick look like a new install.
@@ -1017,7 +1020,7 @@ def _harness_availability(canonical: str) -> HarnessAvailability:
     """Return picker-facing availability for one canonical harness spelling."""
     if IS_WINDOWS and canonical in NATIVE_HARNESSES:
         return False
-    if canonical == "genie":
+    if canonical in _GENIE_NATIVE_HARNESSES or canonical == "genie":
         # Genie Code CLI signs in through its own onboarding (`genie`), which
         # writes the provider to its config; Omnigent supplies no credential.
         from omnigent.onboarding.harness_install import GENIE_KEY, genie_onboarded
@@ -1176,6 +1179,7 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
     spellings.update(_KIMI_NATIVE_HARNESSES)
     spellings.update(_HERMES_NATIVE_HARNESSES)
     spellings.update(_DEVIN_NATIVE_HARNESSES)
+    spellings.update(_GENIE_NATIVE_HARNESSES)
     spellings.update(_QWEN_HARNESSES)
     spellings.add(CURSOR_KEY)
     spellings.add(KIMI_SURFACE)

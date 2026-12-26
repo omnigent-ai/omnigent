@@ -598,6 +598,10 @@ def test_configured_harness_map_covers_all_spellings(
         # Copilot SDK harness + its user-facing alias.
         "copilot",
         "github-copilot",
+        # Genie Code native TUI and its aliases; all gate on the genie CLI.
+        "genie-native",
+        "native-genie",
+        "genie-code",
         # Hermes — headless subprocess harness (``hermes``) + native TUI
         # (``hermes-native`` / ``native-hermes``); all gate on the hermes CLI.
         "hermes",
@@ -965,7 +969,8 @@ def test_genie_readiness_never_shares_the_codex_probe(monkeypatch: pytest.Monkey
     result = configured_harness_map()
 
     assert harness_readiness._is_codex_family_harness("genie") is False
-    assert result["genie"] == "binary-missing"
+    for spelling in ("genie", "genie-native", "native-genie", "genie-code"):
+        assert result[spelling] == "binary-missing"
     assert result["codex"] is True
     assert result["codex-native"] is True
 
@@ -1006,7 +1011,9 @@ def test_genie_picker_readiness_follows_genie_onboarding(
         (genie_home / "config.toml").write_text(genie_config)
     monkeypatch.setenv("GENIE_HOME", str(genie_home))
 
-    assert configured_harness_map()["genie"] == expected
+    result = configured_harness_map()
+    assert result["genie"] == expected
+    assert result["genie-native"] == expected
 
 
 @pytest.mark.parametrize(("override", "expected"), [(False, "binary-missing"), (True, True)])
@@ -1055,7 +1062,8 @@ def test_genie_quick_probe_agrees_with_picker_map(
         lambda key: True if installed else "binary-missing",
     )
 
-    assert harness_readiness.harness_is_configured("genie") is expected
+    for spelling in ("genie", "genie-native", "native-genie"):
+        assert harness_readiness.harness_is_configured(spelling) is expected
 
 
 def test_configured_harness_map_runs_independent_probes_concurrently(

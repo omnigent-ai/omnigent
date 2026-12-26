@@ -223,6 +223,7 @@ def register_resource_routes(
     _discard_comment_relay: Callable[[str, ClaudeNativeToolRelay], None],
     _ensure_comment_relay_started: _EnsureCommentRelayStartedFn,
     _ensure_session_registered: Callable[[str], Coroutine[Any, Any, None]],
+    _genie_terminal_ensure_locks: dict[str, asyncio.Lock],
     _goose_terminal_ensure_locks: dict[str, asyncio.Lock],
     _hermes_terminal_ensure_locks: dict[str, asyncio.Lock],
     _kimi_terminal_ensure_locks: dict[str, asyncio.Lock],
@@ -491,6 +492,7 @@ def register_resource_routes(
                     "qwen": _qwen_terminal_ensure_locks,
                     "kimi": _kimi_terminal_ensure_locks,
                     "devin": _devin_terminal_ensure_locks,
+                    "genie": _genie_terminal_ensure_locks,
                 }
             )[_ensure_agent.key]
             persist_resource_event = body.get("persist_resource_event") is not False

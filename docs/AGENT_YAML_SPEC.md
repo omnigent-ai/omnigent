@@ -76,6 +76,7 @@ Canonical `executor.harness` ids:
 | Kiro | — | `kiro-native` |
 | Antigravity | `antigravity` | `antigravity-native` |
 | GitHub Copilot | `copilot` | — |
+| Databricks Genie Code | `genie` | `genie-native` |
 | Devin | — | `devin-native` |
 | Qwen Code | `qwen` | `qwen-native` |
 | Kimi Code | `kimi` | `kimi-native` |
@@ -87,7 +88,7 @@ Canonical `executor.harness` ids:
 | Custom ACP agent | `acp:<slug>` | — |
 
 Aliases such as `claude`, `opencode`, `devin`, `agy`, `github-copilot`,
-`kimi-code`, `qwen-code`, `grok-build` and `native-goose` resolve to these ids.
+`kimi-code`, `qwen-code`, `grok-build`, `genie-code` and `native-goose` resolve to these ids.
 
 Set the Databricks profile under `executor.auth`. The older top-level
 `executor.profile` shorthand is legacy and should not be used in new specs.

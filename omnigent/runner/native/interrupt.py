@@ -228,6 +228,14 @@ _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
         (RuntimeError,),
         True,
     ),
+    "genie": _UniformInterrupt(
+        "omnigent.harnesses.genie_native.bridge",
+        "inject_interrupt",
+        "genie_native_interrupt_failed",
+        "genie-native interrupt",
+        (RuntimeError,),
+        True,
+    ),
     "devin": _UniformInterrupt(
         "omnigent.harnesses.devin_native.bridge",
         "inject_interrupt",
@@ -276,6 +284,12 @@ _UNIFORM_STOP: dict[str, _UniformStop] = {
         "qwen_native_stop_failed",
         "qwen-native stop",
         "Qwen",
+    ),
+    "genie": _UniformStop(
+        "omnigent.harnesses.genie_native.bridge",
+        "genie_native_stop_failed",
+        "genie-native stop",
+        "Genie",
     ),
     "devin": _UniformStop(
         "omnigent.harnesses.devin_native.bridge",
