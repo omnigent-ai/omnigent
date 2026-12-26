@@ -14,7 +14,9 @@ from typing import Any
 import httpcore
 import httpx
 
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -63,6 +65,7 @@ async def _evaluate_policy_via_omnigent(
     evaluation_id: str,
     phase: str,
     data: dict[str, Any],
+    factory_role_automation: bool = False,
     on_delivery_failure: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
     """
@@ -104,6 +107,7 @@ async def _evaluate_policy_via_omnigent(
     :param phase: Proto-style phase string, e.g.
         ``"PHASE_LLM_REQUEST"``.
     :param data: Event data dict for the policy engine.
+    :param factory_role_automation: Bind reviewed automation tool calls to their source session.
     :param on_delivery_failure: Called with *conversation_id* when the verdict
         cannot be delivered after retry; wired by callers to cancel the wedged turn.
     """
@@ -121,6 +125,13 @@ async def _evaluate_policy_via_omnigent(
         else None
     )
     verdict_data: _JsonObject | None = None
+    headers = (
+        {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+        if factory_role_automation
+        and phase == "PHASE_TOOL_CALL"
+        and data.get("name") in POLICY_REVIEWED_AUTOMATION_TOOLS
+        else None
+    )
 
     event: dict[str, Any] = {"type": phase, "data": data}
     if phase == "PHASE_TOOL_RESULT" and isinstance(data.get("request_data"), dict):
@@ -129,9 +140,12 @@ async def _evaluate_policy_via_omnigent(
         event["data"] = {key: value for key, value in data.items() if key != "request_data"}
 
     def _send() -> Awaitable[httpx.Response]:
+        # Omit headers when unset so clients without that keyword keep working.
+        header_kwargs: dict[str, Any] = {} if headers is None else {"headers": headers}
         return server_client.post(
             f"/v1/sessions/{conversation_id}/policies/evaluate",
             json={"event": event},
+            **header_kwargs,
             # A TOOL_CALL/LLM_REQUEST/REQUEST ASK parks server-side in
             # ``_hold_native_ask_gate`` until a human resolves it (up to the
             # deciding policy's ``ask_timeout``, default one day). A 30s read

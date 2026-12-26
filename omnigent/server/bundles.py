@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from omnigent.db.utils import generate_agent_id, uploaded_agent_id
 from omnigent.errors import SESSION_AGENT_BUNDLE_MISSING_MESSAGE, ErrorCode, OmnigentError
 from omnigent.inner.datamodel import OSEnvSpec
-from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, load
+from omnigent.spec import AgentSpec, ExtractionError, ToolRuntime, is_omnigent_yaml, load, parse
 
 if TYPE_CHECKING:
     from omnigent.entities import Agent
@@ -486,16 +486,52 @@ def _has_credential_proxy(spec: AgentSpec) -> bool:
     ) or any(_has_credential_proxy(sub) for sub in spec.sub_agents)
 
 
+def _parse_authored_tree(root: Path) -> AgentSpec:
+    """Parse the complete authored tree at an extracted bundle root, without validating it.
+
+    Mirrors the bundle-shape dispatch of :func:`omnigent.spec.load`: a directory
+    bundle parses directly; a single-file omnigent YAML bundle translates through
+    the inner loader. Skipping validation keeps children this server cannot run
+    (a bundle from a newer server, naming a harness this build does not know) in
+    the tree, so callers can inspect them anyway.
+    """
+    if (root / "config.yaml").exists():
+        return parse(root, expand_env=False)
+    candidates = [path for path in root.iterdir() if path.is_file() and is_omnigent_yaml(path)]
+    if len(candidates) != 1:
+        raise OmnigentError(
+            "No authored agent configuration found in the bundle.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    from omnigent.inner.loader import load_agent_def
+    from omnigent.spec.omnigent import agent_def_to_agent_spec
+
+    agent_def = load_agent_def(candidates[0], expand_env=False, enforce_handler_allowlist=True)
+    return agent_def_to_agent_spec(agent_def)
+
+
 def _validate_credential_proxy_for_adoption(bundle_bytes: bytes) -> None:
+    """Refuse a cross-user copy whose authored bundle selects a credential proxy.
+
+    The scan covers the complete authored tree: the root, every terminal, and
+    every child, not only the children this server can run. The copy keeps the
+    original bytes, so a child pruned here as unsupported could still configure
+    a proxy that a server supporting its harness would run.
+    """
     try:
         with tempfile.TemporaryDirectory() as tmpdir:
-            spec = load(
+            root = Path(tmpdir) / "agent"
+            # The compatibility load stays pruned so a bundle from a newer
+            # server still copies; pruning only shapes the spec this server runs.
+            load(
                 bundle_bytes,
-                dest=Path(tmpdir) / "agent",
+                dest=root,
                 expand_env=False,
                 enforce_handler_allowlist=True,
                 prune_invalid_sub_agents=True,
             )
+            # The proxy inspection re-reads the extracted tree without pruning.
+            spec = _parse_authored_tree(root)
     except Exception:  # noqa: BLE001 - parser errors can expose another user's config
         raise OmnigentError(
             "Could not validate the selected agent bundle.",

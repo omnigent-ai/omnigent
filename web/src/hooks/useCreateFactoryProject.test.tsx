@@ -12,6 +12,7 @@ import type * as ProjectsApiModule from "@/lib/projectsApi";
 
 import {
   type CreatedFactoryProject,
+  type FactoryProjectLaunchSettings,
   factoryProjectConfig,
   FactoryProjectSettingsError,
   FactoryRuntimeConfigError,
@@ -146,7 +147,7 @@ describe("useCreateFactoryProject", () => {
     ).toEqual({ ...placement, agent_id: "agent_codex", model: "m" });
   });
 
-  it.each([
+  it.each<[string, FactoryProjectLaunchSettings, Readonly<Record<string, string>>?]>([
     [
       "a mode that skips approval",
       { harness: "claude-native", permissionMode: "bypassPermissions" },
@@ -157,8 +158,16 @@ describe("useCreateFactoryProject", () => {
     ],
     ["a mode with Smart Routing", { harness: AUTO_HARNESS_ID, permissionMode: "default" }],
     ["a mode without a harness", { permissionMode: "default" }],
-  ])("refuses %s", (_case, settings) => {
-    expect(() => factoryProjectConfig(placement, settings)).toThrow(FactoryProjectSettingsError);
+    [
+      "Pi Ask while the declaration loads",
+      { harness: "pi-native", permissionMode: "ask" },
+      undefined,
+    ],
+    ["Pi Ask without a server declaration", { harness: "pi-native", permissionMode: "ask" }, {}],
+  ])("refuses %s", (_case, settings, roleModes) => {
+    expect(() => factoryProjectConfig(placement, settings, roleModes)).toThrow(
+      FactoryProjectSettingsError,
+    );
   });
 
   it.each([

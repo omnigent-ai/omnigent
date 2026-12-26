@@ -90,7 +90,7 @@ import {
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
-import { ASSIGNEE_LABEL, personLabel, personName } from "./factoryTicketLabels";
+import { ASSIGNEE_LABEL, labelWithKindName, personLabel, personName } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -377,11 +377,7 @@ function FactoryTicketPanelBody({
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
   const rowLabels = ticket.labels
     .filter((label) => label.key !== ASSIGNEE_LABEL)
-    .map((label) => {
-      if (label.key !== "kind") return label;
-      const kind = kinds?.find((item) => item.id === label.value);
-      return kind ? { ...label, value: kind.name } : label;
-    });
+    .map((label) => labelWithKindName(label, kinds));
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
