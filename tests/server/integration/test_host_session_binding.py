@@ -1608,6 +1608,7 @@ async def test_factory_move_resolves_provider_before_profile_admission(
     assert env.catalog.get_session_snapshot(session_id) is None
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 async def test_scheduled_launch_after_move_records_its_own_failure(
     managed_session_env: ManagedSessionEnv, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
