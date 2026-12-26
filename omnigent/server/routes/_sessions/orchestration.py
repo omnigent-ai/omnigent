@@ -7107,7 +7107,9 @@ async def _check_wake_host_binding(
     session_id: str, conversation_store: ConversationStore, expected_host_id: str
 ) -> None:
     """Reject a move committed while host liveness or routing was being read."""
-    current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    current = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, label_keys=()
+    )
     if current is None or current.host_id != expected_host_id:
         raise _WakeHostBindingChanged(current)
 
@@ -7672,6 +7674,7 @@ async def ensure_runner_connected(
         a reachable runner without a host is still returned.
     :param expected_host_id: Check the host binding up front, before host recovery,
         and at runner bind.
+        A deleted session reports ``HOST_CHANGED`` because its binding is gone.
         Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
     :param _checked_host_binding: Row checked without an intervening status query; direct

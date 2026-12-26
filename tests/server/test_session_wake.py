@@ -600,6 +600,8 @@ async def test_runner_launch_exception_completes_once_with_failure_backoff(db_ur
         ("runner-only-stopped", 5, "host_not_ready"),
         ("expected-dead", 37, "launched"),
         ("both-dead", 34, "launched"),
+        ("expected-alive", 9, "deferred"),
+        ("expected-stopped", 67, "launched"),
     ],
 )
 async def test_wake_sql_statement_budget(
@@ -609,18 +611,20 @@ async def test_wake_sql_statement_budget(
     db_uri = f"sqlite:///{tmp_path / 'wake-budget.db'}"
     async with wake_environment(db_uri) as env:
         options: dict[str, Any] = {}
-        if case in {"default-stopped", "runner-only-stopped"}:
+        if case in {"default-stopped", "runner-only-stopped", "expected-stopped"}:
             env.stop_host()
         if case == "runner-only-stopped":
             options["runner_only"] = True
+        elif case == "expected-stopped":
+            options["expected_host_id"] = env.host_id
         elif case == "host-changed":
             options["expected_host_id"] = env.host_id
             env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
-        elif case in {"expected-dead", "both-dead"}:
+        elif case in {"expected-dead", "both-dead", "expected-alive"}:
             options["expected_host_id"] = env.host_id
             options["runner_only"] = case == "both-dead"
             env.store.set_runner_id(env.conv.id, "existing-runner")
-            env.peer.status = "dead"
+            env.peer.status = "alive" if case == "expected-alive" else "dead"
         with recorded_statements(db_uri, own_work_only=True) as statements:
             result = await _start(env, "background", **options)
         assert result == outcome

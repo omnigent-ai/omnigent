@@ -128,7 +128,7 @@ def start_session_wake(
                 if status not in ("dead", "unknown"):
                     if expected_host_id is not None:
                         refreshed = await asyncio.to_thread(
-                            conversation_store.get_conversation, conv.id
+                            conversation_store.get_conversation, conv.id, label_keys=()
                         )
                         if refreshed is None or refreshed.host_id != expected_host_id:
                             return SessionWakeOutcome.HOST_CHANGED
