@@ -497,6 +497,32 @@ def host_slice_key_enabled(labels: Mapping[str, str], host_id: str) -> bool:
     return labels.get(REQUESTED_HOST_ID_LABEL_KEY) == host_id
 
 
+def sandbox_route_host_id(
+    labels: Mapping[str, str], host_id: str, host: Host | None, *, sharded: bool
+) -> str | None:
+    """
+    The host id a scheduled run for a session on *host_id* is claimed under.
+
+    On a host-sharded deployment, a managed sandbox that doesn't route by its own id
+    connects to the workspace's default route, so its runs are claimed there: ``None``.
+    Otherwise the host id.
+
+    :param labels: The session's labels.
+    :param host_id: The session's host.
+    :param host: That host's row, or ``None`` when it is gone.
+    :param sharded: Whether the deployment shards host traffic by host id.
+    :returns: The route's host id, or ``None`` for the workspace's default route.
+    """
+    if (
+        sharded
+        and host is not None
+        and host.sandbox_provider is not None
+        and not host_slice_key_enabled(labels, host_id)
+    ):
+        return None
+    return host_id
+
+
 def _with_host_slice_key(
     host_config: dict[str, object] | None, enabled: bool, server_url: str
 ) -> dict[str, object] | None:

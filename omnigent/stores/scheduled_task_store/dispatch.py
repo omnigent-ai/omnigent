@@ -305,18 +305,27 @@ class ScheduledTaskDispatchStore(Protocol):
         ...
 
     def hand_back_timer_firing(
-        self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        host_id: str | None,
+        due_at: int | None = None,
     ) -> ScheduledTaskRun | None:
         """Return a claimed timer firing unsent, for the replica that owns *host_id* to claim.
 
-        Under the task lock and the run's live startup lease, the timer takes *host_id* and
-        is due again a second later, so the next claim gets its own trigger key. A one-shot
-        that its claim completed is active again. The run records ``skipped``
-        (``timer_host_moved``), or ``timer_cancelled`` when the timer was deleted first.
+        Under the task lock and the run's live startup lease, the timer takes *host_id*
+        (``None`` for the workspace's default route) and is due at *due_at*, or a second
+        after the commit when that is earlier or not given, so the next claim gets its own
+        trigger key. A one-shot that its claim completed is active again. The run records
+        ``skipped`` (``timer_host_moved``), or ``timer_cancelled`` when the timer was deleted
+        first.
 
         :param run: The claimed firing, e.g. a ``StartupLease``'s run.
         :param now: The clock the commit reads, e.g. ``time.time``.
-        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
+        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``, or
+            ``None`` for the workspace's default route.
+        :param due_at: The earliest time the timer is due again, as a Unix time, or ``None``.
         :returns: The finished run, or ``None`` when the run's lease no longer matches.
         """
         ...

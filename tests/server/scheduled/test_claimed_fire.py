@@ -3364,10 +3364,14 @@ def _set_timer(
 
 
 def _claim_timer(
-    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, loop_prompt: str | None = None
+    store: SqlAlchemyScheduledTaskStore,
+    *,
+    repeat: bool,
+    loop_prompt: str | None = None,
+    host_id: str | None = _HOST_ID,
 ) -> _Claimed:
     """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
+    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt, host_id=host_id)
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3375,7 +3379,7 @@ def _claim_timer(
         task,
         now=now,
         next_run_at=next_scheduled_time(task, now),
-        host_id=_HOST_ID,
+        host_id=task.host_id,
         lease_seconds=_LEASE_SECONDS,
     )
     assert run is not None
@@ -3481,6 +3485,7 @@ async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store
 
 
 _MOVED_HOST_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "moved-host").hex
+_SANDBOX_HOST_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "sandbox-host").hex
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
@@ -3541,6 +3546,40 @@ async def test_a_timer_follows_its_session_to_another_replicas_host(
         _CONV_ID,
     )
     assert store.get(timer.id).next_run_at == timer.next_run_at + 30
+
+
+@pytest.mark.parametrize(
+    "saved_host", [_SANDBOX_HOST_ID, None], ids=["saved_to_sandbox", "saved_to_workspace"]
+)
+async def test_a_timer_on_an_unkeyed_sandbox_is_claimed_by_the_workspace_route(
+    store, monkeypatch, saved_host
+) -> None:
+    """On a sharded deployment an unkeyed sandbox's timer belongs to the workspace route."""
+    import omnigent.server.routes._host_launch as host_launch
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=False, host_id=saved_host)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts), launch_dispatch=dispatch
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    if saved_host is None:
+        # The workspace route claims the timer, so the wake goes out with no hand-back.
+        dispatch.assert_awaited_once()
+        assert store.get(claimed.task.id) is None
+        return
+    # The sandbox's replica hands the firing back, due after the workspace route's delay.
+    dispatch.assert_not_awaited()
+    handed_back = store.get(claimed.task.id)
+    assert (handed_back.state, handed_back.host_id) == ("active", None)
+    assert (
+        claimed.task.next_run_at + 30 <= handed_back.next_run_at <= claimed.task.next_run_at + 32
+    )
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])

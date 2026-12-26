@@ -3722,7 +3722,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return run_write_transaction(self._session_immediate, "finish_startup", write)
 
     def hand_back_timer_firing(
-        self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        host_id: str | None,
+        due_at: int | None = None,
     ) -> ScheduledTaskRun | None:
         """Lock the task, then the run, as finishing a startup does. See protocol."""
         if run.workspace_id != current_workspace_id():
@@ -3753,11 +3758,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 result = _run_to_entity(row)
                 _purge_finished_deleted_task(session, task, row)
                 return result
-            row.error = f"the timer's session moved to host {host_id}"
+            row.error = (
+                f"the timer's session moved to host {host_id}"
+                if host_id is not None
+                else "the timer's session moved to the workspace's default route"
+            )
             row.error_code = "timer_host_moved"
             task.host_id = host_id
             # Later than the claimed occurrence, so the next claim gets its own trigger key.
-            task.next_run_at = timestamp + 1
+            task.next_run_at = max(timestamp + 1, due_at or 0)
             if task.state == encode_scheduled_task_state("completed"):
                 task.state = encode_scheduled_task_state("active")
             task.updated_at = timestamp
