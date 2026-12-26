@@ -17,6 +17,7 @@ import { act, cleanup, fireEvent, render, renderHook, screen } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 import { ALT_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
+import { useDictationInsert } from "@/hooks/useDictationInsert";
 import type { AnyBlock } from "@/lib/blocks";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
@@ -24,7 +25,7 @@ import type { DictationSessionEvents } from "@/lib/dictation";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { AskUserQuestionForm } from "./blocks/AskUserQuestionForm";
 import { useChatStore } from "@/store/chatStore";
-import { useRef } from "react";
+import { useRef, useState } from "react";
 import { ComposerMicButton } from "./ComposerMicButton";
 
 /** Hovers the mic button and returns the tooltip it opens. */
@@ -113,11 +114,40 @@ function installSpeechRecognition() {
   vi.stubGlobal("SpeechRecognition", FakeRecognition);
 }
 
-/** Build a SpeechRecognition `result` event carrying one final transcript. */
-function resultEvent(transcript: string) {
+/** A draft dictated into the way the composers wire it, releasing the take when listening ends. */
+function DictatedDraft() {
+  const [draft, setDraft] = useState("");
+  const dictation = useDictationInsert(draft, (next) => setDraft(next));
+  return (
+    <>
+      <output data-testid="draft">{draft}</output>
+      <ComposerMicButton
+        onTranscript={dictation.appendFinal}
+        onInterim={dictation.replaceInterim}
+        onListeningChange={(listening) => {
+          if (!listening) dictation.release();
+        }}
+      />
+    </>
+  );
+}
+
+/** A `result` event whose results are [transcript, isFinal] pairs. */
+function resultsEvent(resultIndex: number, results: [string, boolean][]) {
+  return {
+    resultIndex,
+    results: Object.assign(
+      { length: results.length },
+      results.map(([transcript, isFinal]) => ({ length: 1, isFinal, 0: { transcript } })),
+    ),
+  };
+}
+
+/** Build a SpeechRecognition `result` event carrying one transcript. */
+function resultEvent(transcript: string, isFinal = true) {
   return {
     resultIndex: 0,
-    results: { length: 1, 0: { length: 1, isFinal: true, 0: { transcript } } },
+    results: { length: 1, 0: { length: 1, isFinal, 0: { transcript } } },
   };
 }
 
@@ -235,6 +265,104 @@ describe("ComposerMicButton", () => {
 
     act(() => handlers.result?.(resultEvent("  hello world  ")));
     expect(onTranscript).toHaveBeenCalledWith("hello world");
+  });
+
+  it("streams interim results into onInterim until the utterance is final", () => {
+    const onTranscript = vi.fn();
+    const onInterim = vi.fn();
+    let interimResults = false;
+    startSpy.mockImplementation(function (this: { interimResults: boolean }) {
+      interimResults = this.interimResults;
+    });
+    render(<ComposerMicButton onTranscript={onTranscript} onInterim={onInterim} />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    expect(interimResults).toBe(true);
+
+    act(() => handlers.result?.(resultEvent("hello wor", false)));
+    expect(onInterim).toHaveBeenLastCalledWith("hello wor");
+    expect(onTranscript).not.toHaveBeenCalled();
+
+    act(() => handlers.result?.(resultEvent("hello world")));
+    expect(onTranscript).toHaveBeenCalledWith("hello world");
+    expect(onInterim).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps interim words the browser didn't revise", () => {
+    render(<DictatedDraft />);
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    fireEvent.click(button);
+    act(() => handlers.start?.({}));
+    act(() =>
+      handlers.result?.(
+        resultsEvent(0, [
+          ["hello ", false],
+          ["wor", false],
+        ]),
+      ),
+    );
+    act(() =>
+      handlers.result?.(
+        resultsEvent(1, [
+          ["hello ", false],
+          ["world", false],
+        ]),
+      ),
+    );
+    expect(screen.getByTestId("draft")).toHaveTextContent("hello world");
+
+    fireEvent.click(button);
+    act(() => handlers.end?.({}));
+    expect(screen.getByTestId("draft").textContent).toBe("hello world");
+  });
+
+  it("keeps a partial exactly once when the take ends on an error", () => {
+    render(<DictatedDraft />);
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("almost done", false)));
+
+    act(() => handlers.error?.({ error: "audio-capture" }));
+    act(() => handlers.end?.({}));
+    expect(screen.getByTestId("draft").textContent).toBe("almost done");
+  });
+
+  it("keeps a partial the recognizer ends without finalizing", () => {
+    const onTranscript = vi.fn();
+    render(<ComposerMicButton onTranscript={onTranscript} onInterim={vi.fn()} />);
+    const button = screen.getByRole("button", { name: "Voice dictation" });
+    fireEvent.click(button);
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("almost done", false)));
+
+    fireEvent.click(button);
+    act(() => handlers.end?.({}));
+    expect(onTranscript).toHaveBeenCalledWith("almost done");
+  });
+
+  it("keeps a partial when a network error hands the take to the server", async () => {
+    installDictationSession();
+    const onTranscript = vi.fn();
+    const onVoiceStart = vi.fn();
+    render(
+      <CapabilitiesContext.Provider value={DICTATION_INFO}>
+        <ComposerMicButton
+          onTranscript={onTranscript}
+          onInterim={vi.fn()}
+          onVoiceStart={onVoiceStart}
+        />
+      </CapabilitiesContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    act(() => handlers.start?.({}));
+    act(() => handlers.result?.(resultEvent("half a sent", false)));
+
+    await act(async () => handlers.error?.({ error: "network" }));
+    expect(onTranscript).toHaveBeenCalledWith("half a sent");
+    expect(onTranscript.mock.invocationCallOrder[0]).toBeLessThan(
+      onVoiceStart.mock.invocationCallOrder[1],
+    );
+    expect(sessionStartMock).toHaveBeenCalledTimes(1);
   });
 
   it("does not emit a transcript while the composer is disabled", () => {

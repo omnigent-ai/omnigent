@@ -2,7 +2,7 @@
 //
 // The mic button emits two kinds of text (see ComposerMicButton):
 //   - final utterances (onTranscript), pinned permanently, and
-//   - interim partials (onInterim, server dictation only), a revisable
+//   - interim partials (onInterim), a revisable
 //     region that forms live while the user speaks and is rewritten on
 //     every update until an utterance finalizes.
 //
