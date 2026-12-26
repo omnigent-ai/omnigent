@@ -7194,12 +7194,33 @@ describe("automation harness settings", () => {
   it("saves Antigravity's Ask every time as Request review", async () => {
     mockHarness("antigravity-native");
     render(
-      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />,
+      <CapabilitiesProvider
+        info={{ ...REFUSES_APPROVAL_SKIPPING, antigravity_request_review_mode: true }}
+      >
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
+      </CapabilitiesProvider>,
     );
     await choose("permission", "Ask every time");
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
     expect(mutateAsync.mock.calls[0][0].permissionMode).toBe("request-review");
+  });
+
+  it("keeps Antigravity's automation at Default on a server that rejects request-review", async () => {
+    mockHarness("antigravity-native");
+    render(
+      <CapabilitiesProvider info={serverInfo(true)}>
+        <CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialName="R" initialPrompt="P" />
+      </CapabilitiesProvider>,
+    );
+    fireEvent.keyDown(screen.getByTestId("task-permission-trigger"), { key: "Enter" });
+    expect(await screen.findByRole("option", { name: "Skip permissions" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Ask every time" })).not.toBeInTheDocument();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    // Default leaves the mode out, as for every harness before request-review.
+    expect(mutateAsync.mock.calls[0][0].permissionMode).toBeUndefined();
   });
 
   it.each([
@@ -7320,10 +7341,12 @@ describe("automation harness settings", () => {
           />
         </CapabilitiesProvider>,
       );
-      // A refused saved mode falls back to Default; Ask every time is still offered.
-      expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent(
-        accepted ? "Skip permissions" : "Default",
-      );
+      // Without the mode the picker has nothing to offer, so it is hidden.
+      if (accepted) {
+        expect(screen.getByTestId("task-permission-trigger")).toHaveTextContent("Skip permissions");
+      } else {
+        expect(screen.queryByTestId("task-permission-trigger")).toBeNull();
+      }
       fireEvent.change(screen.getByLabelText("Instructions"), {
         target: { value: "Review again" },
       });

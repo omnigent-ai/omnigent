@@ -560,6 +560,8 @@ export interface ServerInfo {
   scheduled_task_harness_settings?: boolean;
   /** Automations accept modes that skip approval; older servers may reject them. */
   scheduled_task_approval_skipping_modes?: boolean;
+  /** Antigravity accepts its request-review mode; older servers reject it. */
+  antigravity_request_review_mode?: boolean;
   /** Operator branding, or null when the built-in identity should be used. */
   branding?: Branding | null;
   /**
@@ -1065,6 +1067,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_harness_settings: data.scheduled_task_harness_settings === true,
         scheduled_task_approval_skipping_modes:
           data.scheduled_task_approval_skipping_modes === true,
+        antigravity_request_review_mode: data.antigravity_request_review_mode === true,
         branding: parseBranding(data.branding),
         picker: parsePicker(data.picker),
       };
