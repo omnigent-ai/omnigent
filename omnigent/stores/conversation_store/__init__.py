@@ -1128,8 +1128,10 @@ class ConversationStore(ABC):
 
         When called from a request, call before it ends. A store whose calls
         depend on per-request state can override it so the task keeps that
-        state after the request ends. Overrides must also support callers
-        without request state.
+        state after the request ends. An override that keeps request state
+        for the task must take it before returning and release it when the
+        task ends, also when the task is cancelled before it starts.
+        Overrides must also support callers without request state.
 
         :param coroutine: The work to run.
         :param name: Task name, e.g. ``"continue-conv_abc123"``.
