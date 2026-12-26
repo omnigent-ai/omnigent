@@ -6804,14 +6804,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                             "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                         )
 
-            has_new_conversation_activity = any(
-                item.type != "resource_event"
-                and (item.stable_id is None or item.stable_id not in deduped_by_id)
-                for item in items
-            )
-            if conv_row is not None and has_new_conversation_activity:
-                conv_row.updated_at = now
-
             # Allocate item positions from the conversation's maintained
             # next_position counter instead of running a MAX(position) aggregate
             # on every append. Reading + advancing the counter under
@@ -6883,6 +6875,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if item.stable_id is not None:
                     batch_stable[item.stable_id] = persisted[-1]
+
+            # The item INSERT autoflushes the session. Stage both changes together
+            # so an active append updates the locked conversation only once.
+            if conv_row is not None:
+                conv_row.next_position = next_pos
+                if any(
+                    item.type != "resource_event"
+                    and (item.stable_id is None or item.stable_id not in deduped_by_id)
+                    for item in items
+                ):
+                    conv_row.updated_at = now
+
             if row_values:
                 # Otherwise the ORM omits created_by on unattributed items and
                 # splits the batch at each change in attribution.
@@ -6899,11 +6903,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._clear_run_interruption(
                 session, conversation_id, fresh_items, scheduled_run_labels, now
             )
-
-            # Persist the advanced counter so the next append reads it instead
-            # of scanning; this also lazily backfills a pre-counter conversation.
-            if conv_row is not None:
-                conv_row.next_position = next_pos
 
             return persisted
 

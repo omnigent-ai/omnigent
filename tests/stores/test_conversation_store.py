@@ -4977,11 +4977,21 @@ def test_mixed_resource_and_message_append_bumps_updated_at(
         data=MessageData(role="user", content=[{"type": "input_text", "text": "hi"}]),
     )
 
-    conversation_store.append(conv.id, [_deleted_terminal_event(conv.id), message])
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        conversation_store.append(conv.id, [_deleted_terminal_event(conv.id), message])
 
     fetched = conversation_store.get_conversation(conv.id)
     assert fetched is not None
     assert fetched.updated_at == 2000
+    assert fetched.next_position == 2
+    # Exclude SQLite's no-op UPDATE for lock escalation.
+    updates = [
+        sql
+        for sql in statements
+        if sql.startswith("UPDATE conversations SET ") and "updated_at = updated_at" not in sql
+    ]
+    assert len(updates) == 1, updates
+    assert "updated_at" in updates[0] and "next_position" in updates[0]
 
 
 def test_resource_event_with_duplicate_message_preserves_updated_at(
