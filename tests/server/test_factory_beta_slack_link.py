@@ -1383,16 +1383,7 @@ async def test_generated_watcher_mutations_belong_to_settings(
                 changed = tasks.get(task.id)
                 assert changed.session_id is None
                 assert changed.state == "active"
-        # An opted-out project refuses Run before reading its binding.
-        expected_reads = (
-            0
-            if mode == "opted-out" and operation == "run"
-            else 1
-            if guarded
-            else 2
-            if mode == "missing-binding"
-            else 0
-        )
+        expected_reads = 1 if guarded else 2 if mode == "missing-binding" else 0
         assert len(reads) == expected_reads, reads
         assert all(
             "doc_key =" in sql and "project_id =" in sql and "kind =" in sql for sql in reads

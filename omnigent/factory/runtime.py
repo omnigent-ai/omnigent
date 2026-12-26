@@ -566,9 +566,6 @@ class FactoryRuntime:
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
-        self.slack_manager_mutation_problem: (
-            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
-        ) = None
         self.slack_manager_preflight: Callable[..., str | None] | None = None
         # Reads a watcher's first-start marker on its link, or updates it while it holds.
         self.slack_manager_first_start: Callable[..., bool] | None = None
