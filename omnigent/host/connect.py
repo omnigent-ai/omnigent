@@ -885,6 +885,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # otherwise a background daemon silently disables Claude Code
         # telemetry that a foreground run exports fine.
         "CLAUDE_CODE_ENABLE_TELEMETRY",
+        # The matching beta switch, which adds the enhanced claude_code.* event
+        # attributes to that same export. Stripping it leaves the opt-in above
+        # working but silently drops the beta attributes. Not a secret: a boolean.
+        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
         # Non-secret Claude Code flags the native-claude provider path reads from
         # os.environ. If stripped, the runner re-adds CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1,
         # which turns off MCP tool search and loads every tool schema eagerly.

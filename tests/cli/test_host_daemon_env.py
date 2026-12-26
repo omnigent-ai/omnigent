@@ -459,25 +459,28 @@ def test_host_daemon_env_preserves_claude_telemetry_opt_in(
     monkeypatch: pytest.MonkeyPatch,
     server_url: str | None,
 ) -> None:
-    """CLAUDE_CODE_ENABLE_TELEMETRY survives the CLI→daemon strip in both modes."""
+    """The Claude Code telemetry flags survive the CLI→daemon strip in both modes."""
     # Given
     monkeypatch.setenv("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+    monkeypatch.setenv("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA", "1")
     monkeypatch.setenv("OTEL_METRICS_EXPORTER", "otlp")
 
     # When
     env = _build_host_daemon_env(server_url=server_url)
 
-    # Then: the opt-in flag travels with the OTEL exporter config it belongs to.
+    # Then: both flags travel with the OTEL exporter config they belong to.
     assert env.get("OTEL_METRICS_EXPORTER") == "otlp"
     assert env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
+    assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1"
 
 
 def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
-    """CLAUDE_CODE_ENABLE_TELEMETRY survives the daemon→runner strip."""
+    """The Claude Code telemetry flags survive the daemon→runner strip."""
     # Given
     base_env = {
         "PATH": "/usr/bin",
         "CLAUDE_CODE_ENABLE_TELEMETRY": "1",
+        "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA": "1",
         "OTEL_METRICS_EXPORTER": "otlp",
     }
 
@@ -494,6 +497,7 @@ def test_runner_env_preserves_claude_telemetry_opt_in() -> None:
     # Then
     assert env.get("OTEL_METRICS_EXPORTER") == "otlp"
     assert env.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
+    assert env.get("CLAUDE_CODE_ENHANCED_TELEMETRY_BETA") == "1"
 
 
 _IDLE_TIMEOUT_KNOBS: Final = {
