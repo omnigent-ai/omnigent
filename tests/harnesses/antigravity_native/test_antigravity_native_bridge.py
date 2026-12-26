@@ -1387,9 +1387,11 @@ class _FakeAgyPane:
         # How ``capture-pane`` fails, if it does: ``"exit_status"`` or ``"timeout"``.
         self.capture_fault: str | None = None
         self.typed: list[list[str]] = []
+        # Window resizes, which make agy redraw without typing into it.
+        self.resized: list[list[str]] = []
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
-        """Answer tmux queries; record every other command, which would type into agy."""
+        """Answer tmux queries; record resizes and every other command, which would type."""
         del kwargs
         stdout = ""
         if "capture-pane" in cmd:
@@ -1401,7 +1403,7 @@ class _FakeAgyPane:
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
         elif "has-session" not in cmd:
-            self.typed.append(cmd)
+            (self.resized if "resize-window" in cmd else self.typed).append(cmd)
             for key, screen in self.reactions.items():
                 if key in cmd:
                     self.screen = screen
@@ -1599,18 +1601,11 @@ def test_draft_left_in_agy_input_box_is_never_pasted_onto(
             "input box is not showing",
         ),
         ("earlier answer\n\n? for shortcuts", "input box is off screen"),
-        # agy not redrawn after a resize: transcript rows run into the idle footer.
-        (
-            "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
-            f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high",
-            "input box is off screen",
-        ),
     ],
     ids=[
         "draft-rows-without-a-glyph",
         "another-prompt-glyph",
         "footer-only",
-        "stale-after-resize",
     ],
 )
 def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
@@ -1633,6 +1628,41 @@ def test_idle_footer_without_a_prompt_row_is_never_pasted_into(
         inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
 
     assert agy_pane.typed == []
+
+
+# agy not redrawn after a resize: transcript rows run into the idle footer.
+_AGY_STALE_PANE = (
+    "● Updated the README and ran the tests.\n  All 12 tests passed.\n"
+    f"  ? for shortcuts{' ' * 20}Gemini 4 Neon · high"
+)
+
+
+@pytest.mark.parametrize("redrawn", [True, False], ids=["redrawn-by-the-resize", "still-stale"])
+def test_stale_agy_screen_is_resized_to_redraw_before_typing(
+    tmp_path: Path,
+    agy_pane: _FakeAgyPane,
+    _fast_tmux_timeouts: None,
+    redrawn: bool,
+) -> None:
+    """agy's window is resized, as resizing the Terminal would; keys go in once the box shows."""
+    bridge_dir = tmp_path / "bridge"
+    write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
+    agy_pane.screen = _AGY_STALE_PANE
+    agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
+    if redrawn:
+        agy_pane.reactions["resize-window"] = _AGY_IDLE_COMPOSER_PANE
+        inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+        assert [typed[-1] for typed in agy_pane.typed if "send-keys" in typed] == ["Enter"]
+    else:
+        with pytest.raises(AgyMessageNotSentError, match="input box is off screen"):
+            inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
+        assert agy_pane.typed == []
+    # Narrowed a column and back; the size option is unset so a Terminal sizes it again.
+    restore = ["-R", "1", ";", "set-option", "-wu", "-t", "main", "window-size"]
+    assert [cmd[3:] for cmd in agy_pane.resized] == [
+        ["resize-window", "-t", "main", "-L", "1"],
+        ["resize-window", "-t", "main", *restore],
+    ]
 
 
 def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(

@@ -1919,7 +1919,7 @@ _MAX_SUBMIT_ATTEMPTS = 3
 # How long a mid-turn Alt+M is given to take the draft before falling back to Enter.
 _STEER_VERIFY_TIMEOUT_S = 2.0
 # How long agy's input box is re-read while agy may still be redrawing it: a draft it is
-# clearing before a paste, or a box a redraw hid after one.
+# clearing before a paste, a box a redraw hid after one, or a stale screen it was resized.
 _DRAFT_RECHECK_TIMEOUT_S = 1.0
 # Fewest re-reads after a paste's box was hidden, so a stalled capture cannot use up the wait.
 _MIN_HIDDEN_BOX_REREADS = 2
@@ -2379,6 +2379,7 @@ def _pane_before_typing(
     no_input_box: str = _NO_INPUT_BOX_BEFORE_TYPING,
     interaction: bool = False,
     pasted: str = "",
+    redraw: bool = True,
 ) -> str:
     """
     Capture agy's pane for a decision to type into it.
@@ -2395,6 +2396,8 @@ def _pane_before_typing(
         e.g. :data:`_NO_INPUT_BOX_AFTER_PASTE`.
     :param interaction: Only an explicit interaction verdict can target a menu.
     :param pasted: First line of the message Omnigent pasted, see :func:`_agy_prompt_row_at`.
+    :param redraw: Whether a stale screen before typing is first resized so agy redraws it,
+        see :func:`_pane_after_redraw`.
     :returns: The pane text, which does not show agy's trust menu.
     :raises _AgyInputBoxHiddenError: Unless *interaction*, when agy's input box is not on
         screen or a menu is drawn in or under it.
@@ -2409,6 +2412,8 @@ def _pane_before_typing(
         if no_input_box == _NO_INPUT_BOX_BEFORE_TYPING and _agy_idle_footer_without_input_box(
             pane
         ):
+            if redraw:
+                return _pane_after_redraw(bridge_dir, socket_path, tmux_target, pasted=pasted)
             no_input_box = _NO_INPUT_BOX_STALE_SCREEN
         raise _AgyInputBoxHiddenError(
             f"{no_input_box}; pane_tail:\n{_format_pane_debug_tail(pane)}"
@@ -2422,6 +2427,62 @@ def _agy_idle_footer_without_input_box(pane: str) -> bool:
     if any(_agy_separator_line(line) for line in lines) or _agy_input_box_rows(pane):
         return False
     return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
+
+
+def _resize_agy_to_redraw(socket_path: str, tmux_target: str) -> None:
+    """
+    Make agy redraw, as resizing the Terminal would, by narrowing its window a column and back.
+
+    Nothing is typed. ``resize-window`` pins the size through the window's ``window-size``
+    option, which Omnigent's agy windows never set, so it is unset after and an attached
+    Terminal sizes the window again.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    """
+    try:
+        _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-L", "1")
+        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
+        _run_tmux(
+            socket_path,
+            *("resize-window", "-t", tmux_target, "-R", "1"),
+            *(";", "set-option", "-wu", "-t", tmux_target, "window-size"),
+        )
+    except RuntimeError:
+        _logger.warning("antigravity-native: could not resize agy to redraw it", exc_info=True)
+
+
+def _pane_after_redraw(
+    bridge_dir: Path, socket_path: str, tmux_target: str, *, pasted: str
+) -> str:
+    """
+    Resize a stale agy screen so agy redraws it, then re-read it until its input box shows.
+
+    Every read keeps :func:`_pane_before_typing`'s checks, so agy's trust menu or an
+    unreadable pane fails at once. A box still hidden after :data:`_DRAFT_RECHECK_TIMEOUT_S`
+    and :data:`_MIN_HIDDEN_BOX_REREADS` re-reads is refused, as stale if the screen still is.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :param pasted: See :func:`_pane_before_typing`.
+    :returns: A pane that shows agy's input box with no menu in or under it.
+    :raises _AgyInputBoxHiddenError: When agy's input box is still not showing at the deadline.
+    :raises RuntimeError: When the pane cannot be read or shows agy's trust menu.
+    """
+    _resize_agy_to_redraw(socket_path, tmux_target)
+    deadline = time.monotonic() + _DRAFT_RECHECK_TIMEOUT_S
+    rereads = 0
+    while True:
+        time.sleep(_TMUX_POLL_INTERVAL_S)
+        rereads += 1
+        try:
+            return _pane_before_typing(
+                bridge_dir, socket_path, tmux_target, pasted=pasted, redraw=False
+            )
+        except _AgyInputBoxHiddenError:
+            if rereads >= _MIN_HIDDEN_BOX_REREADS and time.monotonic() >= deadline:
+                raise
 
 
 def _pane_after_paste(
