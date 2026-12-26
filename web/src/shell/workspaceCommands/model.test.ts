@@ -12,6 +12,7 @@ import {
   PINNED_EDGE_REASON,
   tabActionCommandFor,
   type WorkspaceTabAction,
+  FULL_STRIP_REOPEN_REASON,
   NO_CLOSED_TAB_REASON,
   NO_OTHER_TABS_REASON,
   PINNED_SWITCH_APP_REASON,
@@ -385,11 +386,8 @@ describe("workspaceTabActionCommands", () => {
   });
 
   it("explains each unavailable action while the sidebar is open", () => {
-    const commands = workspaceTabActionCommands({
-      canReopen: false,
-      selectedIndex: 0,
-      tabCount: 1,
-    });
+    const listFacts = { canReopen: false, selectedIndex: 0, tabCount: 1 };
+    const commands = workspaceTabActionCommands(listFacts);
     expect(commands.map((command) => command.availability)).toEqual([
       AVAILABLE,
       AVAILABLE,
@@ -404,6 +402,14 @@ describe("workspaceTabActionCommands", () => {
       // Move out of sidebar
       AVAILABLE,
     ]);
+    // A full sidebar, not an empty closed list, is why Reopen can't.
+    const full = workspaceTabActionCommands({
+      ...listFacts,
+      reopenRefusal: FULL_STRIP_REOPEN_REASON,
+    });
+    expect(full.find((command) => command.action === "reopen")?.availability).toEqual(
+      unavailableBecause(FULL_STRIP_REOPEN_REASON),
+    );
   });
 
   it("offers Switch app on the selected tab unless it's refused, and names the tab in ⌘K", () => {
