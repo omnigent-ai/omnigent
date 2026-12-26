@@ -874,8 +874,9 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.TRANSIENT_ERROR_RETRIES,
         description=(
-            "In the CLI's and host's SDK client, also ride out 502, 503, 504, a reset or a read "
-            "timeout on reads and idempotent writes, within the 429 retry budget"
+            "In the CLI's and host's SDK client and the runner's server calls, also ride out "
+            "502, 503, 504, a reset or a read timeout on reads and idempotent writes, within "
+            "the 429 retry budget"
         ),
         owner="server",
         review_by_release="0.32.0",
