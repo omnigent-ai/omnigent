@@ -5,6 +5,7 @@ import type * as ConversationEntryStateModule from "@/hooks/useConversationEntry
 import type * as FilesPanelModule from "@/shell/FilesPanel";
 import type * as GridSessionsModule from "./GridSessionsContext";
 import type * as IdentityModule from "@/lib/identity";
+import type * as ChatStoreModule from "@/store/chatStore";
 import {
   type ComponentProps,
   type ReactElement,
@@ -37,7 +38,7 @@ import { toast } from "sonner";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
 import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
-import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
+import { gridCellComposerKey, reconcileCommittedItems, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 
@@ -112,6 +113,10 @@ vi.mock("@/components/blocks/TerminalView", () => ({
 }));
 
 vi.mock("@/canvas/CanvasWorkspace", () => ({ CanvasWorkspace: () => null }));
+vi.mock("@/store/chatStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof ChatStoreModule>()),
+  reconcileCommittedItems: vi.fn(),
+}));
 // The runner's answer before a shell closes; unknown by default, so every close asks.
 const shellRead = vi.hoisted(() => ({
   status: 200,
@@ -807,8 +812,10 @@ it("keeps cell views, input, permissions and shortcut targets independent", asyn
   fireEvent.keyDown(window, { code: "Backslash", ctrlKey: true, altKey: true });
   expect(within(second).getByLabelText("Message")).toBeVisible();
   expect(terminal).toBeVisible();
+  vi.mocked(reconcileCommittedItems).mockClear();
   fireEvent.click(within(first).getByRole("button", { name: "Chat view" }));
   expect(within(first).getByLabelText("Message")).toHaveValue("Keep draft");
+  expect(vi.mocked(reconcileCommittedItems).mock.calls).toEqual([["first"]]);
   fireEvent.click(within(first).getByRole("button", { name: "Terminal view" }));
   expect(within(first).getByLabelText("Terminal input")).toBe(terminal);
   fixture.permissionLevel = 2;

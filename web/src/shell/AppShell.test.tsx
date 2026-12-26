@@ -33,6 +33,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import type * as MarkAllReadPaletteCommandModule from "@/shell/markAllReadPaletteCommand";
 import type * as ResumeSandboxCommandModule from "@/shell/resumeSandboxCommand";
 import type * as ClaudeTerminalDraftModule from "@/lib/claudeTerminalDraft";
+import type * as ChatStoreModule from "@/store/chatStore";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type { TerminalInfo } from "@/lib/terminals";
 import type * as UsePullRequestsModule from "@/hooks/usePullRequests";
@@ -389,6 +390,10 @@ vi.mock("@/lib/claudeTerminalDraft", async (importOriginal) => ({
   ...(await importOriginal<typeof ClaudeTerminalDraftModule>()),
   handOffClaudeDraft: vi.fn(),
 }));
+vi.mock("@/store/chatStore", async (importOriginal) => ({
+  ...(await importOriginal<typeof ChatStoreModule>()),
+  reconcileCommittedItems: vi.fn(),
+}));
 
 vi.mock("./TerminalsPanel", () => ({
   TerminalsPanel: ({
@@ -465,7 +470,7 @@ const handOffClaudeDraftMock = vi.mocked(handOffClaudeDraft);
 import { AppShell } from "./AppShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { useForkDialog } from "./ForkDialogContext";
-import { bindConversationForTest, useChatStore } from "@/store/chatStore";
+import { bindConversationForTest, reconcileCommittedItems, useChatStore } from "@/store/chatStore";
 import {
   openTasksTab,
   showTasksTabBesideChat,
@@ -7888,8 +7893,9 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     expect(probe).toHaveAttribute("data-terminal-view-key", "terminal:terminal_main");
   });
 
-  it("hands a Claude Code draft over only between Chat and the agent's terminal", () => {
+  it("hands a Claude Code draft over and backfills Chat only between Chat and the agent's terminal", () => {
     handOffClaudeDraftMock.mockClear();
+    vi.mocked(reconcileCommittedItems).mockClear();
     useEnvironmentMock.mockReturnValue({
       data: { available: true, root: null },
       isLoading: false,
@@ -7923,6 +7929,7 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
       ["conv_native", "terminal"],
       ["conv_native", "chat"],
     ]);
+    expect(vi.mocked(reconcileCommittedItems).mock.calls).toEqual([["conv_native"]]);
 
     const openUserShell = () => {
       openSessionMenu();
@@ -7937,6 +7944,7 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     openUserShell();
     clickProbe("Chat");
     expect(handOffClaudeDraftMock).toHaveBeenCalledTimes(2);
+    expect(reconcileCommittedItems).toHaveBeenCalledTimes(1);
 
     openUserShell();
     clickProbe("Terminal");

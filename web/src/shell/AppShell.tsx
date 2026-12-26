@@ -174,7 +174,12 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/capabilities";
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { isCurrentServerLocal } from "@/lib/serverOrigin";
-import { holdsInitialDraft, isTempConvId, useChatStore } from "@/store/chatStore";
+import {
+  holdsInitialDraft,
+  isTempConvId,
+  reconcileCommittedItems,
+  useChatStore,
+} from "@/store/chatStore";
 import { useSessionTasksActions } from "@/store/sessionTasksActions";
 import { useCanStartSideChat } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
@@ -3411,6 +3416,7 @@ function AppShellImpl() {
         handOffClaudeDraft(serverConversationId, view);
       }
       if (view === "chat") {
+        if (serverConversationId && switching) reconcileCommittedItems(serverConversationId);
         setPanelInitialKey(null);
         return;
       }
