@@ -1427,6 +1427,64 @@ def test_list_hosts_empty_for_unknown_owner(
     assert result == []
 
 
+def test_list_hosts_returns_every_live_row_as_get_host_does(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """``list_hosts`` returns each non-deleted row of the owner, newest first.
+
+    Every entity equals what :meth:`HostStore.get_host` builds for the same
+    row: managed-host columns included, and readiness that is absent, empty,
+    shared by several hosts, or malformed on several hosts. Hosts reporting
+    the same readiness map each get their own copy.
+    """
+    owner = "alice@example.com"
+    harnesses = {"claude-sdk": True, "codex": False}
+    names = ["newest", "shared", "empty", "absent", "bad-1", "bad-2", "deleted"]
+    ids = {name: uuid.uuid4().hex for name in names}
+    for name in ("newest", "shared", "bad-1", "bad-2", "deleted"):
+        host_store.upsert_on_connect(ids[name], name, owner, configured_harnesses=harnesses)
+    host_store.upsert_on_connect(ids["empty"], "empty", owner, configured_harnesses={})
+    host_store.register_managed_host(
+        host_id=ids["absent"],
+        name="absent",
+        user_id=owner,
+        token="launch-token",
+        provider="modal",
+        sandbox_id="sb-1",
+        token_expires_at=now_epoch() + 3600,
+    )
+    host_store.upsert_on_connect(uuid.uuid4().hex, "bob-laptop", "bob@example.com")
+    now = now_epoch()
+    for offset, name in enumerate(names):
+        _set_updated_at(db_uri, ids[name], now - offset)
+    host_store.set_offline(ids["shared"])
+    _set_updated_at(db_uri, ids["shared"], now - 1)
+    with Session(get_or_create_engine(db_uri)) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id.in_([ids["bad-1"], ids["bad-2"]]))
+            .values(configured_harnesses="{not json")
+        )
+        session.execute(
+            update(SqlHost).where(SqlHost.host_id == ids["deleted"]).values(deleted_at=now)
+        )
+        session.commit()
+
+    every = host_store.list_hosts(owner)
+
+    assert [h.name for h in every] == names[:-1]
+    assert every == [host_store.get_host(h.host_id) for h in every]
+    by_name = {h.name: h for h in every}
+    assert by_name["absent"].sandbox_provider == "modal"
+    assert by_name["absent"].sandbox_id == "sb-1"
+    assert by_name["absent"].configured_harnesses is None
+    assert by_name["empty"].configured_harnesses == {}
+    assert by_name["bad-1"].configured_harnesses is None
+    assert by_name["bad-2"].configured_harnesses is None
+    assert by_name["newest"].configured_harnesses == harnesses
+    assert by_name["newest"].configured_harnesses is not by_name["shared"].configured_harnesses
+
+
 def test_get_host_returns_none_for_unknown(
     host_store: HostStore,
 ) -> None:
