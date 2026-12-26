@@ -176,6 +176,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.request_ordered_executor import RequestOrderMiddleware
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -7934,6 +7935,7 @@ def create_app(
         app.add_middleware(BasePathMiddleware, base_path=resolved_base_path)
 
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
+    app.add_middleware(RequestOrderMiddleware)
     # Outermost: an agent browser request reaches no route or other middleware.
     app.add_middleware(_RejectAgentBrowserMiddleware, without_auth_provider=auth_provider is None)
 
