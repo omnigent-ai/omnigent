@@ -175,7 +175,6 @@ from omnigent.server.project_cleanup_walks import (
 from omnigent.server.project_session_cleanup import (
     _completion_certificate_value,
     factory_project_resolver,
-    invalidate_cleared_runner_receipt,
     project_cleanup_available,
     project_fence_options,
     project_requires_session_cleanup,
@@ -1484,7 +1483,6 @@ def register_core_routes(
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
-        conversation: Conversation | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1602,8 +1600,6 @@ def register_core_routes(
             # Keyed callers re-address via wrong_replica by host id, so mint one to key
             # the host; keyless callers only reach the default replica, so stay unkeyed.
             requested_host_id = uuid.uuid4().hex
-        if conversation is not None and held_runner_id is None:
-            await invalidate_cleared_runner_receipt(conversation_store, conversation)
         managed_labels: dict[str, str] = {}
         if requested_host_id is not None:
             managed_labels[REQUESTED_HOST_ID_LABEL_KEY] = requested_host_id
@@ -2877,7 +2873,6 @@ def register_core_routes(
                     await _schedule_managed_launch(
                         request,
                         session_id=resp.id,
-                        conversation=conv,
                         agent_id=conv.agent_id if conv is not None else None,
                         user_id=user_id,
                         sandbox_provider=resolved_body.sandbox_provider,
@@ -8147,7 +8142,6 @@ def register_core_routes(
                 await _schedule_managed_launch(
                     request,
                     session_id=new_conv.id,
-                    conversation=new_conv,
                     agent_id=new_conv.agent_id,
                     user_id=user_id,
                     sandbox_provider=body.sandbox_provider,

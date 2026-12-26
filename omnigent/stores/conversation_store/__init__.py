@@ -45,9 +45,17 @@ def cleared_runner_receipt_value(
 _VOIDED_RECEIPT_PREFIX = "voided:"
 
 
-def voided_cleared_runner_receipt(token: str) -> str:
-    """The receipt value one launch attempt leaves behind; every check reads it as no receipt."""
-    return _VOIDED_RECEIPT_PREFIX + token
+def voided_cleared_runner_receipt(tokens: Sequence[str], live: str) -> str:
+    """The receipt value while attempts *tokens* may launch; *live* returns once none can."""
+    return f"{_VOIDED_RECEIPT_PREFIX}{','.join(tokens)}:{live}"
+
+
+def voided_receipt_claims(value: str | None) -> tuple[list[str], str]:
+    """The attempts a receipt value is voided for, and the live receipt it carries."""
+    if not value or not value.startswith(_VOIDED_RECEIPT_PREFIX):
+        return [], value or ""
+    tokens, _, live = value.removeprefix(_VOIDED_RECEIPT_PREFIX).partition(":")
+    return tokens.split(","), live
 
 
 def is_live_cleared_runner_receipt(value: str | None) -> bool:
@@ -57,16 +65,16 @@ def is_live_cleared_runner_receipt(value: str | None) -> bool:
 
 @dataclass(frozen=True)
 class ClearedRunnerReceiptVoid:
-    """One launch attempt's void; only that attempt may put the replaced value back.
+    """One launch attempt's void; only that attempt may withdraw its token.
 
     :param conversation: The session as read before the void; a restore requires its binding.
-    :param token: Unique to the attempt, stored as ``voided:<token>``.
-    :param replaced: The label value the void replaced, written back by a restore.
+    :param token: Unique to the attempt, one of the tokens the voided value lists.
+    :param stored: The voided label value the attempt wrote.
     """
 
     conversation: Conversation
     token: str
-    replaced: str
+    stored: str
 
 
 def has_cleared_runner_receipt(conversation: Conversation) -> bool:
@@ -2765,7 +2773,7 @@ class ConversationStore(ABC):
         return None
 
     def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
-        """Put back what one refused attempt voided, if nothing has bound or moved since."""
+        """Withdraw a refused attempt's token; ``True`` once the receipt is live again."""
         del voided
         return False
 

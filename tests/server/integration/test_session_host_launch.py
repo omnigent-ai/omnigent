@@ -812,22 +812,33 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.wait()
                     return
                 if binding == "revoid-race":
-                    from omnigent.stores.conversation_store import voided_cleared_runner_receipt
-
-                    first = store.invalidate_cleared_runner_receipt(created)
-                    # A concurrent attempt re-voids before the first one's refusal restores.
-                    second = store.invalidate_cleared_runner_receipt(
-                        store.get_conversation(created.id)
+                    receipt = created.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY]
+                    for later_withdraws_first in (True, False):
+                        first = store.invalidate_cleared_runner_receipt(
+                            store.get_conversation(created.id)
+                        )
+                        # A concurrent attempt re-voids before the first one's refusal restores.
+                        second = store.invalidate_cleared_runner_receipt(
+                            store.get_conversation(created.id)
+                        )
+                        assert first is not None and second is not None
+                        early, late = (second, first) if later_withdraws_first else (first, second)
+                        # The other attempt may still launch, so the receipt stays withdrawn.
+                        assert not store.restore_cleared_runner_receipt(early)
+                        refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                        assert refused.status_code == 409, refused.text
+                        assert refused.json()["error"]["cleanup_code"] == (
+                            "runner_generation_missing"
+                        )
+                        assert store.restore_cleared_runner_receipt(late)
+                        current = store.get_conversation(created.id)
+                        assert current.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == receipt
+                    cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                    assert cleaned.status_code == 200, cleaned.text
+                    deleted = await client.delete(
+                        f"/v1/projects/{project_id}", params={"require_session_cleanup": "true"}
                     )
-                    assert first is not None and second is not None
-                    assert not store.restore_cleared_runner_receipt(first)
-                    current = store.get_conversation(created.id)
-                    assert current.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == (
-                        voided_cleared_runner_receipt(second.token)
-                    )
-                    refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
-                    assert refused.status_code == 409, refused.text
-                    assert refused.json()["error"]["cleanup_code"] == "runner_generation_missing"
+                    assert deleted.status_code == 200, deleted.text
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                     return

@@ -7668,7 +7668,9 @@ async def _maybe_relaunch_managed_sandbox(
                 voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
                 launch = watch.joinable()
                 if launch is not None:
-                    # Another flight's launches are not this request's to judge.
+                    # Joining launches nothing, so withdraw this request's token; the other
+                    # flight's own token keeps the receipt withdrawn while it may launch.
+                    await restore_unlaunched_receipt(conversation_store, voided, ())
                     voided = None
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
@@ -7744,6 +7746,7 @@ async def _maybe_relaunch_managed_sandbox(
                 voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
                 launch = watch.joinable()
                 if launch is not None:
+                    await restore_unlaunched_receipt(conversation_store, voided, ())
                     voided = None
         if launch is None:
             with launch_admissions() as admitted:
@@ -7807,7 +7810,7 @@ async def _await_kicked_managed_launch(
     voided: ClearedRunnerReceiptVoid | None,
     admitted: set[str],
 ) -> None:
-    """Wait for a managed launch; restore this request's void if it failed before admission.
+    """Wait for a managed launch; restore this request's void unless it passed admission.
 
     A timed-out launch is still running, so its void stays.
     """
@@ -7820,6 +7823,8 @@ async def _await_kicked_managed_launch(
     except OmnigentError:
         await restore_unlaunched_receipt(conversation_store, voided, admitted)
         raise
+    # A wake that left a running host alone settles without launching a runner.
+    await restore_unlaunched_receipt(conversation_store, voided, admitted)
 
 
 def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
@@ -8805,6 +8810,7 @@ def _kick_managed_wake_impl(
             session_id,
             extra={"session_id": session_id},
         )
+    factory = getattr(app_state, "factory", None)
     wake_task = asyncio.create_task(
         _run_managed_wake(
             session_id=session_id,
@@ -8820,6 +8826,10 @@ def _kick_managed_wake_impl(
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
             skip_if_running=skip_if_running,
+            # Factory's stale-launch check needs the filing the wake started from.
+            original_project_id=(
+                conv.project_id if factory is not None and factory.may_be_enabled() else None
+            ),
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8841,6 +8851,7 @@ async def _run_managed_wake(
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    original_project_id: str | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8878,6 +8889,8 @@ async def _run_managed_wake(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`).
+    :param original_project_id: The project the session was filed in when the wake was
+        kicked, kept through the launch's re-read; ``None`` while Factory is off.
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -9049,7 +9062,7 @@ async def _run_managed_wake(
                 conversation_store,
                 host_registry,
                 host_conn,
-                **({"original_project_id": conv.project_id} if conv.project_id else {}),
+                **({"original_project_id": original_project_id} if original_project_id else {}),
             )
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"

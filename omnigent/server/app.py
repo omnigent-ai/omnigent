@@ -4039,28 +4039,22 @@ def create_app(
 
         connection = host_registry.get(host_id)
         conv = conversation_store.get_conversation(session_id) if connection is not None else None
-        voided = None
+        if connection is not None and conv is not None:
+            require_session_runtime_support(
+                conv,
+                connection.hello.capabilities,
+                component="host",
+                agent_store=agent_store,
+                agent_cache=agent_cache,
+            )
+        if require_host is not None:
+            require_host()
+        # Voided last, so a refused admission leaves the receipt untouched.
         if conv is not None:
             try:
-                voided = conversation_store.invalidate_cleared_runner_receipt(conv)
+                conversation_store.invalidate_cleared_runner_receipt(conv)
             except ValueError as exc:
                 raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
-        try:
-            if connection is not None and conv is not None:
-                require_session_runtime_support(
-                    conv,
-                    connection.hello.capabilities,
-                    component="host",
-                    agent_store=agent_store,
-                    agent_cache=agent_cache,
-                )
-            if require_host is not None:
-                require_host()
-        except BaseException:
-            # Refused before any bind or launch frame, so the receipt still holds.
-            if voided is not None:
-                conversation_store.restore_cleared_runner_receipt(voided)
-            raise
 
     host_registry.launch_authorizer = _admit_host_launch
     app.state.agent_store = agent_store

@@ -212,6 +212,7 @@ from omnigent.stores.conversation_store import (
     pinned_label_key,
     runner_seen_is_fresh,
     voided_cleared_runner_receipt,
+    voided_receipt_claims,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -9103,10 +9104,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation: Conversation
     ) -> ClearedRunnerReceiptVoid:
         token = secrets.token_hex(16)
-        replaced = self._change_cleared_runner_receipt(conversation, void_token=token)
-        if replaced is None:
+        stored = self._change_cleared_runner_receipt(conversation, void_token=token)
+        if stored is None:
             raise ValueError("The session binding or archive state changed; retry the request")
-        return ClearedRunnerReceiptVoid(conversation, token, replaced)
+        return ClearedRunnerReceiptVoid(conversation, token, stored)
 
     def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
         enabled = self.cleared_runner_receipts_enabled
@@ -9154,22 +9155,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 if row is None or row.archived:
                     return False
-                # A later attempt's void replaced this token, so its own restore decides.
-                result = cast(
-                    _RowCountResult,
-                    labels.execute(
-                        update(SqlConversationLabel)
-                        .where(
-                            SqlConversationLabel.workspace_id == current_workspace_id(),
-                            SqlConversationLabel.conversation_id == expected.id,
-                            SqlConversationLabel.key == PROJECT_CLEANUP_CLEARED_LABEL_KEY,
-                            SqlConversationLabel.value
-                            == voided_cleared_runner_receipt(voided.token),
-                        )
-                        .values(value=voided.replaced, updated_at=now_epoch())
-                    ),
+                pending, live = voided_receipt_claims(
+                    _fetch_labels(
+                        labels, expected.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
+                    ).get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
                 )
-                return result.rowcount == 1
+                # A bind settled it, or too many attempts overlapped to carry the receipt.
+                if voided.token not in pending:
+                    return False
+                # The receipt returns only once no other attempt that voided it may launch.
+                rest = [token for token in pending if token != voided.token]
+                value = voided_cleared_runner_receipt(rest, live) if rest else live
+                _upsert_labels(
+                    labels, expected.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: value}, now_epoch()
+                )
+                return not rest
 
         return run_write_transaction(
             self._session_immediate, "restore_cleared_runner_receipt", write
@@ -9182,7 +9182,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         void_token: str | None = None,
         explicit_clear: bool = False,
     ) -> str | None:
-        """Record the receipt, or void it with *void_token*; returns the replaced value."""
+        """Record the receipt, or void it with *void_token*; returns the value written."""
         clear = void_token is not None
 
         def write(metadata: Session) -> str | None:
@@ -9219,31 +9219,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if not clear and not explicit_clear and _receipt_withdrawn(previous):
                     return None
                 if void_token is not None:
-                    _upsert_labels(
-                        labels,
-                        expected.id,
-                        {
-                            PROJECT_CLEANUP_CLEARED_LABEL_KEY: voided_cleared_runner_receipt(
-                                void_token
-                            )
-                        },
-                        now_epoch(),
-                    )
+                    # Carry the last live value past attempts that voided it before this one.
+                    pending, live = voided_receipt_claims(previous)
+                    value = voided_cleared_runner_receipt([void_token, *pending], live)
+                    if len(value) > LABEL_VALUE_MAX_LEN:
+                        # Too many overlapping attempts to carry it: the receipt stays withdrawn.
+                        value = voided_cleared_runner_receipt([void_token], "")
                 else:
-                    _upsert_labels(
-                        labels,
-                        expected.id,
-                        {
-                            PROJECT_CLEANUP_CLEARED_LABEL_KEY: cleared_runner_receipt_value(
-                                expected.id,
-                                expected.host_id,
-                                expected.workspace,
-                                expected.git_branch,
-                            )
-                        },
-                        now_epoch(),
+                    value = cleared_runner_receipt_value(
+                        expected.id, expected.host_id, expected.workspace, expected.git_branch
                     )
-                return "" if previous is None else previous
+                _upsert_labels(
+                    labels, expected.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: value}, now_epoch()
+                )
+                return value
 
         return run_write_transaction(
             self._session_immediate, "change_cleared_runner_receipt", write
@@ -9276,7 +9265,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation,
             labels={
                 **conversation.labels,
-                PROJECT_CLEANUP_CLEARED_LABEL_KEY: voided_cleared_runner_receipt(voided.token),
+                PROJECT_CLEANUP_CLEARED_LABEL_KEY: voided.stored,
             },
         )
 
