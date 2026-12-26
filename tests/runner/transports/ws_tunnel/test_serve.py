@@ -4250,46 +4250,180 @@ async def test_serve_tunnel_keeps_escalating_after_brief_connection(
     assert sleeps == [0.5, 1.0, 2.0]
 
 
+class _SilentTunnel:
+    """Fake tunnel connection plus an event-loop clock the test can step."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import websockets
+
+        self.incoming: asyncio.Queue[str | Exception] = asyncio.Queue()
+        self.sent: list[dict[str, Any]] = []
+        self.pong_started = asyncio.Event()
+        self.pong_released = asyncio.Event()
+        self.pong_released.set()
+        self.transport = Mock()
+        self._clock_offset_s = 0.0
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        monkeypatch.setattr(loop, "time", lambda: real_time() + self._clock_offset_s)
+        monkeypatch.setattr(
+            websockets, "connect", lambda *_args, **_kwargs: contextlib.nullcontext(self)
+        )
+        monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+
+    def advance(self, seconds: float) -> None:
+        self._clock_offset_s += seconds
+
+    async def recv(self) -> str:
+        item = await self.incoming.get()
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    async def send(self, data: str) -> None:
+        frame = json.loads(data)
+        if frame["kind"] == "pong":
+            self.pong_started.set()
+            await self.pong_released.wait()
+        self.sent.append(frame)
+
+    def pongs(self) -> list[int]:
+        return [frame["ts"] for frame in self.sent if frame["kind"] == "pong"]
+
+    def serve(self, app: Any, *, with_shutdown: bool) -> asyncio.Task[Any]:
+        return asyncio.create_task(
+            _serve_tunnel_once(
+                app,
+                tunnel_url="ws://127.0.0.1:8000/v1/runners/runner_silent/tunnel",
+                server_url="http://127.0.0.1:8000",
+                runner_id="runner_silent",
+                runner_version="0.1.0",
+                shutdown_event=asyncio.Event() if with_shutdown else None,
+            )
+        )
+
+
+async def _stop(task: asyncio.Task[Any]) -> None:
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_shutdown", [False, True])
+@pytest.mark.parametrize(
+    "frame",
+    [
+        RequestFrame(id="work", method="POST", path="/v1/sessions/conv/events", headers=[]),
+        WSOpenFrame(ch_id="work", path="/unknown-websocket"),
+    ],
+    ids=["request", "websocket"],
+)
+async def test_busy_silent_tunnel_drops_within_the_server_grace(
+    monkeypatch: pytest.MonkeyPatch,
+    with_shutdown: bool,
+    frame: RequestFrame | WSOpenFrame,
+) -> None:
+    """In-flight work doesn't keep a half-open tunnel past the silence timeout."""
+    tunnel = _SilentTunnel(monkeypatch)
+    started = asyncio.Event()
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        del scope, receive, send
+        started.set()
+        await asyncio.Event().wait()
+
+    task = tunnel.serve(app, with_shutdown=with_shutdown)
+    try:
+        tunnel.incoming.put_nowait(encode_frame(frame))
+        await asyncio.wait_for(started.wait(), timeout=budget(10))
+        tunnel.advance(serve_module.RUNNER_TUNNEL_SILENCE_TIMEOUT_S + 1)
+        done, _pending = await asyncio.wait({task}, timeout=budget(5))
+        assert done, "in-flight work kept a silent tunnel open"
+        with pytest.raises(ConnectionError, match="application ping timeout"):
+            task.result()
+        tunnel.transport.abort.assert_called_once()
+    finally:
+        await _stop(task)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_shutdown", [False, True])
+@pytest.mark.parametrize("late_event", ["buffered_frame", "pong", "close"])
+async def test_stalled_loop_does_not_renew_an_expired_tunnel(
+    monkeypatch: pytest.MonkeyPatch, with_shutdown: bool, late_event: str
+) -> None:
+    """Timely pings renew the tunnel; anything finishing after the deadline doesn't."""
+    tunnel = _SilentTunnel(monkeypatch)
+    timeout_s = serve_module.RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+    task = tunnel.serve(_noop_app, with_shutdown=with_shutdown)
+
+    async def pong_count(expected: int) -> None:
+        async with asyncio.timeout(budget(10)):
+            while len(tunnel.pongs()) < expected:
+                await asyncio.sleep(0)
+
+    try:
+        for ts in (1, 2):
+            tunnel.incoming.put_nowait(encode_frame(PingFrame(ts=ts)))
+            await pong_count(ts)
+            tunnel.advance(timeout_s * 0.75)
+
+        if late_event == "pong":
+            tunnel.pong_started.clear()
+            tunnel.pong_released.clear()
+            tunnel.incoming.put_nowait(encode_frame(PingFrame(ts=3)))
+            await asyncio.wait_for(tunnel.pong_started.wait(), timeout=budget(10))
+            tunnel.pong_released.set()
+        elif late_event == "close":
+            tunnel.incoming.put_nowait(ConnectionClosedOK(Close(1001, "going away"), None))
+        else:
+            tunnel.incoming.put_nowait(encode_frame(PingFrame(ts=3)))
+        # Same tick: the loop next runs with the event ready and the deadline passed.
+        tunnel.advance(timeout_s)
+
+        done, _pending = await asyncio.wait({task}, timeout=budget(5))
+        assert done, "late progress renewed an expired tunnel"
+        # A late close still reports its own code, which picks the reconnect policy.
+        expected_error = ConnectionClosedOK if late_event == "close" else ConnectionError
+        with pytest.raises(expected_error):
+            task.result()
+        assert tunnel.pongs() == ([1, 2, 3] if late_event == "pong" else [1, 2])
+    finally:
+        await _stop(task)
+
+
 @pytest.mark.parametrize("graceful_shutdown", [False, True])
 @pytest.mark.parametrize("late_request", [False, True])
-@pytest.mark.parametrize("blocked_pong", [False, True])
+@pytest.mark.parametrize("peer_mode", ["silent", "blocked_pong", "pinging"])
 @pytest.mark.parametrize(
-    ("method", "path", "protected", "finishes", "quick_request"),
+    ("method", "path"),
     [
-        ("GET", "/v1/sessions/conv/stream", False, False, False),
-        ("POST", "/v1/sessions/conv/events", True, True, False),
-        ("GET", "/unknown-operation", True, True, False),
-        ("POST", "/v1/sessions/conv/events", True, False, False),
-        ("POST", "/v1/sessions/conv/events", True, False, True),
-        ("WS", "/unknown-websocket", True, True, False),
-        ("WS", "/unknown-websocket", True, False, False),
+        ("GET", "/v1/sessions/conv/stream"),
+        ("POST", "/v1/sessions/conv/events"),
+        ("WS", "/unknown-websocket"),
     ],
 )
-async def test_application_silence_preserves_connection_owned_requests(
+async def test_application_progress_bounds_connection_owned_requests(
     monkeypatch: pytest.MonkeyPatch,
     graceful_shutdown: bool,
     late_request: bool,
-    blocked_pong: bool,
+    peer_mode: str,
     method: str,
     path: str,
-    protected: bool,
-    finishes: bool,
-    quick_request: bool,
 ) -> None:
-    """A silent peer cannot cancel request-owned work at the subscription deadline."""
+    """Server pings keep long requests alive; silence or a stuck pong ends them."""
     import websockets
     from websockets.asyncio.client import ClientConnection
 
-    # The peer's pauses keep their ratio to these windows: late < silence < sleep < request.
+    blocked_pong = peer_mode == "blocked_pong"
+    finishes = peer_mode == "pinging"
     monkeypatch.setattr(serve_module, "RUNNER_TUNNEL_SILENCE_TIMEOUT_S", 0.5)
-    monkeypatch.setattr(serve_module, "_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S", 2.0)
     started = asyncio.Event()
     cancelled = asyncio.Event()
     finish = asyncio.Event()
     checked = asyncio.Event()
     pong_started = asyncio.Event()
     pong_cancelled = asyncio.Event()
-    release_pong = asyncio.Event()
     original_send = ClientConnection.send
 
     async def send_with_backpressure(self, data, *args, **kwargs):
@@ -4297,7 +4431,7 @@ async def test_application_silence_preserves_connection_owned_requests(
             if not pong_started.is_set():
                 pong_started.set()
                 try:
-                    await release_pong.wait()
+                    await asyncio.Event().wait()
                 except asyncio.CancelledError:
                     pong_cancelled.set()
                     raise
@@ -4337,22 +4471,11 @@ async def test_application_silence_preserves_connection_owned_requests(
             await ws.send(encode_frame(PingFrame(ts=122)))
             await asyncio.wait_for(pong_started.wait(), timeout=budget(10))
             await asyncio.wait_for(await ws.ping(), timeout=budget(10))
-        if quick_request:
-            finish.set()
-            while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
-                pass
-            # Once the request is done, the plain silence window closes the tunnel, well before the
-            # request window would.
-            await asyncio.wait_for(ws.wait_closed(), timeout=1.5)
-            checked.set()
-            return
-        await asyncio.sleep(1.0)
-        if protected:
-            assert not cancelled.is_set()
-            assert not pong_cancelled.is_set()
         if finishes:
-            release_pong.set()
-            await ws.send(encode_frame(PingFrame(ts=123)))
+            for ts in range(8):
+                await asyncio.sleep(0.125)
+                await ws.send(encode_frame(PingFrame(ts=ts)))
+            assert not cancelled.is_set()
             finish.set()
             while json.loads(await ws.recv())["kind"] not in {"response.end", "ws.close"}:
                 pass
