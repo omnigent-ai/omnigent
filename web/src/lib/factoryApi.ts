@@ -2054,6 +2054,7 @@ export type WorkRulesProposalStatus =
       state: "pending";
       rules: RoleWorkRules;
       reasons: string[];
+      changes?: string[];
       base_revision: string;
       stale: boolean;
     }

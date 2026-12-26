@@ -1,15 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { WorkRulesProposalCard } from "./WorkRulesProposalCard";
 
-const project = vi.hoisted(() => ({ owner: true }));
+const project = vi.hoisted(() => ({ owner: true, level: 0 }));
 vi.mock("./useFenceCardProject", () => ({
   useFenceCardProject: () => ({
     projectId: "project",
     owner: project.owner,
     loading: false,
-    settings: { data: { enabled: true, beta_available: true } },
+    settings: { data: { enabled: true, beta_available: true, permission_level: project.level } },
   }),
 }));
 
@@ -21,16 +22,28 @@ afterEach(() => {
 
 function show({
   owner = true,
+  level = LEVEL_MANAGE,
   state = "pending",
   stale = false,
   missing = false,
   conflict = false,
+  missingAfterMutation = false,
+  changes = ["Renames the kind “Task” to “Chore”.", "Edits “Chore”'s start instructions."] as
+    string[] | undefined,
 } = {}) {
   project.owner = owner;
+  project.level = level;
+  let attempted = false;
   let outcome = state;
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (init?.method === "POST") {
+      attempted = true;
+      if (missingAfterMutation)
+        return Response.json(
+          { error: { code: "not_found", message: "Proposal not found" } },
+          { status: 404 },
+        );
       if (conflict)
         return Response.json(
           {
@@ -41,7 +54,7 @@ function show({
       outcome = path.endsWith("/accept") ? "accepted" : "dismissed";
       return Response.json({ [outcome]: true });
     }
-    if (missing)
+    if (missing || (missingAfterMutation && attempted))
       return Response.json(
         { error: { code: "not_found", message: "Proposal not found" } },
         { status: 404 },
@@ -49,9 +62,10 @@ function show({
     return Response.json({
       id: "a".repeat(32),
       state: outcome,
-      stale,
+      stale: stale || (conflict && attempted),
       base_revision: "b".repeat(64),
       reasons: ["Removes the approval “Risk approval”."],
+      changes,
       rules: { format: 3, kinds: [{ name: "Task" }], approvals: [{ name: "Technical review" }] },
     });
   });
@@ -69,7 +83,7 @@ function show({
 
 it.each(["Accept", "Dismiss"])("lets the owner %s the proposed edit", async (action) => {
   const fetcher = show();
-  expect(await screen.findByText("Kinds:")).toBeTruthy();
+  expect(await screen.findByText("What it changes")).toBeTruthy();
   expect(screen.getByText(/Task/)).toBeTruthy();
   expect(screen.getByText(/Risk approval/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: action }));
@@ -81,8 +95,11 @@ it.each(["Accept", "Dismiss"])("lets the owner %s the proposed edit", async (act
   ).toBe(true);
 });
 
-it("shows other viewers who can accept", async () => {
-  show({ owner: false });
+it.each([
+  ["Viewer", LEVEL_READ],
+  ["Editor", LEVEL_EDIT],
+])("shows a %s the waiting message without actions", async (_role, level) => {
+  show({ owner: false, level: Number(level) });
   await screen.findByText("Waiting for the project owner");
   expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
@@ -102,13 +119,18 @@ it("shows unavailable for an unknown proposal or older server", async () => {
   show({ missing: true });
   await screen.findByText("This proposal is unavailable.");
 });
-it("shows the conflict message when rules change during acceptance", async () => {
-  show({ conflict: true });
+it("refetches after a conflict and disables acceptance once the proposal is stale", async () => {
+  const fetcher = show({ conflict: true });
   fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
   await waitFor(() =>
     expect(screen.getByRole("alert").textContent).toContain(
       "The work rules changed after this was proposed.",
     ),
+  );
+  await screen.findByText(/This change is out of date/);
+  expect((screen.getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method !== "POST").length).toBeGreaterThan(
+    1,
   );
 });
 
@@ -116,4 +138,44 @@ it("shows that a newer proposal replaced this one", async () => {
   show({ state: "replaced" });
   await screen.findByText("Replaced by a newer proposal");
   expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+});
+
+it("lets a Manager dismiss while waiting for the owner to accept", async () => {
+  const fetcher = show({ owner: false, level: LEVEL_MANAGE });
+  await screen.findByText("Waiting for the project owner to accept");
+  expect(screen.getByText("Work rules change for the owner's approval")).toBeTruthy();
+  expect(screen.getByText("Needs the owner's acceptance because")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  await screen.findByText("Dismissed");
+  expect(
+    fetcher.mock.calls.some(
+      ([url, init]) => String(url).endsWith("/dismiss") && init?.method === "POST",
+    ),
+  ).toBe(true);
+});
+
+it("shows why acceptance is needed and the proposed changes", async () => {
+  show();
+  await screen.findByText("Needs your acceptance because");
+  expect(screen.getByText("Work rules change for your approval")).toBeTruthy();
+  expect(screen.getByText("Removes the approval “Risk approval”.")).toBeTruthy();
+  expect(screen.getByText("What it changes")).toBeTruthy();
+  expect(screen.getByText("Renames the kind “Task” to “Chore”.")).toBeTruthy();
+  expect(screen.getByText("Edits “Chore”'s start instructions.")).toBeTruthy();
+});
+
+it("loads proposals from before change summaries were stored", async () => {
+  show({ changes: [] });
+  await screen.findByText("Needs your acceptance because");
+  expect(screen.queryByText("What it changes")).toBeNull();
+  expect(screen.getByRole("button", { name: "Accept" })).toBeTruthy();
+});
+
+it("refetches a missing proposal after a failed action and hides acceptance", async () => {
+  show({ missingAfterMutation: true });
+  fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+  await screen.findByText("This proposal is unavailable.");
+  expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+  expect(screen.getByText("Proposal not found")).toBeTruthy();
 });

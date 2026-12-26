@@ -50,6 +50,7 @@ class _ProposalPayload(BaseModel):
     v: Literal[1]
     rules: RoleWorkRules
     reasons: list[str]
+    changes: list[str] = Field(default_factory=list, max_length=40)
     base_revision: str = Field(pattern="^[0-9a-f]{64}$")
 
 
@@ -135,6 +136,7 @@ def set_tool(call: "BetaToolCall") -> str:
             "rules": body.work_rules.model_dump(mode="json"),
             "base_revision": body.base_revision,
             "reasons": exc.reasons,
+            "changes": exc.changes,
             "source_session_id": call.conversation.id,
             "proposed_by_user_id": asker,
             "proposed_at": int(time.time()),
@@ -176,6 +178,7 @@ def proposal_state(
             "state": "pending",
             "rules": payload.rules.model_dump(mode="json"),
             "reasons": payload.reasons,
+            "changes": payload.changes,
             "base_revision": payload.base_revision,
             "stale": payload.base_revision != current(runtime, project_id)["revision"],
         }
@@ -185,7 +188,7 @@ def proposal_state(
         and outcome.payload.get("v") == 1
         and outcome.payload.get("state") in ("accepted", "dismissed", "replaced")
     ):
-        return {"id": proposal_id, **outcome.payload}
+        return {"id": proposal_id, "state": outcome.payload["state"]}
     return None
 
 
@@ -230,7 +233,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     @router.get(path)
     async def list_proposals(
         request: Request,
-        caller: Annotated[BetaCaller, Depends(gate.project())],
+        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
         after: str | None = None,
         limit: int = Query(default=50, ge=1, le=PAGE_MAX),
     ) -> dict[str, Any]:

@@ -150,9 +150,11 @@ TOOLS: dict[str, BetaTool] = {
     "work_rules_set": BetaTool(
         "Replace kinds and approvals. Only the current Lead may call; the asker is recorded. "
         "Read work_rules_get first and pass its revision as base_revision. "
-        "Kinds without an id are new; kinds left out are removed. Adding kinds, approvals "
-        "or conditions applies directly. Any other approval change becomes an owner proposal "
-        "and isn't applied. Needs Manager access.",
+        "Kinds without an id are new; kinds left out are removed. Adding kinds, custom approvals "
+        "without chosen approvers, or conditions applies directly. Other approval changes, "
+        "new built-in approvals or chosen approvers, and renaming or reusing a kind name "
+        "referenced by an approval become owner proposals and aren't applied. "
+        "Needs Manager access.",
         SetWorkRules.model_json_schema(),
         set_work_rules_tool,
         min_level=LEVEL_MANAGE,

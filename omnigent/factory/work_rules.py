@@ -264,8 +264,9 @@ class RoleWorkRulesEdit:
 class WorkRulesNeedOwner(OmnigentError):
     """A valid edit that needs the owner's acceptance before it can be saved."""
 
-    def __init__(self, reasons: list[str]) -> None:
+    def __init__(self, reasons: list[str], *, changes: list[str] | None = None) -> None:
         self.reasons = reasons
+        self.changes = changes or []
         super().__init__(" ".join(reasons), code=ErrorCode.FORBIDDEN)
 
 
@@ -275,8 +276,28 @@ def _approver_choices(rule: ApprovalRule) -> tuple[set[str], set[str]] | None:
     return set(rule.approvers.roles), set(rule.approvers.members)
 
 
+def _approval_change_parts(
+    old: ApprovalRule, new: ApprovalRule, *, include_additions: bool = False
+) -> list[str]:
+    parts = []
+    if old.name.strip() != new.name.strip():
+        parts.append(f"renames it to “{new.name.strip()}”")
+    previous = [condition.model_dump(mode="json") for condition in old.when]
+    conditions = [condition.model_dump(mode="json") for condition in new.when]
+    if any(condition not in conditions for condition in previous):
+        parts.append("removes or edits a condition")
+    elif include_additions and any(condition not in previous for condition in conditions):
+        parts.append("adds a condition")
+    if _approver_choices(old) != _approver_choices(new):
+        parts.append("changes who approves")
+    if old.ask_at != new.ask_at:
+        parts.append("changes when it's asked")
+    return parts
+
+
 def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -> list[str]:
-    """Only additions and extra OR conditions preserve every existing requirement."""
+    """Keep existing requirements and leave sign-off authority changes to the owner."""
+    previous = {rule.id: rule for rule in before}
     submitted = {rule.id: rule for rule in after if rule.id}
     reasons = []
     for old in before:
@@ -284,19 +305,78 @@ def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -
         if new is None:
             reasons.append(f"Removes the approval “{old.name}”.")
             continue
-        changes = []
-        if old.name.strip() != new.name.strip():
-            changes.append(f"renames it to “{new.name.strip()}”")
-        conditions = [condition.model_dump(mode="json") for condition in new.when]
-        if any(condition.model_dump(mode="json") not in conditions for condition in old.when):
-            changes.append("removes or edits a condition")
-        if _approver_choices(old) != _approver_choices(new):
-            changes.append("changes who approves")
-        if old.ask_at != new.ask_at:
-            changes.append("changes when it's asked")
-        if changes:
-            reasons.append(f"Changes the approval “{old.name}”: {'; '.join(changes)}.")
+        parts = _approval_change_parts(old, new)
+        if parts:
+            reasons.append(f"Changes the approval “{old.name}”: {'; '.join(parts)}.")
+    for new in after:
+        if new.id and new.id in previous:
+            continue
+        if new.id in APPROVAL_NAMES:
+            reasons.append(f"Adds the built-in approval “{new.name.strip()}”.")
+        if new.approvers is not None:
+            reasons.append(f"Adds the approval “{new.name.strip()}” with chosen approvers.")
     return reasons
+
+
+def kind_loosenings(before: WorkRules, kinds: Collection[KindRule | RoleKind]) -> list[str]:
+    """Preserve names people use to file tickets subject to kind-specific approvals."""
+    gated = {
+        kind_id
+        for rule in before.approvals
+        for condition in rule.when
+        for kind_id in condition.kinds
+    }
+    submitted = {kind.id: kind for kind in kinds if kind.id is not None}
+    names = {kind.name.strip().casefold(): kind.id for kind in kinds}
+    reasons = []
+    for old in before.kinds:
+        if old.id not in gated:
+            continue
+        name = old.name.strip()
+        new = submitted.get(old.id)
+        if new is not None and new.name.strip() != name:
+            reasons.append(
+                f"Renames the kind “{name}”, which an approval names, to “{new.name.strip()}”."
+            )
+        if name.casefold() in names and names[name.casefold()] != old.id:
+            reasons.append(
+                f"Gives “{name}”, the name of a kind an approval names, to a different kind."
+            )
+    return reasons
+
+
+def work_rules_changes(before: WorkRules, after: RoleWorkRules) -> list[str]:
+    """Describe an edit against its locked base, with at most forty display lines."""
+    changes = []
+    previous_kinds = {kind.id: kind for kind in before.kinds}
+    submitted_kinds = {kind.id for kind in after.kinds if kind.id is not None}
+    for kind in after.kinds:
+        old = previous_kinds.get(kind.id) if kind.id is not None else None
+        name = kind.name.strip()
+        if old is None:
+            changes.append(f"Adds the kind “{name}”.")
+            continue
+        if old.name.strip() != name:
+            changes.append(f"Renames the kind “{old.name.strip()}” to “{name}”.")
+        if old.start != kind.start:
+            changes.append(f"Edits “{name}”'s start instructions.")
+    for kind in before.kinds:
+        if kind.id not in submitted_kinds:
+            changes.append(f"Removes the kind “{kind.name.strip()}”.")
+    previous_approvals = {rule.id: rule for rule in before.approvals}
+    submitted_approvals = {rule.id for rule in after.approvals if rule.id}
+    for rule in after.approvals:
+        old = previous_approvals.get(rule.id) if rule.id else None
+        if old is None:
+            changes.append(f"Adds the approval “{rule.name.strip()}”.")
+        elif parts := _approval_change_parts(old, rule, include_additions=True):
+            changes.append(f"Changes the approval “{old.name}”: {'; '.join(parts)}.")
+    for rule in before.approvals:
+        if rule.id not in submitted_approvals:
+            changes.append(f"Removes the approval “{rule.name}”.")
+    if len(changes) > 40:
+        return [*changes[:39], f"{len(changes) - 39} more changes."]
+    return changes
 
 
 class WorkRules(_Rule):
@@ -782,9 +862,12 @@ def _role_change(settings: dict[str, Any], edit: RoleWorkRulesEdit) -> dict[str,
         raise OmnigentError("Leave id empty for a new approval", code=ErrorCode.INVALID_INPUT)
     document = {**edit.rules.model_dump(mode="json"), "kinds": kinds}
     saved = check_work_rules_change(settings, document, owner=True, added_kinds=added)
-    reasons = approval_loosenings(before.approvals, edit.rules.approvals)
+    reasons = [
+        *approval_loosenings(before.approvals, edit.rules.approvals),
+        *kind_loosenings(before, edit.rules.kinds),
+    ]
     if reasons and not edit.allow_loosening:
-        raise WorkRulesNeedOwner(reasons)
+        raise WorkRulesNeedOwner(reasons, changes=work_rules_changes(before, edit.rules))
     return saved
 
 

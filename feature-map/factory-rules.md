@@ -3,7 +3,12 @@
 Factory projects with explicit beta availability show Config beside Board.
 Board stays the default. Config reads existing settings and bounded
 identity/share pages. Owners and Managers can edit **Ticket kinds**.
-Only project owners can edit **Approvals**.
+The project owner edits **Approvals** in Config. The Lead can change kinds and
+approvals with `work_rules_set`. Adding kinds, custom approvals without chosen
+approvers, and approval conditions applies directly, as does editing kind start
+instructions or ungated kind names. Other approval changes, new built-in approvals
+or approvals with chosen approvers, and renaming or reusing a kind name referenced
+by an approval become proposal cards only the owner can accept.
 
 ## Sub-features
 

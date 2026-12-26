@@ -12,6 +12,7 @@ import {
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
+import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
 
@@ -49,7 +50,7 @@ export function WorkRulesProposalCard({
       accept
         ? acceptWorkRulesProposal(projectId!, proposalId)
         : dismissWorkRulesProposal(projectId!, proposalId),
-    onSuccess: async () => {
+    onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey }),
         queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId!) }),
@@ -57,7 +58,12 @@ export function WorkRulesProposalCard({
     },
   });
   if (!enabled && !project.loading) return fallback;
-  const data = status.data;
+  const canManage = teamAccess(
+    project.owner,
+    project.settings.data?.permission_level ?? 0,
+  ).canManage;
+  const data =
+    status.error instanceof ApiError && status.error.status === 404 ? undefined : status.data;
   const pending = pendingProposal(data);
   return (
     <section
@@ -69,7 +75,9 @@ export function WorkRulesProposalCard({
     >
       <div className="flex items-center gap-1.5 font-medium">
         <ScrollTextIcon className="size-3.5 text-muted-foreground" aria-hidden />
-        Work rules change for your approval
+        {project.owner
+          ? "Work rules change for your approval"
+          : "Work rules change for the owner's approval"}
       </div>
       {status.isLoading || project.loading ? <p>Loading…</p> : null}
       {status.error && (
@@ -81,22 +89,35 @@ export function WorkRulesProposalCard({
       )}
       {pending && (
         <>
+          <p className="font-medium">
+            {project.owner
+              ? "Needs your acceptance because"
+              : "Needs the owner's acceptance because"}
+          </p>
           <ul className="list-disc pl-5">
             {pending.reasons.map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>
-          <p>
-            <span className="font-medium">Kinds: </span>
-            {pending.rules.kinds.map((kind) => kind.name).join(", ") || "None"}
-          </p>
-          <p>
-            <span className="font-medium">Approvals: </span>
-            {pending.rules.approvals.map((rule) => rule.name).join(", ") || "None"}
-          </p>
+          {(pending.changes?.length ?? 0) > 0 && (
+            <>
+              <p className="font-medium">What it changes</p>
+              <ul className="list-disc pl-5">
+                {pending.changes?.map((change) => (
+                  <li key={change}>{change}</li>
+                ))}
+              </ul>
+            </>
+          )}
           {pending.stale && <p>This change is out of date. Ask the Lead to propose it again.</p>}
-          {!project.owner && <p className="text-muted-foreground">Waiting for the project owner</p>}
-          {project.owner && (
+          {!project.owner && (
+            <p className="text-muted-foreground">
+              {canManage
+                ? "Waiting for the project owner to accept"
+                : "Waiting for the project owner"}
+            </p>
+          )}
+          {canManage && (
             <div className="flex justify-end gap-1">
               <Button
                 size="sm"
@@ -106,13 +127,15 @@ export function WorkRulesProposalCard({
               >
                 Dismiss
               </Button>
-              <Button
-                size="sm"
-                disabled={pending.stale || resolve.isPending}
-                onClick={() => resolve.mutate(true)}
-              >
-                Accept
-              </Button>
+              {project.owner && (
+                <Button
+                  size="sm"
+                  disabled={pending.stale || resolve.isPending}
+                  onClick={() => resolve.mutate(true)}
+                >
+                  Accept
+                </Button>
+              )}
             </div>
           )}
         </>

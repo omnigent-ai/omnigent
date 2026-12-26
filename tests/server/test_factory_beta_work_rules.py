@@ -329,3 +329,76 @@ async def test_accept_preserves_other_conflict_messages(
     assert "Approval delegation is unavailable" in response.text
     assert "changed after this was proposed" not in response.text
     assert (await client.get(path)).json()["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_new_signoff_authority_waits_for_owner_acceptance(make: Any) -> None:
+    app, client, project, session = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    await asyncio.to_thread(_lead, app, project, session)
+    revision = await _revision(app, project)
+    rules = {
+        "format": 3,
+        "kinds": [],
+        "approvals": [
+            {
+                "id": "owner-ok",
+                "name": "Owner approval",
+                "when": [{}],
+                "approvers": {"roles": ["editor"]},
+            }
+        ],
+    }
+    error, output = await _tool(
+        client, session, "work_rules_set", {"base_revision": revision, "work_rules": rules}
+    )
+    assert not error and "Nothing was applied" in output
+    assert await _revision(app, project) == revision
+    proposal_id = runtime.beta.list_docs(project, "work_rules_proposal").items[0].key
+    path = f"/v1/projects/{project}/factory/work-rules-proposals/{proposal_id}"
+    proposal = (await client.get(path)).json()
+    assert proposal["reasons"] == [
+        "Adds the built-in approval “Owner approval”.",
+        "Adds the approval “Owner approval” with chosen approvers.",
+    ]
+    assert proposal["changes"] == ["Adds the approval “Owner approval”."]
+    assert (await client.post(path + "/accept")).status_code == 200
+    settings = await asyncio.to_thread(lambda: factory_settings(runtime.project(project).config))
+    assert settings["work_rules"]["approvals"][0]["approvers"]["roles"] == ["editor"]
+
+
+@pytest.mark.asyncio
+async def test_viewer_can_read_sanitized_proposal_but_cannot_list_proposers(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.server.auth import LEVEL_READ
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    await asyncio.to_thread(
+        lambda: SqlProjectShareProvider(db_uri).grant(
+            runtime.project(project), BOB, LEVEL_READ, actor=ALICE
+        )
+    )
+    proposal_id = "a" * 32
+    assert runtime.beta.put_doc(
+        project,
+        "work_rules_proposal",
+        proposal_id,
+        {
+            "v": 1,
+            "rules": {"format": 3, "kinds": [], "approvals": []},
+            "reasons": [],
+            "base_revision": await _revision(app, project),
+            "proposed_by_user_id": ALICE,
+            "source_session_id": "lead-session",
+        },
+    )
+    path = f"/v1/projects/{project}/factory/work-rules-proposals"
+    viewer = {"X-Forwarded-Email": BOB}
+    assert (await client.get(path, headers=viewer)).status_code == 403
+    response = await client.get(f"{path}/{proposal_id}", headers=viewer)
+    assert response.status_code == 200, response.text
+    assert response.json()["changes"] == []
+    assert "proposed_by_user_id" not in response.json()
+    assert "source_session_id" not in response.json()

@@ -345,3 +345,189 @@ def test_role_edit_refuses_unknown_approval_id() -> None:
     )
     with pytest.raises(OmnigentError, match="Leave id empty for a new approval"):
         store_work_rules({}, RoleWorkRulesEdit(edit))
+
+
+@pytest.mark.parametrize(
+    ("approval_id", "chosen", "reasons"),
+    [
+        ("owner-ok", False, ["Adds the built-in approval “Owner approval”."]),
+        (
+            "owner-ok",
+            True,
+            [
+                "Adds the built-in approval “Owner approval”.",
+                "Adds the approval “Owner approval” with chosen approvers.",
+            ],
+        ),
+        ("", True, ["Adds the approval “Owner approval” with chosen approvers."]),
+        ("", False, []),
+    ],
+    ids=["built-in", "built-in-chosen", "custom-chosen", "custom-owner-only"],
+)
+def test_role_new_approvals_preserve_signoff_authority(
+    approval_id: str, chosen: bool, reasons: list[str]
+) -> None:
+    from omnigent.factory.work_rules import (
+        RoleWorkRules,
+        RoleWorkRulesEdit,
+        WorkRulesNeedOwner,
+        approval_loosenings,
+        store_work_rules,
+    )
+
+    approval = {"id": approval_id, "name": "Owner approval", "when": [{}]}
+    if chosen:
+        approval["approvers"] = {"roles": ["editor"]}
+    edit = RoleWorkRules.model_validate({"format": 3, "kinds": [], "approvals": [approval]})
+    settings = {"work_rules": {"format": 3, "kinds": [], "approvals": []}}
+    before = deepcopy(settings)
+    assert approval_loosenings([], edit.approvals) == reasons
+    if reasons:
+        with pytest.raises(WorkRulesNeedOwner) as caught:
+            store_work_rules(settings, RoleWorkRulesEdit(edit))
+        assert caught.value.reasons == reasons
+        assert settings == before
+    store_work_rules(settings, RoleWorkRulesEdit(edit, allow_loosening=bool(reasons)))
+    saved = project_work_rules(settings)
+    assert isinstance(saved, WorkRules)
+    if approval_id:
+        assert saved.approvals[0].id == approval_id
+    else:
+        assert len(saved.approvals[0].id) == 32
+    assert (saved.approvals[0].approvers is not None) == chosen
+
+
+@pytest.mark.parametrize(
+    ("names", "new_name", "reasons"),
+    [
+        (
+            ["sev-old", "Task"],
+            None,
+            ["Renames the kind “sev”, which an approval names, to “sev-old”."],
+        ),
+        (
+            ["Task", "sev"],
+            None,
+            [
+                "Renames the kind “sev”, which an approval names, to “Task”.",
+                "Gives “sev”, the name of a kind an approval names, to a different kind.",
+            ],
+        ),
+        (
+            ["sev-old", "Task"],
+            " SEV ",
+            [
+                "Renames the kind “sev”, which an approval names, to “sev-old”.",
+                "Gives “sev”, the name of a kind an approval names, to a different kind.",
+            ],
+        ),
+        ([" sev ", "Routine"], None, []),
+    ],
+    ids=["gated-rename", "swap", "new-kind-reuses-name", "ungated-rename"],
+)
+def test_role_kind_edits_preserve_approval_names(
+    names: list[str], new_name: str | None, reasons: list[str]
+) -> None:
+    from omnigent.factory.work_rules import (
+        RoleWorkRules,
+        RoleWorkRulesEdit,
+        WorkRulesNeedOwner,
+        kind_loosenings,
+        store_work_rules,
+    )
+
+    before = WorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [{"id": "critical", "name": "sev"}, {"id": "task", "name": "Task"}],
+            "approvals": [
+                {"id": "risk-ok", "name": "Risk approval", "when": [{"kinds": ["critical"]}]}
+            ],
+        }
+    )
+    document = before.document()
+    for kind, name in zip(document["kinds"], names, strict=True):
+        kind["name"] = name
+    if new_name is not None:
+        document["kinds"].append({"name": new_name})
+    edit = RoleWorkRules.model_validate(document)
+    assert kind_loosenings(before, edit.kinds) == reasons
+    settings = {"work_rules": before.document()}
+    if reasons:
+        with pytest.raises(WorkRulesNeedOwner) as caught:
+            store_work_rules(settings, RoleWorkRulesEdit(edit))
+        assert caught.value.reasons == reasons
+        assert settings["work_rules"] == before.document()
+    store_work_rules(settings, RoleWorkRulesEdit(edit, allow_loosening=bool(reasons)))
+    assert [kind["name"] for kind in settings["work_rules"]["kinds"]] == [
+        kind.name.strip() for kind in edit.kinds
+    ]
+
+
+def test_work_rules_changes_describes_each_kind_of_change_once() -> None:
+    from omnigent.factory.work_rules import RoleWorkRules, work_rules_changes
+
+    before = WorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [{"id": "task", "name": "Task"}, {"id": "old", "name": "Old"}],
+            "approvals": [
+                {"id": "risk-ok", "name": "Risk approval", "when": [{}]},
+                {"id": "product-ok", "name": "Product approval", "when": [{}]},
+            ],
+        }
+    )
+    after = RoleWorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [
+                {"id": "task", "name": "Chore", "start": {"instructions": "Read the plan."}},
+                {"name": "Idea"},
+            ],
+            "approvals": [
+                {
+                    "id": "risk-ok",
+                    "name": "Risk check",
+                    "ask_at": "start",
+                    "when": [{"requester": "external"}],
+                    "approvers": {"roles": ["editor"]},
+                },
+                {"name": "Extra approval", "when": [{}]},
+            ],
+        }
+    )
+    assert work_rules_changes(before, after) == [
+        "Renames the kind “Task” to “Chore”.",
+        "Edits “Chore”'s start instructions.",
+        "Adds the kind “Idea”.",
+        "Removes the kind “Old”.",
+        "Changes the approval “Risk approval”: renames it to “Risk check”; "
+        "removes or edits a condition; changes who approves; changes when it's asked.",
+        "Adds the approval “Extra approval”.",
+        "Removes the approval “Product approval”.",
+    ]
+    addition = RoleWorkRules.model_validate(before.document())
+    addition.approvals[0].when.append(
+        addition.approvals[0].when[0].model_copy(update={"requester": "external"})
+    )
+    assert work_rules_changes(before, addition) == [
+        "Changes the approval “Risk approval”: adds a condition."
+    ]
+
+
+def test_work_rules_changes_bounds_long_summaries() -> None:
+    from omnigent.factory.work_rules import RoleWorkRules, work_rules_changes
+
+    before = WorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [{"id": f"kind-{index}", "name": f"Old {index}"} for index in range(32)],
+            "approvals": [],
+        }
+    )
+    after = RoleWorkRules.model_validate(
+        {"format": 3, "kinds": [{"name": f"New {index}"} for index in range(32)], "approvals": []}
+    )
+    changes = work_rules_changes(before, after)
+    assert len(changes) == 40
+    assert changes[-1] == "25 more changes."
