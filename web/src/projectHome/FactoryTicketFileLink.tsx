@@ -13,17 +13,21 @@ export function FactoryTicketFileLink({
   fileId,
   children,
   imageLabel,
+  renderTrigger,
 }: {
   projectId: string;
   fileId: string;
   children: ReactNode;
   imageLabel?: string;
+  renderTrigger?: (open: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   const level = useContext(TicketFileLevel);
   return (
     <>
-      {imageLabel ? (
+      {renderTrigger ? (
+        renderTrigger(() => setOpen(true))
+      ) : imageLabel ? (
         <button
           type="button"
           aria-label={`Open ${imageLabel}`}

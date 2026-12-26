@@ -262,7 +262,7 @@ went through, it has the `factory-mandate-proposal` block too.
 
    Only a proposal that went through has an id. If none did, leave this block
    out, and say in the paragraph why it was refused and what to do next. For
-   example, a project holds at most 50 proposals, so dismissing old ones under
+   example, a project holds at most 50 proposals, so rejecting old ones under
    the board's ⋯ menu → **Edit mandate** makes room. If only a revision was
    refused, show the last proposal that went through, and say in the paragraph
    which changes it doesn't have yet, why, and what to do next.

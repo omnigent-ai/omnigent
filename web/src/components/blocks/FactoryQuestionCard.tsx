@@ -1,14 +1,13 @@
 // The question a Lead's `factory-question` block renders as: the question, and the answer the
-// Lead suggests. The composer's tray (`FactoryQuestionTray`) shows the open one too.
+// Lead suggests. While the composer's tray (`FactoryQuestionTray`) shows the open one, its card
+// is a stub.
 import { MessageCircleQuestionMarkIcon } from "lucide-react";
-import { type ReactNode, useContext, useState } from "react";
+import { type ReactNode, useContext } from "react";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { isSlashCommandText } from "@/components/SlashCommandMenu";
-import { Button } from "@/components/ui/button";
 import { useSession } from "@/hooks/useSession";
 import type { QuestionFence } from "@/lib/factoryFences";
 import {
-  type FactoryQuestionAnswer,
   FactoryReplyItemContext,
   FactoryReplyTextContext,
   useFactoryQuestionAnswer,
@@ -16,11 +15,14 @@ import {
 import { cn } from "@/lib/utils";
 import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { useIsFactoryLeadSession } from "@/projectHome/useFactorySessionRole";
+import { PinnedCardStub } from "./FactoryCardPins";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 
-// A suggestion shaped like a `/` or `!` command has no one-click send: the composer's own send
-// knows how to run, refuse or show a command.
-const readsAsCommand = (text: string) =>
+/**
+ * A suggestion shaped like a `/` or `!` command has no one-click send: the composer's own send
+ * knows how to run, refuse or show a command.
+ */
+export const readsAsCommand = (text: string) =>
   isSlashCommandText(text) || text.trimStart().startsWith("!");
 
 /** The card for a question in the Lead's reply; with Factory off, or elsewhere, it stays code. */
@@ -38,39 +40,20 @@ export function FactoryQuestionCard({
   const answer = useFactoryQuestionAnswer(isLead ? sessionId : null);
   const replyItemId = useContext(FactoryReplyItemContext);
   const replyText = useContext(FactoryReplyTextContext);
-  // The offer a click sent, so a second click can't send it again; a failed send reopens the
-  // question with a new offer, which shows the button again.
-  const [usedOffer, setUsedOffer] = useState<FactoryQuestionAnswer | null>(null);
-  const { suggestion } = fence;
-  // Only the open question takes "Use this": the block its reply ends on, in that reply.
+  // The open question, while its composer offers to answer it: the block its reply ends on, in
+  // that reply. The composer's tray shows it then, so the reply keeps only its name.
   const isOpen =
     answer !== undefined &&
     !answer.repeated &&
     answer.replyItemId === replyItemId &&
     answer.replyText === replyText &&
     answer.question === fence.question &&
-    answer.suggestion === (suggestion ?? null);
-  const sendSuggestion =
-    isOpen && suggestion !== undefined && !readsAsCommand(suggestion) && usedOffer !== answer
-      ? () => {
-          if (answer.send(suggestion)) setUsedOffer(answer);
-        }
-      : undefined;
-  return isLead ? (
-    <FactoryQuestionCardView fence={fence} onUseSuggestion={sendSuggestion} />
-  ) : (
-    fallback
-  );
+    answer.suggestion === (fence.suggestion ?? null);
+  if (!isLead) return fallback;
+  return isOpen ? <PinnedCardStub kind="question" /> : <FactoryQuestionCardView fence={fence} />;
 }
 
-export function FactoryQuestionCardView({
-  fence,
-  onUseSuggestion,
-}: {
-  fence: Omit<QuestionFence, "kind">;
-  /** Sends the suggested answer; the button shows only with it. */
-  onUseSuggestion?: () => void;
-}) {
+export function FactoryQuestionCardView({ fence }: { fence: Omit<QuestionFence, "kind"> }) {
   return (
     <section
       aria-label="Question"
@@ -88,23 +71,9 @@ export function FactoryQuestionCardView({
         <span className="min-w-0 font-medium">{fence.question}</span>
       </div>
       {fence.suggestion !== undefined && (
-        <div className="flex items-start gap-2 pl-5">
-          <p className="m-0 min-w-0 flex-1 text-muted-foreground">
-            <span className="font-medium text-foreground">Suggested answer:</span>{" "}
-            {fence.suggestion}
-          </p>
-          {onUseSuggestion && (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              data-testid="factory-question-use-suggestion"
-              onClick={onUseSuggestion}
-            >
-              Use this
-            </Button>
-          )}
-        </div>
+        <p className="m-0 min-w-0 pl-5 text-muted-foreground">
+          <span className="font-medium text-foreground">Suggested answer:</span> {fence.suggestion}
+        </p>
       )}
     </section>
   );

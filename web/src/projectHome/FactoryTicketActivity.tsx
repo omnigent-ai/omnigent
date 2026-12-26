@@ -14,6 +14,7 @@ import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/Infini
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { useNow } from "@/hooks/useNow";
 import {
   factoryKeys,
   markTicketSeen,
@@ -24,9 +25,10 @@ import {
 } from "@/lib/factoryApi";
 import type { LanePage } from "./FactoryTicketBoard";
 import { useSearchParams } from "@/lib/routing";
+import { relativeTime } from "@/lib/relativeTime";
 import { nearestScrollParent, scrollToCenterWithin } from "@/lib/scrollParent";
-import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { FactoryHarnessIcon, useCachedFactoryHarness } from "./FactoryHarnessLabel";
 import { ActivityMediaOpensViewer } from "./FactoryTicketMedia";
 import { FoldedTicketMarkdown } from "./FactoryTicketMarkdown";
 import {
@@ -85,19 +87,27 @@ const neutralAvatar = (
   </span>
 );
 
-/** Who an entry is from: the role whose session wrote it, else the person. */
-function entryActor(
+/** Entries identify their role, cached session harness, or person. */
+function useEntryActor(
   event: TicketEvent,
   roles: ReadonlyMap<string, ProjectIdentity>,
   viewerId: string | null,
 ): { name: string; avatar: ReactNode; title?: string } {
+  const role = event.session_id ? roles.get(event.session_id) : undefined;
+  const harness = useCachedFactoryHarness(!event.system && !role ? event.session_id : null);
   if (event.system) return { name: "System", avatar: neutralAvatar };
   if (event.session_id) {
-    const role = roles.get(event.session_id);
     if (role) {
       return {
         name: role.name,
         avatar: <FactoryAvatar name={role.name} colorKey={apiRoleId(role.id)} />,
+      };
+    }
+    if (harness) {
+      return {
+        name: harness.label,
+        title: harness.label,
+        avatar: <FactoryHarnessIcon agent={harness.agent} className="size-5" />,
       };
     }
     return { name: "An agent", avatar: neutralAvatar };
@@ -478,6 +488,20 @@ export function FactoryTicketActivity({
   );
 }
 
+function ActivityTimestamp({ updatedAt, since }: { updatedAt: number; since?: number }) {
+  const now = useNow().getTime();
+  const updatedLabel = relativeTime(updatedAt * 1000, now);
+  const sinceLabel = since === undefined ? undefined : relativeTime(since * 1000, now);
+  return (
+    <span className="shrink-0 whitespace-nowrap text-right text-xs">
+      {updatedLabel}
+      {sinceLabel !== undefined && sinceLabel !== updatedLabel && (
+        <span className="ml-1 text-muted-foreground">since {sinceLabel}</span>
+      )}
+    </span>
+  );
+}
+
 function ActivityEntry({
   projectId,
   event,
@@ -512,7 +536,7 @@ function ActivityEntry({
 }) {
   const body = eventBody(event);
   const tag = eventTag(event);
-  const actor = entryActor(event, roles, viewerId);
+  const actor = useEntryActor(event, roles, viewerId);
   const onBehalfOf =
     event.session_id && event.user_id ? personLabel(event.user_id, viewerId) : null;
   const personMentions = useMemo(() => payloadPersonMentions(event.payload), [event.payload]);
@@ -555,14 +579,7 @@ function ActivityEntry({
               </>
             )}
           </span>
-          <span className="shrink-0 whitespace-nowrap text-right text-xs">
-            <SessionUpdatedLabel updatedAt={updatedAt ?? event.created_at} />
-            {since !== undefined && (
-              <span className="ml-1 text-muted-foreground">
-                since <SessionUpdatedLabel updatedAt={since} />
-              </span>
-            )}
-          </span>
+          <ActivityTimestamp updatedAt={updatedAt ?? event.created_at} since={since} />
         </div>
         <ActivityMediaOpensViewer.Provider value={true}>
           {children}
