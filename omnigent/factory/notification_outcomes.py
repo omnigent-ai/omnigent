@@ -31,18 +31,26 @@ class Decision:
     role_id: str | None = None
     message: str = "Ticket notification skipped"
     missed: list[tuple[Reason, str]] = field(default_factory=list)
+    # A claim can finish an optional delivery before the event itself settles.
+    notices: dict[str, Reason] = field(default_factory=dict)
+    role_names: dict[str, str] = field(default_factory=dict, repr=False)
 
     def record(self, event: PendingNotification | TicketEvent, state: int) -> None:
         if state == NOTIFICATION_SKIPPED:
             record_skip(event, self.reason, self.role_id, self.message)
+            if self.role_id and self.reason:
+                self.notices[self.role_id] = self.reason
         elif state == NOTIFICATION_DIGEST_PENDING and self.reason == "relay_limit":
             # The digest still goes to the router, but the relay was suppressed.
             record_miss(event, self.reason, self.role_id)
+            if self.role_id:
+                self.notices[self.role_id] = self.reason
         self.record_misses(event)
 
     def record_misses(self, event: PendingNotification | TicketEvent) -> None:
         for reason, role_id in self.missed:
             record_miss(event, reason, role_id)
+            self.notices[role_id] = reason
         self.missed.clear()
 
 
@@ -120,17 +128,20 @@ async def observed_turn(
     session: Conversation,
     text: str,
     *,
-    optional: bool = False,
+    optional_misses: dict[str, Reason] | None = None,
     **options: Any,
 ) -> bool | None:
     token = no_host_retry.set(False)
     try:
         accepted = await deliver(session, text, **options)
         if accepted is None and no_host_retry.get():
-            outcome = "failed" if optional else "deferred"
+            outcome = "failed" if optional_misses is not None else "deferred"
             record_outcome(outcome, "no_host")
-            if optional and event is not None:
-                log_notice(event, "Notification failed", session_role(session), "no_host")
+            if optional_misses is not None and event is not None:
+                role_id = session_role(session)
+                if role_id:
+                    optional_misses[role_id] = "no_host"
+                log_notice(event, "Notification failed", role_id, "no_host")
         return accepted
     finally:
         no_host_retry.reset(token)

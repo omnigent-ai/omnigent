@@ -4240,7 +4240,6 @@ async def test_agent_mentions_leave_review_budget_available(
         ("@Lead @QA pushed 4f9c2ab.", NOTIFICATION_DIGEST_PENDING),
     ],
 )
-@pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_full_review_window_leaves_mention_budget_available(
     board: _Board,
@@ -4252,6 +4251,13 @@ async def test_full_review_window_leaves_mention_budget_available(
 ) -> None:
     """A specialist can still receive a new head without changing the exhausted relay's state."""
     monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+    board.worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
     project, ticket, author, reviewer = _legacy_review(board)
     board.lead(project)
     qa = board.role(project, "QA").active_session_id
@@ -4281,6 +4287,10 @@ async def test_full_review_window_leaves_mention_budget_available(
     assert board.sent.attempts == board.sent.to() == [reviewer, qa]
     assert len(board.worker._relays[key]) == len(board.worker._mention_relays[key]) == 1
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED, fallback]
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to Reviewer: relay limit reached"
+    ]
 
 
 @pytest.mark.usefixtures("enable_agent_mentions")
@@ -9195,6 +9205,128 @@ def notification_outcomes(
         yield outcomes
     finally:
         provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("features", "reads", "updates", "inserts"),
+    [
+        ("factory", 12, 4, 0),
+        ("factory,factory_undelivered_notices,-factory_digest_writes", 8, 1, 0),
+        ("factory,factory_undelivered_notices", 13, 5, 1),
+    ],
+)
+async def test_missed_role_notice_reaches_router_once_per_hour(
+    board: _Board,
+    features: str,
+    reads: int,
+    updates: int,
+    inserts: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Two writers must leave one visible notice and no hole in the ticket's positions."""
+    project = board.project()
+    lead = board.lead(project)
+    board.role(project, "QA", running=False)
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
+    now = time.time()
+    for index in range(2):
+        worker = FactoryNotifications(
+            board.factory,
+            board.sent,
+            clock=lambda: now,
+            batch_writes_enabled=lambda: flags.enabled(Feature.FACTORY_DIGEST_WRITES),
+            undelivered_notices_enabled=lambda: flags.enabled(Feature.FACTORY_UNDELIVERED_NOTICES),
+        )
+        changes = _written(lambda: board.comment(project, ticket, "@QA please review"))
+        before = store.get_ticket(project.id, ticket)
+        assert before is not None
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker.after_write(changes)
+        sql = [q.lstrip().upper() for q in statements]
+        _assert_mention_budget(board, sql, reads, updates)
+        assert sum(q.startswith("INSERT") for q in sql) == inserts
+        after = store.get_ticket(project.id, ticket)
+        assert after is not None
+        assert after.next_event_position == before.next_event_position + (
+            inserts if index == 0 else 0
+        )
+        assert after.comment_count == before.comment_count
+    assert board.sent.to() == [lead, lead]
+    events = store.list_events(project.id, ticket).items
+    assert [e.position for e in events] == list(range(len(events)))
+    notices = [e for e in events if e.kind == "execution"]
+    if not inserts:
+        assert not notices
+        return
+    assert "Could not append delivery notice" not in caplog.text
+    [notice] = notices
+    line = "Not delivered to QA: no available session"
+    assert notice.actor == EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR)
+    assert notice.payload["text"] == line
+    assert notice.notification_state == NOTIFICATION_DIGEST_PENDING
+    now = notice.created_at + notifications.BACKGROUND_DIGEST_SECONDS
+    await worker.run_pass()
+    await worker.run_pass()
+    assert board.sent.to() == [lead] * 3
+    assert board.sent.turns[-1].text.count(line) == 1
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_QUEUED]
+    now += 3600
+    board.comment(project, ticket, "@QA please review")
+    await worker.run_pass()
+    await worker.run_pass()
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_QUEUED] * 2
+    assert sum(turn.text.count(line) for turn in board.sent.turns) == 2
+
+
+@pytest.mark.asyncio
+async def test_only_confirmed_misses_reach_ticket_activity(board: _Board) -> None:
+    """A held review or uncertain turn cannot justify telling the ticket that delivery failed."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    board.role(project, "QA", running=False)
+    waiting = board.role(project, "Tester").active_session_id
+    slow = board.role(project, "Designer").active_session_id
+    assert waiting and slow
+    board.sent.deferred.update({reviewer, waiting})
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        if session.id == slow:
+            raise TimeoutError
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory,
+        deliver,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    await worker.run_pass()
+    assert not board.states(project, ticket, "execution")
+    board.sent.deferred.remove(reviewer)
+    await worker.run_pass()
+    assert board.sent.to() == [reviewer]
+    board.comment(project, ticket, "Routine progress", by=author)
+    board.comment(project, ticket, "@Tester @Designer check the logs.", by=author)
+    await worker.run_pass()
+    assert not board.states(project, ticket, "execution")
+    comments = [
+        e
+        for e in board.factory.tickets.list_events(project.id, ticket).items
+        if e.kind == "comment"
+    ]
+    assert (
+        len(comments[-1].payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY])
+        == 2
+    )
+    board.comment(project, ticket, "@QA @Tester check the logs.", by=author)
+    await worker.run_pass()
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to QA: no available session"
+    ]
 
 
 @pytest.mark.usefixtures("enable_agent_mentions")

@@ -758,17 +758,31 @@ def _reserve_ticket_numbers(
     return range(current + 1, current + count + 1)
 
 
-def _is_ticket_number_conflict(error: IntegrityError) -> bool:
+def _constraint_name(error: IntegrityError) -> str | None:
     constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
     if constraint is not None:
-        return constraint == "uq_project_tickets_number"
+        return constraint
     args = getattr(error.orig, "args", ())
     if len(args) > 1 and args[0] == 1062:
-        key = str(args[1]).rsplit("for key ", 1)[-1].strip("'`").rsplit(".", 1)[-1]
-        return key == "uq_project_tickets_number"
-    return str(error.orig) == (
+        return str(args[1]).rsplit("for key ", 1)[-1].strip("'`").rsplit(".", 1)[-1]
+    return None
+
+
+def _is_ticket_number_conflict(error: IntegrityError) -> bool:
+    return _constraint_name(error) == "uq_project_tickets_number" or str(error.orig) == (
         "UNIQUE constraint failed: project_tickets.workspace_id, "
         "project_tickets.project_id, project_tickets.number"
+    )
+
+
+def _duplicate_event_id(error: IntegrityError) -> bool:
+    """Only a collision on the event primary key proves the append already succeeded."""
+    return _constraint_name(error) in ("project_ticket_events_pkey", "PRIMARY") or str(
+        error.orig
+    ) == (
+        "UNIQUE constraint failed: project_ticket_events.workspace_id, "
+        "project_ticket_events.project_id, project_ticket_events.ticket_id, "
+        "project_ticket_events.id"
     )
 
 
@@ -2093,8 +2107,9 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         latest_update: str | None = None,
         notification_state: int = NOTIFICATION_PENDING,
+        event_id: str | None = None,
     ) -> TicketEvent | None:
-        """Append an event at the ticket's next position; ``None`` when the ticket is missing.
+        """Append at the next position. A missing ticket or repeated event ID returns ``None``.
 
         A ``comment`` also counts toward the ticket's comment count. The ticket row
         is locked for the append, so positions stay unique and gap-free.
@@ -2124,12 +2139,22 @@ class SqlAlchemyProjectTicketStore:
                 notification_state,
                 session_ids=self._session_ids,
             )
+            if event_id is not None:
+                event.id = _require_id(event_id, "event")
             flush_envelope_rows(session)
             return _event(event, self._session_ids)
 
-        return _sized(
-            lambda: run_write_transaction(self._session_immediate, "append_ticket_event", write)
-        )
+        try:
+            return _sized(
+                lambda: run_write_transaction(
+                    self._session_immediate, "append_ticket_event", write
+                )
+            )
+        except IntegrityError as exc:
+            # Let the transaction roll back the position increment before accepting a duplicate.
+            if event_id is not None and _duplicate_event_id(exc):
+                return None
+            raise
 
     def list_events(
         self,
