@@ -6352,11 +6352,15 @@ def read_transcript_items_from_offset(
     )
 
 
-# Per-model pricing memo for transcript cost computation. Each successful
-# lookup is paired with the provider-config digest that produced it, so a
-# config change replaces stale pricing. ``None`` is never cached, allowing a
-# later poll to retry after a transient catalog failure.
-_TRANSCRIPT_PRICING_CACHE: dict[str, tuple[bytes, ModelPricing]] = {}
+# Per-model pricing memo for transcript cost computation, keyed by model with the
+# provider-config digest that produced each entry, so a config change replaces
+# stale pricing. A miss (``None``) is kept for ``_TRANSCRIPT_PRICING_MISS_TTL_S``:
+# a gateway id the catalog doesn't know would otherwise scan the catalog for every
+# record, and an expired miss retries a transient catalog failure.
+_TRANSCRIPT_PRICING_CACHE: dict[str, tuple[bytes, ModelPricing | None, float]] = {}
+_TRANSCRIPT_PRICING_MISS_TTL_S = 60.0
+# Leading bytes remembered per transcript to detect an in-place rewrite.
+_TRANSCRIPT_COST_HEAD_BYTES = 256
 
 
 def _transcript_model_pricing(
@@ -6366,8 +6370,8 @@ def _transcript_model_pricing(
     provider_config_fingerprint: bytes,
 ) -> ModelPricing | None:
     """
-    Look up per-token pricing for *model*, memoizing successful results for
-    the current provider configuration.
+    Look up per-token pricing for *model*, memoizing results for the current
+    provider configuration.
 
     Checks provider config for custom pricing first (self-hosted models),
     then falls back to catalog. This enables cost tracking for native
@@ -6385,7 +6389,9 @@ def _transcript_model_pricing(
     """
     cached = _TRANSCRIPT_PRICING_CACHE.get(model)
     if cached is not None and cached[0] == provider_config_fingerprint:
-        return cached[1]
+        _, pricing, looked_up_at = cached
+        if pricing is not None or time.monotonic() - looked_up_at < _TRANSCRIPT_PRICING_MISS_TTL_S:
+            return pricing
     from omnigent.inference_config import resolve_bound_provider
     from omnigent.llms.context_window import fetch_model_pricing_with_provider
 
@@ -6400,9 +6406,71 @@ def _transcript_model_pricing(
         harness="claude-native",
         provider_entry=provider_entry,
     )
-    if pricing is not None:
-        _TRANSCRIPT_PRICING_CACHE[model] = (provider_config_fingerprint, pricing)
+    _TRANSCRIPT_PRICING_CACHE[model] = (provider_config_fingerprint, pricing, time.monotonic())
     return pricing
+
+
+@dataclass
+class TranscriptCostState:
+    """
+    Running cost of one transcript, priced up to ``byte_offset``.
+
+    Lets :func:`advance_transcript_cumulative_cost` price only the records
+    appended since the previous call instead of re-reading the whole file.
+
+    :param include_sidechains: See :func:`compute_transcript_cumulative_cost`.
+    :param file_id: ``(st_dev, st_ino)`` of the file priced so far, or
+        ``None`` when nothing has been priced.
+    :param head: Leading bytes of that file, to detect an in-place rewrite.
+    :param tail: The bytes just before ``byte_offset``, to detect a rewrite
+        of what was already priced.
+    :param provider_config_fingerprint: Digest of the provider config the
+        stored costs were priced with.
+    :param byte_offset: Bytes of complete records already priced.
+    :param line_cursor: Complete records before ``byte_offset``.
+    :param unpriced_models: Models whose records were skipped for missing
+        pricing; if one later prices, the file is priced again from the start.
+    :param cost_by_response: USD cost per deduplicated response key.
+    :param message_keys_by_request: ``requestId`` → the response key a
+        record carrying both ids linked it to.
+    :param lock: Serializes advances; a cancelled caller's worker thread can
+        still be running when the next one starts.
+    """
+
+    include_sidechains: bool
+    file_id: tuple[int, int] | None = None
+    head: bytes = b""
+    tail: bytes = b""
+    provider_config_fingerprint: bytes | None = None
+    byte_offset: int = 0
+    line_cursor: int = 0
+    unpriced_models: set[str] = field(default_factory=set)
+    cost_by_response: dict[tuple[str, str | int], float] = field(default_factory=dict)
+    message_keys_by_request: dict[str, tuple[str, str | int]] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def restart(self, *, file_id: tuple[int, int] | None, fingerprint: bytes | None) -> None:
+        """Forget everything priced so far, to price *file_id* from its first byte."""
+        self.file_id = file_id
+        self.head = b""
+        self.tail = b""
+        self.provider_config_fingerprint = fingerprint
+        self.byte_offset = 0
+        self.line_cursor = 0
+        self.unpriced_models = set()
+        self.cost_by_response = {}
+        self.message_keys_by_request = {}
+
+
+def _read_transcript_edges(path: Path, byte_offset: int) -> tuple[os.stat_result, bytes, bytes]:
+    """Return the file's stat, its leading bytes and the bytes just before *byte_offset*."""
+    with path.open("rb") as handle:
+        opened = os.fstat(handle.fileno())
+        head = handle.read(_TRANSCRIPT_COST_HEAD_BYTES)
+        start = max(0, byte_offset - _TRANSCRIPT_COST_HEAD_BYTES)
+        handle.seek(start)
+        tail = handle.read(byte_offset - start)
+    return opened, head, tail
 
 
 def compute_transcript_cumulative_cost(
@@ -6447,20 +6515,95 @@ def compute_transcript_cumulative_cost(
         for every model present) — distinct from ``0.0``, which means
         priced messages summed to zero.
     """
-    read_result = _read_complete_jsonl_records(
-        transcript_path,
-        byte_offset=0,
-        start_line=0,
+    return advance_transcript_cumulative_cost(
+        transcript_path, TranscriptCostState(include_sidechains=include_sidechains)
     )
+
+
+def advance_transcript_cumulative_cost(
+    transcript_path: Path,
+    state: TranscriptCostState,
+) -> float | None:
+    """
+    :func:`compute_transcript_cumulative_cost`, pricing only records appended since *state*.
+
+    Returns the same total a full read would. *state* restarts from the first
+    byte when the file was replaced, truncated or rewritten, when the provider
+    config changed, or when a model that had no pricing now has some.
+
+    :param transcript_path: Transcript JSONL path.
+    :param state: The transcript's running cost, mutated in place. Its
+        ``file_id`` is ``None`` afterwards when the file was missing or kept
+        changing under the read, so the result shouldn't be cached.
+    :returns: Total USD cost, or ``None`` when nothing could be priced.
+    """
+    with state.lock:
+        # A file swapped or cut mid-read is priced again from its first byte, once.
+        for _attempt in range(2):
+            priced, cost = _advance_transcript_cost_once(transcript_path, state)
+            if priced:
+                return cost
+        return None
+
+
+def _advance_transcript_cost_once(
+    transcript_path: Path, state: TranscriptCostState
+) -> tuple[bool, float | None]:
+    """One pass of :func:`advance_transcript_cumulative_cost`; ``(False, None)`` means retry."""
     from omnigent.llms.context_window import compute_llm_cost
     from omnigent.onboarding.provider_config import load_config
 
+    try:
+        opened, head, tail = _read_transcript_edges(transcript_path, state.byte_offset)
+    except FileNotFoundError:
+        state.restart(file_id=None, fingerprint=None)
+        return True, None
+    file_id = (opened.st_dev, opened.st_ino)
     provider_config = load_config()
     provider_config_fingerprint = hashlib.sha256(repr(provider_config).encode("utf-8")).digest()
+    newly_priced = any(
+        _transcript_model_pricing(
+            model,
+            provider_config=provider_config,
+            provider_config_fingerprint=provider_config_fingerprint,
+        )
+        is not None
+        for model in state.unpriced_models
+    )
+    if (
+        newly_priced
+        or state.file_id != file_id
+        or state.provider_config_fingerprint != provider_config_fingerprint
+        or opened.st_size < state.byte_offset
+        or head[: len(state.head)] != state.head
+        or tail != state.tail
+    ):
+        state.restart(file_id=file_id, fingerprint=provider_config_fingerprint)
+    start_offset = state.byte_offset
+    read_result = _read_complete_jsonl_records(
+        transcript_path,
+        byte_offset=start_offset,
+        start_line=state.line_cursor,
+    )
+    try:
+        current, _, new_tail = _read_transcript_edges(transcript_path, read_result.byte_offset)
+    except FileNotFoundError:
+        current = None
+        new_tail = b""
+    if (
+        read_result.os_error is not None
+        or read_result.byte_offset < start_offset
+        or (read_result.records and read_result.records[0].byte_offset != start_offset)
+        or current is None
+        or (current.st_dev, current.st_ino) != file_id
+    ):
+        # Replaced or cut between the reads.
+        state.restart(file_id=None, fingerprint=None)
+        return False, None
 
-    cost_by_response: dict[tuple[str, str | int], float] = {}
-    message_keys_by_request: dict[str, tuple[str, str | int]] = {}
-    for index, record in enumerate(read_result.records):
+    cost_by_response = state.cost_by_response
+    message_keys_by_request = state.message_keys_by_request
+    for record in read_result.records:
         if record.text is None:
             continue
         try:
@@ -6469,7 +6612,7 @@ def compute_transcript_cumulative_cost(
             continue
         if not isinstance(entry, dict):
             continue
-        if not include_sidechains and entry.get("isSidechain") is True:
+        if not state.include_sidechains and entry.get("isSidechain") is True:
             continue
         usage = _usage_from_transcript_entry(entry)
         if usage is None:
@@ -6483,6 +6626,7 @@ def compute_transcript_cumulative_cost(
             provider_config_fingerprint=provider_config_fingerprint,
         )
         if pricing is None:
+            state.unpriced_models.add(model)
             continue
         message = entry.get("message")
         message_id = message.get("id") if isinstance(message, dict) else None
@@ -6492,7 +6636,7 @@ def compute_transcript_cumulative_cost(
         if not isinstance(request_id, str) or not request_id:
             request_id = None
         if message_id is not None:
-            key = ("message", message_id)
+            key: tuple[str, str | int] = ("message", message_id)
             if request_id is not None:
                 # A later fragment can supply the identity missing from earlier ones.
                 cost_by_response.pop(("request", request_id), None)
@@ -6500,11 +6644,16 @@ def compute_transcript_cumulative_cost(
         elif request_id is not None:
             key = message_keys_by_request.get(request_id, ("request", request_id))
         else:
-            key = ("record", index)
+            key = ("record", record.line_number - 1)
         cost_by_response[key] = compute_llm_cost(usage, pricing)
+    state.byte_offset = read_result.byte_offset
+    state.line_cursor = read_result.line_cursor
+    state.tail = new_tail
+    if len(head) > len(state.head):
+        state.head = head
     if not cost_by_response:
-        return None
-    return sum(cost_by_response.values())
+        return True, None
+    return True, sum(cost_by_response.values())
 
 
 def count_hook_events(bridge_dir: Path) -> int:

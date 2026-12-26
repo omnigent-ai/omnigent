@@ -332,11 +332,12 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     """
     calls: list[Path] = []
 
-    def fake_compute(path: Path, *, include_sidechains: bool) -> float | None:
+    def fake_advance(path: Path, state: Any) -> float | None:
         calls.append(path)
+        state.file_id = (0, 0)  # a completed read
         return float(path.stat().st_size)
 
-    monkeypatch.setattr(forwarder, "compute_transcript_cumulative_cost", fake_compute)
+    monkeypatch.setattr(forwarder, "advance_transcript_cumulative_cost", fake_advance)
     cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
     path = tmp_path / "t.jsonl"
     path.write_text("abc", encoding="utf-8")  # 3 bytes
@@ -383,10 +384,10 @@ def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(
 
     per_path_cost = {parent: 0.10, sub_path: 0.55}
 
-    def fake_compute(path: Path, *, include_sidechains: bool) -> float | None:
+    def fake_advance(path: Path, state: object) -> float | None:
         return per_path_cost.get(path)
 
-    monkeypatch.setattr(forwarder, "compute_transcript_cumulative_cost", fake_compute)
+    monkeypatch.setattr(forwarder, "advance_transcript_cumulative_cost", fake_advance)
     entries = [
         forwarder.SubagentEntry(subagent_id="aaa", child_conversation_id="conv_child"),
         # No transcript on disk yet: unpriceable, so it has no estimate.

@@ -12909,6 +12909,70 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     assert cost == pytest.approx(110.0)
 
 
+def test_transcript_cost_advanced_by_growth_matches_a_full_read(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A running estimate equals a fresh full read after every append, cut and rewrite."""
+    from omnigent.llms.context_window import ModelPricing
+
+    priced_models = {"m"}
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    monkeypatch.setattr(claude_native_bridge, "_TRANSCRIPT_PRICING_MISS_TTL_S", 0.0)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    records = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="late", input_tokens=5, output_tokens=5, message_id="msg_L"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1, message_id="msg_B"),
+        _assistant_entry(
+            model="m", input_tokens=3, output_tokens=2, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=4, output_tokens=4, is_sidechain=True),
+        _assistant_entry(model="m", input_tokens=7, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=9),
+    ]
+    data = "".join(json.dumps(record) + "\n" for record in records).encode()
+    path = tmp_path / "transcript.jsonl"
+    path.write_bytes(b"")
+    state = claude_native_bridge.TranscriptCostState(include_sidechains=False)
+
+    def assert_matches_full_read() -> None:
+        expected = claude_native_bridge.compute_transcript_cumulative_cost(
+            path, include_sidechains=False
+        )
+        assert claude_native_bridge.advance_transcript_cumulative_cost(path, state) == expected
+
+    # Grow in uneven chunks, so some reads end inside a record.
+    for end in range(0, len(data) + 1, 37):
+        path.write_bytes(data[:end])
+        assert_matches_full_read()
+        if end > len(data) // 2:
+            priced_models.add("late")
+    path.write_bytes(data)
+    assert_matches_full_read()
+    # Replaced by a new file, truncated, then rewritten in place at a larger size.
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_bytes(data[: len(data) // 2] + data[: len(data) // 2])
+    replacement.replace(path)
+    assert_matches_full_read()
+    path.write_bytes(data[:100])
+    assert_matches_full_read()
+    with path.open("r+b") as handle:
+        handle.write(data[::-1][:50] + b"\n" + data)
+    assert_matches_full_read()
+    # Priced records rewritten past the leading bytes, then one appended.
+    path.write_bytes(data)
+    assert_matches_full_read()
+    cheaper = data.replace(b'"input_tokens": 7,', b'"input_tokens": 1,')
+    assert cheaper != data and cheaper[:300] == data[:300]
+    path.write_bytes(cheaper + json.dumps(records[2]).encode() + b"\n")
+    assert_matches_full_read()
+
+
 @pytest.mark.parametrize(
     "identities",
     [

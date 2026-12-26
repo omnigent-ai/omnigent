@@ -37,11 +37,12 @@ from omnigent.harnesses.claude_native.bridge import (
     HookReadResult,
     PaneSignals,
     ResumeCostBaseline,
+    TranscriptCostState,
     TranscriptReadResult,
     _display_text,
     _transcript_items_from_entry,
     _transcript_timestamp,
-    compute_transcript_cumulative_cost,
+    advance_transcript_cumulative_cost,
     inject_interrupt,
     read_active_session_id,
     read_bridge_id,
@@ -1171,17 +1172,20 @@ class _TranscriptCostCacheEntry:
     Cached cumulative-cost computation for one transcript file.
 
     The cost is recomputed only when the file's byte size changes, so the
-    forwarder doesn't re-parse an unchanged transcript on every (0.25s)
+    forwarder doesn't re-price an unchanged transcript on every (0.25s)
     poll. Append-only JSONL makes byte size a sound cache key.
 
     :param size: File size in bytes when ``cost_usd`` was computed,
         e.g. ``81920``.
     :param cost_usd: Cumulative USD cost computed from the transcript at
         that size, or ``None`` when nothing could be priced.
+    :param state: The running cost the next growth continues from, so only
+        appended records are priced.
     """
 
     size: int
     cost_usd: float | None
+    state: TranscriptCostState
 
 
 @dataclass
@@ -3765,12 +3769,11 @@ def _transcript_cost_size_cached(
     """
     Cumulative transcript cost, recomputed only when the file grows.
 
-    Wraps :func:`compute_transcript_cumulative_cost` with a per-process
-    size-keyed cache so an unchanged transcript isn't re-parsed every
-    poll. On a forwarder restart the cache starts empty and the first
-    call recomputes from the full file, so the estimate is correct across
-    restarts (unlike an in-memory running sum, which would lose the
-    pre-restart portion).
+    Wraps :func:`advance_transcript_cumulative_cost` with a per-process
+    size-keyed cache so an unchanged transcript isn't re-read every poll,
+    and a grown one prices only its appended records. On a forwarder
+    restart the cache starts empty and the first call prices the full
+    file, so the estimate stays correct across restarts.
 
     :param transcript_path: Transcript JSONL path.
     :param include_sidechains: Forwarded to
@@ -3789,10 +3792,17 @@ def _transcript_cost_size_cached(
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
-    cost = compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=include_sidechains
+    state = (
+        cached.state
+        if cached is not None
+        else TranscriptCostState(include_sidechains=include_sidechains)
     )
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost)
+    cost = advance_transcript_cumulative_cost(transcript_path, state)
+    if state.file_id is None:
+        # Missing or changing under the read: retry on the next poll even at this size.
+        cache.pop(transcript_path, None)
+    else:
+        cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, state=state)
     return cost
 
 
