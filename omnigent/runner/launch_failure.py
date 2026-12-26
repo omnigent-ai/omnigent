@@ -476,6 +476,11 @@ def is_model_endpoint_disabled_error(message: str) -> bool:
     return _MODEL_ENDPOINT_DISABLED.search(message) is not None
 
 
+# Provider rejections can wrap the context error in an API error or JSON envelope.
+_CONTEXT_WINDOW_OVERFLOW = re.compile(
+    r"prompt is too long:\s[^\n]{0,160}?(?:context window|tokens?\b|maximum)", re.IGNORECASE
+)
+
 # Match Claude Code's raw output limit, the bridge's guidance, or the forwarder's fallback.
 # Anchor CLI forms so assistant explanations quoting them stay generic.
 _OUTPUT_LIMIT_ERROR = re.compile(
@@ -572,6 +577,8 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "context_length_exceeded"
     if _OUTPUT_LIMIT_ERROR.search(message):
         return "output_limit_exceeded"
+    if _CONTEXT_WINDOW_OVERFLOW.search(message):
+        return "context_length_exceeded"
     status_match = _NATIVE_ERROR_HTTP_STATUS.search(message)
     status = status_match.group(1) if status_match else None
     if status in {"401", "403"}:
@@ -594,10 +601,11 @@ def turn_error_display_message(code: str, message: str) -> str:
 
     The limit-only gateway wording is replaced with the context-overflow guidance. The
     sized rejection keeps its text, which the UI shows with its byte counts.
+    Model context-window rejections get guidance specific to the model limit.
 
     :param code: Classified error code, e.g. ``"context_length_exceeded"``.
     :param message: Raw harness error text.
-    :returns: The guidance for a limit-only request-size rejection, else ``message``.
+    :returns: Guidance for a recognized overflow, else ``message``.
     """
     if (
         code == "context_length_exceeded"
@@ -605,6 +613,15 @@ def turn_error_display_message(code: str, message: str) -> str:
         and is_request_size_rejection(message)
     ):
         return REQUEST_SIZE_OVERFLOW_GUIDANCE
+    if (
+        code == "context_length_exceeded"
+        and detect_request_size_overflow(message) is None
+        and _CONTEXT_WINDOW_OVERFLOW.search(message)
+    ):
+        return (
+            "Context limit reached — this conversation exceeds the model's context window. "
+            "Compact the conversation or start a new session to continue."
+        )
     if code == "model_endpoint_disabled":
         return "The selected model endpoint is disabled because its configured rate limit is 0."
     return message
