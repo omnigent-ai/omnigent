@@ -1126,9 +1126,10 @@ class ConversationStore(ABC):
         """
         Start work that may outlive the request that started it.
 
-        Call it while that request is still in flight. A store whose calls
+        When called from a request, call before it ends. A store whose calls
         depend on per-request state can override it so the task keeps that
-        state after the request ends.
+        state after the request ends. Overrides must also support callers
+        without request state.
 
         :param coroutine: The work to run.
         :param name: Task name, e.g. ``"continue-conv_abc123"``.

@@ -45,7 +45,6 @@ from omnigent.entities.conversation import (
     FunctionCallOutputData,
     NewConversationItem,
 )
-from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
     _harness_parked_elicitations,
     _ParkedHarnessElicitation,
@@ -53,6 +52,7 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.routes import sessions as sessions_route
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.conversation_store import RequestScopedStore
+from tests.server.helpers import start_session_stream_collector
 
 SESSION = "conv_test"
 
@@ -110,36 +110,41 @@ async def test_deferred_clear_keeps_its_request_state_until_it_ends(
 ) -> None:
     """
     The clear holds the state of the request that scheduled it, so it still reaches the
-    parent's stream after that request has ended. The state closes when the clear ends,
-    also when the clear is cancelled before its first step.
+    child's and the parent's streams after that request has ended. The state closes when
+    the clear ends, also when the clear is cancelled before its first step.
     """
     store = RequestScopedStore(db_uri)
     parent = store.create_conversation()
     child = store.create_conversation(parent_conversation_id=parent.id)
-    published: list[tuple[str, dict[str, Any]]] = []
-    monkeypatch.setattr(
-        session_stream,
-        "publish",
-        lambda session_id, event, **_kwargs: published.append((session_id, event)),
-    )
     monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
-    before = set(sessions_route._deferred_elicitation_clear_tasks)
-    with store.request() as state:
-        sessions_route._schedule_deferred_elicitation_clear(child.id, "e_store", store)
-        [clear] = sessions_route._deferred_elicitation_clear_tasks - before
-        if cancelled:
-            clear.cancel()
-    assert state.holders == 1, "the request has ended; only the clear holds its state"
+    child_events = await start_session_stream_collector(child.id)
+    parent_events = await start_session_stream_collector(parent.id)
+    try:
+        before = set(sessions_route._deferred_elicitation_clear_tasks)
+        with store.request() as state:
+            sessions_route._schedule_deferred_elicitation_clear(child.id, "e_store", store)
+            [clear] = sessions_route._deferred_elicitation_clear_tasks - before
+            if cancelled:
+                clear.cancel()
+        assert state.holders == 1, "the request has ended; only the clear holds its state"
 
-    with contextlib.suppress(asyncio.CancelledError):
-        await clear
-    assert state.holders == 0
-    resolved = {
-        "type": "response.elicitation_resolved",
-        "elicitation_id": "e_store",
-        "reason": "unanswered",
-    }
-    assert published == ([] if cancelled else [(child.id, resolved), (parent.id, resolved)])
+        with contextlib.suppress(asyncio.CancelledError):
+            await clear
+        assert state.holders == 0
+        if cancelled:
+            await child_events.assert_no_event(within=0.2)
+            await parent_events.assert_no_event(within=0.2)
+        else:
+            resolved = {
+                "type": "response.elicitation_resolved",
+                "elicitation_id": "e_store",
+                "reason": "unanswered",
+            }
+            assert await child_events.next_event() == resolved
+            assert await parent_events.next_event() == resolved
+    finally:
+        await child_events.stop()
+        await parent_events.stop()
 
 
 @pytest.fixture(autouse=True)
