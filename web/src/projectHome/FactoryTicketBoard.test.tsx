@@ -8872,6 +8872,67 @@ describe("Factory board under a rate limit", () => {
     expect(readStateReads()).toBeGreaterThan(readsBeforeRefresh);
   }, 15_000);
 
+  it("keeps a recovered marker when a lane reload from inside the window lands after it", async () => {
+    let refuseSummary = false;
+    let ticketRead = false;
+    let holdTickets = false;
+    let releaseTickets: () => void = () => {};
+    const ticketsHeld = new Promise<void>((resolve) => {
+      releaseTickets = resolve;
+    });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: async (_method, path, _body, url) => {
+        if (refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`)
+          return [429, refused, { "Retry-After": "2" }];
+        const openStage = url.searchParams.get("stage_id") === "open";
+        if (holdTickets && openStage && path === `/v1/projects/${PROJECT_ID}/tickets`)
+          await ticketsHeld;
+        if (ticketRead && openStage && path === `/v1/projects/${PROJECT_ID}/read-state`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    const client = renderHome(true, "/projects/Payments", { banner: true });
+    const lane = await screen.findByRole("region", { name: "Open" });
+    const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
+    await waitFor(() => expect(marker()).toHaveAttribute("data-unread"));
+
+    refuseSummary = true;
+    await act(async () => {
+      await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("summary") });
+    });
+    await waitFor(() => expect(rateLimitRemainingMs()).toBeGreaterThan(0));
+    refuseSummary = false;
+
+    // The lanes reload inside the window, but their tickets arrive only after the recovery.
+    ticketRead = true;
+    holdTickets = true;
+    act(() => {
+      void client.invalidateQueries({ predicate: (query) => query.queryKey.includes("lane") });
+    });
+    await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"), { timeout: 5_000 });
+
+    // The reload's markers were cached before the recovery; the recovered ones win.
+    act(() => releaseTickets());
+    const settledCard = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+    await waitFor(() =>
+      expect(client.isFetching({ predicate: (query) => query.queryKey.includes("lane") })).toBe(0),
+    );
+    expect(
+      within(settledCard.parentElement!).getByTestId("factory-card-comments"),
+    ).not.toHaveAttribute("data-unread");
+  }, 15_000);
+
   it("reads a page's markers again once the rate-limit window ends", async () => {
     // Another panel's refused request opens a one-second window before this board loads,
     // so the first page has no cached markers to show.

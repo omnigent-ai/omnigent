@@ -2287,10 +2287,10 @@ function TicketLane({
   ): Promise<{ data: TicketReadState[]; deferred: boolean }> => {
     const pending = JSON.stringify([laneKeyText, cursor]);
     if (rateLimitRemainingMs() > 0) {
-      // Cached markers can go stale during the window, so the recovery reads them again.
+      // Cached markers can go stale during the window, so the recovery reads them again,
+      // and the page takes whatever is cached once its tickets load.
       unreadPages.current.add(pending);
-      if (cached !== undefined) return Promise.resolve({ data: cached, deferred: false });
-      return Promise.resolve({ data: [], deferred: true });
+      return Promise.resolve({ data: cached ?? [], deferred: true });
     }
     return getReadState(projectId, stage.id, cursor).then(
       (page) => {
@@ -2381,7 +2381,7 @@ function TicketLane({
       signal.throwIfAborted();
       // A deferred read takes what the window-end recovery stored while the tickets loaded.
       const markers = reads.deferred
-        ? (queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey] ?? [])
+        ? (queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey] ?? cachedReads ?? [])
         : reads.data;
       if (!reads.deferred && reads.data.length > 0 && reads.data !== cachedReads) {
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
