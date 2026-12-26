@@ -65,9 +65,11 @@ from omnigent.factory.role_agents import (
     split_agent_reference,
 )
 from omnigent.factory.role_launch import (
+    ACP_ROLE_DEFAULT_MODES,
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
     factory_default_launch_args,
+    role_acp_permission_modes,
     role_create_permission_args,
     role_permission_args,
 )
@@ -466,6 +468,8 @@ class _RoleAgents:
             ):
                 return unknown
             view["effective_harness"] = harness
+            if harness in ACP_ROLE_DEFAULT_MODES:
+                return self._acp_permission_view(view, harness, settings, spec, owner=owner)
             modes = PERMISSION_LAUNCH_ARGS.get(harness or "", {})
             if spec is None and harness is None:
                 modes = {
@@ -521,6 +525,29 @@ class _RoleAgents:
         except Exception:
             _logger.exception("Could not resolve permission display for role %s", identity.id)
             return unknown
+        return view
+
+    @staticmethod
+    def _acp_permission_view(
+        view: dict[str, Any],
+        harness: str,
+        settings: Mapping[str, Any],
+        spec: AgentSpec | None,
+        *,
+        owner: bool,
+    ) -> dict[str, Any]:
+        """An ACP role's modes: its session's mode is a label, so each mode that asks is offered.
+
+        With none saved, the spec's mode applies whatever its harness, as the ACP spawn env
+        reads it, else Factory's default.
+        """
+        offered = role_acp_permission_modes(harness)
+        view["available_permission_modes"] = offered if spec is not None or owner else []
+        if spec is None:
+            return view
+        mode = settings.get("permission_mode") or spec.executor.config.get("permission_mode")
+        mode = ACP_ROLE_DEFAULT_MODES[harness] if mode is None else mode
+        view["effective_permission_mode"] = mode if mode in offered else None
         return view
 
 

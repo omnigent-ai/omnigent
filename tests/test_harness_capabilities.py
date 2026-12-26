@@ -134,9 +134,9 @@ def test_workspace_trust_preanswered_is_emitted_only_when_true() -> None:
 def test_factory_role_modes_match_role_launch_defaults() -> None:
     # The web offers a role's modes from these, and role launch applies the defaults,
     # so the two can't disagree. claude-sdk runs roles without a launch mode.
-    from omnigent.factory.role_launch import _DEFAULT_MODES
+    from omnigent.factory.role_launch import _DEFAULT_MODES, ACP_ROLE_DEFAULT_MODES
 
-    assert hp.factory_role_modes() == _DEFAULT_MODES
+    assert hp.factory_role_modes() == {**_DEFAULT_MODES, **ACP_ROLE_DEFAULT_MODES}
     assert harness_capabilities()["claude-sdk"].factory_role_mode is None
     assert harness_capabilities()["pi-native"].elicitation is Elicitation.HOOK
 

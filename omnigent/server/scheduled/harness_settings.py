@@ -187,11 +187,15 @@ async def role_source_launch_options(
     """
     from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
     from omnigent.factory.role_launch import (
+        ACP_ROLE_DEFAULT_MODES,
         require_role_labels,
+        role_acp_mode,
+        role_create_permission_args,
         role_permission_args,
         role_relaunch_args,
         role_requires_approval,
     )
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
     from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 
     if not role_requires_approval(source.labels):
@@ -229,6 +233,18 @@ async def role_source_launch_options(
             if canonical == args:
                 labels[label] = mode
                 break
+    if harness in ACP_ROLE_DEFAULT_MODES:
+        # An ACP run's mode is a label; a source copy keeps its source's.
+        if preserve_source_permissions:
+            mode = source.labels.get(ACP_PERMISSION_MODE_LABEL_KEY)
+        elif permission_mode is not None:
+            role_create_permission_args(harness, permission_mode)
+            mode = permission_mode
+        else:
+            mode = None
+        acp_mode = role_acp_mode(harness, mode, spec)
+        if acp_mode is not None:
+            labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_mode
     return args, labels
 
 

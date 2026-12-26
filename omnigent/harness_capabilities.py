@@ -154,10 +154,11 @@ class HarnessCapabilities:
         trust prompt at launch, so the web UI can show a folder-trust notice
         instead of leaving the prompt to the user. Emitted only when ``True``.
         ``None`` makes no claim.
-    :param factory_role_mode: The permission mode a Factory role's native session
-        launches in by default, e.g. ``"ask"`` for Pi; ``None`` when the harness has
-        none. It describes native launches only: a harness that isn't native, such as
-        ``claude-sdk``, takes no launch mode and can still run a role.
+    :param factory_role_mode: The permission mode a Factory role's session starts in
+        by default, e.g. ``"ask"`` for Pi; ``None`` when the harness has none. Native
+        harnesses take it as launch args and ACP harnesses with modes, such as
+        ``antigravity-acp``, as the session's ACP mode. Another harness, such as
+        ``claude-sdk``, takes no mode and can still run a role.
     """
 
     integration_mode: IntegrationMode

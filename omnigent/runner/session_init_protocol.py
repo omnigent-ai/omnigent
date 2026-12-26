@@ -46,6 +46,9 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Recorded cost of this session alone, excluding sessions it spawned; a
     # native harness resumes its running cost total from it.
     own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # The ACP permission mode chosen at create, e.g. "acceptEdits". Only the server fills
+    # it; older servers leave it out, and the runner then uses the agent spec's mode.
+    acp_permission_mode: str | None = None
 
 
 def _own_cost_usd(conversation: Conversation) -> float | None:
@@ -179,8 +182,19 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     snapshot = envelope.get("snapshot")
     if not isinstance(snapshot, dict):
         return payload
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        acp_permission_init_mode,
+    )
+
     labels = dict(snapshot.get("labels", {}))
     labels.update(launch.permission_labels or {})
+    acp_mode: dict[str, str | None] = {}
+    if ACP_PERMISSION_MODE_LABEL_KEY in (launch.permission_labels or {}):
+        # The runner reads the ACP mode from this field, not the labels.
+        acp_mode["acp_permission_mode"] = acp_permission_init_mode(
+            labels, snapshot.get("harness_override")
+        )
     if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
@@ -194,6 +208,7 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
             "snapshot": {
                 **snapshot,
                 "labels": labels,
+                **acp_mode,
                 **(
                     {"terminal_launch_args": launch.permission_launch_args}
                     if launch.permission_launch_args is not None
@@ -233,6 +248,7 @@ def build_runner_session_init_payload(
         this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
+    from omnigent.native.permission_modes import acp_permission_init_mode
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
@@ -286,6 +302,9 @@ def build_runner_session_init_payload(
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
             own_cost_usd=_own_cost_usd(conversation),
+            acp_permission_mode=acp_permission_init_mode(
+                conversation.labels, conversation.harness_override
+            ),
         ),
     )
     return {

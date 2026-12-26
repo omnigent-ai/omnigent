@@ -41,12 +41,13 @@ from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.debug_logging import debug_event
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.harness_plugins import missing_install_packages
+from omnigent.harness_plugins import missing_install_packages, model_env_keys
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODES,
     CLAUDE_PREAPPROVED_MODES,
     GENIE_PERMISSION_MODE_ENV,
     claude_sdk_permission_mode,
@@ -536,17 +537,20 @@ def _permission_identity(harness: str, env: Mapping[str, str]) -> tuple[str | No
 
     Genie reads its permission mode, and whether the session is an automation's (which
     decides whether Approve for me without a reviewer asks or refuses), once at spawn.
+    An ACP harness with session modes reads its mode once at spawn too.
 
     :param harness: Canonical harness name, e.g. ``"genie"``.
     :param env: The spawn env, read over this process's own, e.g. a turn's env.
     :returns: ``(mode, unattended)``, e.g. ``("approve-for-me", True)``.
     """
-    if harness != "genie":
-        return None
 
     def read(key: str) -> str | None:
         return env.get(key, os.environ.get(key))
 
+    if harness in ACP_PERMISSION_MODES:
+        return read("HARNESS_ACP_PERMISSION_MODE"), False
+    if harness != "genie":
+        return None
     return read(GENIE_PERMISSION_MODE_ENV), read(EXECUTION_SOURCE_ENV_VAR) == "automation"
 
 
@@ -561,12 +565,18 @@ def _model_env_key(harness: str) -> str:
     :param harness: Canonical harness name, e.g. ``"claude-sdk"`` or
         ``"codex"``.
     :returns: The env-var key, e.g. ``"HARNESS_CLAUDE_SDK_MODEL"`` for
-        ``"claude-sdk"`` or ``"HARNESS_CODEX_MODEL"`` for ``"codex"``.
+        ``"claude-sdk"`` or ``"HARNESS_CODEX_MODEL"`` for ``"codex"``. A
+        registered key wins, since builtin ACP rows share ``HARNESS_ACP_MODEL``.
     """
-    return f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
+    return model_env_keys().get(harness) or f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
 
 
 _LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})
+# Builtin ACP rows that switch models over ACP keep their process on a pick and
+# restart only when their startup config, including the default model, changes.
+_LIVE_MODEL_ACP_ROWS = frozenset(
+    name for name, row in ACP_CLI_HARNESSES.items() if row.forwards_model
+)
 
 
 def _acp_startup_config(env: dict[str, str] | None) -> dict[str, str]:
@@ -977,8 +987,8 @@ class HarnessProcessManager:
                 and (identity := _permission_identity(harness, env)) is not None
                 and entry.permission_identity != identity
             ):
-                # Genie reads these once at spawn, so a turn with another mode, or one an
-                # automation now runs, respawns.
+                # Genie and ACP read these once at spawn, so a turn with another mode, or
+                # one an automation now runs, respawns.
                 _logger.info(
                     "permission mode changed for conversation %s; respawning",
                     conversation_id,
@@ -997,7 +1007,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_policy_change"
             elif (
                 entry is not None
-                and harness == "acp"
+                and (harness == "acp" or harness in _LIVE_MODEL_ACP_ROWS)
                 and env is not None
                 and entry.acp_config != _acp_startup_config(env)
             ):
@@ -1008,6 +1018,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_agent_switch"
             elif entry is not None and not (
                 harness in _LIVE_MODEL_CONFIG_HARNESSES
+                or harness in _LIVE_MODEL_ACP_ROWS
                 or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
             ):
                 # Most harnesses bake the model into the subprocess env. A
@@ -1522,7 +1533,11 @@ class HarnessProcessManager:
                 # triggers a respawn in ``get_client`` — the model is a fixed
                 # process env var, not re-read per turn.
                 model=(env or {}).get(_model_env_key(harness)),
-                acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                acp_config=(
+                    _acp_startup_config(env)
+                    if harness == "acp" or harness in _LIVE_MODEL_ACP_ROWS
+                    else None
+                ),
                 os_env_config=effective_env.get(_os_env_key(harness)),
                 claude_sdk_preapproved=harness == "claude-sdk"
                 and claude_sdk_permission_mode(effective_env) in CLAUDE_PREAPPROVED_MODES,
