@@ -362,15 +362,9 @@ def prepare_prompt_answer(
     sessions = factory.conversation_store
     if project_id is None or sessions is None:
         raise _refusal("The router's source session is unavailable")
-    canonical, target, ancestry = _answer_target(factory, project_id, answer)
-    try:
-        _route(request.app, target, ancestry, canonical, allow_remote=True)
-    except _DeliveryRefusal as exc:
-        return PreparedPromptAnswer(answer, None, target, ancestry, exc.reply)
     project = _require_project(factory, factory.project(project_id, refresh_gate=False))
     identities: dict[str, ProjectIdentity | None] = {}
-    eligible = _role_ancestry(factory, project, target, ancestry, identities)
-    source = ancestry.get(source_id) or sessions.get_conversation(source_id)
+    source = sessions.get_conversation(source_id)
     if source is None or source.project_id != project.id:
         raise _refusal("The router's source session is unavailable")
     caller = agent_caller(
@@ -392,6 +386,12 @@ def prepare_prompt_answer(
         conversation=source,
         identities=identities,
     )
+    canonical, target, ancestry = _answer_target(factory, project_id, answer)
+    try:
+        _route(request.app, target, ancestry, canonical, allow_remote=True)
+    except _DeliveryRefusal as exc:
+        return PreparedPromptAnswer(answer, None, target, ancestry, exc.reply)
+    eligible = _role_ancestry(factory, project, target, ancestry, identities)
     _evidence(factory, caller, canonical, eligible)
     found = pending_elicitations.lookup(canonical.elicitation_id, conversation_id=target.id)
     if found is not None:
@@ -572,7 +572,7 @@ async def _receive_prompt_answer(
     )
     # Generations and audit IDs correlate records; they confer no router authority.
     # Reserve the cited comment on its own ticket using the existing event primary key.
-    # An uncertain first attempt also reserves it: a second prompt must get a fresh OK.
+    # Unknown or accepted delivery keeps the reservation; definite failures release it.
     answer_id = (
         uuid.uuid5(
             uuid.NAMESPACE_URL,
@@ -669,7 +669,7 @@ async def _receive_prompt_answer(
             factory.tickets.finish_prompt_answer,
             caller.project.id,
             destinations,
-            answer_id,
+            written[0][1].id,
             outcome,
         )
         for _ticket, event in written:
