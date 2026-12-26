@@ -455,3 +455,15 @@ def sign_in_next_step(agent: str) -> str:
         f"Open the sign-in link and sign in. {agent} continues on its own once the "
         f"sign-in completes{SIGN_IN_RESEND_STEP}"
     )
+
+
+class LauncherSignInPending(RuntimeError):
+    """Startup gave up while the launcher wrapping the agent still showed a sign-in prompt.
+
+    :param message: Diagnostic text for the runner log, e.g. the readiness timeout.
+    :param waited_seconds: How long startup waited for the agent, e.g. ``60.0``.
+    """
+
+    def __init__(self, message: str, *, waited_seconds: float) -> None:
+        super().__init__(message)
+        self.waited_seconds = waited_seconds

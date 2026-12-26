@@ -9771,6 +9771,8 @@ def _native_terminal_start_error_payload(
         JSON error responses. Known actionable configuration errors surface
         their safe message directly; other causes point to the runner log.
     """
+    from omnigent.harnesses.diagnostics import LauncherSignInPending
+
     error_id = f"err_{uuid.uuid4().hex}"
     lifecycle_code = (
         exc.code
@@ -9786,7 +9788,12 @@ def _native_terminal_start_error_payload(
         runtime=runtime_name,
         code=ErrorCode.HARNESS_NOT_CONFIGURED
         if configuration_message is not None
-        else lifecycle_code or _NATIVE_TERMINAL_START_FAILED_CODE,
+        else lifecycle_code
+        or (
+            "databricks_sign_in_pending"
+            if isinstance(exc, LauncherSignInPending)
+            else _NATIVE_TERMINAL_START_FAILED_CODE
+        ),
         exception_type=type(exc).__name__,
         exception_cause_type=type(exc.__cause__).__name__ if exc.__cause__ is not None else None,
         cause_code=exc.code if isinstance(exc, OmnigentError) else None,
@@ -9867,6 +9874,25 @@ def _native_terminal_start_error_payload(
             "code": ErrorCode.SESSION_AGENT_MISSING,
             "error_id": error_id,
             "message": f"{SESSION_AGENT_MISSING_MESSAGE} Error ID: {error_id}.",
+        }
+    if isinstance(exc, LauncherSignInPending):
+        _logger.warning(
+            "Native %s terminal start gave up on a launcher sign-in; error_id=%s: %s",
+            runtime_name,
+            error_id,
+            exc,
+            extra=extra,
+        )
+        # The launcher is stopped with the start, so its sign-in address is stale.
+        return {
+            "code": "databricks_sign_in_pending",
+            "error_id": error_id,
+            "title": f"{runtime_name} can't start until you sign in to Databricks",
+            "message": (
+                f"{runtime_name}'s launcher waited {exc.waited_seconds:g}s for a sign-in "
+                "that didn't finish, so it was stopped. Send your message again and finish "
+                f"the sign-in it starts. Error ID: {error_id}."
+            ),
         }
     if _is_rate_limited(exc):
         _logger.warning(

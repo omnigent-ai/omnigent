@@ -91,6 +91,7 @@ from omnigent.harnesses.codex_native.stderr_diagnostics import (
 from omnigent.harnesses.codex_native.timeouts import (
     APP_SERVER_READY_TIMEOUT_SECONDS as _APP_SERVER_READY_TIMEOUT_SECONDS,
 )
+from omnigent.harnesses.diagnostics import LauncherSignInPending, detect_sign_in_prompt
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import subprocess_exited
 from omnigent.inner.codex_executor import (
@@ -3501,6 +3502,8 @@ class CodexNativeAppServer:
         :raises CodexAppServerSilentStartTimeout: If the budget expires while
             the process is still alive and never initialized; ``start()``
             respawns it once.
+        :raises LauncherSignInPending: If the budget expires while a launcher
+            wrapping the app-server still shows a sign-in prompt.
         :raises CodexModelProviderMissingError: If the app-server exits because
             its config selects an undefined model provider.
         :raises _CodexAppServerStartupResourceUnavailable: If initialization
@@ -3561,8 +3564,13 @@ class CodexNativeAppServer:
             f"Timed out after {_APP_SERVER_READY_TIMEOUT_SECONDS:g}s waiting for the "
             f"Codex app-server at {target}: {last_error}; stderr={detail}"
         )
-        # Still running but never initialized: start() can respawn it once.
         if self.proc is not None and self.proc.returncode is None:
+            # Not respawned: every launcher run starts another sign-in.
+            if detect_sign_in_prompt("\n".join(self.recent_stderr or [])) is not None:
+                raise LauncherSignInPending(
+                    message, waited_seconds=_APP_SERVER_READY_TIMEOUT_SECONDS
+                )
+            # Still running but never initialized: start() can respawn it once.
             recent_stderr_bytes = sum(
                 len(line.encode("utf-8")) for line in (self.recent_stderr or [])
             )
