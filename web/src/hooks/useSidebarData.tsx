@@ -317,10 +317,11 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const { fetchNextPage: fetchSharedPage } = shared;
   const fetchNextPage = useCallback(async () => {
     // A load is one action, even when both scopes have another page.
-    await Promise.allSettled([
+    const loads = await Promise.allSettled([
       ...(mine.hasNextPage ? [fetchMinePage()] : []),
       ...(sharedActive && shared.hasNextPage ? [fetchSharedPage()] : []),
     ]);
+    return { isError: loads.some((load) => load.status === "rejected") };
   }, [mine.hasNextPage, fetchMinePage, sharedActive, shared.hasNextPage, fetchSharedPage]);
   const mixedData = useMemo(
     () =>
