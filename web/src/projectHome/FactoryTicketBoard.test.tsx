@@ -5749,9 +5749,61 @@ describe("Set up my project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
-    expect(await screen.findByRole("note", { name: "Project mandate" })).toHaveTextContent(
-      "No mandate yet. The team has no instructions.",
+    expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+      "Setup in progress in the Lead’s chat.",
     );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+  });
+
+  it.each([
+    { state: "setup has gone out with no mandate", step: "send", button: null },
+    { state: "a proposal arrives during setup", step: "propose", button: "Review" },
+    { state: "the prompt goes without setup running", step: "add role", button: "Write a mandate" },
+  ] as const)("shows the right prompt above the board once $state", async ({ step, button }) => {
+    let proposals: Record<string, unknown>[] = [];
+    let roles: Record<string, unknown>[] = [];
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+          return [200, { items: proposals, next_cursor: null }];
+        return serveRoster(...roles)(method, path) ?? leadChat(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    if (step === "add role") {
+      // The team grows outside setup, so the prompt goes with no run ever sent.
+      roles = [{ id: "builder", name: "Builder" }];
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+    } else {
+      fireEvent.click(setUp);
+      await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+      expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+        "Setup in progress in the Lead’s chat.",
+      );
+      if (step === "propose") {
+        proposals = [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }];
+        await act(() =>
+          client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+        );
+      }
+    }
+    if (button === null) {
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Write a mandate" })).toBeNull();
+      return;
+    }
+    const banner = await screen.findByRole("note", { name: "Project mandate" });
+    expect(within(banner).getByRole("button", { name: button })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
   });
 
   it.each([
