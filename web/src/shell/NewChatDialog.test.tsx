@@ -178,7 +178,7 @@ import {
 import { writeHideUnconfiguredHarnesses } from "@/lib/harnessVisibilityPreferences";
 import { writeLastHarness } from "@/lib/harnessPreferences";
 import { readHarnessOptions, writeHarnessOption } from "@/lib/modePreferences";
-import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
+import { NATIVE_CODING_AGENTS, sdkCodingAgentIdFor } from "@/lib/nativeCodingAgents";
 import {
   getNewChatPickerCacheKey,
   readNewChatPermissionCache,
@@ -7592,6 +7592,33 @@ describe("NewChatLandingScreen", () => {
     expect(labels["omnigent.codex_native.bypass_sandbox"]).toBe("1");
     // The native wrapper labels still ride alongside it.
     expect(labels["omnigent.wrapper"]).toBe("codex-native-ui");
+  });
+
+  it("keeps the approval pick, but not Plan mode, when Codex runs through the SDK", async () => {
+    const agents = useAvailableAgentsMock().data!;
+    useAvailableAgentsMock.mockReturnValue({
+      data: agents.map((agent) => ({ ...agent, builtin: true })),
+    } as unknown as ReturnType<typeof useAvailableAgents>);
+    authenticatedFetchMock.mockImplementation(async (url) =>
+      Response.json(String(url).includes("coding-agent-mode") ? { mode: "sdk" } : { id: "conv" }),
+    );
+    renderLanding({ coding_agent_mode: true, features: { codex_plan_at_launch: true } });
+    selectAgent("a2");
+    pickPermissionOption("read-only");
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Add" }), { button: 0 });
+    await waitFor(() =>
+      expect(screen.getByTestId("composer-plan-action")).toHaveAttribute("aria-disabled", "true"),
+    );
+    closeMenu();
+    const { body } = await submitAndReadBody();
+    expect(body.agent_id).toBe(sdkCodingAgentIdFor({ ...agents[1], builtin: true }));
+    expect(body.labels).not.toHaveProperty(["omnigent.wrapper"]);
+    expect(body.terminal_launch_args).toEqual([
+      "--sandbox",
+      "read-only",
+      "--ask-for-approval",
+      "on-request",
+    ]);
   });
 
   it.each([true, false])("requires server support for Codex Plan (%s)", async (supported) => {

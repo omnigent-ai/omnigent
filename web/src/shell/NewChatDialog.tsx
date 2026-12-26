@@ -344,8 +344,9 @@ import {
   nativeCodingAgentForAvailableAgent,
   nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
+  sdkCodingAgentIdFor,
 } from "@/lib/nativeCodingAgents";
-import { useSdkCodingAgentId } from "@/lib/codingAgentModeApi";
+import { useCodingAgentMode, useSdkCodingAgentId } from "@/lib/codingAgentModeApi";
 import {
   workspaceTrustDisclosureCopy,
   workspaceTrustFolderKey,
@@ -2853,6 +2854,8 @@ function NewChatLandingContent({
     [agentList],
   );
   const resolveSdkCodingAgentId = useSdkCodingAgentId();
+  const codingAgentsUseSdk =
+    useCodingAgentMode(info !== "loading" && info.coding_agent_mode === true).data === "sdk";
 
   // "Create custom agent" dialog state and pending bundle. When the user
   // creates a custom agent via the dialog, the bundle input is stored
@@ -5258,10 +5261,13 @@ function NewChatLandingContent({
   // Unsaved custom agents launch through the host runners route, which cannot
   // refuse a host too old to start Codex in Plan mode.
   const codexPlanLaunchEnabled = isFeatureEnabled(info, "codex_plan_at_launch");
+  const codexUsesSdk =
+    codingAgentsUseSdk && !siblingSource && sdkCodingAgentIdFor(selectedAgent) !== undefined;
   const codexPlanModeSelectable =
     codexPlanLaunchEnabled &&
     !smartRoutingHarnessSelected &&
     selectedNativeHarness === "codex-native" &&
+    !codexUsesSdk &&
     effectiveAgentId !== PENDING_AGENT_ID;
   const toggleCodexPlanMode = codexPlanModeSelectable
     ? () => setCodexPlanMode((armed) => !armed)
@@ -7278,7 +7284,7 @@ function NewChatLandingContent({
       const nativeLabels = sdkCodingAgent ? null : nativeWrapperLabelsForAgent(agent);
       const agentSupportsPermissionMode = nativeAgentHasCapability(agent, "permissionMode");
       const agentSupportsApprovalMode =
-        (!sdkCodingAgent && nativeAgentHasCapability(agent, "approvalMode")) || isGenieAgent;
+        nativeAgentHasCapability(agent, "approvalMode") || isGenieAgent;
       const agentSupportsCursorMode = nativeAgentHasCapability(agent, "cursorMode");
       const agentSupportsAgySkip = nativeAgentHasCapability(agent, "skipPermissions");
       const agentSupportsDevinPermission = nativeAgentHasCapability(agent, "devinPermission");
@@ -8855,7 +8861,9 @@ function NewChatLandingContent({
                                 ? "This server does not support starting Codex in Plan mode"
                                 : effectiveAgentId === PENDING_AGENT_ID
                                   ? "Turn Plan mode on after this custom agent's session starts"
-                                  : undefined
+                                  : codexUsesSdk
+                                    ? "Codex can't start in Plan mode through the SDK yet"
+                                    : undefined
                               : undefined
                           }
                           projects={projectList ?? []}

@@ -2312,7 +2312,7 @@ _SDK_CODING_AGENTS: dict[str, dict[str, str]] = {
         "permission_mode": "default",
         "system_prompt_preset": "claude_code",
     },
-    "codex-sdk": {"harness": "codex"},
+    "codex-sdk": {"harness": "codex", "permission_mode": "default"},
 }
 
 

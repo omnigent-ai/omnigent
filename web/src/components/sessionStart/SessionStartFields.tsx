@@ -428,14 +428,10 @@ export function useSessionStart(scope: string) {
                 : undefined,
             }
           : { hostId: hostId ?? undefined, workspace: workspacePath ?? undefined }),
-        labels: sdkAgentId
-          ? {}
-          : {
-              ...nativeWrapperLabelsForAgent(agent),
-              ...(runConfig.codexBypassSandbox
-                ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" }
-                : {}),
-            },
+        labels: {
+          ...(sdkAgentId ? {} : nativeWrapperLabelsForAgent(agent)),
+          ...(runConfig.codexBypassSandbox ? { [CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY]: "1" } : {}),
+        },
         terminalLaunchArgs: runConfig.terminalLaunchArgs?.length
           ? runConfig.terminalLaunchArgs
           : undefined,
