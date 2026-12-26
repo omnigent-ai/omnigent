@@ -1,6 +1,6 @@
 // Guards which plain-output text reads as a file path for Copy path, and which keeps the native menu.
 import { describe, expect, it } from "vitest";
-import { isOutputFilePath, outputFilePathAtOffset } from "./outputFilePath";
+import { isOutputFilePath, outputFilePathAtOffset, outputFilePathsInLine } from "./outputFilePath";
 
 describe("outputFilePathAtOffset", () => {
   it.each([
@@ -13,6 +13,8 @@ describe("outputFilePathAtOffset", () => {
     ["Set .gitignore", ".gitignore"],
     ['Wrote "/tmp/Design Notes.md" successfully', "/tmp/Design Notes.md"],
     ["Read 'docs/Design Notes.md:12'", "docs/Design Notes.md:12"],
+    // An apostrophe earlier in the line doesn't pair with the path's opening quote.
+    ["It's in 'docs/Design Notes.md' now", "docs/Design Notes.md"],
     // A sentence's closing mark isn't part of an unquoted path.
     ["Can you check /var/log/app.log?", "/var/log/app.log"],
     ["Saved to /tmp/report.pdf!", "/tmp/report.pdf"],
@@ -125,5 +127,35 @@ describe("isOutputFilePath", () => {
     ["/Users/me/My Project/src/app.ts", true],
   ])("recognizes %s as a path: %s", (text, expected) => {
     expect(isOutputFilePath(text)).toBe(expected);
+  });
+});
+
+describe("outputFilePathsInLine", () => {
+  /** Each match's citation, which starts with the text at the offsets it claims. */
+  function citations(line: string): string[] {
+    return outputFilePathsInLine(line).map(({ start, end, citation }) => {
+      expect(citation.startsWith(line.slice(start, end))).toBe(true);
+      return citation;
+    });
+  }
+
+  it.each([
+    ["src/app.ts:12:5: error TS2304: Cannot find name", ["src/app.ts:12:5"]],
+    ["src/app.ts:42:const value = 1;", ["src/app.ts:42"]],
+    ["M  web/src/a.tsx\tweb/src/b.tsx", ["web/src/a.tsx", "web/src/b.tsx"]],
+    ["  ./scripts/check.sh:3 failed", ["./scripts/check.sh:3"]],
+    ["Wrote /home/u/ws/out/report.md.", ["/home/u/ws/out/report.md"]],
+    ['  File "/home/u/ws/My Tools/run.py", line 7, in main', ["/home/u/ws/My Tools/run.py:7"]],
+    ["can't open 'docs/Design Notes.md': not found", ["docs/Design Notes.md"]],
+    ["see https://example.com/docs/a.md and/or 1/2", []],
+  ])("finds the paths in %j", (line, expected) => {
+    expect(citations(line)).toEqual(expected);
+  });
+
+  it("reports the offsets of the path itself, without a traceback's line", () => {
+    const line = '  File "lib/run.py", line 7';
+    const [match] = outputFilePathsInLine(line);
+    expect(line.slice(match.start, match.end)).toBe("lib/run.py");
+    expect(match.citation).toBe("lib/run.py:7");
   });
 });

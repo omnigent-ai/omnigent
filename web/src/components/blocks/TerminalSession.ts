@@ -26,7 +26,12 @@ import { fixedTerminalSurfaceColors, type TerminalSurfaceColors } from "@/lib/te
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
-import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import {
+  TerminalFilePathLinkProvider,
+  type TerminalFilePathLinks,
+  TerminalLinkProvider,
+  type TerminalWorkspaceFileTarget,
+} from "./TerminalLinkProvider";
 import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
@@ -107,11 +112,7 @@ export function terminalTheme(
  */
 export type TerminalFileLinkListener = (uri: string) => boolean;
 
-export interface TerminalWorkspaceFileTarget {
-  path: string;
-  line: number | null;
-  endLine?: number;
-}
+export type { TerminalWorkspaceFileTarget };
 
 /** Resolve an OSC 8 local-file URI to a workspace-relative viewer target. */
 export function resolveTerminalWorkspaceFileLink(
@@ -132,8 +133,22 @@ export function resolveTerminalWorkspaceFileLink(
   } catch {
     return null;
   }
-  const citation = splitWorkspaceFileCitation(`${decodedPath}${url.hash}`);
-  if (url.hash && !citation.hasPosition) return null;
+  const citation = `${decodedPath}${url.hash}`;
+  if (url.hash && !splitWorkspaceFileCitation(citation).hasPosition) return null;
+  return resolveTerminalWorkspaceFileCitation(citation, root, home);
+}
+
+/**
+ * Resolve a file citation printed in a terminal (`src/app.ts:12`, `~/ws/notes.md`) to a
+ * workspace-relative viewer target, or null for a path outside the workspace. Relative
+ * paths are read against the workspace root, as chat reads them.
+ */
+export function resolveTerminalWorkspaceFileCitation(
+  text: string,
+  root: string | null,
+  home: string | null,
+): TerminalWorkspaceFileTarget | null {
+  const citation = splitWorkspaceFileCitation(text);
   const path = resolveChatFilePath(citation.path, root, home)?.path ?? null;
   if (path === null || path.startsWith("/")) return null;
   return { path, line: citation.line, ...(citation.endLine ? { endLine: citation.endLine } : {}) };
@@ -745,6 +760,8 @@ export class TerminalSession implements DraftTerminal {
    * :param focusOnConnect: Whether to grab keyboard focus on WS-open.
    * :param onFileLink: Handles OSC 8 local-file links inside the app.
    * :param surfaceColors: The colors to draw in; omitted, the fixed terminal colors.
+   * :param filePathLinks: Checks and opens workspace file paths printed as plain text;
+   *     omitted, such paths stay plain text.
    */
   constructor(
     container: HTMLElement,
@@ -759,6 +776,7 @@ export class TerminalSession implements DraftTerminal {
     adaptCodexPalette = false,
     onFileLink?: TerminalFileLinkListener,
     surfaceColors?: TerminalSurfaceColors,
+    filePathLinks?: TerminalFilePathLinks,
   ) {
     this.container = container;
     this.codexPalette = adaptCodexPalette ? new CodexTerminalPalette() : null;
@@ -799,6 +817,9 @@ export class TerminalSession implements DraftTerminal {
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
+    if (filePathLinks) {
+      this.term.registerLinkProvider(new TerminalFilePathLinkProvider(this.term, filePathLinks));
+    }
     this.term.open(container);
     // Load the GPU renderer after open() (it needs the mounted canvas).
     // Falls back to the DOM renderer when WebGL is unavailable.

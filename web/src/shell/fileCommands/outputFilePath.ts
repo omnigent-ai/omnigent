@@ -1,6 +1,30 @@
 import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-security";
 import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
 
+// A backtick-, double- or single-quoted value, which may hold spaces and colons.
+const QUOTED_VALUE = /`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g;
+// The characters that end an unquoted path token.
+const TOKEN_BOUNDARY_CHARS = "\\s`\"'<>()[\\]{},;";
+const TOKEN_BOUNDARY = new RegExp(`[${TOKEN_BOUNDARY_CHARS}]`);
+const UNQUOTED_TOKEN = new RegExp(`[^${TOKEN_BOUNDARY_CHARS}]+`, "g");
+
+/**
+ * The quoted values in ``line`` that ``accept`` takes, with the offset of each opening quote.
+ * A rejected opening quote, such as a contraction's apostrophe, doesn't pair with the next one.
+ */
+function* acceptedQuotedValues(
+  line: string,
+  accept: (value: string) => boolean,
+): Generator<{ index: number; value: string }> {
+  const pattern = new RegExp(QUOTED_VALUE);
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(line))) {
+    const value = match[0].slice(1, -1);
+    if (accept(value)) yield { index: match.index, value };
+    else pattern.lastIndex = match.index + 1;
+  }
+}
+
 /** A path under the pointer in plain output; links and inline code carry their own paths. */
 export function outputFilePathAtOffset(text: string, offset: number): string | null {
   if (offset < 0 || offset > text.length) return null;
@@ -11,36 +35,80 @@ export function outputFilePathAtOffset(text: string, offset: number): string | n
   const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd);
 
   // Try quoted values first so spaces and embedded colons stay intact.
-  for (const match of line.matchAll(/`[^`\n]+`|"[^"\n]+"|'[^'\n]+'/g)) {
-    const start = lineStart + match.index;
-    if (offset > start && offset < start + match[0].length) {
-      const quoted = match[0].slice(1, -1);
-      if (isOutputFilePath(quoted)) return quoted;
-    }
+  for (const { index, value } of acceptedQuotedValues(line, isOutputFilePath)) {
+    const start = lineStart + index;
+    if (offset > start && offset < start + value.length + 2) return value;
   }
 
   // Expand around the pointer to find an unquoted token, then trim trailing sentence punctuation.
-  const boundary = /[\s`"'<>()[\]{},;]/;
   let start = offset;
   let end = offset;
-  while (start > 0 && !boundary.test(text[start - 1])) start--;
-  while (end < text.length && !boundary.test(text[end])) end++;
-  let candidate = text.slice(start, end).replace(/[.:?!]+$/, "");
-
-  // Separate grep/compiler messages from path:line[:column]:message or line-range citations.
-  const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);
-  if (diagnostic) {
-    const prefix = diagnostic[1];
-    const positionSuffix = prefix.slice(splitWorkspaceFileCitation(prefix).path.length);
-    // The final numeric field of a line/column citation stays part of the target.
-    const hasTerminalColumn = /^:\d+$/.test(positionSuffix) && /^\d+$/.test(diagnostic[2]);
-    if (!hasTerminalColumn) candidate = prefix;
-  }
+  while (start > 0 && !TOKEN_BOUNDARY.test(text[start - 1])) start--;
+  while (end < text.length && !TOKEN_BOUNDARY.test(text[end])) end++;
+  const candidate = citationInToken(text.slice(start, end));
 
   // A pointer on the removed diagnostic message should keep the native context menu.
   if (offset > start + candidate.length) return null;
 
   return isOutputFilePath(candidate) ? candidate : null;
+}
+
+/** A token's leading path citation, without sentence punctuation or a grep/compiler message. */
+function citationInToken(token: string): string {
+  const candidate = token.replace(/[.:?!]+$/, "");
+  // Separate grep/compiler messages from path:line[:column]:message or line-range citations.
+  const diagnostic = candidate.match(/^(.+?:\d+(?::\d+|-\d+)?):(.+)$/);
+  if (!diagnostic) return candidate;
+  const prefix = diagnostic[1];
+  const positionSuffix = prefix.slice(splitWorkspaceFileCitation(prefix).path.length);
+  // The final numeric field of a line/column citation stays part of the target.
+  const hasTerminalColumn = /^:\d+$/.test(positionSuffix) && /^\d+$/.test(diagnostic[2]);
+  return hasTerminalColumn ? candidate : prefix;
+}
+
+/** A file path cited in one line of output: its `[start, end)` offsets and its citation text. */
+export interface OutputFilePathMatch {
+  start: number;
+  end: number;
+  /** The path with any cited position, e.g. `src/app.ts:12:5`. */
+  citation: string;
+}
+
+// The line a Python traceback names after a quoted path: `File "/ws/app.py", line 12`.
+const TRACEBACK_LINE = /^, line (\d+)/;
+
+/**
+ * Every file path cited in one line of plain output, such as a terminal row, in order.
+ * Quoted paths may contain spaces; a leading `./` is accepted (`./src/app.ts:3`).
+ */
+export function outputFilePathsInLine(line: string): OutputFilePathMatch[] {
+  const matches: OutputFilePathMatch[] = [];
+  const quotedSpans: [number, number][] = [];
+  for (const { index, value: quoted } of acceptedQuotedValues(line, isOutputFilePathCitation)) {
+    const start = index + 1;
+    const end = start + quoted.length;
+    const tracebackLine = line.slice(end + 1).match(TRACEBACK_LINE);
+    const citation =
+      tracebackLine && !splitWorkspaceFileCitation(quoted).hasPosition
+        ? `${quoted}:${tracebackLine[1]}`
+        : quoted;
+    matches.push({ start, end, citation });
+    quotedSpans.push([index, end + 1]);
+  }
+  for (const token of line.matchAll(UNQUOTED_TOKEN)) {
+    const start = token.index;
+    if (quotedSpans.some(([spanStart, spanEnd]) => start >= spanStart && start < spanEnd)) continue;
+    const citation = citationInToken(token[0]);
+    if (isOutputFilePathCitation(citation)) {
+      matches.push({ start, end: start + citation.length, citation });
+    }
+  }
+  return matches.sort((left, right) => left.start - right.start);
+}
+
+/** {@link isOutputFilePath}, also accepting the `./` prefix tools print before relative paths. */
+function isOutputFilePathCitation(text: string): boolean {
+  return isOutputFilePath(text.replace(/^(?:\.\/)+/, ""));
 }
 
 /**

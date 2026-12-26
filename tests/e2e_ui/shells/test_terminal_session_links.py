@@ -5,6 +5,10 @@ The embedded xterm makes URLs in TUI / shell output clickable via its
 external content: clicking one should update the current SPA route instead of
 opening a duplicate browser tab/window for the same chat.
 
+A workspace file path printed as plain text, such as a ``grep -n`` hit, opens that
+file in the Files viewer at the cited line; a path the workspace doesn't have stays
+plain text.
+
 A URL longer than the pane is shown across two rows. When the printing program
 broke the line at the pane width itself (a CLI that word-wraps its output to the
 terminal size), the user sees the same two rows as a terminal soft wrap and a
@@ -178,3 +182,71 @@ def test_program_broken_two_row_terminal_url_opens_full_destination(
             f"clicking row {row} of the two-row URL opened {popup.url!r} "
             f"instead of the complete URL {_WRAPPED_URL!r} (pane is {pane_cols} columns wide)"
         )
+
+
+_LINKED_FILE = "src/terminal_link_demo.py"
+_LINKED_MARKER = "TERMINAL_LINK_TARGET"
+
+
+def _terminal_cell_point(
+    page: Page, row: int, column: int, size: tuple[int, int]
+) -> tuple[float, float]:
+    """Return the center of 1-based *row*/*column* in the active xterm screen.
+
+    *size* is the pane's (cols, rows).
+    """
+    cols, rows = size
+    screen = page.get_by_test_id("terminal-view").last.locator(".xterm-screen").first
+    expect(screen).to_be_visible(timeout=20_000)
+    box = screen.bounding_box()
+    assert box is not None, "xterm screen should have a clickable bounding box"
+    return (
+        box["x"] + (column - 0.5) * box["width"] / cols,
+        box["y"] + (row - 0.5) * box["height"] / rows,
+    )
+
+
+def test_printed_workspace_file_path_opens_in_files_viewer(
+    request: pytest.FixtureRequest, terminal_session: tuple[str, str]
+) -> None:
+    """Clicking a printed ``path:line`` opens the workspace file there; a missing path doesn't."""
+    base_url, session_id = terminal_session
+    page: Page = request.getfixturevalue("page")
+    panes = _record_pane_sizes(page)
+
+    page.goto(f"{base_url}/c/{session_id}")
+    _open_new_shell(page)
+    _run_at_terminal_origin(
+        page,
+        f"mkdir -p src && printf 'first = 1\\nsecond = 2\\n{_LINKED_MARKER} = 3\\n'"
+        f" > {_LINKED_FILE}",
+    )
+    _run_at_terminal_origin(
+        page, f"echo 'see src/not_here.py:9'; grep -Hn {_LINKED_MARKER} {_LINKED_FILE}"
+    )
+    pane_size = panes[-1][-1] if panes and panes[-1] else (0, 0)
+    assert all(pane_size), "the shell pane should report its size"
+
+    # Row 1 is "see src/not_here.py:9": a path the workspace doesn't have stays plain text.
+    missing_point = _terminal_cell_point(page, 1, 10, pane_size)
+    page.mouse.move(*missing_point)
+    page.wait_for_timeout(1_500)
+    page.mouse.click(*missing_point)
+    page.wait_for_timeout(1_500)
+    assert "file=" not in page.url, f"a missing path opened a file: {page.url}"
+
+    # Row 2 is the grep hit. Once its file is confirmed, xterm shows the link's pointer cursor.
+    hit_point = _terminal_cell_point(page, 2, 8, pane_size)
+    page.mouse.move(*hit_point)
+    terminal_view = page.get_by_test_id("terminal-view").last
+    expect(
+        terminal_view.locator(".xterm.xterm-cursor-pointer, .xterm .xterm-cursor-pointer")
+    ).to_have_count(1, timeout=10_000)
+    page.mouse.click(*hit_point)
+
+    page.wait_for_url(
+        re.compile(r"[?&]file=src(?:%2F|/)terminal_link_demo\.py(?:&|$)"), timeout=15_000
+    )
+    assert re.search(r"[?&]line=3(?:&|$)", page.url), f"the file should open at line 3: {page.url}"
+    file_viewer = page.locator('[data-testid="file-viewer"]:visible')
+    expect(file_viewer.locator(".view-lines")).to_contain_text(_LINKED_MARKER, timeout=20_000)
