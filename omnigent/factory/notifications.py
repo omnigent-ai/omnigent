@@ -53,7 +53,7 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -1318,33 +1318,42 @@ class FactoryNotifications:
         project: Project | None = None,
     ) -> bool:
         decision = decision or Decision()
+
+        def settle(event: PendingNotification | TicketEvent) -> bool:
+            if not self._runtime.tickets.set_notification_state(event, state):
+                return False
+            decision.record(event, state)
+            # Reuse the settlement thread for live gate reads after the transaction commits.
+            if (
+                project is not None
+                and decision.notices
+                and event.actor.agent_id != SYSTEM_ACTOR
+                and self._undelivered_notices_enabled()
+                and self._batch_writes_enabled()
+                and self._runtime.enabled_for(project.user_id)
+            ):
+                self._append_notices(project, event, decision)
+            return True
+
         settled_all = True
         for event in events:
-            settled = await to_thread_joined(
-                self._runtime.tickets.set_notification_state, event, state
-            )
-            if not settled:
+            if not await to_thread_joined(settle, event):
                 settled_all = False
                 continue
             self._candidate_cursors.pop((event.workspace_id, event.project_id, event.id), None)
-            decision.record(event, state)
-            if project is not None and decision.notices and event.actor.agent_id != SYSTEM_ACTOR:
-                await to_thread_joined(self._append_notices, project, event, decision)
         return settled_all
 
     def _append_notices(
         self, project: Project, event: TicketEvent | PendingNotification, decision: Decision
     ) -> None:
-        # Push and poll already checked project_active. Recheck the live gates without
-        # repeating the project's Lead lookup or consulting flags under the ticket lock.
-        if not (
-            self._undelivered_notices_enabled()
-            and self._batch_writes_enabled()
-            and self._runtime.enabled_for(project.user_id)
-        ):
-            return
         hour = int(self._clock() // 3600)
-        for role_id, reason in decision.notices.items():
+        notices = decision.notices
+        if decision.mention_order:
+            # The Reviewer and optional roles can report misses out of mention order.
+            explicit = {role: notices[role] for role in decision.mention_order if role in notices}
+            notices = explicit | notices
+        # Each notice locks the ticket while other pushes wait for this one to finish.
+        for role_id, reason in islice(notices.items(), AGENT_MENTION_LIMIT):
             if reason not in _NOTICE_REASONS:
                 continue
             name = " ".join(decision.role_names.get(role_id, "").split()) or role_id
@@ -3210,7 +3219,8 @@ class FactoryNotifications:
             blocked.add(session)
         targets = []
         review_targets = []
-        for identity_id in mentioned_roles(text, names, strict=True):
+        decision.mention_order = mentioned_roles(text, names, strict=True)
+        for identity_id in decision.mention_order:
             role = roles[identity_id]
             session = role.active_session_id
             if identity_id == router or session in blocked:

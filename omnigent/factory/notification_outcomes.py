@@ -33,6 +33,7 @@ class Decision:
     missed: list[tuple[Reason, str]] = field(default_factory=list)
     # A claim can finish an optional delivery before the event itself settles.
     notices: dict[str, Reason] = field(default_factory=dict)
+    mention_order: list[str] | None = None
     role_names: dict[str, str] = field(default_factory=dict, repr=False)
 
     def record(self, event: PendingNotification | TicketEvent, state: int) -> None:

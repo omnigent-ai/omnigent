@@ -32,6 +32,9 @@ off even with Factory enabled.
 
 ## Gotchas
 
+A comment can produce notices for up to three missed roles, in mention order.
+A same-hour duplicate still counts toward that limit.
+
 Pending retries and uncertain delivery produce no notice. A role must still be
 known when delivery settles. Silence does not guarantee receipt. Two misses
 across a UTC hour boundary can produce two lines just seconds apart.

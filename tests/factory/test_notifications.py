@@ -9282,6 +9282,65 @@ async def test_missed_role_notice_reaches_router_once_per_hour(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("in_review", "reads", "updates"),
+    [(False, 15, 7), (True, 12, 4)],
+    ids=["person", "relay-limit"],
+)
+async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
+    board: _Board,
+    notification_outcomes: Callable[..., dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
+    in_review: bool,
+    reads: int,
+    updates: int,
+) -> None:
+    """A long mention list must not monopolize the push lock or hide misses from operators."""
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    if in_review:
+        monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
+        project, ticket, author, _ = _legacy_review(board)
+        names = ["Support", "Design", "QA"]
+    else:
+        project = board.project()
+        ticket = board.ticket(project)
+        author = None
+        names = ["Support", "Design", "QA", "Docs", "Build"]
+    lead = board.lead(project)
+    for name in reversed(names):
+        board.role(project, name, running=False)
+    text = " ".join(f"@{name}" for name in names)
+    if in_review:
+        await worker.run_pass()
+        board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
+        await worker.run_pass()
+        text += " @Lead @Reviewer pushed 4f9c2ab."
+    changes = _written(lambda: board.comment(project, ticket, text, by=author))
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker.after_write(changes)
+    sql = [q.lstrip().upper() for q in statements]
+    _assert_mention_budget(board, sql, reads, updates)
+    assert sum(q.startswith("INSERT") for q in sql) == notifications.AGENT_MENTION_LIMIT
+    counts = notification_outcomes(by_reason=True)
+    assert counts["missed:no_taker"] == len(names)
+    if in_review:
+        assert counts["missed:relay_limit"] == 1
+    else:
+        assert board.sent.to() == [lead]
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        f"Not delivered to {name}: no available session"
+        for name in names[: notifications.AGENT_MENTION_LIMIT]
+    ]
+
+
+@pytest.mark.asyncio
 async def test_only_confirmed_misses_reach_ticket_activity(board: _Board) -> None:
     """A held review or uncertain turn cannot justify telling the ticket that delivery failed."""
     project, ticket, author, reviewer = _legacy_review(board)
