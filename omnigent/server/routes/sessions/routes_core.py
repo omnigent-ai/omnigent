@@ -6595,6 +6595,12 @@ def register_core_routes(
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
+            if not request_from_agent(request):
+                from omnigent.factory.role_launch import role_person_permission_labels
+
+                labels_to_set.update(
+                    role_person_permission_labels(updated, _confirmed_permission_mode)
+                )
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default
@@ -6654,6 +6660,12 @@ def register_core_routes(
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
+            if not request_from_agent(request):
+                from omnigent.factory.role_launch import role_person_permission_labels
+
+                labels_to_set.update(
+                    role_person_permission_labels(updated, requested_codex_approval_mode)
+                )
             if (
                 PROJECT_IDENTITY_LABEL_KEY in updated.labels
                 and updated.parent_conversation_id is None

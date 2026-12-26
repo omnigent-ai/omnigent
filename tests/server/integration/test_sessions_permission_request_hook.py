@@ -880,10 +880,25 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
     ],
 )
 async def test_permission_request_hook_auto_mode_round_trip(
-    client: httpx.AsyncClient, tool_name: str, permission_mode: str | None
+    client: httpx.AsyncClient, tool_name: str, permission_mode: str | None, db_uri: str
 ) -> None:
+    from omnigent.factory.role_launch import ROLE_PERSON_PERMISSION_LABEL_KEY
+    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
     agent = await create_test_agent(client, "test-permission-auto-mode")
     session_id = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    role = tool_name == "Bash" and permission_mode == "default"
+    if role:
+        store.set_labels(
+            session_id,
+            {
+                PROJECT_IDENTITY_LABEL_KEY: "reviewer",
+                "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
+            },
+        )
     payload = await _claude_permission_payload(tool_name=tool_name)
     if permission_mode is None:
         payload.pop("permission_mode")
@@ -906,6 +921,12 @@ async def test_permission_request_hook_auto_mode_round_trip(
         "behavior": "allow",
         "updatedPermissions": [{"type": "setMode", "mode": "auto", "destination": "session"}],
     }
+    saved = store.get_conversation(session_id)
+    assert saved is not None
+    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == role
+    if role:
+        assert json.loads(saved.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "auto"
+        assert saved.terminal_launch_args == ["--permission-mode", "auto"]
 
 
 @pytest.mark.parametrize(

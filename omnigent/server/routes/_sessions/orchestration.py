@@ -3401,6 +3401,7 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
+    person_permission_choice: bool = False,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3547,6 +3548,54 @@ async def _resolve_elicitation(
                 return None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
+        if (
+            person_permission_choice
+            and conversation is not None
+            and conversation_store is not None
+        ):
+            pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            params = pending[1].get("params", {}) if pending is not None else {}
+            content = data.get("content")
+            if (
+                data.get("action") == "accept"
+                and isinstance(content, dict)
+                and isinstance(params, dict)
+                and (
+                    (
+                        content.get("allow_auto_mode") is True
+                        and params.get("allow_auto_mode") is True
+                    )
+                    or (
+                        content.get("allow_all_edits") is True
+                        and params.get("allow_all_edits") is True
+                        and params.get("tool_name") == "ExitPlanMode"
+                    )
+                )
+            ):
+                from omnigent.factory.role_launch import (
+                    ROLE_PERSON_PERMISSION_LABEL_KEY,
+                    role_permission_args,
+                    role_person_permission_labels,
+                )
+
+                updates = role_person_permission_labels(conversation, "auto")
+                if updates:
+                    updates["omnigent.claude_native.launch_permission_mode"] = "auto"
+                if updates and not await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {
+                        ROLE_PERSON_PERMISSION_LABEL_KEY: conversation.labels.get(
+                            ROLE_PERSON_PERMISSION_LABEL_KEY
+                        )
+                    },
+                    updates,
+                    terminal_launch_args=role_permission_args("claude-native", "auto"),
+                    expected_terminal_launch_args=conversation.terminal_launch_args,
+                ):
+                    raise OmnigentError(
+                        "The person permission choice changed; retry", code=ErrorCode.CONFLICT
+                    )
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation
             # may resolve its server-side Future. A mismatch skips
@@ -16453,12 +16502,17 @@ async def _create_session_from_existing_agent(
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABELS,
+        ROLE_PERSON_PERMISSION_LABEL_KEY,
         role_permission_config_labels,
     )
 
     permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
     if continuation is not None:
-        for key in (ROLE_PERMISSION_CONFIG_LABEL_KEY, ROLE_PERMISSION_MODE_LABEL_KEY):
+        for key in (
+            ROLE_PERMISSION_CONFIG_LABEL_KEY,
+            ROLE_PERMISSION_MODE_LABEL_KEY,
+            ROLE_PERSON_PERMISSION_LABEL_KEY,
+        ):
             if key in continuation.labels:
                 initial_labels[key] = continuation.labels[key]
     if (

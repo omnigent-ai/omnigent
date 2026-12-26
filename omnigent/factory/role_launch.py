@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from omnigent.db.utils import now_epoch_us
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
@@ -17,6 +18,10 @@ from omnigent.native.permission_modes import (
     created_session_launch_args,
     manual_review_launch_args,
 )
+from omnigent.server.launch_resolver import (
+    _derive_terminal_launch_args_from_spec,
+    _spec_harness,
+)
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -25,9 +30,13 @@ from omnigent.stores.conversation_store import (
 
 logger = logging.getLogger(__name__)
 
+if TYPE_CHECKING:
+    from omnigent.spec import AgentSpec
+
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 ROLE_PERMISSION_CONFIG_LABEL_KEY = "omnigent.role_permission_config"
 ROLE_PERMISSION_MODE_LABEL_KEY = "omnigent.role_permission_mode"
+ROLE_PERSON_PERMISSION_LABEL_KEY = "omnigent.role_person_permission"
 ROLE_PERMISSION_MODE_LABELS = {
     "claude-native": "omnigent.claude_native.permission_mode",
     "codex-native": "omnigent.codex_native.approval_mode",
@@ -137,14 +146,38 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
 
 
 def role_saved_permission_mode(
-    harness: str, role_mode: str | None, project_mode: str | None
+    harness: str,
+    role_mode: str | None,
+    project_mode: str | None,
+    *,
+    spec: AgentSpec | None = None,
+    person_choice: Mapping[str, Any] | None = None,
+    role_changed_at: int | None = None,
 ) -> str:
-    """Resolve safe saved role and project choices before the Factory harness default."""
+    """Resolve role, eligible project and agent choices before the Factory default."""
     modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
-    for mode in (role_mode, project_mode):
+    matching_spec = spec is not None and _spec_harness(spec) == harness
+    spec_mode = (
+        spec.executor.config.get("permission_mode") if spec is not None and matching_spec else None
+    )
+    # Missing times from an older writer always retain the saved-order policy.
+    person_mode = None
+    if (
+        person_choice is not None
+        and type(role_changed_at) is int
+        and role_changed_at > 0
+        and type(person_choice.get("at")) is int
+        and person_choice["at"] > role_changed_at
+    ):
+        person_mode = person_choice.get("mode")
+    for mode in (person_mode, role_mode, project_mode, spec_mode):
         if mode is None:
             continue
-        if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and mode in modes:
+        if (
+            isinstance(mode, str)
+            and mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+            and mode in modes
+        ):
             try:
                 args = role_create_permission_args(harness, mode)
             except OmnigentError:
@@ -152,10 +185,48 @@ def role_saved_permission_mode(
             else:
                 return next(name for name, flags in modes.items() if flags == args)
         logger.info("Ignoring inapplicable saved permission mode %r for %s role", mode, harness)
+    if spec is not None and matching_spec:
+        try:
+            args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+            if args is not None:
+                for mode, flags in modes.items():
+                    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and flags == args:
+                        args = role_create_permission_args(harness, mode)
+                        return next(name for name, flags in modes.items() if flags == args)
+                raise ValueError("Agent permission args have no safe canonical mode")
+        except (ValueError, OmnigentError):
+            logger.info("Ignoring inapplicable agent permission args for %s role", harness)
     args = factory_default_launch_args(harness)
     if args is None:
         args = role_permission_args(harness, None)
     return next(name for name, flags in modes.items() if flags == args)
+
+
+def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any] | None:
+    """Read a server-owned person selection, ignoring malformed legacy label values."""
+    try:
+        choice = json.loads(labels.get(ROLE_PERSON_PERMISSION_LABEL_KEY, "null"))
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return choice if isinstance(choice, dict) else None
+
+
+def role_person_permission_labels(conversation: Conversation, mode: str) -> dict[str, str]:
+    """Record a confirmed person choice separately from pane observations."""
+    if (
+        PROJECT_IDENTITY_LABEL_KEY not in conversation.labels
+        or conversation.parent_conversation_id is not None
+    ):
+        return {}
+    harness = role_permission_harness(conversation)
+    if harness not in ROLE_PERMISSION_MODE_LABELS:
+        return {}
+    role_create_permission_args(harness, mode)
+    return {
+        ROLE_PERSON_PERMISSION_LABEL_KEY: json.dumps(
+            {"mode": mode, "at": now_epoch_us()}, sort_keys=True
+        )
+    }
 
 
 def role_relaunch_args(
@@ -233,9 +304,13 @@ def role_permission_config_labels(
 
 
 def role_permission_launch_labels(
-    conversation: Conversation, configured_mode: str | None, project_mode: str | None = None
+    conversation: Conversation,
+    configured_mode: str | None,
+    project_mode: str | None = None,
+    *,
+    resolved_mode: str,
 ) -> dict[str, str]:
-    """Choose launch labels using settings already read for this role's init."""
+    """Build next-start labels from the resolved mode and live saved settings."""
     labels = conversation.labels
     if PROJECT_IDENTITY_LABEL_KEY not in labels or conversation.parent_conversation_id is not None:
         return {}
@@ -244,19 +319,15 @@ def role_permission_launch_labels(
         return {}
     # Still refuses stored flags or labels that skip approval.
     role_relaunch_args(harness, labels, conversation.terminal_launch_args)
-    # Provenance never selects the mode; every init reapplies the live saved settings.
-    mode = role_saved_permission_mode(harness, configured_mode, project_mode)
-    args = role_permission_args(harness, mode)
+    args = role_permission_args(harness, resolved_mode)
     updates = role_permission_config_labels(
         harness,
         configured_mode if configured_mode is not None else project_mode,
         role_permission_args(harness, None),
     )
-    updates[ROLE_PERMISSION_MODE_LABELS[harness]] = mode
-    updates[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if harness == "claude-native":
         # Launch memory follows the validated selection, never an observed escalation.
-        updates["omnigent.claude_native.launch_permission_mode"] = mode
+        updates["omnigent.claude_native.launch_permission_mode"] = resolved_mode
     if conversation.terminal_launch_args == args and all(
         labels.get(key) == value for key, value in updates.items()
     ):

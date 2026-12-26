@@ -21,6 +21,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from fastapi import HTTPException, Request
@@ -67,9 +68,8 @@ from omnigent.factory.role_agents import (
 from omnigent.factory.role_launch import (
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
-    factory_default_launch_args,
     role_create_permission_args,
-    role_permission_args,
+    role_saved_permission_mode,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import (
@@ -85,7 +85,6 @@ from omnigent.native.permission_modes import (
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.launch_resolver import (
     AUTO_HARNESS_SENTINEL,
-    _derive_terminal_launch_args_from_spec,
     _spec_harness,
     _spec_routes_its_own_harness,
     canonical_harness_override,
@@ -427,6 +426,44 @@ class _RoleAgents:
             require_spec_keeps_approval(spec, name, harness_override=harness)
         return harness, spec
 
+    def session_permission_spec(
+        self, identity: ProjectIdentity, conversation: Conversation
+    ) -> tuple[AgentSpec | None, bool]:
+        """Resolve an init's agent with one bounded read and only cached spec metadata."""
+        explicit, automatic = split_agent_reference(self.project, identity.id, identity.agent_id)
+        candidates = (
+            explicit or automatic,
+            self.project.config.get("agent_id"),
+            conversation.agent_id,
+        )
+        agent_ids = {
+            parsed for key in candidates if isinstance(key, str) and (parsed := parse_id(key))
+        }
+        if not agent_ids:
+            return None, True
+        store, cache = self.factory.agent_store, self.factory.agent_cache
+        if store is None or cache is None:
+            return None, False
+        loaded = store.get_many(list(agent_ids), include_project=True)
+        self.agents.update({key: loaded.get(key) for key in agent_ids})
+        settings = self._launch_settings(identity.session_overrides)
+        if explicit is None and automatic is None and not self.project.config.get("agent_id"):
+            # This session already selected its host default; do not look it up again at init.
+            session_agent_id = parse_id(conversation.agent_id or "")
+            self.defaults[settings.get("host_id")] = loaded.get(session_agent_id or "")
+        try:
+            _, spec = self.launch(
+                explicit or automatic,
+                identity.session_overrides,
+                identity.name,
+                memory_only=True,
+                has_own_agent=identity.agent_id is not None
+                and not agent_is_role_copy(self.project, identity),
+            )
+        except OmnigentError:
+            return None, False
+        return spec, spec is not None
+
     def permission_view(self, identity: ProjectIdentity, *, owner: bool) -> dict[str, Any]:
         """Keep the saved choice visible even when the next start cannot be resolved."""
         saved = identity.session_overrides.get("permission_mode")
@@ -444,7 +481,14 @@ class _RoleAgents:
             role_copy = (identity.id, automatic) if automatic else None
             settings = identity_launch_settings(
                 self.project,
-                identity,
+                replace(
+                    identity,
+                    session_overrides={
+                        key: value
+                        for key, value in identity.session_overrides.items()
+                        if key != "permission_mode"
+                    },
+                ),
                 agent=self.resolve(
                     explicit, self._launch_settings(identity.session_overrides), role_copy
                 ),
@@ -482,39 +526,25 @@ class _RoleAgents:
             ]
             if spec is None:
                 return view
-            mode = settings.get("permission_mode")
-            if mode is not None:
-                if not isinstance(mode, str):
-                    return view
-                try:
-                    args = role_create_permission_args(harness, mode)
-                except OmnigentError:
-                    # Keep the resolved choices so the owner can replace a stale mode.
-                    return view
-            else:
+            if not modes:
                 mode = (
-                    spec.executor.config.get("permission_mode")
-                    if _spec_harness(spec) == harness
-                    else None
+                    saved
+                    or settings.get("permission_mode")
+                    or (
+                        spec.executor.config.get("permission_mode")
+                        if _spec_harness(spec) == harness
+                        else None
+                    )
                 )
-                if not modes:
+                if isinstance(mode, str) and mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
                     view["effective_permission_mode"] = mode
-                    return view
-                args = None
-                if mode is None and _spec_harness(spec) == harness:
-                    args = _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
-                if args is None and mode is None:
-                    # These routes serve only active Factory projects, where a fresh
-                    # unconfigured start takes the Factory default.
-                    args = factory_default_launch_args(harness)
-                try:
-                    args = args or role_permission_args(harness, mode)
-                except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
-                    # An unusable inherited mode still leaves safe explicit choices.
-                    return view
-            view["effective_permission_mode"] = next(
-                (key for key, flags in modes.items() if flags == args), None
-            )
+                return view
+            try:
+                view["effective_permission_mode"] = role_saved_permission_mode(
+                    harness or "", saved, settings.get("permission_mode"), spec=spec
+                )
+            except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
+                return view
         except OmnigentError as exc:
             _logger.info("Could not resolve permission display for role %s: %s", identity.id, exc)
             return unknown

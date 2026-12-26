@@ -30,6 +30,7 @@ from omnigent.server.auth import (
     AuthProvider,
 )
 from omnigent.server.preference_requests import read_preference_payload
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -146,6 +147,8 @@ def register_elicitations_routes(
             runner_router,
             conversation_store,
             resolved_by=_attribution_user(user_id),
+            conversation=conv,
+            person_permission_choice=not is_agent_connection(request),
         )
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate

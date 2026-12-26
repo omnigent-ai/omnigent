@@ -136,6 +136,7 @@ from omnigent.server.failed_status_diagnostics import (
 from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
+from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
@@ -3386,6 +3387,9 @@ def register_events_routes(
                 runner_router,
                 conversation_store,
                 resolved_by=created_by,
+                conversation=conv,
+                person_permission_choice=isinstance(request, Request)
+                and not is_agent_connection(request),
             )
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate

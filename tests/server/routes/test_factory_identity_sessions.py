@@ -5800,10 +5800,11 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     if cached:
         cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
     if bundle == "derive-error":
-        from omnigent.factory import identities
+        from omnigent.factory import role_launch
 
+        caplog.set_level("INFO", logger="omnigent.factory.role_launch")
         monkeypatch.setattr(
-            identities,
+            role_launch,
             "_derive_terminal_launch_args_from_spec",
             Mock(side_effect=ValueError("invalid terminal arguments")),
         )
@@ -5852,7 +5853,10 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     )
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
     assert role["saved_permission_mode"] == (None if inherited_mode else "plan")
-    assert role["effective_permission_mode"] is None
+    assert role["effective_permission_mode"] == {
+        "cursor-native": "auto-review",
+        "derive-error": "approve-for-me",
+    }.get(bundle)
     if explicit_modes:
         assert role["effective_harness"] == bundle
         assert set(role["available_permission_modes"]) == explicit_modes
@@ -5865,13 +5869,12 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
             assert repaired.status_code == 200, repaired.text
             assert repaired.json()["effective_permission_mode"] == "auto-review"
         return
-    assert role["effective_harness"] == ("codex-native" if bundle == "cold-native" else None)
+    assert role["effective_harness"] == (
+        "codex-native" if bundle in {"cold-native", "derive-error"} else None
+    )
     if bundle == "derive-error":
-        assert role["available_permission_modes"] == []
-        assert any(
-            record.exc_info and "Could not resolve permission display" in record.message
-            for record in caplog.records
-        )
+        assert "approve-for-me" in role["available_permission_modes"]
+        assert "Ignoring inapplicable agent permission args" in caplog.text
         return
     offered = set(role["available_permission_modes"])
     assert offered and not offered & APPROVAL_SKIPPING_PERMISSION_MODES
@@ -6859,6 +6862,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
 ) -> None:
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_MODE_LABEL_KEY,
+        ROLE_PERSON_PERMISSION_LABEL_KEY,
         role_permission_args,
         role_permission_config_labels,
         role_session_permission_args,
@@ -6908,6 +6912,8 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        person_choice = json.loads(resumed.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])
+        assert person_choice["mode"] == selected and person_choice["at"] > 0
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
