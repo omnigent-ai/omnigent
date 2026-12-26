@@ -31,6 +31,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.routes.sessions import create_sessions_router
 from omnigent.stores.conversation_store import DeliveryClaim
+from tests.server.helpers import observe_activity
 
 _SESSION_ID = "conv_test"
 
@@ -312,6 +313,7 @@ def test_100_item_batch_one_append_one_auth() -> None:
     conversation_store.append call and one get_conversation call."""
     batch = [_assistant_event(response_id=f"r{i}", source_id=f"src_{i}") for i in range(50)]
     batch += [_tool_call_event(f"call_{i}", response_id=f"r{50 + i}") for i in range(50)]
+    observer = observe_activity()
     resp, store = _post(batch)
 
     assert resp.status_code == 202, resp.text
@@ -319,6 +321,9 @@ def test_100_item_batch_one_append_one_auth() -> None:
     assert len(store.get_calls) == 1, f"Expected one authorization, got {len(store.get_calls)}"
     assert len(store.append_calls) == 1, f"Expected one append call, got {len(store.append_calls)}"
     assert len(store.append_calls[0]) == 100
+    # Each item logs once, from that one authorization and append.
+    logged = observer.named("session.input")
+    assert [r.body.data["response_id"] for r in logged] == [f"r{i}" for i in range(100)]
 
 
 def test_ack_shape_matches_per_entry_contract() -> None:
@@ -551,6 +556,25 @@ def test_invalid_source_id_after_valid_items_partial_apply() -> None:
     assert resp.status_code in (400, 422), resp.text
     assert "source_id" in str(resp.json())
     assert sum(len(c) for c in store.append_calls) == 2
+
+
+def test_a_run_that_fails_logs_none_of_its_items() -> None:
+    """An earlier run that stores logs its items. A later run that fails logs none,
+    not even the item stored before its invalid one."""
+    batch = [
+        _assistant_event(source_id="run_1"),
+        _user_event("hello"),  # splits the runs
+        _assistant_event(source_id="run_2_stored"),
+        _assistant_event(source_id=""),  # invalid
+    ]
+    observer = observe_activity()
+    resp, store = _post(batch)
+
+    assert resp.status_code in (400, 422), resp.text
+    # The first run, the user message, and the second run's valid first item are stored.
+    assert [len(c) for c in store.append_calls] == [1, 1, 1]
+    logged = [r.body.data.get("source_id") for r in observer.named("session.input")]
+    assert [source_id for source_id in logged if source_id is not None] == ["run_1"]
 
 
 # ── tests: non-OmnigentError mid-batch ───────────────────────────────────────

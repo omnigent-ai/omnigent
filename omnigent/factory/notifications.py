@@ -769,6 +769,8 @@ class FactoryNotifications:
             )
             if project is None:
                 return
+            # A pass may have read the project's roles before one moved to another session.
+            self._pass_roles.pop((workspace_id, project.id), None)
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
