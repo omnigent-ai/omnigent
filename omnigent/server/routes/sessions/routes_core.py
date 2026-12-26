@@ -174,9 +174,6 @@ from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
-    granted_root_owner as _granted_root_owner,
-)
-from omnigent.server.routes._auth_helpers import (
     is_session_owner as _is_session_owner,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -5466,10 +5463,14 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        patch_access = await _require_access_and_level(
-            user_id, session_id, required_level, permission_store, conversation_store
+        pre_write_conv = await _require_access(
+            user_id,
+            session_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            read_conversation=True,
         )
-        pre_write_conv = patch_access.conversation
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
@@ -6579,22 +6580,13 @@ def register_core_routes(
             and not request_from_agent(request)
             and is_top_level_role_session(updated)
         ):
-            owner = _granted_root_owner(
-                patch_access if updated.id == session_id else None,
+            # Read the owner grant live; the PATCH's access check doesn't cache grants either.
+            person_owner = await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
                 updated,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
-            )
-            person_owner = (
-                owner
-                if owner is not None
-                else await asyncio.to_thread(
-                    _is_session_owner,
-                    user_id,
-                    updated,
-                    auth_provider=auth_provider,
-                    permission_store=permission_store,
-                )
             )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
