@@ -14,8 +14,14 @@ function classicOnly(openGithubTab: (prUrl?: string) => void) {
 describe("useShowPullRequests", () => {
   const PR = "https://github.com/acme/app/pull/42";
 
-  it("is null outside a shell", () => {
+  it("is null outside a shell and in one that can't show pull requests", () => {
     expect(renderHook(() => useShowPullRequests()).result.current).toBeNull();
+    const value = {} as unknown as NonNullable<ContextType<typeof FileViewerContext>>;
+    const { result } = renderHook(() => useShowPullRequests(), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        createElement(FileViewerContext.Provider, { value }, children),
+    });
+    expect(result.current).toBeNull();
   });
 
   it("hands the target and options to a shell that shows pull requests itself", () => {
