@@ -41,7 +41,9 @@ Guarantees
   absent, or the head still equals ``if_version``) holds, so a retry is never
   applied twice. Retries that arrive after other writers advanced the record are
   answered from the ``StoreLimits.idempotency_window`` most recent revisions;
-  older ones fail closed with :class:`Conflict`. Re-creating a tombstoned record also
+  older ones fail closed with :class:`Conflict`. A revision may list the operations of
+  the revisions before it (``recent_operations``); a complete list answers that check from
+  the newest revision alone. Re-creating a tombstoned record also
   checks an index of the record's creates (``.creates``), so a late retry of a create
   cannot bring a deleted record back, without reading its history. A create notes itself
   in that index after its revision commits; a writer that stopped in between leaves only
@@ -114,6 +116,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from omnigent.server.feature_flags import space_operation_history_enabled
 from omnigent.spaces.changes import ChangeLog
 from omnigent.stores.space_store import (
     BatchResult,
@@ -213,6 +216,11 @@ _ENVELOPE_KEYS: Final = frozenset(
         "digest",
     }
 )
+# Optional: the operations of the revisions before this one, newest first, as
+# ``{"complete": bool, "operations": [[operation_id, digest], ...]}``. Complete means it
+# lists every revision of the writer's window, so a retry check can trust it alone. A
+# malformed one is read as no list.
+_RECENT_OPERATIONS: Final = "recent_operations"
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +291,23 @@ class WriteOutcome:
         self.created = True
         if self.on_created is not None:
             self.on_created()
+
+
+@dataclass
+class OperationLookup:
+    """One write's search of a record's recent history for its operation ID.
+
+    :meth:`ImmutableDocumentStore.answer` fills it in; the write that follows passes it back
+    and skips the same search while the record's newest revision is still the one searched
+    from. Revisions are digest-chained, so the same newest revision means the same history.
+    """
+
+    directory: str | None = None
+    operation_id: str | None = None
+    head_number: int = 0
+    head_digest: str | None = None
+    depth: int = 0
+    found: _Revision | None = None
 
 
 @dataclass(frozen=True)
@@ -370,6 +395,11 @@ class _Revision:
     operation_id: str
     request_digest: str
     digest: str
+    # The (operation_id, digest) of the revisions before this one, newest first.
+    recent_operations: tuple[tuple[str, str], ...] | None = None
+    operations_complete: bool = False
+    # A list was stored but is malformed; reads ignore it and verify_record reports it.
+    operations_malformed: bool = False
 
 
 @dataclass(frozen=True)
@@ -752,9 +782,26 @@ class ImmutableDocumentStore:
         if self._count_revisions(ref) != head.count:
             raise self._corrupt(ref, "revision numbering has a gap or duplicate")
         successor = head.latest
+        # Newer revisions whose operation lists may still name the ones read next.
+        listing: list[_Revision] = [head.latest]
+        if head.latest.operations_malformed:
+            raise self._corrupt(ref, f"revision {head.count} has an invalid operation list")
         for number in range(head.count - 1, 0, -1):
             revision = self._read_revision(ref, number)
             self._check_link(ref, revision, successor)
+            if revision.operations_malformed:
+                raise self._corrupt(ref, f"revision {number} has an invalid operation list")
+            for newer in listing:
+                listed = newer.recent_operations or ()
+                offset = newer.revision - 1 - number
+                if offset < len(listed) and listed[offset] != (
+                    revision.operation_id,
+                    revision.digest,
+                ):
+                    raise self._corrupt(
+                        ref, f"revision {newer.revision} lists revision {number} wrongly"
+                    )
+            listing = [*listing[-self._limits.idempotency_window :], revision]
             successor = revision
         return RecordSummary(
             revisions=head.count,
@@ -774,10 +821,12 @@ class ImmutableDocumentStore:
         actor: str,
         *,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document:
         """Create a document, or answer an identical earlier create.
 
         With *outcome*, its ``created`` is set only by the call that wrote the document.
+        *lookup* is the one :meth:`answer` filled in for this request.
         """
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -806,12 +855,12 @@ class ImmutableDocumentStore:
         if head is None:
             claim = self._ensure_record_capacity(collection, id)
         else:
-            replay = self._find_operation(ref, head, operation_id, 2)
+            replay = self._find_operation(ref, head, operation_id, 2, lookup)
             if replay is not None:
                 return _expect_document(self._replay_create(ref, head, replay, digest))
             if head.latest.kind != _DELETE:
                 replay = self._find_operation(
-                    ref, head, operation_id, self._limits.idempotency_window
+                    ref, head, operation_id, self._limits.idempotency_window, lookup
                 )
                 if replay is not None:
                     return _expect_document(self._replay_create(ref, head, replay, digest))
@@ -823,7 +872,7 @@ class ImmutableDocumentStore:
             # Re-creating over a tombstone: the same operation may have created an earlier
             # generation, which the record's index of creates finds in one read.
             replay = self._find_operation(
-                ref, head, operation_id, self._limits.idempotency_window
+                ref, head, operation_id, self._limits.idempotency_window, lookup
             ) or self._indexed_create(ref, head, operation_id)
             if replay is not None:
                 return _expect_document(self._replay_create(ref, head, replay, digest))
@@ -851,6 +900,7 @@ class ImmutableDocumentStore:
         actor: str,
         *,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document:
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -867,12 +917,19 @@ class ImmutableDocumentStore:
         )
         return _expect_document(
             self._mutate_existing(
-                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome
+                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome, lookup
             )
         )
 
     def delete(
-        self, collection: str, id: str, if_version: str, operation_id: str, actor: str
+        self,
+        collection: str,
+        id: str,
+        if_version: str,
+        operation_id: str,
+        actor: str,
+        *,
+        lookup: OperationLookup | None = None,
     ) -> DeleteResult:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
@@ -886,7 +943,9 @@ class ImmutableDocumentStore:
             value=None,
             has_value=False,
         )
-        result = self._mutate_existing(ref, _DELETE, None, if_version, operation_id, actor, digest)
+        result = self._mutate_existing(
+            ref, _DELETE, None, if_version, operation_id, actor, digest, lookup=lookup
+        )
         if not isinstance(result, DeleteResult):
             raise CorruptData(
                 "delete resolved to a non-delete revision", collection=collection, doc_id=id
@@ -902,13 +961,16 @@ class ImmutableDocumentStore:
         if_version: str | None,
         operation_id: str,
         actor: str,
+        *,
+        lookup: OperationLookup | None = None,
     ) -> Document | DeleteResult | None:
         """Answer a write without writing it: ``None`` when it would change the record.
 
         A retry of an earlier identical write gets that write's receipt, and a write that
         can't land gets the error it would get (``Conflict``, ``NotFound``). A caller that
         keeps derived state about records (rules) uses this to tell those apart from a
-        write that changes something, which it must plan for first.
+        write that changes something, which it must plan for first. *lookup* is filled in
+        with the history search, for the write that follows to pass back.
         """
         if kind not in (_CREATE, _REPLACE, _DELETE):
             raise InvalidInput(f"unknown write kind {kind!r}")
@@ -937,7 +999,9 @@ class ImmutableDocumentStore:
                         "document is being removed; retry shortly", reason="concurrent_write"
                     )
                 return None
-            replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+            replay = self._find_operation(
+                ref, head, operation_id, self._limits.idempotency_window, lookup
+            )
             if replay is None and head.latest.kind == _DELETE:
                 replay = self._indexed_create(ref, head, operation_id)
             if replay is not None:
@@ -951,7 +1015,9 @@ class ImmutableDocumentStore:
             return None
         if head is None:
             raise NotFound("document does not exist")
-        replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+        replay = self._find_operation(
+            ref, head, operation_id, self._limits.idempotency_window, lookup
+        )
         if replay is not None:
             return self._replay(ref, replay, digest)
         if head.latest.kind in _GONE:
@@ -1006,12 +1072,15 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document | DeleteResult:
         head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
-        replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+        replay = self._find_operation(
+            ref, head, operation_id, self._limits.idempotency_window, lookup
+        )
         if replay is not None:
             return self._replay(ref, replay, digest)
         current = self._version_of(ref, head.latest)
@@ -1128,6 +1197,10 @@ class ImmutableDocumentStore:
         }
         if kind not in _GONE:
             body["value"] = copy.deepcopy(value)
+        if space_operation_history_enabled():
+            body[_RECENT_OPERATIONS] = self._recent_operations(
+                None if head is None else head.latest, number
+            )
         body["digest"] = compute_envelope_digest(body)
         if head is None:
             # Listed in the collection's order before it exists: an entry whose record never
@@ -1238,9 +1311,40 @@ class ImmutableDocumentStore:
         )
 
     def _find_operation(
+        self,
+        ref: _Ref,
+        head: _Head,
+        operation_id: str,
+        depth: int,
+        lookup: OperationLookup | None = None,
+    ) -> _Revision | None:
+        """Newest revision written by ``operation_id`` among the last ``depth`` revisions.
+
+        A *lookup* made from this same newest revision answers without reading; otherwise
+        it is filled in with this search.
+        """
+        if (
+            lookup is not None
+            and lookup.directory == ref.directory
+            and lookup.operation_id == operation_id
+            and lookup.head_number == head.count
+            and lookup.head_digest == head.latest.digest
+            and lookup.depth >= depth
+        ):
+            found = lookup.found
+            return found if found is not None and found.revision > head.count - depth else None
+        found = self._walk_for_operation(ref, head, operation_id, depth)
+        if lookup is not None:
+            lookup.directory, lookup.operation_id = ref.directory, operation_id
+            lookup.head_number, lookup.head_digest = head.count, head.latest.digest
+            lookup.depth, lookup.found = depth, found
+        return found
+
+    def _walk_for_operation(
         self, ref: _Ref, head: _Head, operation_id: str, depth: int
     ) -> _Revision | None:
-        """Newest revision written by ``operation_id`` among the last ``depth`` revisions."""
+        if self._lists_window(head, depth):
+            return self._listed_operation(ref, head, operation_id, depth)
         known = {head.count: head.latest}
         if head.previous is not None:
             known[head.count - 1] = head.previous
@@ -1253,6 +1357,56 @@ class ImmutableDocumentStore:
                 return revision
             successor = revision
         return None
+
+    def _lists_window(self, head: _Head, depth: int) -> bool:
+        """Whether the newest revision's complete operation list covers the last *depth*."""
+        listed = head.latest.recent_operations
+        return (
+            listed is not None
+            and head.latest.operations_complete
+            and len(listed) >= min(depth - 1, head.count - 1)
+        )
+
+    def _listed_operation(
+        self, ref: _Ref, head: _Head, operation_id: str, depth: int
+    ) -> _Revision | None:
+        """:meth:`_find_operation` answered from the newest revision's list: a revision is
+        read only when the operation is listed, and must be the one listed."""
+        if head.latest.operation_id == operation_id:
+            return head.latest
+        listed = head.latest.recent_operations or ()
+        for offset, (listed_id, listed_digest) in enumerate(listed[: depth - 1]):
+            if listed_id != operation_id:
+                continue
+            number = head.count - 1 - offset
+            revision = (
+                head.previous
+                if offset == 0 and head.previous is not None
+                else self._read_revision(ref, number)
+            )
+            if revision.digest != listed_digest or revision.operation_id != operation_id:
+                raise self._corrupt(
+                    ref, f"revision {number} is not the one revision {head.count} lists"
+                )
+            return revision
+        return None
+
+    def _recent_operations(self, previous: _Revision | None, number: int) -> dict[str, Any]:
+        """The operation list revision *number* carries, built from the one before it.
+
+        A predecessor without a list (written with the flag off, or before lists existed)
+        starts a new one, marked incomplete until it reaches the window or revision 1.
+        """
+        cap = self._limits.idempotency_window - 1
+        if previous is None:
+            entries: list[tuple[str, str]] = []
+        else:
+            earlier = previous.recent_operations or ()
+            entries = [(previous.operation_id, previous.digest), *earlier][:cap]
+        return {
+            "complete": len(entries) == min(cap, number - 1),
+            "operations": [list(entry) for entry in entries],
+        }
 
     def _replay_create(
         self, ref: _Ref, head: _Head, revision: _Revision, digest: str
@@ -1653,7 +1807,7 @@ class ImmutableDocumentStore:
         if not isinstance(kind, str) or kind not in _KINDS:
             raise bad("unknown kind")
         expected_keys = _ENVELOPE_KEYS if kind in _GONE else _ENVELOPE_KEYS | {"value"}
-        if set(raw) != expected_keys:
+        if set(raw) - {_RECENT_OPERATIONS} != expected_keys:
             raise bad("unexpected or missing fields")
 
         def text(key: str) -> str:
@@ -1704,6 +1858,9 @@ class ImmutableDocumentStore:
                 value = self._validate_value(raw["value"])
             except InvalidInput as error:
                 raise bad(f"stored value is invalid: {error}") from None
+        listed = None
+        if _RECENT_OPERATIONS in raw:
+            listed = self._parse_recent_operations(raw[_RECENT_OPERATIONS], number, prev_digest)
         if (
             _HEX64_RE.fullmatch(text("digest")) is None
             or compute_envelope_digest(raw) != raw["digest"]
@@ -1722,7 +1879,43 @@ class ImmutableDocumentStore:
             operation_id=raw["operation_id"],
             request_digest=raw["request_digest"],
             digest=raw["digest"],
+            recent_operations=None if listed is None else listed[0],
+            operations_complete=listed is not None and listed[1],
+            operations_malformed=_RECENT_OPERATIONS in raw and listed is None,
         )
+
+    def _parse_recent_operations(
+        self, found: Any, number: int, prev_digest: str | None
+    ) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+        """A revision's operation list, or ``None`` when it is malformed: longer than the
+        writer's window or the revision's predecessors, not starting at the predecessor, or
+        incomplete yet reaching revision 1. A malformed list is ignored, so the retry check
+        walks; only :meth:`verify_record` reports it."""
+        if not isinstance(found, dict) or set(found) != {"complete", "operations"}:
+            return None
+        complete, operations = found["complete"], found["operations"]
+        if (
+            type(complete) is not bool
+            or not isinstance(operations, list)
+            or len(operations) > min(self._limits.idempotency_window - 1, number - 1)
+            or (not complete and not 0 < len(operations) < number - 1)
+        ):
+            return None
+        entries: list[tuple[str, str]] = []
+        for entry in operations:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 2
+                or not isinstance(entry[0], str)
+                or _OPERATION_ID_RE.fullmatch(entry[0]) is None
+                or not isinstance(entry[1], str)
+                or _HEX64_RE.fullmatch(entry[1]) is None
+            ):
+                return None
+            entries.append((entry[0], entry[1]))
+        if entries and entries[0][1] != prev_digest:
+            return None
+        return tuple(entries), complete
 
     def _check_link(self, ref: _Ref, previous: _Revision, current: _Revision) -> None:
         if current.revision != previous.revision + 1 or current.prev_digest != previous.digest:

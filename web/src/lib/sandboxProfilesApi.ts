@@ -6,6 +6,8 @@ export interface SandboxProfile {
   description: string;
   provider: string;
   revision: string;
+  /** Canonical harness ids the profile ships; null or absent when the provider doesn't say. */
+  harnesses?: string[] | null;
 }
 
 export interface SandboxProfilesResponse {
