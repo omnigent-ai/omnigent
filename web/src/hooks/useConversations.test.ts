@@ -657,6 +657,105 @@ describe("superseded list fetches", () => {
     expect(signals[0].aborted).toBe(true);
   });
 
+  const switcherKey = ["conversations", "", false];
+
+  function switcherPages(): ConversationsInfiniteData {
+    const pages = Array.from({ length: 10 }, (_, index) => {
+      const id = `session_${index}`;
+      return { data: [conversation({ id })], first_id: id, last_id: id, has_more: true };
+    });
+    return { pages, pageParams: pages.map((_, index) => pages[index - 1]?.last_id) };
+  }
+
+  function renderSwitcher(queryClient: QueryClient) {
+    return renderHook((open: boolean) => useConversations("", false, { enabled: open }), {
+      wrapper: wrapperFor(queryClient),
+      initialProps: true,
+    });
+  }
+
+  it("stops refreshing the session switcher's pages when it closes and refreshes on return", async () => {
+    vi.mocked(useSessionUpdatesConnected).mockReturnValue(true);
+    const queryClient = new QueryClient();
+    const cached = switcherPages();
+    queryClient.setQueryData(switcherKey, cached, { updatedAt: Date.now() - 31_000 });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    fetchMock.mockImplementation(async (url: string) => {
+      const after = new URL(url, "http://localhost").searchParams.get("after") ?? undefined;
+      await pending;
+      return mockResponse(cached.pages[cached.pageParams.indexOf(after)]);
+    });
+    const { result, rerender } = renderSwitcher(queryClient);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const signal = (fetchMock.mock.calls[0][1] as RequestInit).signal;
+    rerender(false);
+    // An update pushed while closed advances the cache timestamp, not the whole list.
+    const patched = switcherPages();
+    patched.pages[0].data[0].title = "Renamed";
+    act(() => {
+      queryClient.setQueryData(switcherKey, patched);
+    });
+    // Even a buffered page arriving after close must not start the next request.
+    await act(async () => release());
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(signal?.aborted).toBe(true);
+    expect(queryClient.getQueryData(switcherKey)).toEqual(patched);
+
+    // Creating a chat explicitly refetches conversation lists, even inactive ones.
+    await act(() => queryClient.refetchQueries({ queryKey: ["conversations"] }));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const fresh = infinitePage([conversation({ id: "new" })]);
+    fetchMock.mockResolvedValue(mockResponse(fresh.pages[0]));
+    rerender(true);
+    await waitFor(() => expect(result.current.data).toEqual(fresh));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not cancel a different list selected while disabling the reader", () => {
+    const queryClient = new QueryClient();
+    const wrapper = wrapperFor(queryClient);
+    const signals = pendingFetchSignals();
+    queryClient.setQueryData(switcherKey, switcherPages(), { updatedAt: Date.now() - 31_000 });
+    queryClient.setQueryData(["conversations", "", true], switcherPages());
+    const switcher = renderHook((open: boolean) => useConversations("", !open, { enabled: open }), {
+      wrapper,
+      initialProps: true,
+    });
+    const other = renderHook(() => useConversations("", true, { enabled: false }), { wrapper });
+    act(() => void other.result.current.refetch());
+    switcher.rerender(false);
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+  });
+
+  it("keeps refreshing while another reader is active", () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(switcherKey, switcherPages(), { updatedAt: Date.now() - 31_000 });
+    const signals = pendingFetchSignals();
+    const first = renderSwitcher(queryClient);
+    const second = renderSwitcher(queryClient);
+    first.rerender(false);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+    expect(queryClient.getQueryState(switcherKey)?.isInvalidated).toBe(false);
+    second.rerender(false);
+    expect(signals[0].aborted).toBe(true);
+  });
+
+  it("leaves a requested next page alone when the switcher closes", () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(switcherKey, switcherPages());
+    const signals = pendingFetchSignals();
+    const { result, rerender } = renderSwitcher(queryClient);
+    act(() => void result.current.fetchNextPage());
+    rerender(false);
+    expect(signals).toHaveLength(1);
+    expect(signals[0].aborted).toBe(false);
+  });
+
   it("aborts a cancelled project-folder fetch", async () => {
     const signals = pendingFetchSignals();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
