@@ -459,6 +459,15 @@ _LOOSENESS_BY_CONCEPT: dict[str, int] = {
 }
 _APPROVAL_SKIPPING_LOOSENESS = 3
 
+
+def _reviewer_sees_omnigent_tools(harness: str) -> bool:
+    """Whether *harness*'s built-in reviewer sees Omnigent's tools, so its review can cover them.
+
+    Genie's reviewer never does, so its sessions keep their card unless they skip approval.
+    """
+    return harness != "genie"
+
+
 # Labels that mark an automation's run, or a session it runs in, anywhere in a chain.
 _AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -575,6 +584,9 @@ def _chain_allows_watcher_skip(
         looseness = _permission_looseness(member, harness)
         if looseness is None or looseness > root_looseness:
             return False
+        # A stricter Genie session keeps no reviewer for Omnigent's tools, so it can't vouch.
+        if looseness < _APPROVAL_SKIPPING_LOOSENESS and not _reviewer_sees_omnigent_tools(harness):
+            return False
     return True
 
 
@@ -644,9 +656,10 @@ def scheduled_task_review(
             return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
-    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
     automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (
+        not automatic or not _reviewer_sees_omnigent_tools(harness)
+    ):
         return "ask"
     # Other adapters recognize flags by presence, without parsing conflicts or option values.
     if mode == "dontAsk" or (

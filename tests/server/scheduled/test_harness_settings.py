@@ -930,6 +930,30 @@ _CODEX_LABEL_ONLY = _Member(
             False,
             id="chain-past-the-depth-limit",
         ),
+        pytest.param(
+            [_Member("auto"), _Member("ask-for-approval", harness="genie")],
+            "genie",
+            False,
+            id="genie-ask-for-approval-worker-under-automatic-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("approve-for-me", harness="genie")],
+            "genie",
+            False,
+            id="genie-approve-for-me-worker-under-automatic-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("ask-for-approval", harness="genie"), _Member("auto")],
+            "claude-native",
+            False,
+            id="genie-ask-for-approval-middle-under-automatic-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("approve-for-me", harness="genie"), _Member("auto")],
+            "claude-native",
+            False,
+            id="genie-approve-for-me-middle-under-automatic-root",
+        ),
     ],
 )
 def test_watcher_skip_follows_only_a_chain_it_can_vouch_for(
