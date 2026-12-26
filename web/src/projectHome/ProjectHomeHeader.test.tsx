@@ -818,7 +818,7 @@ describe("ProjectHomeTitle", () => {
           );
           expect(screen.getByRole("button", { name: /^(Payments|Billing)$/ })).toBeDisabled();
         }
-        expect(screen.getByText("Existing Factory ticket")).toBeInTheDocument();
+        expect(await screen.findByText("Existing Factory ticket")).toBeInTheDocument();
         state.projectsError = false;
         await act(async () => {
           await client.invalidateQueries({ queryKey: ["projects"] });

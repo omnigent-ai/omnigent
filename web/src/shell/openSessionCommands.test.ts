@@ -12,6 +12,7 @@ import {
 const OWNER_FACTS: OpenSessionFacts = {
   canAddAgent: true,
   pinnable: true,
+  factoryRoleCurrent: false,
   pinned: false,
   pinSaving: false,
   canShare: true,
