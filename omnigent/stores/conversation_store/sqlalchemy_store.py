@@ -373,6 +373,9 @@ def _like_contains_pattern(query: str) -> str:
 # read size (row payloads vary) while the default 100-row page stays the
 # single statement it always was.
 _LIST_ITEMS_MAX_ROWS_PER_STATEMENT = 200
+# Fixed aggregate raw-row ceiling across pending-input refills in a single bounded
+# ``list_items`` call (strictly within the 10,001-row query-scan bound).
+_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL = 10_000
 
 # Max stable ids bound per idempotency-probe statement; each can match a full row.
 _APPEND_STABLE_ID_PROBE_BATCH = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT
@@ -993,7 +996,7 @@ _SELECT_BULK_LABELS_WITH_KEYS = _SELECT_BULK_LABEL_ROWS.where(
 _SELECT_BULK_LABELS = union_all(
     *(_SELECT_BULK_LABEL_ROWS.where(key_range) for key_range in _ORDINARY_LABEL_RANGES)
 )
-_SELECT_ITEM_ROWS = select(
+_SELECT_ITEM_ROWS_BASE = select(
     _CONVERSATION_ITEMS.c.id,
     _CONVERSATION_ITEMS.c.response_id,
     _CONVERSATION_ITEMS.c.created_at,
@@ -1005,7 +1008,14 @@ _SELECT_ITEM_ROWS = select(
 ).where(
     _CONVERSATION_ITEMS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_ITEMS.c.conversation_id == bindparam("conversation_id"),
+)
+_SELECT_ITEM_ROWS = _SELECT_ITEM_ROWS_BASE.where(
     _CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID,
+)
+# Project the database-evaluated visibility comparison so Python filtering preserves
+# case-insensitive collations (e.g. MySQL) without putting != in WHERE before LIMIT.
+_SELECT_ITEM_ROWS_BOUNDED = _SELECT_ITEM_ROWS_BASE.add_columns(
+    (_CONVERSATION_ITEMS.c.response_id != PENDING_INPUT_RESPONSE_ID).label("is_visible")
 )
 _SELECT_PENDING_INPUTS_TO_SETTLE = (
     select(SqlConversationItem)
@@ -5455,6 +5465,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: A :class:`PagedList` of
             :class:`ConversationItem` objects.
         """
+        bounded = bounded_store_reads_enabled()
         with self._conv_session("list_items") as session:
             is_asc = order == "asc"
             sort_fn = asc if is_asc else desc
@@ -5462,7 +5473,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             # column (roughly mirrors the message body) that this read path never
             # touches; on Postgres it is TOAST-ed, so omitting it skips a detoast
             # and roughly halves the bytes pulled per row on a chatty conversation.
-            stmt = _SELECT_ITEM_ROWS
+            # When bounded_store_reads is on, pending inputs are filtered in Python via
+            # the projected DB comparison so the position index satisfies every SQL
+            # predicate before LIMIT while preserving database collation semantics.
+            stmt = _SELECT_ITEM_ROWS_BOUNDED if bounded else _SELECT_ITEM_ROWS
             parameters = {
                 "workspace_id": current_workspace_id(),
                 "conversation_id": conversation_id,
@@ -5472,8 +5486,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(item_columns.position < before_position)
             if type is not None:
                 stmt = stmt.where(item_columns.type == encode_item_type(type))
+            if bounded:
+                # Pin the index covering every predicate and ORDER BY so MySQL does
+                # not filter type after reading the plain position index.
+                stmt = stmt.with_hint(
+                    _CONVERSATION_ITEMS,
+                    "FORCE INDEX (ix_conversation_items_conv_type_position)"
+                    if type is not None
+                    else "FORCE INDEX (ix_conversation_items_conversation_id_position)",
+                    dialect_name="mysql",
+                )
             if after:
-                after_pos = self._resolve_item_cursor_position(session, conversation_id, after)
+                after_pos = self._resolve_item_cursor_position(
+                    session, conversation_id, after, bounded=bounded
+                )
                 # "after" = further in sort direction
                 stmt = stmt.where(
                     item_columns.position > after_pos
@@ -5481,7 +5507,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     else item_columns.position < after_pos
                 )
             if before:
-                before_pos = self._resolve_item_cursor_position(session, conversation_id, before)
+                before_pos = self._resolve_item_cursor_position(
+                    session, conversation_id, before, bounded=bounded
+                )
                 # "before" = opposite of sort direction
                 stmt = stmt.where(
                     item_columns.position < before_pos
@@ -5498,6 +5526,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             target = limit + 1  # one sentinel row decides has_more
             rows: list[Row[Any]] = []
             last_position: int | None = None
+            dropped = 0
+            raw_rows_read = 0
+            refilled = False
             while len(rows) < target:
                 chunk_stmt = stmt
                 if last_position is not None:
@@ -5506,9 +5537,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                         if is_asc
                         else item_columns.position < last_position
                     )
-                chunk_size = min(target - len(rows), _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+                wanted = target - len(rows)
+                if bounded and dropped:
+                    # First refill adds the dropped count; later refills read full chunks so
+                    # large hidden runs cannot degrade into single-row refill loops.
+                    wanted = _LIST_ITEMS_MAX_ROWS_PER_STATEMENT if refilled else wanted + dropped
+                    refilled = True
+                chunk_size = min(wanted, _LIST_ITEMS_MAX_ROWS_PER_STATEMENT)
+                if bounded:
+                    remaining_budget = _LIST_ITEMS_MAX_RAW_ROWS_PER_CALL - raw_rows_read
+                    if remaining_budget <= 0:
+                        raise OmnigentError(
+                            "Too many hidden items scanned while listing conversation items",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    chunk_size = min(chunk_size, remaining_budget)
                 chunk = list(session.execute(chunk_stmt.limit(chunk_size), parameters).all())
-                rows.extend(chunk)
+                if bounded:
+                    raw_rows_read += len(chunk)
+                    kept = [row for row in chunk if row.is_visible]
+                    dropped += len(chunk) - len(kept)
+                    rows.extend(kept[: target - len(rows)])
+                else:
+                    rows.extend(chunk)
                 if len(chunk) < chunk_size:
                     break
                 last_position = chunk[-1].position
@@ -5529,6 +5580,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         session: Session,
         conversation_id: str,
         cursor_id: str,
+        *,
+        bounded: bool | None = None,
     ) -> int:
         """
         Resolve an item cursor id to its ``position`` at read time.
@@ -5544,18 +5597,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param session: Open conversation-DB session.
         :param conversation_id: The conversation being listed.
         :param cursor_id: The ``after``/``before`` item id.
+        :param bounded: Whether to cap the lookup at ``LIMIT 2``; defaults to
+            :func:`bounded_store_reads_enabled`.
         :returns: The cursor item's position.
         :raises StaleCursorError: If no such item exists in this
             conversation — deleted between two page fetches, or a cursor
             id from another conversation.
         """
-        position = session.execute(
-            select(SqlConversationItem.position).where(
-                SqlConversationItem.workspace_id == current_workspace_id(),
-                SqlConversationItem.conversation_id == conversation_id,
-                SqlConversationItem.id == cursor_id,
-            )
-        ).scalar_one_or_none()
+        use_bounded = bounded_store_reads_enabled() if bounded is None else bounded
+        stmt = select(SqlConversationItem.position).where(
+            SqlConversationItem.workspace_id == current_workspace_id(),
+            SqlConversationItem.conversation_id == conversation_id,
+            SqlConversationItem.id == cursor_id,
+        )
+        if use_bounded:
+            # Primary key ends in created_at, so id alone is a key prefix; FORCE INDEX
+            # (PRIMARY) pins the prefix seek on MySQL and LIMIT 2 bounds the scan while
+            # preserving MultipleResultsFound on duplicate ids.
+            stmt = stmt.with_hint(
+                SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+            ).limit(2)
+        position = session.execute(stmt).scalar_one_or_none()
         if position is None:
             raise StaleCursorError(cursor_id)
         return position
