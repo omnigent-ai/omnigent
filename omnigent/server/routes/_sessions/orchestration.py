@@ -3418,16 +3418,41 @@ async def _resolve_elicitation(
     **kwargs: Any,
 ) -> str | None:
     """Share one answer claim between the UI, child questions and strict Factory answers."""
+    from omnigent.server.child_questions import (
+        claim_question_resolution,
+        release_question_claim,
+        require_no_parent_answer_in_flight,
+    )
+
     elicitation_id = data.get("elicitation_id", "")
-    with pending_elicitations.claim_answer(session_id, elicitation_id, generation) as claimed:
+    question_claim = kwargs.get("question_claim")
+    if (
+        question_claim is not None
+        and claim_question_resolution(
+            session_id, elicitation_id, question_claim, data, commit=False
+        )
+        is False
+    ):
+        # A rejected parent verdict sends nothing; humans need not wait for its cleanup.
+        await release_question_claim(session_id, elicitation_id, question_claim)
+        raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
+    claim = pending_elicitations.claim_answer(session_id, elicitation_id, generation)
+    try:
+        # Index publication can hold this lock while copying a question on another thread.
+        claimed = await to_thread_joined(claim.__enter__)
         if not claimed:
-            if generation is None and pending_elicitations.router_answer_in_flight(
-                session_id, elicitation_id
-            ):
-                return "in_flight"
+            if generation is None:
+                if await to_thread_joined(
+                    pending_elicitations.router_answer_in_flight, session_id, elicitation_id
+                ):
+                    return "in_flight"
+                # Preserve the parent's retryable conflict before treating a UI retry as stale.
+                require_no_parent_answer_in_flight(session_id, elicitation_id)
             return (
                 "expired"
-                if pending_elicitations.native_resolution_for(session_id, elicitation_id)
+                if await to_thread_joined(
+                    pending_elicitations.native_resolution_for, session_id, elicitation_id
+                )
                 == "unanswered"
                 else "stale"
             )
@@ -3554,6 +3579,9 @@ async def _resolve_elicitation(
         )
         # A positive runner receipt survives a stale local projection/child-question claim.
         return "accepted" if accepted else result or "stale"
+    finally:
+        # Join acquisition and release even when the request is cancelled between them.
+        await to_thread_joined(claim.__exit__, None, None, None)
 
 
 async def _resolve_elicitation_impl(
