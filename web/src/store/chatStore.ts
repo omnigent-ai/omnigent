@@ -9653,8 +9653,8 @@ export async function pumpStreamEvents(
         };
       },
       () => {
-        // Commit what the stream emitted before a turn edge applies, so the
-        // edge's adoption and cleanup (e.g. of a "Compacting…" spinner) see it.
+        // Commit what the stream emitted before a turn edge or failed compaction
+        // applies, so its adoption and cleanup of "Compacting…" spinners see it.
         flush();
       },
     ),
@@ -12175,7 +12175,7 @@ async function* tapSessionEvents(
   events: AsyncIterable<StreamEvent>,
   conversationId: string,
   onElicitationResolved?: (elicitationId: string) => void,
-  beforeTurnEdge?: () => void,
+  beforeBlockCleanup?: () => void,
 ): AsyncIterable<StreamEvent> {
   for await (const event of events) {
     const turnEdge = event.type === "session_status" || event.type === "session_interrupted";
@@ -12188,7 +12188,7 @@ async function* tapSessionEvents(
         );
       }
     }
-    if (turnEdge) beforeTurnEdge?.();
+    if (turnEdge || event.type === "compaction_failed") beforeBlockCleanup?.();
     if (event.type === "elicitation_resolved") {
       bumpElicitationVerdictRevision(conversationId, event.elicitationId);
     }

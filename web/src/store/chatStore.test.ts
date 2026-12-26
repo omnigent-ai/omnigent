@@ -17827,6 +17827,13 @@ describe("chatStore — compaction spinner follows its turn", () => {
       after: [nativeStatus("running", "codex_turn_2"), nativeStatus("idle", "codex_turn_2")],
       settled: "completed",
     },
+    {
+      // A refused /compact (too few messages, or blocked by a hook).
+      edge: "the compaction's failure",
+      before: [],
+      after: [sse("response.compaction.failed", {})],
+      settled: "streaming",
+    },
   ])(
     "clears a spinner still awaiting its frame flush when $edge lands first",
     async ({ before, after, settled }) => {

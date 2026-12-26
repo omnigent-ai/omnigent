@@ -1103,12 +1103,13 @@ class ClaudeTranscriptItem:
         instead of rendering the summary as a user bubble. Defaults to
         ``False`` for every ordinary transcript item.
     :param is_compact_noop: ``True`` when this item was parsed from the
-        ``<local-command-stdout>`` record Claude writes when it declines a
-        ``/compact`` (e.g. "Not enough messages to compact."). No real
-        compaction runs, so no ``isCompactSummary`` / ``SessionStart
-        source=compact`` completion signal follows; the forwarder uses this
-        flag to dismiss the stranded "Compacting…" spinner. Never rendered
-        as a bubble. Defaults to ``False``.
+        ``local_command`` record Claude writes when it declines a ``/compact``
+        (e.g. "Not enough messages to compact." or "Compaction blocked by
+        PreCompact hook: …"). No real compaction runs, so no
+        ``isCompactSummary`` / ``SessionStart source=compact`` completion
+        signal follows; the forwarder uses this flag to dismiss the stranded
+        "Compacting…" spinner. Rendered as the ``/compact`` command card
+        carrying the refusal text. Defaults to ``False``.
     :param subagent_return_id: Claude's native task id for an explicit
         handback; transported separately from model-visible message content.
     :param agent_message_candidate: Unproven team-shaped user text; the server
@@ -13583,6 +13584,7 @@ def _blocked_agent_message_items(
 _COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.DOTALL)
 _COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.DOTALL)
 _COMMAND_STDOUT_RE = re.compile(r"<local-command-stdout>(.*?)</local-command-stdout>", re.DOTALL)
+_COMMAND_STDERR_RE = re.compile(r"<local-command-stderr>(.*?)</local-command-stderr>", re.DOTALL)
 _BASH_INPUT_RE = re.compile(r"<bash-input>(.*?)</bash-input>", re.DOTALL)
 _BASH_STDOUT_RE = re.compile(r"<bash-stdout>(.*?)</bash-stdout>", re.DOTALL)
 _BASH_STDERR_RE = re.compile(r"<bash-stderr>(.*?)</bash-stderr>", re.DOTALL)
@@ -13660,6 +13662,10 @@ _COMPACT_NOOP_STDOUT_MARKERS: tuple[str, ...] = (
     # Defensive variant against wording drift.
     "nothing to compact",
 )
+# A ``/compact`` that a user's ``PreCompact`` hook blocked fails the same way,
+# but Claude writes "Compaction blocked by PreCompact hook: <reason>" to
+# ``<local-command-stderr>``.
+_COMPACT_NOOP_STDERR_MARKERS: tuple[str, ...] = ("compaction blocked by precompact hook",)
 
 
 def _dedupe_compact_noop_echo(
@@ -13693,21 +13699,26 @@ def _dedupe_compact_noop_echo(
     ]
 
 
-def _compact_noop_stdout(content: str) -> str | None:
+def _compact_noop_output(content: str) -> str | None:
     """
-    Return the ``/compact`` "nothing to compact" refusal text, if this is one.
+    Return the ``/compact`` refusal text, if this record is one.
 
     :param content: Raw ``local_command`` record ``content``, expected to hold a
-        ``<local-command-stdout>`` block.
-    :returns: The stdout text (e.g. "Not enough messages to compact.") when it
-        matches a known compact-refusal marker, else ``None``.
+        ``<local-command-stdout>`` or ``<local-command-stderr>`` block.
+    :returns: The output text (e.g. "Not enough messages to compact." or
+        "Compaction blocked by PreCompact hook: …") when it matches a known
+        compact-refusal marker, else ``None``.
     """
-    stdout_match = _COMMAND_STDOUT_RE.search(content)
-    if stdout_match is None:
-        return None
-    stdout = stdout_match.group(1)
-    if any(marker in stdout.lower() for marker in _COMPACT_NOOP_STDOUT_MARKERS):
-        return stdout.strip()
+    for output_re, markers in (
+        (_COMMAND_STDOUT_RE, _COMPACT_NOOP_STDOUT_MARKERS),
+        (_COMMAND_STDERR_RE, _COMPACT_NOOP_STDERR_MARKERS),
+    ):
+        output_match = output_re.search(content)
+        if output_match is None:
+            continue
+        output = output_match.group(1)
+        if any(marker in output.lower() for marker in markers):
+            return output.strip()
     return None
 
 
@@ -14249,13 +14260,10 @@ def _local_command_transcript_items_from_entry(
     if not isinstance(content, str) or not content:
         return current_response_id, []
     source_key = _transcript_source_key(entry, line_number, record_offset)
-    # A ``/compact`` refusal ("Not enough messages to compact.") lands as a
-    # standalone ``local_command`` stdout record, separate from the
-    # ``/compact`` command echo. Surface it as a ``slash_command`` item
-    # carrying the refusal as ``output`` — so the web shows the same message
-    # Claude did — and flag it so the forwarder also dismisses the stranded
-    # "Compacting…" spinner.
-    compact_noop = _compact_noop_stdout(content)
+    # A ``/compact`` refusal (too few messages, or a PreCompact hook block) is a
+    # standalone ``local_command`` record. Show it as the ``/compact`` card's
+    # output and flag it so the forwarder dismisses the "Compacting…" spinner.
+    compact_noop = _compact_noop_output(content)
     if compact_noop is not None:
         return current_response_id, [
             ClaudeTranscriptItem(
