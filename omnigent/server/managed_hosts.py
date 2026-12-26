@@ -34,7 +34,7 @@ stores into ``create_app``):
 
        sandbox:
          # lakebox|databricks|modal|daytona|blaxel|boxlite|cwsandbox|islo|
-         # e2b|openshell|kubernetes|microsandbox|gensee
+         # e2b|openshell|kubernetes|microsandbox|gensee|aca
          provider: modal
          server_url: https://omnigent.example.com
          # For SEVERAL providers, replace `provider:` with a `providers:`
@@ -177,6 +177,9 @@ stores into ``create_app``):
    Behind the Databricks Apps OAuth proxy set
    ``sandbox.databricks.proxy_bearer: true`` (see
    :mod:`omnigent.util.proxy_bearer`).
+   The ``aca`` launcher authenticates with ``DefaultAzureCredential``
+   (a managed identity holding the "Container Apps SandboxGroup Data Owner"
+   role on the sandbox group).
    The ``lambda_microvm`` launcher reads AWS credentials from the server's
    ambient boto3 chain (profile / environment / instance role) and needs a
    prebuilt MicroVM image (``sandbox.lambda_microvm.image_identifier``).
@@ -286,6 +289,7 @@ SUPPORTED_SANDBOX_PROVIDERS: frozenset[str] = frozenset(
         "microsandbox",
         "agent_sandbox",
         "lambda_microvm",
+        "aca",
     }
 )
 PROVIDERS_WITH_MANAGED_LAUNCH: frozenset[str] = frozenset(
@@ -304,6 +308,7 @@ PROVIDERS_WITH_MANAGED_LAUNCH: frozenset[str] = frozenset(
         "microsandbox",
         "agent_sandbox",
         "lambda_microvm",
+        "aca",
     }
 )
 
@@ -2471,6 +2476,9 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         # outlives the (operator-overridable) 8 h MicroVM lifetime, mirroring the
         # cwsandbox / e2b path. A resume that preserves the host keeps this token.
         token_ttl_s = managed_token_ttl_s()
+    elif provider == "aca":
+        launcher_factory = _aca_launcher_factory(_parse_provider_section(raw, "aca"))
+        token_ttl_s = _registry_token_ttl_s(provider)
     elif provider in community:
         # A provider contributed through the `omnigent.sandbox_providers`
         # entry point group. The registry has validated it (name not shadowing
@@ -3452,6 +3460,35 @@ def _lambda_microvm_launcher_factory(
             env=env,
             egress_network_connectors=egress_network_connectors,
         )
+
+    return _build
+
+
+def _aca_launcher_factory(
+    section: dict[str, object] | None,
+) -> Callable[[], SandboxHostLauncher]:
+    """
+    Build the launcher factory for the YAML ``provider: aca`` path.
+
+    :param section: The raw ``sandbox.aca`` mapping, or ``None`` to read every
+        setting from the ``OMNIGENT_ACA_*`` environment.
+    :returns: A factory producing configured ACA launchers.
+    :raises ValueError: When the block fails validation.
+    """
+    from pydantic import ValidationError
+
+    from omnigent.onboarding.sandboxes.aca_sandbox import AcaSandboxConfig
+
+    try:
+        config = AcaSandboxConfig.model_validate(section or {})
+    except ValidationError as exc:
+        raise ValueError(f"server config 'sandbox.aca' is invalid: {exc}") from exc
+
+    def _build() -> SandboxHostLauncher:
+        """Construct the ACA launcher."""
+        from omnigent.onboarding.sandboxes.aca_sandbox import AcaSandboxLauncher
+
+        return AcaSandboxLauncher(config=config)
 
     return _build
 

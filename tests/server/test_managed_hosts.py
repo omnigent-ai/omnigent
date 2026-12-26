@@ -1317,6 +1317,54 @@ def test_parse_lambda_microvm_rejects_unknown_key() -> None:
         )
 
 
+def test_parse_aca_config_builds_a_launcher_with_the_validated_block() -> None:
+    """The documented aca block reaches the launcher, with the 7-day token TTL."""
+    from omnigent.onboarding.sandboxes.aca_sandbox import AcaSandboxLauncher
+
+    cfg = parse_sandbox_config(
+        {
+            "provider": "aca",
+            "server_url": "https://srv.example.com/",
+            "stop_on_archive": True,
+            "aca": {
+                "subscription_id": "00000000-0000-0000-0000-000000000000",
+                "resource_group": "rg-1",
+                "sandbox_group": "group-1",
+                "region": "westus3",
+                "memory_mib": 8192,
+                "env": ["LLM_KEY"],
+                "egress_policy": {"defaultAction": "Deny"},
+            },
+        }
+    )
+    assert cfg is not None
+    cfg = cfg.default
+    assert cfg.provider == "aca"
+    assert cfg.managed_launch_supported is True
+    assert cfg.stop_on_archive is True
+    # The registry entry declares the 7-day launch-token window.
+    assert cfg.token_ttl_s == 7 * 24 * 3600
+    launcher = cfg.launcher_factory()
+    assert isinstance(launcher, AcaSandboxLauncher)
+    assert launcher.capabilities.resume_stopped
+    assert launcher._config.sandbox_group == "group-1"
+    assert launcher._config.memory_mib == 8192
+    assert launcher._config.env == ("LLM_KEY",)
+    assert launcher._config.egress_policy == {"defaultAction": "Deny"}
+
+
+@pytest.mark.parametrize(
+    "section",
+    [{"sandbox_grp": "typo"}, {"memory_mib": 0}, {"env": ["BAD-NAME"]}, "not-a-mapping"],
+)
+def test_parse_aca_rejects_a_malformed_block(section: object) -> None:
+    """A malformed aca block stops startup instead of failing at launch."""
+    with pytest.raises(ValueError, match=r"sandbox\.aca"):
+        parse_sandbox_config(
+            {"provider": "aca", "server_url": "https://srv.example.com", "aca": section}
+        )
+
+
 def test_parse_kubernetes_tolerations_normalizes_and_reaches_launcher(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2745,6 +2793,8 @@ async def test_lifespan_gates_one_deployment_wide_managed_sandbox_reaper(
         ({"provider": "daytona", "server_url": "https://s.example.com"}, True, "daytona"),
         # Islo has managed-launch support too → offered and provider-labeled.
         ({"provider": "islo", "server_url": "https://s.example.com"}, True, "islo"),
+        # ACA reads its settings from env when the block is omitted.
+        ({"provider": "aca", "server_url": "https://s.example.com"}, True, "aca"),
     ],
 )
 async def test_info_reports_managed_sandboxes_capability(
