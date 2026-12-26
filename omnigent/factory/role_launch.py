@@ -109,7 +109,8 @@ def require_role_runner_launch(labels: Mapping[str, Any], body: Mapping[str, Any
     ):
         raise OmnigentError(
             "A Factory role's terminal can't start from a launch command the client sends; "
-            "its runner starts it with the role's approval mode",
+            "its runner starts it with the role's approval mode. To restart it, run "
+            "`omnigent resume` with the session's id, or send the session a message in the web UI",
             code=ErrorCode.INVALID_INPUT,
         )
 
