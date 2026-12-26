@@ -1,0 +1,14 @@
+# Optional company-knowledge context through PipesHub: the tickets, design docs
+# and chat threads behind a task (Jira, Confluence, Slack, Drive, GitHub).
+# Loaded only when both variables are set; otherwise Polly runs as before.
+# Create the token in PipesHub under Personal settings -> Developer settings ->
+# Personal access tokens. pipeshub_show_citations is the server's last step
+# before an answer, to cite the passages used.
+name: pipeshub
+description: Search the company's tickets, design docs and chat threads, with sources.
+transport: http
+optional: true
+url: ${PIPESHUB_MCP_URL}
+headers:
+  Authorization: "Bearer ${PIPESHUB_MCP_TOKEN}"
+tools: [pipeshub_search, pipeshub_get_record_content, pipeshub_show_citations]
