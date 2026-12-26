@@ -57,9 +57,9 @@ Additional requirements:
   representative metadata refreshes.
 - Every sibling starts private, including when the source has readers or the
   deployment defaults to public sharing. Family membership grants no access.
-- Owner orchestration allows private and effectively read-only shared sources.
-  Another principal's EDIT, MANAGE or OWNER grant blocks orchestration. There
-  is no new comment tier. Source restrictions include side-chat ancestry.
+- Owner orchestration allows the owner's sessions at any sharing level; only
+  tools that reach the owner's private data refuse a source shared with edit or
+  comment access. Source checks include side-chat ancestry.
 - With nested agents enabled, immediate MCP creation produces a child or sibling.
   Omitted `placement` keeps its existing `child` default; `same_host` and `managed`
   create siblings when enabled and standalone roots when disabled. A create that

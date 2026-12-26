@@ -4277,7 +4277,7 @@ class SessionPageBoundary(BaseModel):
 
 
 class SessionList(BaseModel):
-    """Paginated list of sessions; ``data`` is a page of ``SessionListItem``."""
+    """Session page. Cursors may be opaque; an empty page may still have more results."""
 
     object: Literal["list"] = "list"
     data: list[SessionListItem] = Field(default_factory=list)
