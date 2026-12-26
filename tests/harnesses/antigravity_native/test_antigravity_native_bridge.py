@@ -1387,8 +1387,12 @@ class _FakeAgyPane:
         # How ``capture-pane`` fails, if it does: ``"exit_status"`` or ``"timeout"``.
         self.capture_fault: str | None = None
         self.typed: list[list[str]] = []
-        # Window resizes, which make agy redraw without typing into it.
+        # Window resizes and size options, which make agy redraw without typing into it.
         self.resized: list[list[str]] = []
+        # The window's own ``window-size`` value ``show-options`` reports; empty when inherited.
+        self.window_size = ""
+        # A recorded command holding this argument exits non-zero, e.g. ``"-R"``.
+        self.failing_arg: str | None = None
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
         """Answer tmux queries; record resizes and every other command, which would type."""
@@ -1402,8 +1406,13 @@ class _FakeAgyPane:
             stdout = self.screen
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
+        elif "show-options" in cmd:
+            stdout = f"{self.window_size}\n" if self.window_size else ""
         elif "has-session" not in cmd:
-            (self.resized if "resize-window" in cmd else self.typed).append(cmd)
+            resize = "resize-window" in cmd or "set-option" in cmd
+            (self.resized if resize else self.typed).append(cmd)
+            if self.failing_arg is not None and self.failing_arg in cmd:
+                return SimpleNamespace(returncode=1, stdout="", stderr="no such window")
             for key, screen in self.reactions.items():
                 if key in cmd:
                     self.screen = screen
@@ -1637,17 +1646,34 @@ _AGY_STALE_PANE = (
 )
 
 
-@pytest.mark.parametrize("redrawn", [True, False], ids=["redrawn-by-the-resize", "still-stale"])
+_UNSET_WINDOW_SIZE = ["set-option", "-wu", "-t", "main", "window-size"]
+
+
+@pytest.mark.parametrize(
+    ("redrawn", "window_size", "failing_arg", "restore"),
+    [
+        (True, "", None, _UNSET_WINDOW_SIZE),
+        (False, "largest", None, ["set-option", "-w", "-t", "main", "window-size", "largest"]),
+        # A failed widen still unpins the window, so an attached Terminal sizes it again.
+        (True, "", "-R", _UNSET_WINDOW_SIZE),
+    ],
+    ids=["redrawn-by-the-resize", "still-stale-keeps-window-size", "failed-widen-still-unpins"],
+)
 def test_stale_agy_screen_is_resized_to_redraw_before_typing(
     tmp_path: Path,
     agy_pane: _FakeAgyPane,
     _fast_tmux_timeouts: None,
     redrawn: bool,
+    window_size: str,
+    failing_arg: str | None,
+    restore: list[str],
 ) -> None:
     """agy's window is resized, as resizing the Terminal would; keys go in once the box shows."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = _AGY_STALE_PANE
+    agy_pane.window_size = window_size
+    agy_pane.failing_arg = failing_arg
     agy_pane.reactions = {"paste-buffer": _AGY_DRAFT_PANE, "Enter": _AGY_RUNNING_PANE}
     if redrawn:
         agy_pane.reactions["resize-window"] = _AGY_IDLE_COMPOSER_PANE
@@ -1657,11 +1683,11 @@ def test_stale_agy_screen_is_resized_to_redraw_before_typing(
         with pytest.raises(AgyMessageNotSentError, match="input box is off screen"):
             inject_user_message_via_tui(bridge_dir, content="hi", timeout_s=0.5)
         assert agy_pane.typed == []
-    # Narrowed a column and back; the size option is unset so a Terminal sizes it again.
-    restore = ["-R", "1", ";", "set-option", "-wu", "-t", "main", "window-size"]
+    # Narrowed a column and back, then the window's own size option is put back.
     assert [cmd[3:] for cmd in agy_pane.resized] == [
         ["resize-window", "-t", "main", "-L", "1"],
-        ["resize-window", "-t", "main", *restore],
+        ["resize-window", "-t", "main", "-R", "1"],
+        restore,
     ]
 
 

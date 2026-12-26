@@ -2429,27 +2429,62 @@ def _agy_idle_footer_without_input_box(pane: str) -> bool:
     return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
 
 
+def _window_size_restore(socket_path: str, tmux_target: str) -> tuple[str, ...] | None:
+    """
+    Return the tmux command that puts back the window's own ``window-size`` option.
+
+    :param socket_path: tmux server socket path.
+    :param tmux_target: tmux pane target.
+    :returns: ``set-option`` arguments that set the window's current value, or unset it when
+        the window inherits one, or ``None`` when tmux cannot report it.
+    """
+    try:
+        proc = subprocess.run(
+            ["tmux", "-S", socket_path, "show-options", "-wv", "-t", tmux_target, "window-size"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_TMUX_SEND_TIMEOUT_S,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if proc.returncode != 0:
+        return None
+    policy = proc.stdout.strip()
+    if policy:
+        return ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+    return ("set-option", "-wu", "-t", tmux_target, "window-size")
+
+
 def _resize_agy_to_redraw(socket_path: str, tmux_target: str) -> None:
     """
     Make agy redraw, as resizing the Terminal would, by narrowing its window a column and back.
 
     Nothing is typed. ``resize-window`` pins the size through the window's ``window-size``
-    option, which Omnigent's agy windows never set, so it is unset after and an attached
+    option, so once narrowed the width and that option are each put back, and an attached
     Terminal sizes the window again.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     """
+    restore_policy = _window_size_restore(socket_path, tmux_target)
+    if restore_policy is None:
+        _logger.warning("antigravity-native: could not read agy's window size to redraw it")
+        return
     try:
         _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-L", "1")
-        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
-        _run_tmux(
-            socket_path,
-            *("resize-window", "-t", tmux_target, "-R", "1"),
-            *(";", "set-option", "-wu", "-t", tmux_target, "window-size"),
-        )
     except RuntimeError:
         _logger.warning("antigravity-native: could not resize agy to redraw it", exc_info=True)
+        return
+    try:
+        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
+    finally:
+        # Separate calls, so a failed widen still lets an attached Terminal size the window.
+        for restore in (("resize-window", "-t", tmux_target, "-R", "1"), restore_policy):
+            try:
+                _run_tmux(socket_path, *restore)
+            except RuntimeError:
+                _logger.warning("antigravity-native: could not undo agy's resize", exc_info=True)
 
 
 def _pane_after_redraw(
