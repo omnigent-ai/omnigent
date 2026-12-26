@@ -9,6 +9,12 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `competing-answers`: chat and the approval page keep the card pending when
+  another answer is being delivered, refresh the pending list, and show
+  “Another answer to this prompt is being delivered. Reload if it's still pending.”
+  A losing UI submission cannot apply deferred policy writes. The winning
+  verdict alone settles the prompt, including when Factory is off.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing

@@ -7,6 +7,14 @@ Only project owners can edit **Approvals**.
 
 ## Sub-features
 
+- `session-prompt-answer`: the project's live router uses `session_prompt_answer`
+  for a linked role or child prompt, including runners on other machines connected
+  to the same replica. Permission accepts need an in-person owner ticket
+  comment at most 24 hours old and published after the prompt; one comment authorizes one opening.
+  Answers use one-time payloads and record IDs/verdicts on verified linked tickets.
+  Cross-replica answering needs host-routed transport, which is not enabled by
+  the default production plane constructor. Unsupported transports fail closed.
+
 - `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The
   `rules_section` values are `mandate`, `stages`, `kinds`, `approvals`, `team`, `people`, and

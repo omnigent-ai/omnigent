@@ -1,11 +1,77 @@
 """Requests and replies shared by the plane interfaces."""
 
+import math
 from datetime import date
 from typing import Annotated, Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.util.uuid import normalize_uuid
+
+PROMPT_ANSWER_CONTENT_LIMIT = 32 * 1024
+PROMPT_ANSWER_LIST_LIMIT = 1024
+
+
+def bounded_prompt_answer_content(value: Any) -> Any:
+    """Bound work and escaped JSON size before validators or serializers traverse values."""
+    if value is None:
+        return value
+    if not isinstance(value, dict) or len(value) > 64:
+        raise ValueError("Question answer must have at most 64 fields")
+    remaining = PROMPT_ANSWER_CONTENT_LIMIT - 2
+    members = 0
+
+    def charge(size: int) -> None:
+        nonlocal remaining
+        remaining -= size
+        if remaining < 0:
+            raise ValueError("Question answer is too large")
+
+    def text(item: str) -> None:
+        if len(item) > remaining:
+            raise ValueError("Question answer is too large")
+        charge(2)
+        for char in item:
+            point = ord(char)
+            charge(
+                2
+                if char in '"\\\b\f\n\r\t'
+                else 12
+                if point > 0xFFFF
+                else 6
+                if point < 32 or point > 126
+                else 1
+            )
+
+    for index, (key, item) in enumerate(value.items()):
+        if not isinstance(key, str):
+            raise ValueError("Question answer field names must be strings")
+        charge((2 if index else 0) + 2)
+        text(key)
+        if isinstance(item, str):
+            text(item)
+        elif isinstance(item, list):
+            members += len(item)
+            if members > PROMPT_ANSWER_LIST_LIMIT:
+                raise ValueError("Question answer has too many list entries")
+            charge(2 + max(0, len(item) - 1) * 2)
+            for member in item:
+                if not isinstance(member, str):
+                    raise ValueError("Question answer lists must contain strings")
+                text(member)
+        elif item is None or isinstance(item, bool):
+            charge(5 if item is False else 4)
+        elif isinstance(item, int):
+            if item.bit_length() > 1024:
+                raise ValueError("Question answer number is too large")
+            charge(len(str(item)))
+        elif isinstance(item, float) and math.isfinite(item):
+            charge(len(str(item)))
+        else:
+            raise ValueError("Question answer contains an unsupported value")
+    return value
+
 
 PLANE_API_VERSION = "1.2"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
@@ -25,6 +91,11 @@ class PromptAnswerCitation(BaseModel):
     kind: Literal["ticket_comment"]
     ticket_id: str = Field(min_length=1, max_length=64)
     event_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("ticket_id", "event_id")
+    @classmethod
+    def canonical_ids(cls, value: str) -> str:
+        return normalize_uuid(value) or value
 
     @field_validator("kind", mode="before")
     @classmethod
@@ -47,6 +118,11 @@ class SessionPromptAnswer(BaseModel):
     )
     ticket_ids: list[str] = Field(min_length=1, max_length=10)
     citation: PromptAnswerCitation | None = None
+
+    @field_validator("content", mode="before")
+    @classmethod
+    def bounded_content(cls, value: Any) -> Any:
+        return bounded_prompt_answer_content(value)
 
 
 class SessionPromptAnswerRequest(BaseModel):

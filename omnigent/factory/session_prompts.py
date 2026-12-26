@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import time
 import uuid
@@ -37,6 +36,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.planes.api import (
+    PromptAnswerCitation,
     SessionPromptAnswer,
     SessionPromptAnswerReply,
     SessionPromptAnswerRequest,
@@ -177,8 +177,6 @@ def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> Elicitation
             raise _refusal("Permission approval requires a verified owner ticket-comment citation")
         return ElicitationResult(action="accept")
     content = {k: v for k, v in (answer.content or {}).items() if k not in _PERSISTENCE_FIELDS}
-    if len(json.dumps(content)) > 32 * 1024:
-        raise _refusal("Question answer is too large")
     schema = params.get("requestedSchema")
     if isinstance(schema, dict):
         valid = validate_content_against_schema(content, schema)
@@ -263,10 +261,10 @@ def _citation(
     *,
     session: Session | None = None,
     require_published: bool = True,
-) -> None:
+) -> PromptAnswerCitation | None:
     citation = answer.citation
     if citation is None or answer.action != "accept":
-        return
+        return None
     published = pending_elicitations.published_at_for(answer.session_id, answer.elicitation_id)
     if published is None and require_published:
         raise CitationRefusal(
@@ -294,6 +292,9 @@ def _citation(
     # Both timestamps truncate to seconds; equality cannot establish consent after publication.
     if published is not None and event.created_at <= published:
         raise CitationRefusal("citation_before_prompt", "The owner comment predates this prompt")
+    return PromptAnswerCitation(
+        kind="ticket_comment", ticket_id=event.ticket_id, event_id=event.id
+    )
 
 
 def _evidence(
@@ -303,7 +304,7 @@ def _evidence(
     ancestry: dict[str, Conversation | None],
     *,
     session: Session | None = None,
-) -> set[str]:
+) -> PromptAnswerCitation | None:
     if caller.level < LEVEL_EDIT:
         raise _refusal("Answering a prompt needs edit access to the project")
     ticket_ids = set(answer.ticket_ids) | (
@@ -319,7 +320,7 @@ def _evidence(
         raise _refusal("Ticket is not linked to the target session or its role ancestor")
     # A source replica can verify comment provenance even when only the target
     # replica knows the opening time. The receiver and commit require that time.
-    _citation(
+    return _citation(
         factory,
         caller.project,
         answer,
@@ -329,7 +330,6 @@ def _evidence(
         )
         is not None,
     )
-    return linked
 
 
 def _require_project(factory: FactoryRuntime, project: Project | None) -> Project:
@@ -395,7 +395,9 @@ def prepare_prompt_answer(
     except _DeliveryRefusal as exc:
         return PreparedPromptAnswer(answer, None, target, ancestry, exc.reply)
     eligible = _role_ancestry(factory, project, target, ancestry, identities)
-    _evidence(factory, caller, canonical, eligible)
+    citation = _evidence(factory, caller, canonical, eligible)
+    if citation is not None:
+        canonical = canonical.model_copy(update={"citation": citation})
     found = pending_elicitations.lookup(canonical.elicitation_id, conversation_id=target.id)
     if found is not None:
         _verdict(canonical, found[1].get("params") or {})
@@ -561,16 +563,22 @@ async def _receive_prompt_answer(
             refusal=_refusal("The project's router binding changed"),
             identities=identities,
         )
-        _evidence(factory, caller, canonical, eligible)
+        citation = _evidence(factory, caller, canonical, eligible)
+        if citation is not None:
+            canonical = canonical.model_copy(update={"citation": citation})
         return caller, canonical, target, eligible, client
 
     # Timeout may abandon this read-only pass; only its awaited continuation can send.
     caller, answer, target, eligible, client = await asyncio.to_thread(authorize)
 
-    found = pending_elicitations.lookup(answer.elicitation_id, conversation_id=target.id)
+    found = await to_thread_joined(
+        pending_elicitations.lookup, answer.elicitation_id, conversation_id=target.id
+    )
     router = app.state.runner_router
     if found is None:
-        resolution = pending_elicitations.native_resolution_for(target.id, answer.elicitation_id)
+        resolution = await to_thread_joined(
+            pending_elicitations.native_resolution_for, target.id, answer.elicitation_id
+        )
         return SessionPromptAnswerReply(
             outcome="expired" if resolution == "unanswered" else "stale"
         )
@@ -654,13 +662,19 @@ async def _receive_prompt_answer(
 
         await to_thread_joined(record)
 
-    def before_send() -> str | None:
+    async def before_send() -> str | None:
         if time.time() >= deadline:
             return "not_delivered"
-        if not pending_elicitations.generation_is_current(
-            target.id, answer.elicitation_id, answer.generation
+        if not await to_thread_joined(
+            pending_elicitations.generation_is_current,
+            target.id,
+            answer.elicitation_id,
+            answer.generation,
         ):
             return "stale"
+        # Lock contention cannot extend the last admission point past the deadline.
+        if time.time() >= deadline:
+            return "not_delivered"
         state.started = True
         return None
 

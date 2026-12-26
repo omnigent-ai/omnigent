@@ -4241,14 +4241,14 @@ async def _forward_pending_approval_to_runner(
     data: dict[str, Any],
     *,
     resolved_by: str | None,
-    before_send: Callable[[], str | None] | None = None,
+    before_send: Callable[[], Awaitable[str | None]] | None = None,
     deadline_epoch: float | None = None,
     client: httpx.AsyncClient | None = None,
 ) -> str:
     """Send once to a runner endpoint that acknowledges a live waiter, never a legacy event."""
     if client is None:
         return "not_delivered"
-    if before_send is not None and (refusal := before_send()) is not None:
+    if before_send is not None and (refusal := await before_send()) is not None:
         return refusal
     try:
         response = await client.post(
