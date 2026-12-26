@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -158,10 +159,8 @@ def test_native_shell_terminal_specs_builds_runtime_specs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A runner can replace the fallback with parsed host terminal specs."""
-    monkeypatch.setattr(
-        "omnigent._platform._resolve_interactive_shell",
-        lambda shell: f"/resolved/{shell}",
-    )
+    monkeypatch.setenv("SHELL", "zsh")
+    monkeypatch.setattr("shutil.which", lambda shell: f"/resolved/{shell}")
     spec = native_shell_terminal_specs(["zsh", "bash"])
     assert list(spec) == ["zsh", "bash"]
     assert spec["zsh"].command == "/resolved/zsh"
@@ -174,19 +173,29 @@ def test_native_shell_terminal_specs_builds_runtime_specs(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("source", ["environment", "account"])
 def test_native_shell_terminal_specs_preserves_login_shell_path(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    source: str,
 ) -> None:
-    """Runtime specs launch a nonstandard absolute login-shell executable."""
+    """A single lookup suffices to launch the login shell outside PATH."""
     fish = tmp_path / "nix-profile" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    monkeypatch.setenv("SHELL", str(fish))
+    getpwuid = Mock()
+    getpwuid.return_value.pw_shell = str(fish)
+    monkeypatch.setattr("pwd.getpwuid", getpwuid)
+    if source == "environment":
+        monkeypatch.setenv("SHELL", str(fish))
+    else:
+        monkeypatch.delenv("SHELL", raising=False)
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr("omnigent._platform._INTERACTIVE_SHELL_DIRS", ())
 
-    spec = native_shell_terminal_specs(["fish"])
+    spec = native_shell_terminal_specs(["fish", "bash"])
 
     assert spec["fish"].command == str(fish)
+    assert spec["bash"].command == "bash"
+    assert getpwuid.call_count == (1 if source == "account" else 0)
