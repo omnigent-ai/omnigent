@@ -894,6 +894,8 @@ class _PiNativeLaunchConfig:
         Pi's model default in place.
     :param native_usage_baseline: Server-recorded own-session tokens for Pi
         restarts that lost their local bridge state; absent on older servers.
+    :param takes_host_configured_args: ``True`` when the session stored no launch
+        args, so the cursor-native launch uses the host's ``harness.<id>.args``.
     """
 
     workspace: Path
@@ -906,6 +908,7 @@ class _PiNativeLaunchConfig:
     model_override: str | None = None
     reasoning_effort: str | None = None
     native_usage_baseline: dict[str, int | float] | None = None
+    takes_host_configured_args: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1500,6 +1503,39 @@ def _factory_launch_args(snapshot: dict[str, Any], harness: str) -> list[str] | 
     return role_session_permission_args(harness, labels, launch_args)
 
 
+def _takes_host_configured_args(snapshot: dict[str, Any]) -> bool:
+    """Whether a session launches with the host's ``harness.<id>.args``.
+
+    The CLI stores configured args with its own, so only a session that stored
+    none (a web spawn) needs them. A role-gated session keeps only its
+    generated permission flags.
+
+    :param snapshot: Session payload, e.g. from ``_fetch_native_launch_snapshot``.
+    :returns: ``True`` when the host's configured args apply.
+    """
+    if snapshot.get("terminal_launch_args") is not None:
+        return False
+    labels = snapshot.get("labels")
+    if not isinstance(labels, dict):
+        return True
+    from omnigent.factory.role_launch import role_requires_approval
+
+    return not role_requires_approval(labels)
+
+
+def _host_configured_args(harness: str, workspace: str | Path) -> list[str]:
+    """Return ``harness.<id>.args`` from the host config for *workspace*.
+
+    :param harness: Harness id, e.g. ``"cursor-native"``.
+    :param workspace: Session workspace whose project config applies.
+    :returns: The configured args, empty when none are set.
+    """
+    from omnigent.config import load_effective_config
+    from omnigent.harness_startup_config import resolve_harness_args
+
+    return resolve_harness_args(harness, (), cfg=load_effective_config(workspace=workspace))
+
+
 async def _kiro_native_launch_config(
     *,
     session_id: str,
@@ -1650,6 +1686,7 @@ async def _pi_native_launch_config(
         if isinstance(reasoning_effort, str) and reasoning_effort
         else None,
         native_usage_baseline=native_usage_baseline,
+        takes_host_configured_args=_takes_host_configured_args(snapshot),
     )
 
 
@@ -3865,7 +3902,12 @@ async def _auto_create_cursor_terminal(
     # the bridge dir for the usage forwarder below (see cursor_native_usage).
     write_hooks_config(Path(workspace), bridge_dir)
     cursor_command = resolve_cursor_executable()
-    cursor_args = list(launch_config.terminal_launch_args or [])
+    base_cursor_args = (
+        _host_configured_args("cursor-native", workspace)
+        if launch_config.takes_host_configured_args
+        else list(launch_config.terminal_launch_args or [])
+    )
+    cursor_args = list(base_cursor_args)
     if "--approve-mcps" not in cursor_args:
         cursor_args.append("--approve-mcps")
     # On cold resume, pass ``--resume <chatId>`` to cursor-agent so the TUI
@@ -3997,9 +4039,7 @@ async def _auto_create_cursor_terminal(
                 # Yolo / force sessions still sometimes leave pending markers;
                 # answer those in-pane instead of mirroring a card to a parent
                 # that cannot click it.
-                auto_accept_approvals=cursor_launch_args_enable_yolo(
-                    launch_config.terminal_launch_args
-                ),
+                auto_accept_approvals=cursor_launch_args_enable_yolo(base_cursor_args),
             ),
             supervise_cursor_usage_forwarder(
                 base_url=server_url,
@@ -7929,6 +7969,8 @@ async def _auto_create_antigravity_terminal(
                 f"Invalid terminal_launch_args for Antigravity session {session_id!r}."
             )
         terminal_launch_args = tuple(raw_launch_args)
+    elif _takes_host_configured_args(snapshot):
+        terminal_launch_args = tuple(_host_configured_args("antigravity-native", workspace))
 
     # agy's real (discovered) conversation id, persisted by a prior run's
     # forwarder. Present → resume; absent → fresh launch (the forwarder

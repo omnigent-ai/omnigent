@@ -3888,6 +3888,38 @@ async def test_auto_create_cursor_terminal_injects_spec_model(
     assert spec.args[spec.args.index("--model") + 1] == "sonnet-4-thinking"
 
 
+@pytest.mark.parametrize(
+    ("stored_args", "expected_args", "auto_accept"),
+    [
+        (None, ["--yolo", "--trust", "--approve-mcps"], True),
+        (["--trust"], ["--trust", "--approve-mcps"], False),
+    ],
+    ids=["web-spawn-uses-config", "cli-stored-args-win"],
+)
+@pytest.mark.asyncio
+async def test_auto_create_cursor_terminal_applies_host_harness_args(
+    stored_args: list[str] | None,
+    expected_args: list[str],
+    auto_accept: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A web-spawned session gets ``harness.cursor-native.args``; CLI-stored args are kept."""
+    monkeypatch.setattr(
+        "omnigent.config.load_effective_config",
+        lambda **_kwargs: {"harness": {"cursor-native": {"args": ["--yolo", "--trust"]}}},
+    )
+    captured = await _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=None,
+        terminal_launch_args=stored_args,
+    )
+
+    assert captured["spec"].args == expected_args
+    assert captured["elicitation_kwargs"]["auto_accept_approvals"] is auto_accept
+
+
 @pytest.mark.asyncio
 async def test_auto_create_cursor_terminal_inherits_agent_os_env(
     tmp_path: Path,
