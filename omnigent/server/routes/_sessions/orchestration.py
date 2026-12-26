@@ -225,6 +225,7 @@ from omnigent.server.managed_hosts import (
     parse_repo_workspace,
     read_host_row,
     read_managed_repo_workspaces,
+    reread_reused_host_row,
     stop_archived_session_sandbox,
 )
 from omnigent.server.message_sender import session_sender_context
@@ -7170,6 +7171,12 @@ async def _maybe_relaunch_managed_sandbox(
         host = await read_host_row(host_store, conv.host_id)
         if host is None or host.sandbox_provider is None:
             return False
+        if not host_is_live(host) and not host_resume_supported(host, sandbox_config):
+            # A relaunch replaces the sandbox, so a firing's reused row, which can predate
+            # a reconnect during the firing's policy check, is read again first.
+            host = await reread_reused_host_row(host_store, conv.host_id, host)
+            if host is None or host.sandbox_provider is None:
+                return False
         if host_is_live(host):
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = host_registry.get(conv.host_id) if host_registry is not None else None

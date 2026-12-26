@@ -7770,6 +7770,58 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
     ]
 
 
+async def test_a_firings_reused_offline_row_does_not_relaunch_a_reconnected_sandbox(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relaunch replaces the sandbox, so it is decided on the current row, not a reused one."""
+    from omnigent.server.managed_hosts import firing_host_row_scope
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
+    launches: list[object] = []
+
+    async def _launch(**kwargs: object) -> None:
+        launches.append(kwargs["session_id"])
+        tracker = kwargs["tracker"]
+        assert isinstance(tracker, ManagedLaunchTracker)
+        # Settled, so a relaunch that wrongly starts returns rather than waits.
+        tracker.finish(str(kwargs["session_id"]))
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
+    # The firing's route read the sandbox offline; it reconnected elsewhere since.
+    routed_row = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
+    )
+    current_row = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="online", updated_at=now_epoch()
+    )
+    reads: list[str] = []
+
+    def _get_host(host_id: str) -> SimpleNamespace:
+        reads.append(host_id)
+        return current_row
+
+    app_state = SimpleNamespace(
+        host_store=SimpleNamespace(get_host=_get_host),
+        sandbox_config=SimpleNamespace(configs=()),
+        managed_launches=ManagedLaunchTracker(),
+        agent_store=None,
+        host_registry=None,
+        tunnel_registry=None,
+    )
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
+    with firing_host_row_scope("host_1", routed_row):
+        engaged = await orchestration._maybe_relaunch_managed_sandbox(
+            session_id="conv_1",
+            conv=conv,
+            app_state=app_state,
+            conversation_store=SimpleNamespace(),
+            unattended=True,
+        )
+    await asyncio.gather(*list(orchestration._managed_launch_tasks))
+    assert (engaged, launches, reads) == (False, [], ["host_1"])
+
+
 # ── Gensee sandbox provider ─────────────────────────────────
 
 

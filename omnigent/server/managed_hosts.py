@@ -872,6 +872,19 @@ async def read_host_row(host_store: Any, host_id: str) -> Any:
     return await asyncio.to_thread(host_store.get_host, host_id)
 
 
+async def reread_reused_host_row(host_store: Any, host_id: str, host: Any) -> Any:
+    """Return *host* if it was read from the store; if it is the firing's reused row, read again.
+
+    The reused row can predate a reconnect during the firing's awaits, so a destructive
+    decision takes the current one. This also ends the reuse.
+    """
+    routed = _FIRING_HOST_ROW.get()
+    if routed is None or not routed.valid or routed.host_id != host_id or routed.host is not host:
+        return host
+    routed.valid = False
+    return await asyncio.to_thread(host_store.get_host, host_id)
+
+
 class ManagedLaunchTracker:
     """
     In-memory index of managed-host launches keyed by session id.
