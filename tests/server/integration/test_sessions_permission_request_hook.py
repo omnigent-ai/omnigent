@@ -52,7 +52,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
-from omnigent.server.routes._auth_helpers import is_session_owner
+from omnigent.server.routes._auth_helpers import granted_root_owner, is_session_owner
 from omnigent.server.routes.sessions import routes_elicitations, routes_events
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
@@ -887,6 +887,7 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
 )
 async def test_permission_request_hook_auto_mode_round_trip(
     auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
     tool_name: str,
     permission_mode: str | None,
     answerer: str,
@@ -943,15 +944,30 @@ async def test_permission_request_hook_auto_mode_round_trip(
     event = await drain_task
     assert event["params"]["allow_auto_mode"] is True
     owner_calls: list[str] = []
+    grant_calls: list[str] = []
+    permission_reads: list[tuple[Any, ...]] = []
+    permissions = auth_app.state.permission_store
+    read_permission = permissions.get
 
     def record_owner(*args: Any, **kwargs: Any) -> bool:
-        if answerer == "owner-race" and not owner_calls:
-            store.set_labels(session_id, role_person_permission_labels(before, "plan"))
         owner_calls.append(session_id)
         return is_session_owner(*args, **kwargs)
 
+    def record_grant(*args: Any, **kwargs: Any) -> bool | None:
+        if answerer == "owner-race" and not grant_calls:
+            store.set_labels(session_id, role_person_permission_labels(before, "plan"))
+        grant_calls.append(session_id)
+        return granted_root_owner(*args, **kwargs)
+
+    def record_permission_read(*args: Any, **kwargs: Any) -> Any:
+        permission_reads.append(args)
+        return read_permission(*args, **kwargs)
+
     monkeypatch.setattr(routes_events, "_is_session_owner", record_owner)
     monkeypatch.setattr(routes_elicitations, "_is_session_owner", record_owner)
+    monkeypatch.setattr(routes_events, "_granted_root_owner", record_grant)
+    monkeypatch.setattr(routes_elicitations, "_granted_root_owner", record_grant)
+    monkeypatch.setattr(permissions, "get", record_permission_read)
     if editor:
         client.headers["X-Forwarded-Email"] = "editor@example.test"
     if answerer.endswith("-url"):
@@ -975,8 +991,9 @@ async def test_permission_request_hook_auto_mode_round_trip(
             client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
         )
     assert verdict.status_code == 202, verdict.text
-    if not role:
-        assert not owner_calls
+    assert not owner_calls
+    assert not permission_reads
+    assert bool(grant_calls) == role
     response = await hook_task
     assert response.status_code == 200, response.text
     assert response.json()["hookSpecificOutput"]["decision"] == {

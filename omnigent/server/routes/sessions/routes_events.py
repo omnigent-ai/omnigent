@@ -138,11 +138,15 @@ from omnigent.server.feature_flags import Feature
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.routes._agent_origin import is_agent_connection
+from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
+)
+from omnigent.server.routes._auth_helpers import (
+    granted_root_owner as _granted_root_owner,
 )
 from omnigent.server.routes._auth_helpers import (
     is_session_owner as _is_session_owner,
@@ -1354,7 +1358,7 @@ def register_events_routes(
         loaded: Conversation | None = None,
         label_keys: tuple[str, ...] | None = None,
         acting_user_id: str | None = None,
-    ) -> tuple[str | None, Any]:
+    ) -> tuple[str | None, Any, SessionAccess | None]:
         """Authorize event writes, reserving transcripts for owners and bound runners."""
         user_id = acting_user_id or (
             request.user_id
@@ -1416,7 +1420,7 @@ def register_events_routes(
                     "session is not bound to this runner", code=ErrorCode.FORBIDDEN
                 )
             if _has_bound_runner_authority(request, conv):
-                return user_id, conv
+                return user_id, conv, None
         access = await _require_access_and_level(
             authority_id,
             session_id,
@@ -1442,7 +1446,7 @@ def register_events_routes(
             raise _RunnerNotBoundError(
                 "session is not bound to this runner", code=ErrorCode.FORBIDDEN
             )
-        return user_id, conv
+        return user_id, conv, access
 
     async def _mark_foreign_mac_chrome_input(
         connection: Any,
@@ -1523,7 +1527,8 @@ def register_events_routes(
             return None
         if previous is not None:
             return previous
-        return await _authorized_conversation(request, session_id, label_keys=())
+        user_id, conv, _ = await _authorized_conversation(request, session_id, label_keys=())
+        return user_id, conv
 
     @event_router.post("/sessions/{session_id}/recovery/admit", include_in_schema=False)
     async def admit_recovery_turn(
@@ -1531,7 +1536,7 @@ def register_events_routes(
         session_id: str,
         recovery_id: str = Query(min_length=1, max_length=128),
     ) -> dict[str, bool]:
-        _, conv = await _authorized_conversation(request, session_id, external_transcript=True)
+        _, conv, _ = await _authorized_conversation(request, session_id, external_transcript=True)
         reporting_runner = _reporting_runner_id(request)
         if reporting_runner is not None and reporting_runner != conv.runner_id:
             raise OmnigentError("session is not bound to this runner", code=ErrorCode.FORBIDDEN)
@@ -1637,7 +1642,7 @@ def register_events_routes(
                                 )
                             )
                         continue
-                    _, run_conv = await _authorized_conversation(
+                    _, run_conv, _ = await _authorized_conversation(
                         request, session_id, external_transcript=True
                     )
                     add_audit_attrs(event_type=_EXTERNAL_CONVERSATION_ITEM_TYPE)
@@ -1988,6 +1993,7 @@ def register_events_routes(
         internal_interrupt = body.type == _INTERRUPT_TYPE and isinstance(
             request, StartupInputContext
         )
+        authorizing_access: SessionAccess | None = None
         if delta_authorization is not None and body.type in _STREAM_DELTA_EVENT_TYPES:
             user_id, conv = delta_authorization
             if isinstance(request, _RunnerEventContext) and conv.runner_id != request.runner_id:
@@ -2000,7 +2006,7 @@ def register_events_routes(
                 label_keys = ()
             elif internal_interrupt:
                 label_keys = _INTERRUPT_LABEL_KEYS
-            user_id, conv = await _authorized_conversation(
+            user_id, conv, authorizing_access = await _authorized_conversation(
                 request,
                 session_id,
                 external_transcript=body.type
@@ -3382,6 +3388,29 @@ def register_events_routes(
             # to the runner for runner-side (policy) elicitations.
             # The dedicated URL endpoint (``.../elicitations/{eid}/
             # resolve``) routes through the same helper.
+            person_choice_allowed = False
+            if (
+                isinstance(request, Request)
+                and not is_agent_connection(request)
+                and is_top_level_role_session(conv)
+            ):
+                owner = _granted_root_owner(
+                    authorizing_access if conv.id == session_id else None,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                )
+                person_choice_allowed = (
+                    owner
+                    if owner is not None
+                    else await asyncio.to_thread(
+                        _is_session_owner,
+                        user_id,
+                        conv,
+                        auth_provider=auth_provider,
+                        permission_store=permission_store,
+                    )
+                )
             await _resolve_elicitation(
                 session_id,
                 body.data,
@@ -3389,16 +3418,7 @@ def register_events_routes(
                 conversation_store,
                 resolved_by=created_by,
                 conversation=conv,
-                person_permission_choice=isinstance(request, Request)
-                and not is_agent_connection(request)
-                and is_top_level_role_session(conv)
-                and await asyncio.to_thread(
-                    _is_session_owner,
-                    user_id,
-                    conv,
-                    auth_provider=auth_provider,
-                    permission_store=permission_store,
-                ),
+                person_permission_choice=person_choice_allowed,
             )
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate

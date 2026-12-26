@@ -366,6 +366,7 @@ def test_role_readback_cannot_bypass_launch_refusals(harness: str, mode: str) ->
     "key",
     [
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
+        "Omnigent.Role_Permission_Config",
         ROLE_PERMISSION_MODE_LABEL_KEY,
     ],
 )

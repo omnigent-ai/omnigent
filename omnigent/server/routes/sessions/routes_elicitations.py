@@ -39,6 +39,9 @@ from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
+    granted_root_owner as _granted_root_owner,
+)
+from omnigent.server.routes._auth_helpers import (
     is_session_owner as _is_session_owner,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -144,6 +147,25 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
+        person_choice_allowed = False
+        if not is_agent_connection(request) and is_top_level_role_session(conv):
+            owner = _granted_root_owner(
+                access if conv.id == session_id else None,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            person_choice_allowed = (
+                owner
+                if owner is not None
+                else await asyncio.to_thread(
+                    _is_session_owner,
+                    user_id,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                )
+            )
         _resolve_data = {"elicitation_id": elicitation_id, **body.model_dump(exclude_none=True)}
         await _resolve_elicitation(
             session_id,
@@ -152,15 +174,7 @@ def register_elicitations_routes(
             conversation_store,
             resolved_by=_attribution_user(user_id),
             conversation=conv,
-            person_permission_choice=not is_agent_connection(request)
-            and is_top_level_role_session(conv)
-            and await asyncio.to_thread(
-                _is_session_owner,
-                user_id,
-                conv,
-                auth_provider=auth_provider,
-                permission_store=permission_store,
-            ),
+            person_permission_choice=person_choice_allowed,
         )
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
