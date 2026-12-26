@@ -30,6 +30,7 @@ HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
         r"^/v1/projects/[^/]+/identities$",
         r"^/v1/projects/[^/]+/tickets$",
         r"^/v1/projects/[^/]+/tickets/(summary|stages|lanes|counts)$",
+        r"^/v1/scheduled-tasks/(inbox|shared)$",
         r"^/v1/scheduled-tasks/[^/]+/(runs|run-steps|run-pull-requests|run-stats)$",
         r"^/v1/workflows/[^/]+/runs$",
         r"^/v1/workflows/[^/]+/runs/[^/]+/descendant_runs$",
