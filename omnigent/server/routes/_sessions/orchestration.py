@@ -12631,6 +12631,13 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    relay_segment = event.pop("relay_segment", None)
+                    if conversation_events.text_boundaries(event):
+                        fenced = session_id in _interrupt_fenced_sessions and (
+                            _interrupt_fence_runners.get(session_id) in (None, runner_id)
+                            or runner_id is None
+                        )
+                        conversation_events.adopt_runner_segment(None if fenced else relay_segment)
                     if evt_type == "session.status":
                         status_intake = _next_status_intake()
                         status_at_intake = _session_status_cache.get(session_id)

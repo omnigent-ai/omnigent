@@ -260,6 +260,48 @@ async def test_child_creation_flushes_prior_text() -> None:
     ]
 
 
+async def test_relay_joining_mid_segment_persists_the_runner_segment() -> None:
+    store, published = await relay(
+        [
+            {"type": "response.output_text.delta", "delta": " world"},
+            {
+                "type": "response.completed",
+                "response": {"id": "turn-1"},
+                "relay_segment": {"text": "Hello world", "response_id": "turn-1", "model_id": "m"},
+            },
+            {"type": "response.in_progress", "response": {"id": "turn-2", "model": "m"}},
+            {"type": "response.output_text.delta", "delta": "Next"},
+            {
+                "type": "response.completed",
+                "response": {"id": "turn-2"},
+                "relay_segment": {"text": "Other Next", "response_id": "turn-2", "model_id": "m"},
+            },
+        ]
+    )
+    assert [(item.response_id, item.data.content) for item in store.items] == [
+        ("turn-1", [{"type": "output_text", "text": "Hello world"}]),
+        ("turn-2", [{"type": "output_text", "text": "Next"}]),
+    ]
+    assert all("relay_segment" not in event for event in published)
+
+
+def test_runner_segment_carries_text_only_when_wanted() -> None:
+    from omnigent.runtime.conversation_events import ConversationEventAccumulator
+
+    events = ConversationEventAccumulator()
+    events.observe({"type": "response.in_progress", "response": {"id": "turn-1", "model": "m"}})
+    delta = {"type": "response.output_text.delta", "delta": "Before"}
+    assert events.runner_segment(delta, True) is None
+    assert events.runner_segment(tool_event(), False) is None
+    assert events.runner_segment(delta, True) is None
+    assert events.runner_segment(tool_event(), True) == {
+        "text": "Before",
+        "response_id": "turn-1",
+        "model_id": "m",
+    }
+    assert events.runner_segment({"type": "response.completed"}, True) is None
+
+
 async def test_invalid_and_whitespace_deltas_do_not_create_text_items() -> None:
     store, _ = await relay(
         [
