@@ -1917,7 +1917,7 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
 
 
 # Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 47
+BOUND_CONNECTED_POLL_STATEMENTS = 45
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because

@@ -39,6 +39,7 @@ import type * as SessionPanelModule from "./ProjectSessionPanel";
 import {
   factoryKeys,
   factorySharesKey,
+  type ApprovalRule,
   type FactorySettings,
   type FactorySpend,
   type FactoryWorkRules,
@@ -11734,6 +11735,98 @@ describe("Factory board controls", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
   });
 
+  it.each(["agents", "label chip"])(
+    "drags a card from its %s, with no tooltip on the drag preview",
+    async (start) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path, _body, url) => {
+          if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+          const card_status = {
+            observed_at: Math.floor(Date.now() / 1000),
+            wait: null,
+            agents: [
+              {
+                session_id: "builder",
+                name: "Builder",
+                identity_id: null,
+                state: "idle",
+                last_update: null,
+                raised_ask: false,
+                can_respond: false,
+              },
+            ],
+            agents_total: 1,
+            agents_total_capped: false,
+          };
+          const labeled = ticket({ card_status, labels: [{ key: "area", value: "accounts" }] });
+          const open = url.searchParams.get("stage_id") === "open";
+          return [200, { data: open ? [labeled] : [], next_cursor: null }];
+        },
+      });
+      renderHome(true);
+      const lane = await screen.findByRole("region", { name: "Open" });
+      const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+      // The chip's or the stack's own overlay link, which forwards the card's drag handlers.
+      const startOn = (link: HTMLElement) => {
+        const root = link.closest<HTMLElement>('[data-slot="ticket-card"]')!;
+        return start === "agents"
+          ? within(root).getByTestId("factory-card-agents").parentElement!.querySelector("a")!
+          : root.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"] a')!;
+      };
+      const target = startOn(card);
+      // The drag starts with the start target's tooltip already open.
+      await userEvent.setup().hover(target);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        start === "agents" ? "Agents (1): Builder" : "area: accounts",
+      );
+      layOutLanes();
+      const droppedAt = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(droppedAt);
+      const triggersPerCard = () =>
+        screen
+          .getAllByTestId("factory-ticket-card")
+          .map(
+            (link) =>
+              link
+                .closest('[data-slot="ticket-card"]')!
+                .querySelectorAll('[data-slot="tooltip-trigger"]').length,
+          );
+      await act(async () => {
+        // A browser's press sends pointerdown before mousedown, which starts the drag.
+        fireEvent.pointerDown(target, { button: 0, clientX: 20, clientY: 70 });
+        fireEvent.mouseDown(target, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The press closes the open tooltip. The board card keeps its chip and agents
+      // tooltips; the preview under the pointer has none.
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+      expect(triggersPerCard()).toEqual([2, 0]);
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+      });
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+      });
+      await dragSettled();
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "done" },
+        }),
+      );
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      // The click a drop ends with doesn't open the card it moved.
+      fireEvent.click(startOn(screen.getByRole("link", { name: /Fix the login redirect/ })));
+      expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    },
+  );
+
   it("doesn't let a Viewer drag cards", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
     renderHome(true);
@@ -11837,78 +11930,86 @@ describe("Factory board controls", () => {
       searchResults,
     });
 
-  /** A board *px* wide; 800 has room for three open lanes and a strip, not four lanes. */
-  function narrowBoard(px = 800) {
+  /** Simulate an 800px board, narrower than four lanes at their minimum widths. */
+  function narrowBoard() {
     return vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
       this: HTMLElement,
     ) {
-      return this.dataset.testid === "factory-ticket-board" ? px : 0;
+      return this.dataset.testid === "factory-ticket-board" ? 800 : 0;
     });
   }
 
-  it.each([800, 902])(
-    "keeps end lanes open when Finished opens on a narrow board (%ipx), with its fold control",
-    async (boardPx) => {
-      serveTwoEnds();
-      const width = narrowBoard(boardPx);
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
-      const merged = await screen.findByRole("region", { name: "Merged" });
-      expect(merged).not.toHaveAttribute("data-collapsed");
-      expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
-      // An active lane makes the room instead.
-      expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
-      await waitFor(() =>
-        expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
-      );
-      width.mockRestore();
-    },
-  );
+  it("keeps every lane open when Finished opens on an 800px board, scrolling the lane row", async () => {
+    serveTwoEnds();
+    narrowBoard();
+    renderHome(true);
+    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+    const board = screen.getByTestId("factory-ticket-board");
+    expect(board.clientWidth).toBe(800);
+    expect(board).toHaveClass("overflow-x-auto");
+    const laneNames = ["Open", "Working", "Merged", "Dropped"];
+    const expectOpen = (name: string) => {
+      const lane = within(board).getByRole("region", { name });
+      expect(lane).not.toHaveAttribute("data-collapsed");
+      expect(lane).toHaveClass("min-w-52");
+      expect(lane.parentElement).toBe(board);
+    };
+    laneNames.forEach(expectOpen);
+    const foldControl = within(screen.getByRole("region", { name: "Merged" })).getByRole("button", {
+      name: "Fold finished stages",
+    });
+    await waitFor(() => expect(foldControl).toHaveFocus());
 
-  it.each([800, 532])(
-    "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
-    async (boardPx) => {
-      const recorded = serveTwoEnds();
-      const width = narrowBoard(boardPx);
-      renderHome(true);
-      const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
-        "link",
-        { name: /Fix the login redirect/ },
-      );
-      layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
-      await act(async () => {
-        fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
-      });
-      await act(async () => {
-        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
-      });
-      // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
-      expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute(
-        "data-collapsed",
-      );
-      expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
-      expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
-      await act(async () => {
-        fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
-      });
-      await act(async () => {
-        fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
-      });
-      await dragSettled();
-      // The strip the drag revealed takes the card.
-      await waitFor(() =>
-        expect(recorded).toContainEqual({
-          method: "PATCH",
-          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
-          body: { stage_id: "merged" },
-        }),
-      );
-      // The drag showed the end lanes only while it lasted: Finished folds back as it was.
-      expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
-      expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
-      width.mockRestore();
-    },
-  );
+    fireEvent.click(screen.getByRole("button", { name: "Collapse Working" }));
+    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+    ["Open", "Merged", "Dropped"].forEach(expectOpen);
+    fireEvent.click(screen.getByRole("button", { name: /Expand Working/ }));
+    laneNames.forEach(expectOpen);
+
+    fireEvent.click(foldControl);
+    expect(await screen.findByRole("button", { name: /^Finished/ })).toHaveFocus();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Dropped" })).toBeNull();
+    ["Open", "Working"].forEach(expectOpen);
+  });
+
+  it("keeps active lanes open when a drag reveals end strips that take the drop", async () => {
+    const recorded = serveTwoEnds();
+    renderHome(true);
+    const card = await within(await screen.findByRole("region", { name: "Open" })).findByRole(
+      "link",
+      { name: /Fix the login redirect/ },
+    );
+    layOutLanes({ "factory-lane-merged": [600, 0, 40, 600] });
+    await act(async () => {
+      fireEvent.mouseDown(card, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    // The drag shows Merged and Dropped as strips, which take drops; Working stays open.
+    expect(await screen.findByRole("region", { name: "Merged" })).toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Dropped" })).toHaveAttribute("data-collapsed");
+    expect(screen.getByRole("region", { name: "Working" })).not.toHaveAttribute("data-collapsed");
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 620, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 620, clientY: 80 });
+    });
+    await dragSettled();
+    // The strip the drag revealed takes the card.
+    await waitFor(() =>
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+        body: { stage_id: "merged" },
+      }),
+    );
+    // The drag showed the end lanes only while it lasted: Finished folds back as it was.
+    expect(await screen.findByTestId("factory-lane-finished")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Merged" })).toBeNull();
+  });
 
   it("keeps the fold control on a first end lane someone collapsed", async () => {
     localStorage.setItem(
@@ -13560,10 +13661,12 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
     "title",
     "Owner: Lee Park\nAgents (6): Builder, Pat Lee, Untitled session and 3 more",
   );
-  await userEvent.setup().hover(card);
+  // The stack's styled tooltip reuses the listed names rather than fetching its own.
+  await userEvent.setup().hover(chips.parentElement!);
+  expect((await screen.findByRole("tooltip")).textContent).toBe(
+    "Agents (6): Builder, Pat Lee, Untitled session and 3 more",
+  );
   expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);
-  expect(card.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
-  expect(screen.queryByRole("tooltip")).toBeNull();
   const people = within(card.parentElement!)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));
@@ -14125,7 +14228,26 @@ describe("Config contents", () => {
     const savedRules = { ...defaults, kinds: [updated, updatedBug] };
     const regions = () => screen.getAllByRole("region", { name: "Ticket kinds" });
 
-    it("saves one approval at a time and confirms deletion without changing other rules", async () => {
+    const legalApproval: ApprovalRule = {
+      id: "legal",
+      name: "Legal",
+      approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
+      ask_at: "start",
+      when: [
+        {
+          requester: "external",
+          risk: null,
+          stages: ["review"],
+          labels: [
+            { key: "priority", value: "high", exclude: false },
+            { key: "draft", value: null, exclude: true },
+          ],
+          kinds: ["bug", "feature"],
+        },
+      ],
+    };
+
+    it("edits one approval without changing other rules", async () => {
       const { writes, preconditions, server } = serveWorkRules(true);
       server.delegation = true;
       server.labelFilters = true;
@@ -14142,7 +14264,7 @@ describe("Config contents", () => {
           },
         ],
       };
-      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
       const section = within(await screen.findByRole("region", { name: "Approvals" }));
       expect(screen.queryByRole("region", { name: "Ticket kinds" })).toBeNull();
       fireEvent.click(section.getByRole("button", { name: "Edit Technical review" }));
@@ -14178,6 +14300,17 @@ describe("Config contents", () => {
           ],
         },
       });
+      expect(writes()).toHaveLength(1);
+      expect(writes()[0]).toMatchObject({ work_rules: { kinds: template.kinds } });
+      expect(preconditions).toEqual(['"0"']);
+    });
+
+    it("adds one approval with approvers and retries a refused save", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByText("Add approval"));
       expect(section.getByRole("heading", { name: "Approvers" })).toBeVisible();
       expect(section.getByRole("button", { name: "Remove Project owner" })).toBeVisible();
@@ -14189,12 +14322,13 @@ describe("Config contents", () => {
         pointerType: "mouse",
         ctrlKey: false,
       });
-      fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Project owner" }));
+      const approvers = within(await screen.findByRole("menu"));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Project owner" }));
       expect(section.getByText("Save")).toBeDisabled();
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Project owner" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Managers" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Editors" }));
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Project owner" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Managers" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
       fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
       fireEvent.click(section.getByRole("button", { name: "Remove Managers" }));
       expect(section.getByRole("button", { name: "Remove Editors" })).toBeVisible();
@@ -14202,8 +14336,56 @@ describe("Config contents", () => {
       const timing = section.getByRole("button", { name: "Rule" });
       expect(timing).toHaveTextContent("Ask before completing");
       fireEvent.pointerDown(timing, { button: 0, pointerType: "mouse", ctrlKey: false });
-      expect(await screen.findAllByRole("menuitemradio")).toHaveLength(2);
-      fireEvent.click(screen.getByRole("menuitemradio", { name: "Ask before starting" }));
+      const timingMenu = within(await screen.findByRole("menu"));
+      expect(timingMenu.getAllByRole("menuitemradio")).toHaveLength(2);
+      fireEvent.click(timingMenu.getByRole("menuitemradio", { name: "Ask before starting" }));
+      await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
+      expect(section.queryByText("Add approval")).toBeNull();
+      expect(writes()).toHaveLength(0);
+      server.refuse = true;
+      fireEvent.click(section.getByText("Save"));
+      expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
+      expect(section.getByLabelText("Approval name")).toHaveValue("Legal");
+      server.refuse = false;
+      fireEvent.click(section.getByText("Save"));
+      await section.findByText("Legal");
+      expect(section.getByText("Ask before starting")).toBeVisible();
+      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
+      fireEvent.pointerUp(overflow, { pointerType: "touch" });
+      expect(await screen.findByText("All approvers (3)")).toBeVisible();
+      expect(screen.getByText("@editor@example.com")).toBeVisible();
+      fireEvent.keyDown(overflow, { key: "Escape" });
+      expect(writes()[1]).toMatchObject({
+        work_rules: {
+          ...template,
+          approvals: [
+            template.approvals[0],
+            { ...legalApproval, id: "", when: [{ kinds: [], requester: "any", risk: null }] },
+          ],
+        },
+      });
+      expect(writes()).toHaveLength(2);
+      expect(preconditions).toEqual(['"0"', '"0"']);
+    });
+
+    it("adds approval conditions without changing its approvers or other rules", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
+      fireEvent.click(section.getByText("Add approval"));
+      fireEvent.change(section.getByLabelText("Approval name"), { target: { value: "Legal" } });
+      fireEvent.pointerDown(section.getByRole("button", { name: "Add approver" }), {
+        button: 0,
+        pointerType: "mouse",
+        ctrlKey: false,
+      });
+      const approvers = within(await screen.findByRole("menu"));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "Editors" }));
+      fireEvent.click(approvers.getByRole("menuitemcheckbox", { name: "@editor@example.com" }));
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      await chooseRule(section.getByRole("button", { name: "Rule" }), "Ask before starting");
       await waitFor(() => expect(section.getByRole("button", { name: "Rule" })).toHaveFocus());
       expect(section.getByText("All tickets")).toBeVisible();
       expect(section.queryByText("Action")).toBeNull();
@@ -14240,8 +14422,6 @@ describe("Config contents", () => {
       expect(section.getByText("OR")).toBeVisible();
       fireEvent.click(section.getByRole("button", { name: "Delete condition 2" }));
       expect(section.queryByText("OR")).toBeNull();
-      expect(section.queryByText("Add approval")).toBeNull();
-      expect(writes()).toHaveLength(1);
       server.refuse = true;
       fireEvent.click(section.getByText("Save"));
       expect(await section.findByRole("alert")).toHaveTextContent("Shorten the instructions");
@@ -14252,38 +14432,23 @@ describe("Config contents", () => {
       expect(section.getByText("Stage Review")).toBeVisible();
       expect(section.getByText("Ask before starting")).toBeVisible();
       expect(section.getByText("priority = high")).toBeVisible();
-      const overflow = section.getByRole("button", { name: /^\+1 approver/ });
-      fireEvent.pointerUp(overflow, { pointerType: "touch" });
-      expect(await screen.findByText("All approvers (3)")).toBeVisible();
-      expect(screen.getByText("@editor@example.com")).toBeVisible();
-      fireEvent.keyDown(overflow, { key: "Escape" });
-      expect(writes()[2]).toMatchObject({
+      expect(writes()).toHaveLength(2);
+      expect(writes()[1]).toMatchObject({
         work_rules: {
-          format: 3,
-          approvals: [
-            { id: "approved" },
-            {
-              id: "",
-              name: "Legal",
-              approvers: { roles: ["owner", "editor"], members: ["editor@example.com"] },
-
-              ask_at: "start",
-              when: [
-                {
-                  requester: "external",
-                  stages: ["review"],
-                  labels: [
-                    { key: "priority", value: "high", exclude: false },
-                    { key: "draft", value: null, exclude: true },
-                  ],
-                  kinds: ["bug", "feature"],
-                },
-              ],
-            },
-          ],
-          kinds: [{ id: "feature" }, { id: "bug" }],
+          ...template,
+          approvals: [template.approvals[0], { ...legalApproval, id: "" }],
         },
       });
+      expect(preconditions).toEqual(['"0"', '"0"']);
+    });
+
+    it("protects an approval draft when label filter support changes", async () => {
+      const { writes, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      server.saved = { ...template, approvals: [...template.approvals, legalApproval] };
+      const client = renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByRole("button", { name: "Edit Legal" }));
       server.labelFilters = undefined;
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
@@ -14294,19 +14459,30 @@ describe("Config contents", () => {
       await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
       await waitFor(() => expect(section.getByText("Save")).toBeEnabled());
       fireEvent.click(section.getByText("Cancel"));
+      expect(writes()).toEqual([]);
+    });
+
+    it("confirms approval deletion without changing other rules", async () => {
+      const { writes, preconditions, server } = serveWorkRules(true);
+      server.delegation = true;
+      server.labelFilters = true;
+      server.saved = { ...template, approvals: [...template.approvals, legalApproval] };
+      renderHome(true, "/projects/Payments?tab=rules&rules_section=approvals");
+      const section = within(await screen.findByRole("region", { name: "Approvals" }));
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Cancel"));
-      expect(writes()).toHaveLength(3);
+      expect(writes()).toEqual([]);
       fireEvent.click(section.getByRole("button", { name: "Delete Legal" }));
       fireEvent.click(section.getByText("Delete approval"));
       fireEvent.click(await section.findByRole("button", { name: "Delete Technical review" }));
-      expect(writes()[3]).toMatchObject({
-        work_rules: { approvals: [{ id: "approved" }] },
+      expect(writes()[0]).toMatchObject({
+        work_rules: { ...template, approvals: [template.approvals[0]] },
       });
       fireEvent.click(section.getByText("Delete approval"));
       expect(await section.findByText("No approvals configured.")).toBeVisible();
-      expect(preconditions).toEqual(['"0"', '"1"', '"1"', '"2"', '"3"']);
-      expect(writes()[4]).toMatchObject({ work_rules: { format: 3, approvals: [] } });
+      expect(preconditions).toEqual(['"0"', '"1"']);
+      expect(writes()[1]).toEqual({ work_rules: { ...template, approvals: [] } });
+      expect(writes()).toHaveLength(2);
     });
 
     it.each([false, true])(

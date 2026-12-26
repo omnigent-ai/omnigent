@@ -11,8 +11,6 @@ project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
 Callers check Manager and Editor levels before calling it. The first reviewer stays
 in a scalar setting; extra reviewers are bound to it in a separate setting.
-Extra reviewers must be roles created by people, checked when they're chosen. Settings
-checks accept stored ones so a later server can allow them.
 """
 
 from __future__ import annotations
