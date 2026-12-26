@@ -3066,6 +3066,27 @@ describe("side-chat slash commands", () => {
     return input as HTMLTextAreaElement;
   }
 
+  it("keeps the first line of a long draft in view when Tab completes a skill", async () => {
+    conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
+    skillsFixture.current = { skills: [review], skillsStatus: "ready" };
+    renderPane(<SideChatPane childId={childId} />);
+    const rest = "\nmore context".repeat(20);
+    const input = typeSlash(`/rev${rest}`);
+    await userEvent.click(input);
+    fireEvent.select(input, { target: { selectionStart: 4, selectionEnd: 4 } });
+    // jsdom has no layout. Give the draft a scrollable ten-row viewport.
+    input.style.lineHeight = "20px";
+    input.style.padding = "0px";
+    Object.defineProperties(input, {
+      scrollHeight: { value: 420 },
+      clientHeight: { value: 200 },
+    });
+    fireEvent.keyDown(input, { key: "Tab" });
+    expect(input).toHaveValue(`/review${rest}`);
+    expect(input.selectionStart).toBe(7);
+    expect(input.scrollTop).toBe(0);
+  });
+
   it("offers the child's skills when typing / in a live side chat", () => {
     conversationRegistry.acquire(childId).setState({ sessionHarness: "claude-sdk" });
     skillsFixture.current = { skills: [review], skillsStatus: "ready" };

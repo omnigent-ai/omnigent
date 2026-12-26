@@ -1,6 +1,8 @@
-import { render } from "@testing-library/react";
+import { fireEvent, render, renderHook } from "@testing-library/react";
 import { useLayoutEffect, useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
+import { createFakeComposerSurface } from "@/components/composer/engine/testing/fakeComposerSurface";
 import { useAutoGrowTextarea } from "./useAutoGrowTextarea";
 
 // A controllable ResizeObserver stand-in. jsdom has none, so the hook's
@@ -44,6 +46,34 @@ function Harness({ value, onGrowth }: { value: string; onGrowth?: (px: number) =
       />
     </div>
   );
+}
+
+function focusScrolledDraft(ta: HTMLTextAreaElement) {
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+  ta.scrollTop = 120;
+}
+
+function prepareScrolledTextarea(ta: HTMLTextAreaElement) {
+  stubScrollHeight(ta, 800);
+  Object.defineProperty(ta, "clientHeight", { configurable: true, value: 200 });
+  focusScrolledDraft(ta);
+}
+
+function scrollAfterImeCommit(ta: HTMLTextAreaElement) {
+  prepareScrolledTextarea(ta);
+  fireEvent.compositionEnd(ta);
+  return ta.scrollTop;
+}
+
+function renderCappedDraft() {
+  const { getByTestId, rerender } = render(<Harness value="long draft" />);
+  const ta = getByTestId("ta") as HTMLTextAreaElement;
+  stubScrollHeight(ta, 800);
+  Object.defineProperty(ta, "clientHeight", { get: () => parseFloat(ta.style.height) });
+  roCallback?.([], {} as ResizeObserver);
+  focusScrolledDraft(ta);
+  return { ta, wrapper: getByTestId("wrapper"), rerender };
 }
 
 beforeEach(() => {
@@ -95,6 +125,105 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.style.height).toBe("200px");
   });
 
+  it.each(["long draft!", "long draf"])(
+    "reveals the end caret after editing a scrolled-up draft to %j",
+    (value) => {
+      const { ta, rerender } = renderCappedDraft();
+      // The browser updates the value and selection before React commits the edit.
+      ta.value = value;
+      ta.setSelectionRange(value.length, value.length);
+      rerender(<Harness value={value} />);
+
+      expect(ta.style.height).toBe("200px");
+      expect(ta.scrollTop).toBe(600);
+    },
+  );
+
+  it("reveals the end caret on compositionend without another value render", () => {
+    const { ta } = renderCappedDraft();
+    fireEvent.compositionStart(ta);
+    fireEvent.compositionEnd(ta);
+    expect(ta.scrollTop).toBe(600);
+  });
+
+  it("tracks edits and IME across editors without ResizeObserver", ({ onTestFinished }) => {
+    vi.stubGlobal("ResizeObserver", undefined);
+    const surface = createFakeComposerSurface("draft");
+    onTestFinished(() => {
+      surface.unregister();
+      surface.element.remove();
+    });
+    const ref: { current: ComposerTextTarget } = { current: surface };
+    const { rerender } = renderHook(() => useAutoGrowTextarea(ref, ref.current.value));
+    surface.value += "!";
+    rerender();
+
+    const { getByRole } = render(
+      <textarea defaultValue={surface.value} style={{ lineHeight: "20px", padding: 0 }} />,
+    );
+    const ta = getByRole("textbox") as HTMLTextAreaElement;
+    prepareScrolledTextarea(ta);
+    ref.current = ta;
+    rerender();
+    expect(ta.scrollTop).toBe(120);
+
+    // Backspace restores the draft from before the other editor's last edit.
+    ta.value = "draft";
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    rerender();
+    expect(ta.scrollTop).toBe(600);
+
+    expect(scrollAfterImeCommit(ta)).toBe(600);
+    ref.current = surface;
+    rerender();
+    expect(scrollAfterImeCommit(ta)).toBe(120);
+  });
+
+  it.each([
+    { scenario: "an earlier caret", focused: true, start: 10, end: 10 },
+    { scenario: "a selection through the end", focused: true, start: 10, end: 11 },
+    { scenario: "an unfocused textarea", focused: false, start: 11, end: 11 },
+  ])(
+    "preserves manual scroll on edit and compositionend with $scenario",
+    ({ focused, start, end }) => {
+      const { ta, rerender } = renderCappedDraft();
+      if (!focused) ta.blur();
+      ta.value = "long draf!t";
+      ta.setSelectionRange(start, end);
+      rerender(<Harness value={ta.value} />);
+      expect(ta.scrollTop).toBe(120);
+
+      fireEvent.compositionEnd(ta);
+      expect(ta.scrollTop).toBe(120);
+    },
+  );
+
+  it("keeps a manual scroll on passive resize even if pinning overflow resets it", () => {
+    const { ta, wrapper, rerender } = renderCappedDraft();
+    const growth: number[] = [];
+    ta.style.width = "300px";
+    ta.value += "!";
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    rerender(<Harness value={ta.value} onGrowth={(px) => growth.push(px)} />);
+    expect(growth).toEqual([180]);
+    ta.scrollTop = 120;
+
+    wrapper.getBoundingClientRect = () => ({ height: 200 }) as DOMRect;
+    let offset = ta.scrollTop;
+    Object.defineProperty(ta, "scrollTop", {
+      get: () => (wrapper.style.height || ta.style.overflowY === "hidden" ? 0 : offset),
+      set: (value: number) => {
+        offset = value;
+      },
+    });
+
+    // A new width must trigger a measure even though the height stays capped.
+    ta.style.width = "280px";
+    roCallback?.([], {} as ResizeObserver);
+    expect(growth).toEqual([180, 180]);
+    expect(ta.scrollTop).toBe(120);
+  });
+
   it("holds the wrapper's height while the textarea collapses to measure", () => {
     // The collapse to "auto" is a one-row box. Left free to reach the page it
     // briefly shortens the composer, and the browser clamps the transcript's
@@ -130,7 +259,7 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.style.height).toBe("40px");
   });
 
-  it("measures a textarea that replaces the one it measured, as after an engine switch", () => {
+  it("measures a replacement textarea and handles IME commits only while it is mounted", () => {
     const growth: number[] = [];
     function Swapping({ generation }: { generation: number }) {
       const ref = useRef<HTMLTextAreaElement>(null);
@@ -144,13 +273,23 @@ describe("useAutoGrowTextarea", () => {
         />
       );
     }
-    const { rerender } = render(<Swapping generation={1} />);
+    const { container, getByRole, rerender, unmount } = render(<Swapping generation={1} />);
+    const first = getByRole("textbox") as HTMLTextAreaElement;
     expect(growth).toHaveLength(1);
 
     // The draft is unchanged, but the new element still needs its height.
     rerender(<Swapping generation={2} />);
 
     expect(growth).toHaveLength(2);
+
+    const second = getByRole("textbox") as HTMLTextAreaElement;
+    // Reattach retired nodes so focus checks alone can't mask a stale listener.
+    container.append(first);
+    expect(scrollAfterImeCommit(first)).toBe(120);
+    expect(scrollAfterImeCommit(second)).toBe(600);
+    unmount();
+    container.append(second);
+    expect(scrollAfterImeCommit(second)).toBe(120);
   });
 
   it("re-measures only a box the last measure did not size", () => {
@@ -285,46 +424,38 @@ describe("useAutoGrowTextarea", () => {
     expect(ta.style.height).toBe("40px");
   });
 
-  it("restores the scroll offset the collapse clamped away", () => {
-    // Setting ``height:auto`` collapses the box and Gecko drops its scroll
-    // offset along the way, leaving a capped draft mid-scroll read as
-    // scrolled-to-top on every re-measure. jsdom has no layout, so model the
-    // loss: the backing offset resets while the box is collapsed. The hook
-    // must put the pre-collapse offset back once the height lands, bounded
-    // by the new box exactly as the browser would clamp it.
-    const { getByTestId } = render(<Harness value="long draft" />);
-    const ta = getByTestId("ta") as HTMLTextAreaElement;
-    const wrapper = getByTestId("wrapper") as HTMLDivElement;
+  it("restores the scroll offset after collapse and clamps it as the draft shrinks", () => {
+    const { ta, wrapper, rerender } = renderCappedDraft();
+    // The observer skips a box it already sized, so start the resize at 100px.
     wrapper.getBoundingClientRect = () => ({ height: 100 }) as DOMRect;
+    ta.style.height = "100px";
+    ta.scrollTop = 300;
 
-    // Back the element's scroll offset so the hook's save and restore go
-    // through the property the browser would.
-    let scrollTop = 300;
-    Object.defineProperty(ta, "scrollTop", {
-      configurable: true,
-      get: () => scrollTop,
-      set: (v: number) => {
-        scrollTop = v;
-      },
-    });
-    stubScrollHeight(ta, 800);
-    // The capped box: 800px of draft in a 10-row (200px) tall viewport.
-    Object.defineProperty(ta, "clientHeight", {
-      configurable: true,
-      get: () => 200,
-    });
+    // Simulate Gecko dropping the offset when the textarea collapses to measure.
     Object.defineProperty(ta, "scrollHeight", {
       configurable: true,
       get: () => {
-        // Gecko drops the offset when the box collapses.
-        if (ta.style.height === "auto") scrollTop = 0;
+        if (ta.style.height === "auto") ta.scrollTop = 0;
         return 800;
       },
     });
     roCallback?.([], {} as ResizeObserver);
-
     expect(ta.style.height).toBe("200px");
-    expect(scrollTop).toBe(300);
+    expect(ta.scrollTop).toBe(300);
+
+    // Only stub the height on edits so the hook has to clear the offset itself.
+    ta.value = "shorter";
+    ta.setSelectionRange(2, 2);
+    stubScrollHeight(ta, 240);
+    rerender(<Harness value={ta.value} />);
+    expect(ta.scrollTop).toBe(40);
+
+    ta.value = "short";
+    ta.setSelectionRange(5, 5);
+    stubScrollHeight(ta, 40);
+    rerender(<Harness value={ta.value} />);
+    expect(ta.style.height).toBe("40px");
+    expect(ta.scrollTop).toBe(0);
   });
 
   it("reports growth only after the measurement guards are released", () => {
@@ -452,7 +583,6 @@ describe("useAutoGrowTextarea", () => {
       },
     });
 
-    // Mount measure runs with testForHeightReduction=true
     roCallback?.([], {} as ResizeObserver);
     const initialCollapses = collapsedToAutoCount;
 

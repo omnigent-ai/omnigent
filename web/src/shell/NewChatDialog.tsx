@@ -3062,9 +3062,6 @@ function NewChatLandingContent({
   // Declared after textareaRef so dictation can place the caret after the
   // text it inserts (and insert at the caret rather than the draft's end).
   const dictation = useDictationInsert(message, setMessage, textareaRef);
-  // The CSS max-height keeps the reference's 180px scrolling cap while the
-  // shared hook continues to grow from the one-row minimum.
-  useAutoGrowTextarea(textareaRef, message, 9);
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
@@ -6275,6 +6272,10 @@ function NewChatLandingContent({
     clearText: () => setMessage(""),
   });
   const pendingSkillCompletion = slashCompletion.pendingCompletion;
+
+  // Measure after slash completion restores the caret. React briefly puts it at the end.
+  // CSS caps the growing textarea at 180px.
+  useAutoGrowTextarea(textareaRef, message, 9);
 
   // Always-visible skill pills for the allowlisted orchestrators, fed by
   // the same bundled-skills list as the "/" menu.

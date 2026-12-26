@@ -10507,18 +10507,27 @@ describe("NewChatLandingScreen skills menu", () => {
   });
 
   it.each(["click", "Tab"])(
-    "completes an inline skill via %s and keeps surrounding text",
+    "completes an inline skill via %s and keeps the first line of a long draft in view",
     async (method) => {
       mockAgents([skilledAgent()]);
       renderLanding();
-      typeMessage("please /rev this change");
+      const rest = "this change\n".repeat(20);
+      typeMessage(`please /rev ${rest}`);
       const input = screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement;
       await userEvent.click(input);
       fireEvent.select(input, { target: { selectionStart: 11, selectionEnd: 11 } });
+      // jsdom has no layout. Give the draft a scrollable nine-row viewport.
+      input.style.lineHeight = "20px";
+      input.style.padding = "0px";
+      Object.defineProperties(input, {
+        scrollHeight: { value: 420 },
+        clientHeight: { value: 180 },
+      });
       if (method === "click") fireEvent.click(screen.getByTestId("slash-menu-item-review-pr"));
       else fireEvent.keyDown(input, { key: method });
-      expect(input).toHaveValue("please /review-pr this change");
+      expect(input).toHaveValue(`please /review-pr ${rest}`);
       await waitFor(() => expect(input.selectionStart).toBe(18));
+      expect(input.scrollTop).toBe(0);
     },
   );
 
