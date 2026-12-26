@@ -238,6 +238,16 @@ from omnigent.server.server_config import (
     PickerCuration,
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
+from omnigent.server.traffic_limits import (
+    WebSocketLimitsSource,
+    WebSocketMessageLimitsMiddleware,
+    websocket_limits_from_config,
+)
+from omnigent.server.traffic_shed import (
+    TrafficShedMiddleware,
+    TrafficShedSource,
+    traffic_shed_from_config,
+)
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
@@ -2751,6 +2761,8 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    websocket_limits: WebSocketLimitsSource | None = None,
+    traffic_shed: TrafficShedSource | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2850,6 +2862,16 @@ def create_app(
         whenever Factory exists, even if Factory reads off when the app is built. For a
         deployment that turns Factory on per request, where nothing is known at build
         time; each call is still refused unless Factory is on for its project's owner.
+    :param websocket_limits: Inbound frame limits per connection, and connection
+        limits per user, for WebSocket endpoints (see
+        :mod:`omnigent.server.traffic_limits`). A static value or a
+        zero-arg callable read once per new connection; ``None`` reads
+        ``traffic_limits.websocket`` from the server config, which is empty
+        (nothing limited) unless configured.
+    :param traffic_shed: Which traffic classes to shed during an incident (see
+        :mod:`omnigent.server.traffic_shed`). A static policy or a zero-arg callable
+        read on every request; ``None`` reads ``traffic_shed`` from the server
+        config, and with no such block nothing is installed.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -4642,6 +4664,13 @@ def create_app(
             app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
         ),
     )
+    resolved_websocket_limits = (
+        websocket_limits_from_config(resolved_server_config)
+        if websocket_limits is None
+        else websocket_limits
+    )
+    if callable(resolved_websocket_limits) or resolved_websocket_limits.endpoints:
+        app.add_middleware(WebSocketMessageLimitsMiddleware, limits=resolved_websocket_limits)
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # Lets session responses show the comment level only to clients that
     # advertise it (older bundles would read 5 as edit/owner).
@@ -7918,6 +7947,13 @@ def create_app(
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
+    # Inside only the base-path and internal-path layers, so a shed request skips
+    # authentication, request metrics and routing.
+    resolved_traffic_shed = (
+        traffic_shed_from_config(resolved_server_config) if traffic_shed is None else traffic_shed
+    )
+    if resolved_traffic_shed is not None:
+        app.add_middleware(TrafficShedMiddleware, source=resolved_traffic_shed)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
