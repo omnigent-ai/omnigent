@@ -4650,6 +4650,39 @@ def timer_route_host_id(host_store: Any | None, conv: Conversation) -> str | Non
     )
 
 
+def timer_fire_route_host_id(
+    host_store: Any | None, host_registry: Any | None, conv: Conversation, claimed: str | None
+) -> str | None:
+    """The route a firing of *conv*'s timer, claimed under *claimed*, runs from.
+
+    An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
+    wake routed by the host's id moves it to the host's own route. So while the host is
+    live, the firing follows its tunnel: it stays on a replica that holds it and otherwise
+    goes to the sandbox's other route. An offline sandbox wakes from the default route.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param host_registry: This replica's connected hosts, or ``None`` when not wired.
+    :param conv: The timer's session.
+    :param claimed: The route the firing was claimed under.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    # One read of the host row serves both the route and the liveness check.
+    host = host_store.get_host(conv.host_id)
+    route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
+    if route is not None or claimed not in (None, conv.host_id):
+        return route
+    if host_registry is not None and host_registry.get(conv.host_id) is not None:
+        return claimed
+    if host is not None and host_is_live(host):
+        return conv.host_id if claimed is None else None
+    return None
+
+
 class TimerWakeRefused(Exception):
     """The session's input policies refused a timer's wake; the message is the reason."""
 
@@ -4737,7 +4770,9 @@ async def _fire_timer(
     # Firings are claimed by the replica that owns the timer's saved route, which may no
     # longer serve the session; a session without a host keeps the saved one.
     if conv.host_id is not None:
-        route = await asyncio.to_thread(timer_route_host_id, deps.host_store, conv)
+        route = await asyncio.to_thread(
+            timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
+        )
         if route != task.host_id:
             _logger.info(
                 "scheduled fire: timer %s follows its session to %s",

@@ -943,7 +943,10 @@ whether new loops are enabled. Cancellation remains available when creation is o
   records the firing `skipped` (`timer_host_moved`) without sending it, saves the new
   route on the timer, and makes it due a second later (30 seconds for the workspace
   route, so an older replica's bounce back to the host is slow). The replica that owns
-  the new route claims it at its next poll. A one-shot reopens for that.
+  the new route claims it at its next poll. A one-shot reopens for that. A wake routed
+  by the sandbox's own ID moves its tunnel to the sandbox's route, so while the sandbox
+  is live a firing runs on whichever of the two routes holds its tunnel; once it is
+  offline the firing wakes it from the workspace route.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
