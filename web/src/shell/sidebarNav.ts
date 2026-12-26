@@ -340,16 +340,19 @@ export function sortConversations(
       (representative.created_at > custom.since ? -1 : Infinity)
     );
   };
-  return [...conversations].sort((a, b) => {
-    const aSort = sortRow(a);
-    const bSort = sortRow(b);
-    const aRank = rank(aSort);
-    const bRank = rank(bSort);
-    if (aRank !== bRank) return aRank - bRank;
-    const byTime =
-      aRank === -1 ? bSort.created_at - aSort.created_at : effective(bSort) - effective(aSort);
-    return byTime || bSort.id.localeCompare(aSort.id);
+  // Derive each row's keys once; the timestamp stays lazy so frozenKeys records
+  // only the rows a time comparison actually reads.
+  const keyed = conversations.map((row) => {
+    const sort = sortRow(row);
+    return { row, sort, rank: rank(sort), time: undefined as number | undefined };
   });
+  const timeOf = (key: (typeof keyed)[number]): number => (key.time ??= effective(key.sort));
+  keyed.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    const byTime = a.rank === -1 ? b.sort.created_at - a.sort.created_at : timeOf(b) - timeOf(a);
+    return byTime || b.sort.id.localeCompare(a.sort.id);
+  });
+  return keyed.map((key) => key.row);
 }
 
 export function sidebarSortBy(base: SidebarCustomOrder["base"]): SessionSortBy {

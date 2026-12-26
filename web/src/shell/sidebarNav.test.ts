@@ -911,6 +911,31 @@ it("orders equal-updated_at rows by id whether or not the order is frozen", () =
   expect(sortConversations([c, a, b], null).map((row) => row.id)).toEqual(["c", "b", "a"]);
 });
 
+it("reads each row's frozen sort key once and records only time-compared rows", () => {
+  class CountingMap extends Map<string, number> {
+    reads = 0;
+    override get(key: string) {
+      this.reads += 1;
+      return super.get(key);
+    }
+  }
+  const rows = Array.from({ length: 500 }, (_, index) => ({
+    ...conversation(`s${index}`, null, new Date(index * 1000)),
+    updated_at: (index * 7919) % 500,
+  }));
+  const frozen = new CountingMap();
+  const sorted = sortConversations(rows, null, frozen).map((row) => row.updated_at);
+  expect(sorted).toEqual([...sorted].sort((a, b) => b - a));
+  expect(frozen.reads).toBe(rows.length);
+  expect(frozen.size).toBe(rows.length);
+
+  // Sessions created after a Custom order sort by creation, so they never freeze.
+  const custom = customSortOrder({ base: "updated", since: 0, ids: [] });
+  const later = new CountingMap();
+  sortConversations(rows.slice(1, 3), null, later, "updated_at", custom);
+  expect(later.size).toBe(0);
+});
+
 it("keeps nested drafts at the representative's active or frozen sort position", () => {
   const parent = { ...conversation("parent", "Parent", new Date(1000)), updated_at: 300 };
   const other = { ...parent, id: "other", updated_at: 200 };
