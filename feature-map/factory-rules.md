@@ -64,14 +64,18 @@ Only project owners can edit **Approvals**.
   load through Load more role choices, using the indexed identity cursor. Unsaved
   selections and pending saves disable Start session. Saves recheck access and resources,
   reject stale settings with Reload. At each initialization, a role prepares its next harness
-  start using the last person choice from the owner picker or **Approve & switch to
-  auto mode**, unless the role's saved mode changed later. Without both timestamps
-  it uses the saved order. That order is the role's
+  start using the last owner choice from the session's picker, **Approve & switch to
+  auto mode**, or the plan card's **Yes, and use auto mode** (`ExitPlanMode` with
+  `allow_all_edits`), unless the role's saved mode changed later. An Editor's approval
+  switches only the live session. Without a proven saved-mode timestamp, the end of the
+  role's last edit is used conservatively; an untouched role uses its creation time.
+  Without a timestamped person choice it uses the saved order. That order is the role's
   saved permission mode, then the eligible project default, then the agent definition's
   harness-matched mode or launch settings, then the Factory default. A mode
-  that skips approval is never used. A reconnect keeps the live pane and its mode;
-  it isn't a harness restart. Agent plan toggles and observations
-  never become person choices. Other settings apply at the next start.
+  that skips approval is never used. Team shows this saved order for a fresh start;
+  the session's own picker shows its live mode. A reconnect keeps the live pane and its
+  mode; it isn't a harness restart. Agent plan toggles and observations never become
+  person choices. Other settings apply at the next start.
   Unset agents inherit the server default. Project placement stays owner-only; saving never
   starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or

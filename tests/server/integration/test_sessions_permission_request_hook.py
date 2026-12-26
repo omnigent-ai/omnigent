@@ -866,27 +866,36 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "permission_mode"),
+    ("tool_name", "permission_mode", "answerer"),
     [
-        ("Bash", "default"),
-        ("Edit", "default"),
-        ("Write", "default"),
-        ("MultiEdit", "default"),
-        ("NotebookEdit", "default"),
-        ("WebFetch", "default"),
-        ("mcp__example__tool", "default"),
-        ("Bash", "acceptEdits"),
-        ("Bash", None),
+        ("Bash", "default", "owner"),
+        ("Edit", "default", "owner"),
+        ("Write", "default", "owner"),
+        ("MultiEdit", "default", "owner"),
+        ("NotebookEdit", "default", "owner"),
+        ("WebFetch", "default", "owner"),
+        ("mcp__example__tool", "default", "owner"),
+        ("Bash", "acceptEdits", "owner"),
+        ("Bash", None, "owner"),
+        ("Bash", "default", "editor"),
+        ("Bash", "default", "editor-url"),
     ],
 )
 async def test_permission_request_hook_auto_mode_round_trip(
-    client: httpx.AsyncClient, tool_name: str, permission_mode: str | None, db_uri: str
+    auth_client: httpx.AsyncClient,
+    tool_name: str,
+    permission_mode: str | None,
+    answerer: str,
+    db_uri: str,
 ) -> None:
     from omnigent.factory.role_launch import ROLE_PERSON_PERMISSION_LABEL_KEY
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
+    client = auth_client
+    client.headers["X-Forwarded-Email"] = "owner@example.test"
     agent = await create_test_agent(client, "test-permission-auto-mode")
     session_id = await _create_session(client, agent["id"])
     store = SqlAlchemyConversationStore(db_uri)
@@ -899,6 +908,12 @@ async def test_permission_request_hook_auto_mode_round_trip(
                 "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
             },
         )
+    if answerer != "owner":
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.ensure_user("editor@example.test")
+        permissions.grant("editor@example.test", session_id, LEVEL_EDIT)
+    before = store.get_conversation(session_id)
+    assert before is not None
     payload = await _claude_permission_payload(tool_name=tool_name)
     if permission_mode is None:
         payload.pop("permission_mode")
@@ -911,9 +926,17 @@ async def test_permission_request_hook_auto_mode_round_trip(
 
     event = await drain_task
     assert event["params"]["allow_auto_mode"] is True
-    verdict = await _post_approval(
-        client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
-    )
+    if answerer != "owner":
+        client.headers["X-Forwarded-Email"] = "editor@example.test"
+    if answerer == "editor-url":
+        verdict = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json={"action": "accept", "content": {"allow_auto_mode": True}},
+        )
+    else:
+        verdict = await _post_approval(
+            client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
+        )
     assert verdict.status_code == 202, verdict.text
     response = await hook_task
     assert response.status_code == 200, response.text
@@ -923,10 +946,14 @@ async def test_permission_request_hook_auto_mode_round_trip(
     }
     saved = store.get_conversation(session_id)
     assert saved is not None
-    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == role
-    if role:
+    assert (ROLE_PERSON_PERMISSION_LABEL_KEY in saved.labels) == (role and answerer == "owner")
+    if role and answerer == "owner":
         assert json.loads(saved.labels[ROLE_PERSON_PERMISSION_LABEL_KEY])["mode"] == "auto"
         assert saved.terminal_launch_args == ["--permission-mode", "auto"]
+    elif role:
+        assert saved.terminal_launch_args == before.terminal_launch_args
+        launch_memory = "omnigent.claude_native.launch_permission_mode"
+        assert saved.labels.get(launch_memory) == before.labels.get(launch_memory)
 
 
 @pytest.mark.parametrize(

@@ -83,6 +83,8 @@ def test_role_defaults_keep_approval_review(
         ("claude-native", "plan", None, "plan", "bypassPermissions", 20, 10),
         ("claude-native", "plan", None, "plan", "auto", None, 10),
         ("claude-native", "plan", None, "plan", "auto", 20, None),
+        ("claude-native", "plan", None, "plan", "auto", 2_999_999, 3_000_000),
+        ("claude-native", "plan", None, "auto", "auto", 3_000_001, 3_000_000),
     ],
 )
 def test_role_saved_permission_mode(
@@ -329,10 +331,13 @@ def test_role_readback_cannot_bypass_launch_refusals(harness: str, mode: str) ->
     ],
 )
 def test_role_permission_provenance_is_server_owned(key: str) -> None:
+    from omnigent.policy_label_guard import reject_policy_label_writes
     from omnigent.server.routes._sessions.helpers import _reject_server_reserved_label_seed
 
     with pytest.raises(OmnigentError, match="server-internal"):
         _reject_server_reserved_label_seed({key: "auto"})
+    with pytest.raises(OmnigentError, match="server-internal"):
+        reject_policy_label_writes([key])
     copied = {key: "auto", "user.label": "kept"}
     _reject_server_reserved_label_seed(copied, at_creation=True)
     assert copied == {"user.label": "kept"}

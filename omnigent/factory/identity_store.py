@@ -275,13 +275,9 @@ def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
     return stored
 
 
-def permission_mode_changed_at(
-    settings: Mapping[str, Any], identity: ProjectIdentity
-) -> int | None:
-    """Use creation for an untouched role, otherwise require a matching field-clock proof."""
+def permission_mode_changed_at(settings: Mapping[str, Any], identity: ProjectIdentity) -> int:
+    """Use a proven field clock, or conservatively the end of the last identity edit."""
     clocks = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-    if identity.updated_at is None and (not isinstance(clocks, dict) or identity.id not in clocks):
-        return identity.created_at * 1_000_000
     entry = clocks.get(identity.id) if isinstance(clocks, dict) else None
     if (
         isinstance(entry, dict)
@@ -293,7 +289,11 @@ def permission_mode_changed_at(
         and entry["at"] > 0
     ):
         return entry["at"]
-    return None
+    return (
+        (identity.updated_at + 1) * 1_000_000
+        if identity.updated_at is not None
+        else identity.created_at * 1_000_000
+    )
 
 
 def _store_mode_clock(project: SqlProject, row: SqlProjectIdentity, at: int | None) -> None:
@@ -310,12 +310,19 @@ def _store_mode_clock(project: SqlProject, row: SqlProjectIdentity, at: int | No
             "at": at,
             "identity_updated_at": row.updated_at,
         }
-    clocks = dict(list(clocks.items())[-(IDENTITY_MAX_COUNT + 1) :])
+
+    def clock_time(key: str) -> int:
+        entry = clocks[key]
+        at = entry.get("at") if isinstance(entry, dict) else None
+        return at if type(at) is int else 0
+
+    while len(clocks) > IDENTITY_MAX_COUNT + 1:
+        clocks.pop(min(clocks, key=clock_time))
     while (
         clocks
         and len(json.dumps(clocks, separators=(",", ":"))) > ROLE_PERMISSION_CLOCKS_MAX_BYTES
     ):
-        clocks.pop(next(iter(clocks)))
+        clocks.pop(min(clocks, key=clock_time))
     if clocks == previous:
         return
     if clocks:

@@ -1083,18 +1083,21 @@ async def test_role_init_reapplies_saved_mode(
                 (30, 20, None, "plan"),
                 (30, 40, None, "auto"),
                 (10, 20, "new-writer-edit", "auto"),
-                (10, 20, "stale-proof", "plan"),
+                (10, 20, "stale-before", "plan"),
+                (10, 20, "stale-after", "auto"),
+                (10, 20, "missing-before", "plan"),
+                (10, 20, "missing-after", "auto"),
             ):
                 monkeypatch.setattr(
                     identity_module, "now_epoch_us", lambda role_at=role_at: role_at
                 )
                 target = role
-                if edit == "created-at":
+                if edit == "created-at" or (edit and edit.startswith("missing-")):
                     before_create = projects.get(project_id, user_id=None)
                     target = identities.create_identity(
                         project_id,
                         actor_user_id=None,
-                        name="Untouched",
+                        name=f"Untouched {edit}",
                         agent_id=agent.id,
                         session_overrides={"permission_mode": "plan"},
                     )
@@ -1119,8 +1122,8 @@ async def test_role_init_reapplies_saved_mode(
                         actor_user_id=None,
                         instructions="Keep the person choice.",
                     )
-                elif edit == "stale-proof":
-                    from sqlalchemy import update
+                if edit and edit.startswith(("stale-", "missing-")):
+                    from sqlalchemy import func, update
 
                     from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 
@@ -1130,10 +1133,21 @@ async def test_role_init_reapplies_saved_mode(
                             .where(
                                 SqlProjectIdentity.workspace_id == current_workspace_id(),
                                 SqlProjectIdentity.project_id == project_id,
-                                SqlProjectIdentity.id == role.id,
+                                SqlProjectIdentity.id == target.id,
                             )
-                            .values(updated_at=SqlProjectIdentity.updated_at + 1)
+                            .values(
+                                updated_at=func.coalesce(
+                                    SqlProjectIdentity.updated_at, SqlProjectIdentity.created_at
+                                )
+                                + 1
+                            )
                         )
+                    target = identities.get_identity(project_id, target.id)
+                    assert target is not None and target.updated_at is not None
+                    fallback_at = (target.updated_at + 1) * 1_000_000
+                    settings = factory_settings(projects.get(project_id, user_id=None).config)
+                    assert permission_mode_changed_at(settings, target) == fallback_at
+                    person_at = fallback_at + (1 if edit.endswith("after") else -1)
                 store.set_labels(
                     session.id,
                     {

@@ -3389,7 +3389,14 @@ def register_events_routes(
                 resolved_by=created_by,
                 conversation=conv,
                 person_permission_choice=isinstance(request, Request)
-                and not is_agent_connection(request),
+                and not is_agent_connection(request)
+                and await asyncio.to_thread(
+                    _is_session_owner,
+                    user_id,
+                    conv,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                ),
             )
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate

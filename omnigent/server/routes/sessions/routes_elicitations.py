@@ -38,6 +38,9 @@ from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
+    is_session_owner as _is_session_owner,
+)
+from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
@@ -148,7 +151,14 @@ def register_elicitations_routes(
             conversation_store,
             resolved_by=_attribution_user(user_id),
             conversation=conv,
-            person_permission_choice=not is_agent_connection(request),
+            person_permission_choice=not is_agent_connection(request)
+            and await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                conv,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
         )
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
