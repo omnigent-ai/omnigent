@@ -980,7 +980,7 @@ def test_workflows_connect_selection_to_jobs():
     matrix = next(
         step for step in workflows["e2e"]["jobs"]["setup"]["steps"] if step.get("id") == "matrix"
     )
-    assert matrix["env"]["NUM_SHARDS"] == "8"
+    assert matrix["env"]["NUM_SHARDS"] == "16"
     jobs = workflows["ci"]["jobs"]
     sidecar_cache = next(
         step for step in jobs["codex-parity"]["steps"] if step.get("id") == "sidecar-cache"
