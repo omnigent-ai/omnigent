@@ -18219,38 +18219,52 @@ async def _handle_mcp_tools_call(
                     resp_entry["content"] = elicit_result.content
                 elicitation_responses[eid] = resp_entry
 
-        if runner_client is None:
-            return _mcp_error_response(rpc_id, -32000, "Registry MCP elicitation is not supported")
+        if registry_config is not None:
+            from omnigent.server.registry_gateway import execute_registry_tool
 
-        # Retry on the runner with the user's inputResponses.
-        try:
-            retry_resp = await runner_client.post(
-                f"/v1/sessions/{session_id}/mcp/execute",
-                json=_runner_execute_body(
-                    {
-                        "name": namespaced_name,
-                        "arguments": arguments,
-                        "inputResponses": elicitation_responses,
-                        "requestState": mcp_request_state,
-                    },
-                    step="elicitation-response",
-                ),
-                timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
+            exec_data = await execute_registry_tool(
+                request,
+                conv,
+                registry_config,
+                namespaced_name,
+                arguments,
+                credential_user,
+                input_responses=elicitation_responses,
+                request_state=mcp_request_state,
+                mrtr_protocol=mcp_input_required.get("protocol"),
             )
-            retry_resp.raise_for_status()
-            exec_data = retry_resp.json()
-        except ConnectionError as exc:
-            _logger.warning("Runner MCP retry detached: %s", exc, exc_info=True)
-            if operation_id is not None:
-                return _mcp_error_response(
-                    rpc_id,
-                    RUNNER_MCP_EXECUTION_DETACHED_CODE,
-                    RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
+        elif runner_client is None:
+            return _mcp_error_response(rpc_id, -32000, "Registry MCP elicitation is not supported")
+        else:
+            # Retry on the runner with the user's inputResponses.
+            try:
+                retry_resp = await runner_client.post(
+                    f"/v1/sessions/{session_id}/mcp/execute",
+                    json=_runner_execute_body(
+                        {
+                            "name": namespaced_name,
+                            "arguments": arguments,
+                            "inputResponses": elicitation_responses,
+                            "requestState": mcp_request_state,
+                        },
+                        step="elicitation-response",
+                    ),
+                    timeout=MCP_PROXY_FORWARD_TIMEOUT_S,
                 )
-            return _mcp_error_response(rpc_id, -32000, "Runner MCP retry failed.")
-        except Exception as exc:  # noqa: BLE001
-            _logger.warning("Runner MCP retry failed: %s", exc, exc_info=True)
-            return _mcp_error_response(rpc_id, -32000, "Runner MCP retry failed.")
+                retry_resp.raise_for_status()
+                exec_data = retry_resp.json()
+            except ConnectionError as exc:
+                _logger.warning("Runner MCP retry detached: %s", exc, exc_info=True)
+                if operation_id is not None:
+                    return _mcp_error_response(
+                        rpc_id,
+                        RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                        RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
+                    )
+                return _mcp_error_response(rpc_id, -32000, "Runner MCP retry failed.")
+            except Exception as exc:  # noqa: BLE001
+                _logger.warning("Runner MCP retry failed: %s", exc, exc_info=True)
+                return _mcp_error_response(rpc_id, -32000, "Runner MCP retry failed.")
         if "error" in exec_data:
             err = exec_data["error"]
             return _mcp_error_response(
