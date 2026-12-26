@@ -19,6 +19,7 @@ from sqlalchemy import (
     LargeBinary,
     Select,
     and_,
+    any_,
     asc,
     bindparam,
     case,
@@ -326,6 +327,8 @@ _SEARCH_STATEMENT_TIMEOUT_MS = 15_000
 
 # ``list_conversations(search_scope=...)`` values; see its docstring.
 _SEARCH_SCOPES = frozenset({"all", "title", "content"})
+
+_ACL_WALK_WINDOW_ROWS = 1000
 
 # Ranked search candidates checked per round when permissions live in another
 # database. Bounds the metadata lookup to one indexed IN batch.
@@ -1089,6 +1092,30 @@ def _label_upsert_statement(dialect: str, rows: list[dict[str, Any]]) -> Any | N
 def _row_columns(model: type[Any]) -> list[Any]:
     """Return the columns an ORM load of ``model`` reads: every mapped column not deferred."""
     return [prop.columns[0] for prop in inspect(model).column_attrs if not prop.deferred]
+
+
+def _grant_exists(
+    grant: list[ColumnElement[bool]],
+    workspace_id: Any = SqlConversation.workspace_id,
+    conversation_id: Any = SqlConversation.id,
+) -> ColumnElement[bool]:
+    """
+    Return whether a conversation has a session grant matching ``grant``.
+
+    :param grant: Conditions on ``SqlSessionPermission``, e.g. its user and level.
+    :param workspace_id: The conversation's workspace column to correlate on.
+    :param conversation_id: The conversation's id column to correlate on.
+    :returns: An ``EXISTS`` correlated on the conversation's primary key.
+    """
+    return (
+        select(SqlSessionPermission.conversation_id)
+        .where(
+            SqlSessionPermission.workspace_id == workspace_id,
+            SqlSessionPermission.conversation_id == conversation_id,
+            *grant,
+        )
+        .exists()
+    )
 
 
 _CONVERSATIONS = SqlConversation.__table__
@@ -7475,6 +7502,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             if qualifying_ids is not None:
                 stmt = stmt.where(SqlConversation.id.in_(qualifying_ids))
 
+            acl_grant: list[ColumnElement[bool]] = []
+            acl_conditions: list[ColumnElement[bool]] = []
             if acl_pushdown:
                 # Correlated on both PK members so Postgres can drive the
                 # semi-join off pk_session_permissions
@@ -7482,27 +7511,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # owned_by are intersected (both applied), matching the
                 # prefetch path.
                 if accessible_by is not None:
-                    access_query = select(SqlSessionPermission.conversation_id).where(
-                        SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                        SqlSessionPermission.conversation_id == SqlConversation.id,
-                        SqlSessionPermission.user_id == accessible_by,
-                    )
+                    acl_grant = [SqlSessionPermission.user_id == accessible_by]
                     # A user's grant is unique per session, so access and
                     # ownership can use the same primary-key probe.
                     if owned_by is None or owned_by == accessible_by:
                         if shared_only:
-                            access_query = access_query.where(
-                                SqlSessionPermission.level != LEVEL_OWNER
-                            )
+                            acl_grant.append(SqlSessionPermission.level != LEVEL_OWNER)
                         elif owned_by is not None:
-                            access_query = access_query.where(
-                                SqlSessionPermission.level == LEVEL_OWNER
-                            )
-                    stmt = stmt.where(access_query.exists())
+                            acl_grant.append(SqlSessionPermission.level == LEVEL_OWNER)
                 if shared_only:
                     owner_user = owned_by if owned_by is not None else accessible_by
                     if owner_user != accessible_by:
-                        stmt = stmt.where(
+                        acl_conditions.append(
                             ~select(SqlSessionPermission.conversation_id)
                             .where(
                                 SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
@@ -7513,16 +7533,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                             .exists()
                         )
                 elif owned_by is not None and owned_by != accessible_by:
-                    stmt = stmt.where(
-                        select(SqlSessionPermission.conversation_id)
-                        .where(
-                            SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
-                            SqlSessionPermission.conversation_id == SqlConversation.id,
-                            SqlSessionPermission.user_id == owned_by,
-                            SqlSessionPermission.level == LEVEL_OWNER,
-                        )
-                        .exists()
-                    )
+                    owned_grant = [
+                        SqlSessionPermission.user_id == owned_by,
+                        SqlSessionPermission.level == LEVEL_OWNER,
+                    ]
+                    if acl_grant:
+                        acl_conditions.append(_grant_exists(owned_grant))
+                    else:
+                        acl_grant = owned_grant
+                if acl_grant:
+                    acl_conditions.insert(0, _grant_exists(acl_grant))
 
             # Kind filter as parent-nullness (see above): sub_agent ⇔ parent set.
             if kind_requires_parent is True:
@@ -7697,11 +7717,33 @@ class SqlAlchemyConversationStore(ConversationStore):
                     forward=False,
                     cursor_position=(cursor_positions or {}).get(before),
                 )
-            stmt = stmt.order_by(
-                sort_fn(sort_col),
-                sort_fn(self._tiebreaker_col),  # insertion-order tiebreaker for timestamp ties
-            ).limit(limit + 1)
-            rows = list(session.execute(stmt).all())
+            if (
+                is_postgres
+                and acl_grant
+                and not shared_only
+                and is_desc
+                and sort_by == "updated_at"
+                and (archived_only or not include_archived)
+                and not search_query
+                and project is None
+                and not pinned
+                and agent_id is None
+                and agent_name is None
+                and title is None
+                and parent_conversation_id is None
+                and root_conversation_id is None
+            ):
+                rows = self._list_acl_rows_bounded(
+                    session, stmt, acl_grant, acl_conditions[1:], sort_col, limit
+                )
+            else:
+                # Insertion-order tiebreaker for timestamp ties.
+                stmt = (
+                    stmt.where(*acl_conditions)
+                    .order_by(sort_fn(sort_col), sort_fn(self._tiebreaker_col))
+                    .limit(limit + 1)
+                )
+                rows = list(session.execute(stmt).all())
             has_more = len(rows) > limit
             if has_more:
                 rows = rows[:limit]
@@ -7745,6 +7787,49 @@ class SqlAlchemyConversationStore(ConversationStore):
             first_id=convs[0].id if convs else None,
             last_id=convs[-1].id if convs else None,
             has_more=has_more,
+        )
+
+    def _list_acl_rows_bounded(
+        self,
+        session: Session,
+        stmt: Select[Any],
+        grant: list[ColumnElement[bool]],
+        other_acl_conditions: list[ColumnElement[bool]],
+        sort_col: QueryableAttribute[Any],
+        limit: int,
+    ) -> list[Row[Any]]:
+        """
+        Read a permission-scoped newest-first page in time bounded by the viewer's grants.
+
+        :param session: Open conversation-DB session.
+        :param stmt: The page select with every filter except the ACL conditions.
+        :param grant: Conditions on the viewer's ``SqlSessionPermission`` rows.
+        :param other_acl_conditions: Further permission conditions correlated on
+            ``SqlConversation``.
+        :param sort_col: The ``updated_at`` sort column.
+        :param limit: Page size; up to ``limit + 1`` rows are returned.
+        :returns: Up to ``limit + 1`` rows in ``(updated_at, id)`` descending order.
+        """
+        order = (desc(sort_col), desc(self._tiebreaker_col))
+        page = stmt.where(*other_acl_conditions).order_by(*order).limit(limit + 1)
+        window = page.limit(max(_ACL_WALK_WINDOW_ROWS, limit + 1)).subquery()
+        rows = list(
+            session.execute(
+                select(*window.c)
+                .where(_grant_exists(grant, window.c.workspace_id, window.c.id))
+                .order_by(desc(window.c[sort_col.key]), desc(window.c.id))
+                .limit(limit + 1)
+            ).all()
+        )
+        if len(rows) > limit:
+            return rows
+        granted = select(SqlSessionPermission.conversation_id).where(
+            SqlSessionPermission.workspace_id == current_workspace_id(), *grant
+        )
+        return list(
+            session.execute(
+                page.where(SqlConversation.id == any_(func.array(granted.scalar_subquery())))
+            ).all()
         )
 
     def _require_cursor_grant(
