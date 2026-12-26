@@ -177,7 +177,10 @@ from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
-from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
+from omnigent.server.routes._sessions.helpers import (
+    runner_liveness_observed_at,
+    runner_tunnel_is_up,
+)
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
 from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
 from omnigent.server.routes.chrome_browser_desktop import create_chrome_browser_desktop_router
@@ -5210,7 +5213,8 @@ def create_app(
         """
         connectivity = conversation_store.get_session_connectivity(ids)
         # One consistent clock for the whole batch's freshness checks.
-        liveness_now = int(time.time())
+        observed_now = time.time()
+        liveness_now = int(observed_now)
 
         def _runner_up(conn: SessionConnectivity) -> bool:
             """A bound runner whose tunnel is registered here or fresh on the row."""
@@ -5240,6 +5244,9 @@ def create_app(
             else:
                 host_online = conn.host_id in online_hosts
                 host_version = host_versions.get(conn.host_id)
+            runner_observed_at = runner_liveness_observed_at(
+                conn.runner_id, conn.runner_last_seen, tunnel_registry, now=observed_now
+            )
             if conn.runner_id is None:
                 # No runner binding: an in-process executor (or a session
                 # not yet dispatched) is reachable — EXCEPT sessions that have
@@ -5257,6 +5264,7 @@ def create_app(
                 runner_online=runner_online,
                 host_online=host_online,
                 host_version=host_version,
+                runner_observed_at=runner_observed_at,
             )
         return result
 
@@ -5288,8 +5296,8 @@ def create_app(
         :returns: ``{"status": "ok"}`` with optional ``session``
             and/or ``sessions`` fields. Each session object has shape
             ``{"runner_online": bool, "host_online": bool | None,
-            "host_version": str | None}`` (the single ``session``
-            object also includes its ``id``). ``host_version`` is the
+            "host_version": str | None, "runner_observed_at": float | None}``
+            (the single ``session`` object also includes its ``id``). ``host_version`` is the
             bound host's reported version, or ``None`` when there's no
             host binding / the version isn't resolvable on this replica.
         """
@@ -5321,6 +5329,7 @@ def create_app(
                 "runner_online": single.runner_online,
                 "host_online": single.host_online,
                 "host_version": single.host_version,
+                "runner_observed_at": single.runner_observed_at,
             }
         if session_ids is not None:
             result["sessions"] = {
@@ -5328,6 +5337,7 @@ def create_app(
                     "runner_online": (sl := _liveness_or_missing(sid)).runner_online,
                     "host_online": sl.host_online,
                     "host_version": sl.host_version,
+                    "runner_observed_at": sl.runner_observed_at,
                 }
                 for sid in batch_ids
             }

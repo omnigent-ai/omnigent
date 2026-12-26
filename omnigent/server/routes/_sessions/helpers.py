@@ -2088,6 +2088,7 @@ class SessionLiveness:
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+    runner_observed_at: float | None = None
 
 
 def runner_tunnel_is_up(
@@ -2117,6 +2118,24 @@ def runner_tunnel_is_up(
     return runner_seen_is_fresh(runner_last_seen, now=now)
 
 
+def runner_liveness_observed_at(
+    runner_id: str | None,
+    runner_last_seen: int | None,
+    tunnel_registry: Any,
+    *,
+    now: float,
+) -> float | None:
+    if runner_id is None:
+        return None
+    if (
+        tunnel_registry.get(runner_id) is None
+        and runner_last_seen is not None
+        and runner_seen_is_fresh(runner_last_seen, now=int(now))
+    ):
+        return float(runner_last_seen)
+    return now
+
+
 async def _apply_liveness_to_items(
     items: list[SessionListItem],
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
@@ -2144,6 +2163,7 @@ async def _apply_liveness_to_items(
     for item in items:
         result = liveness[item.id]
         item.runner_online = result.runner_online
+        item.runner_observed_at = result.runner_observed_at
         item.host_online = result.host_online
         # A dead runner's parked prompts died with it, but the persisted
         # pending count has no crash-time writer (a runner/host/replica that
@@ -14864,5 +14884,6 @@ __all__ = [
     "cancel_managed_launch_tasks",
     "cost_display_hidden",
     "prefetch_session_routing_catalogs",
+    "runner_liveness_observed_at",
     "runner_tunnel_is_up",
 ]

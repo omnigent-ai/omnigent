@@ -647,7 +647,7 @@ async def test_session_snapshot_populates_runner_online_from_session_lookup() ->
         lookup_calls.append(session_ids)
         return {
             "1949523062921b6989466e2fc257925a": SessionLiveness(
-                runner_online=False, host_online=False
+                runner_online=False, host_online=False, runner_observed_at=1700000000.0
             )
         }
 
@@ -659,6 +659,7 @@ async def test_session_snapshot_populates_runner_online_from_session_lookup() ->
 
     assert lookup_calls == [["1949523062921b6989466e2fc257925a"]]
     assert snapshot.runner_online is False
+    assert snapshot.runner_observed_at == 1700000000.0
     assert snapshot.host_online is False
 
 

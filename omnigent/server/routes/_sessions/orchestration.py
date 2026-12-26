@@ -2027,6 +2027,7 @@ def _build_session_response(
     last_task_error: dict[str, str] | None = None,
     agent_name: str | None = None,
     runner_online: bool | None = None,
+    runner_observed_at: float | None = None,
     host_online: bool | None = None,
     host_resumable: bool = False,
     pending_elicitation_events: list[dict[str, Any]] | None = None,
@@ -2092,6 +2093,8 @@ def _build_session_response(
         :class:`SessionLiveness`). ``None`` when the caller has no
         liveness lookup wired (e.g. focused tests), in which case the
         field is omitted from the API projection.
+    :param runner_observed_at: Server epoch seconds when ``runner_online``
+        was observed, or ``None`` when unknown.
     :param host_online: Whether the session's host tunnel is live, or
         ``None`` when the session has no ``host_id`` or no lookup is
         wired (see :class:`SessionLiveness`). Used only to decide what
@@ -2193,6 +2196,7 @@ def _build_session_response(
         runner_id=conv.runner_id,
         host_id=conv.host_id,
         runner_online=runner_online,
+        runner_observed_at=runner_observed_at,
         host_online=host_online,
         host_resumable=host_resumable,
         reasoning_effort=conv.reasoning_effort,
@@ -19102,11 +19106,13 @@ async def _get_session_snapshot(
         _read_overlays
     )
     runner_online: bool | None = None
+    runner_observed_at: float | None = None
     host_online: bool | None = None
     if liveness is not None:
         result = liveness.get(session_id)
         if result is not None:
             runner_online = result.runner_online
+            runner_observed_at = result.runner_observed_at
             host_online = result.host_online
     host_resumable = False
     if host_for_resume is not None and sandbox_config is not None:
@@ -19143,6 +19149,7 @@ async def _get_session_snapshot(
         agent_name=agent_name,
         model_options=model_options,
         runner_online=runner_online,
+        runner_observed_at=runner_observed_at,
         host_online=host_online,
         host_resumable=host_resumable,
         pending_elicitation_events=pending_events,

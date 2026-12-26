@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
@@ -316,7 +317,9 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
             meter_engine(get_or_create_engine(db_uri), monkeypatch) as meter,
             recorded_statements(db_uri) as statements,
         ):
+            requested_at = time.time()
             resp = await c.get(f"/health?session_ids={ids}")
+            answered_at = time.time()
         selects = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
         print(f"health: {len(selects)} SELECTs, {meter.checkouts} checkouts")
         assert meter.checkouts == 1, (len(selects), meter.checkouts)
@@ -326,6 +329,10 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
     body = resp.json()
     assert body["status"] == "ok"
     sessions = body["sessions"]
+    observed = {sid: entry.pop("runner_observed_at") for sid, entry in sessions.items()}
+    assert requested_at <= observed[runner_up.id] <= answered_at
+    assert requested_at <= observed[runner_down_host_up.id] <= answered_at
+    assert observed["fee171f70cf25c4cff8203046e727fd4"] is None
 
     # host_version is None for every row here: the hosts are seeded in the
     # host_store (DB) for the online gate but have no live tunnel in the
@@ -409,6 +416,7 @@ async def test_health_single_session_reports_both_liveness_fields(
     # host is online in the DB store but has no live tunnel in the in-memory
     # registry the version is read from. A missing host_online/host_version
     # key would mean the single-id branch wasn't updated with the batch one.
+    assert isinstance(body["session"].pop("runner_observed_at"), float)
     assert body["session"] == {
         "id": conv.id,
         "runner_online": False,
@@ -459,6 +467,7 @@ async def test_health_reports_host_version_from_live_registry(
         "runner_online": False,
         "host_online": True,
         "host_version": "9.9.9-test",
+        "runner_observed_at": pytest.approx(time.time(), abs=60),
     }
 
 
@@ -2627,8 +2636,6 @@ async def test_health_derives_runner_online_from_fresh_row_stamp(
     online, past the TTL reads offline (the self-correcting path for an
     ungraceful host/replica death), cleared reads offline immediately.
     """
-    import time
-
     from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 
     wired = _build_liveness_app(db_uri, tmp_path)
@@ -2654,7 +2661,9 @@ async def test_health_derives_runner_online_from_fresh_row_stamp(
     assert resp.status_code == 200
     sessions = resp.json()["sessions"]
     assert sessions[fresh.id]["runner_online"] is True
+    assert sessions[fresh.id]["runner_observed_at"] == now - 5
     assert sessions[stale.id]["runner_online"] is False
+    assert sessions[stale.id]["runner_observed_at"] > now - 5
     assert sessions[cleared.id]["runner_online"] is False
 
 

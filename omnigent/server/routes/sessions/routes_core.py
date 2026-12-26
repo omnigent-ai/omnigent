@@ -4839,7 +4839,13 @@ def register_core_routes(
             if watched:
                 items = await _fetch_watched_items(watched, user_id, websocket)
                 current = {item["id"]: item for item in items}
-                changed = [dump for cid, dump in current.items() if last_sent.get(cid) != dump]
+                changed = [
+                    dump
+                    for cid, dump in current.items()
+                    if (previous := last_sent.get(cid)) is None
+                    or {**previous, "runner_observed_at": None}
+                    != {**dump, "runner_observed_at": None}
+                ]
                 # Removed = a still-watched id that no longer resolves (lost
                 # access or deleted). De-watched ids are pruned silently
                 # below, not reported as removed.
