@@ -110,6 +110,7 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     import omnigent._platform as platform
 
     monkeypatch.delenv("OMNIGENT_CODEX_PATH", raising=False)
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
     monkeypatch.delenv("OMNIGENT_PI_PATH", raising=False)
     monkeypatch.delenv("HARNESS_PI_PATH", raising=False)
     monkeypatch.setattr(platform, "_cli_fallback_dirs", lambda: ())
@@ -1036,6 +1037,84 @@ def test_genie_readiness_honors_the_genie_path_override(
     assert configured_harness_map()["genie"] == expected
 
 
+@pytest.mark.parametrize(
+    "first_status_delay_s",
+    [0, int(hi.READINESS_CLI_PROBE_TIMEOUT_S) + 2],
+    ids=["launcher", "launcher-slower-than-readiness-budget"],
+)
+def test_claude_native_readiness_asks_the_omnigent_claude_path_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first_status_delay_s: int
+) -> None:
+    """A logged-in ``OMNIGENT_CLAUDE_PATH`` launcher reads ready though plain ``claude`` is not."""
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    plain_claude = path_dir / "claude"
+    plain_claude.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "9.9.9 (Claude Code)"; exit 0; fi\n'
+        """echo '{"loggedIn": false, "authMethod": "none"}'\nexit 1\n"""
+    )
+    plain_claude.chmod(0o755)
+    first_status_done = tmp_path / "first-status-done"
+    launcher = tmp_path / "opt" / "company-claude"
+    launcher.parent.mkdir()
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "9.9.9 (Claude Code)"; exit 0; fi\n'
+        f'if [ "$1" = auth ] && [ ! -e "{first_status_done}" ]; then\n'
+        f'  touch "{first_status_done}"; sleep {first_status_delay_s}\n'
+        "fi\n"
+        """echo '{"loggedIn": true, "authMethod": "oauth_token"}'\n"""
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{path_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(launcher))
+
+    readiness = configured_harness_map()
+
+    assert (readiness["claude-native"], readiness["native-claude"]) == (True, True)
+
+
+def test_claude_readiness_keys_share_the_launchers_first_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Native and SDK keys probe a cold launcher concurrently but start it only once."""
+    path_dir = tmp_path / "path-bin"
+    path_dir.mkdir()
+    plain_claude = path_dir / "claude"
+    plain_claude.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "9.9.9 (Claude Code)"; exit 0; fi\n'
+        """echo '{"loggedIn": false}'\nexit 1\n"""
+    )
+    plain_claude.chmod(0o755)
+    status_runs = tmp_path / "status-runs"
+    launcher = tmp_path / "opt" / "company-claude"
+    launcher.parent.mkdir()
+    launcher.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = --version ]; then echo "9.9.9 (Claude Code)"; exit 0; fi\n'
+        f'echo run >> "{status_runs}"\n'
+        # Hold the first run until another run starts (or 3 s pass), so the probes overlap.
+        f'i=0; while [ "$(wc -l < "{status_runs}")" -lt 2 ] && [ $i -lt 30 ]; do\n'
+        "  sleep 0.1; i=$((i + 1))\n"
+        "done\n"
+        """echo '{"loggedIn": true}'\n"""
+    )
+    launcher.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{path_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(launcher))
+
+    readiness = configured_harness_map()
+
+    assert [readiness[key] for key in ("claude-native", "native-claude", "claude-sdk")] == [
+        True,
+        True,
+        True,
+    ]
+    assert status_runs.read_text().splitlines() == ["run"]
+
+
 @pytest.mark.parametrize(("installed", "expected"), [(False, False), (True, True)])
 def test_genie_quick_probe_agrees_with_picker_map(
     monkeypatch: pytest.MonkeyPatch, installed: bool, expected: bool
@@ -1424,6 +1503,41 @@ def test_claude_sdk_ready_via_claude_code_login(
     result = configured_harness_map()
     assert result["claude-sdk"] is True
     assert result["openai-agents"] == "needs-auth"
+
+
+@pytest.mark.parametrize(
+    ("launcher_status", "expected"),
+    [('{"loggedIn": true}', True), ('{"loggedIn": false}', "needs-auth")],
+)
+def test_claude_sdk_readiness_asks_the_omnigent_claude_path_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, launcher_status: str, expected: object
+) -> None:
+    """SDK sessions also start Claude through ``OMNIGENT_CLAUDE_PATH``, so its login counts."""
+    _no_clis_installed(monkeypatch)
+    launcher = _write_fake_executable(tmp_path / "opt", "company-claude", launcher_status)
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(launcher))
+    assert configured_harness_map()["claude-sdk"] == expected
+
+
+def test_claude_sdk_readiness_checks_databricks_before_starting_the_launcher(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A configured Databricks credential answers without a launcher subprocess."""
+    from omnigent.onboarding import harness_readiness
+
+    _no_clis_installed(monkeypatch)
+    launcher = _write_fake_executable(tmp_path / "opt", "company-claude", '{"loggedIn": false}')
+    monkeypatch.setenv("OMNIGENT_CLAUDE_PATH", str(launcher))
+    monkeypatch.setenv("DATABRICKS_HOST", "https://workspace.example.com")
+    monkeypatch.setenv("DATABRICKS_TOKEN", "dapi-test-token")
+    launcher_probes: list[bool] = []
+    monkeypatch.setattr(
+        harness_readiness,
+        "_claude_launcher_logged_in",
+        lambda: launcher_probes.append(True) or False,
+    )
+    assert configured_harness_map()["claude-sdk"] is True
+    assert launcher_probes == []
 
 
 def test_claude_sdk_ready_via_managed_gateway(
