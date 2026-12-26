@@ -149,7 +149,8 @@ still the one shown; if it changed, it stays linked and the current Home appears
 While no Home space is linked and the Lead has recorded a suggested Home Space
 (`home_space_suggestion_id`) that the owner hasn't hidden, the project owner sees it above the
 board lanes when Spaces and the Factory beta are on, once neither the mandate notice nor the team
-setup prompt shows, if the Space still exists, is theirs and isn't a template.
+setup prompt shows and the roster shows setup done with none queued or sent from this page, if
+the Space still exists, is theirs and isn't a template.
 It offers **Set as Home** (sends `require_no_home_space`, so it links only if Home is still empty;
 servers from before this check refuse it and nothing is linked) and **Choose…**, which opens the same picker. **✕** saves
 `home_space_suggestion_dismissed` on the project, which can't be cleared, so no later suggestion

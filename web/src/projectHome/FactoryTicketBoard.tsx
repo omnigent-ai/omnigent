@@ -126,6 +126,7 @@ import {
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
   useSetupCommandPending,
+  useSetupKnownComplete,
   useSetupPromptVisible,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
@@ -962,6 +963,7 @@ function FactoryProjectHome({
   // Team setup needs beta; writing a mandate does not.
   const setupEligible = settings.data?.beta_available === true && canManageMandate;
   const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const setupComplete = useSetupKnownComplete(projectId, settings.data?.mandate, setupEligible);
   const mandateEmpty =
     typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
   const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
@@ -973,6 +975,7 @@ function FactoryProjectHome({
   // prompt shows at a time. Older servers send no suggestion, so they show none.
   const homeSpaceSuggestionId =
     setupVisible === false &&
+    setupComplete &&
     mandateProposals.known &&
     !mandateNotice &&
     owner &&

@@ -9,6 +9,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { factoryKeys, setHomeSpace } from "@/lib/factoryApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
@@ -129,6 +130,7 @@ function stubServer({
   missingSpaceIds = new Set<string>(),
   identitiesGate = null,
   proposalsGate = null,
+  leadSessionGate = null,
   identities = [],
   suggestionId = null,
   suggestionDismissed = false,
@@ -139,6 +141,7 @@ function stubServer({
   identities?: Record<string, unknown>[];
   identitiesGate?: Promise<void> | null;
   proposalsGate?: Promise<void> | null;
+  leadSessionGate?: Promise<void> | null;
   mandate?: string;
   betaAvailable?: boolean;
   omitHomeSpaceField?: boolean;
@@ -256,6 +259,7 @@ function stubServer({
       if (url.pathname === `${PROJECT}/tickets` && method === "GET") {
         return Response.json({ data: [], next_cursor: null });
       }
+      if (url.pathname === "/v1/sessions/lead-1" && leadSessionGate) await leadSessionGate;
       if (url.pathname === `${PROJECT}/identities` && method === "GET") {
         if (identitiesGate) await identitiesGate;
         return Response.json({ data: identities, next_cursor: null });
@@ -662,26 +666,43 @@ describe("Factory Home Space", () => {
       expect(spaceReads(server)).toHaveLength(0);
     });
 
-    it("reads the suggested Space only once the team roster shows setup is done", async () => {
-      let releaseRoster = () => {};
-      const identitiesGate = new Promise<void>((resolve) => {
-        releaseRoster = resolve;
-      });
-      const server = stubServer({
-        homeSpaceId: null,
-        mandate: "Ship the board.",
-        identitiesGate,
-        suggestionId: "overview_1",
-      });
-      renderWithProviders(board());
-      await screen.findByRole("navigation", { name: "Project views" });
-      await waitFor(() =>
-        expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true),
-      );
-      expect(spaceReads(server)).toHaveLength(0);
-      releaseRoster();
-      expect(await screen.findByRole("note", { name: "Home space" })).toBeInTheDocument();
-    });
+    it.each([false, true])(
+      "reads the suggested Space only once the roster shows setup is done (setup queued: %s)",
+      async (setupQueued) => {
+        // A queued or sent setup hides the setup prompt, but setup is still underway. The Lead's
+        // session read never returns, so the run stays queued.
+        if (setupQueued) queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "" });
+        let releaseRoster = () => {};
+        const identitiesGate = new Promise<void>((resolve) => {
+          releaseRoster = resolve;
+        });
+        const server = stubServer({
+          homeSpaceId: null,
+          mandate: "Ship the board.",
+          identitiesGate,
+          leadSessionGate: new Promise<void>(() => {}),
+          suggestionId: "overview_1",
+        });
+        const { client } = renderWithProviders(board());
+        await screen.findByRole("navigation", { name: "Project views" });
+        await waitFor(() =>
+          expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true),
+        );
+        await act(async () => {});
+        expect(spaceReads(server)).toHaveLength(0);
+        releaseRoster();
+        if (setupQueued) {
+          // The roster and settings settle; only the held Lead session read stays open.
+          const rosterKey = factoryIdentitiesOptions(PROJECT_ID).queryKey;
+          await waitFor(() => expect(client.getQueryState(rosterKey)?.status).toBe("success"));
+          await act(async () => {});
+          expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+          expect(spaceReads(server)).toHaveLength(0);
+        } else {
+          expect(await screen.findByRole("note", { name: "Home space" })).toBeInTheDocument();
+        }
+      },
+    );
   });
 
   it("hides the Home tab when no space is linked, and shows Home first once linked while keeping Board default", async () => {

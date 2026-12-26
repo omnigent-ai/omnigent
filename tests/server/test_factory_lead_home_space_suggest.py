@@ -161,6 +161,9 @@ async def test_only_the_owner_hides_the_suggestion_and_only_with_true(
         json={"home_space_suggestion_dismissed": True},
     )
     assert managed.status_code == 403, managed.text
+    view = await client.get(f"/v1/projects/{project}/factory", headers=AS_BOB)
+    assert view.status_code == 200, view.text
+    assert not {"home_space_suggestion_id", "home_space_suggestion_dismissed"} & view.json().keys()
     assert _suggested(await _owner_view(client, project)) == (suggested, False)
     for value in (False, None):
         refused = await _owner_patch(client, project, home_space_suggestion_dismissed=value)
@@ -170,4 +173,8 @@ async def test_only_the_owner_hides_the_suggestion_and_only_with_true(
     # Null can't undo a dismissal either.
     undo = await _owner_patch(client, project, home_space_suggestion_dismissed=None)
     assert undo.status_code == 400, undo.text
+    # Only the Lead records a suggestion; settings writes refuse it and unknown keys.
+    for forbidden in ({"home_space_suggestion_id": suggested}, {"dismissed": True}):
+        response = await _owner_patch(client, project, **forbidden)
+        assert response.status_code == 422, (forbidden, response.text)
     assert _suggested(await _owner_view(client, project)) == (suggested, True)

@@ -131,6 +131,26 @@ export function useSetupPromptVisible(
 }
 
 /**
+ * Whether the roster shows setup done and no setup is queued or underway on this page. A hidden
+ * prompt isn't enough: it also hides while setup is queued or sent.
+ */
+export function useSetupKnownComplete(
+  projectId: string,
+  mandate: string | undefined,
+  eligible: boolean,
+): boolean {
+  const { data } = useFactoryLead(projectId, eligible);
+  const run = useSetupRun(projectId);
+  return (
+    eligible &&
+    !run.sent &&
+    run.target === null &&
+    data !== undefined &&
+    !projectNeedsSetup(mandate, data.data)
+  );
+}
+
+/**
  * Whether a Lead chat's transcript is still empty, read from the state its chat shows. A chat
  * that isn't live or is still loading its history counts as not empty, so an ongoing setup
  * never gets the prompt, even for a moment after a reload.
