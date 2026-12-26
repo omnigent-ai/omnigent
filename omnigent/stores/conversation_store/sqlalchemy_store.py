@@ -116,6 +116,7 @@ from omnigent.entities import (
     MessageData,
     NewConversationItem,
     PagedList,
+    SessionPermission,
     SlashCommandData,
     parse_item_data,
 )
@@ -193,6 +194,7 @@ from omnigent.stores.conversation_store import (
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
+    SessionListCursor,
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
@@ -2635,6 +2637,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _fetch_labels(session, conversation_id, keys=label_keys),
             )
 
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        with self._conv_session("resolve_session_list_cursor") as session:
+            row = session.execute(
+                select(
+                    SqlConversation.id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.created_at,
+                    SqlConversation.updated_at,
+                    self._tiebreaker_col,
+                ).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
+                )
+            ).one_or_none()
+        return SessionListCursor(*row) if row is not None else None
+
     def get_parent_launch_context(self, parent: Conversation) -> tuple[Conversation, Agent | None]:
         """Read the inference snapshot and bound agent together using both primary keys."""
         with self._session("get_parent_launch_context") as session:
@@ -5015,29 +5033,58 @@ class SqlAlchemyConversationStore(ConversationStore):
         owner = self.get_session_owner_authority(conversation_id, owner_only=owner_only)
         return owner.user_id if owner is not None else None
 
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
+    def get_session_owner_bounded(
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
+    ) -> BoundedSessionOwner:
         from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_PUBLIC
 
         max_grants = 100
+        grants_query = select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+        if include_grants:
+            grants_query = grants_query.add_columns(
+                (SqlSessionPermission.user_id == cursor_viewer).label("viewer_matches"),
+                (SqlSessionPermission.user_id >= cursor_viewer).label("viewer_reached")
+                if cursor_viewer is not None
+                else literal(False).label("viewer_reached"),
+            )
         grants = (
-            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
-            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            grants_query.where(SqlSessionPermission.workspace_id == current_workspace_id())
             .where(SqlSessionPermission.conversation_id == conversation_id)
             .order_by(SqlSessionPermission.user_id)
             .limit(max_grants + 1)
             .subquery()
         )
-        query = select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+        query = (
+            select(grants, SqlUser.deleted_at)
+            if include_grants
+            else select(grants.c.user_id, grants.c.level, SqlUser.deleted_at)
+        ).outerjoin(
             SqlUser,
             and_(
                 SqlUser.workspace_id == current_workspace_id(),
                 SqlUser.id == grants.c.user_id,
             ),
         )
+        if include_grants:
+            query = query.order_by(grants.c.user_id)
         with self._session("select_session_owner_bounded") as session:
             rows = session.execute(query).all()
-        if len(rows) > max_grants:
-            return BoundedSessionOwner(user_id=None, complete=False)
+        snapshot = (
+            tuple(SessionPermission(row.user_id, conversation_id, row.level) for row in rows)
+            if include_grants
+            else None
+        )
+        complete = len(rows) <= max_grants
+        cursor_granted = None
+        if include_grants and cursor_viewer is not None:
+            if any(row.viewer_matches for row in rows):
+                cursor_granted = True
+            elif complete or any(row.viewer_reached for row in rows):
+                cursor_granted = False
         return BoundedSessionOwner(
             user_id=next(
                 (
@@ -5048,8 +5095,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                     and row.deleted_at is None
                 ),
                 None,
-            ),
-            complete=True,
+            )
+            if complete
+            else None,
+            complete=complete,
+            grants=snapshot,
+            cursor_viewer=cursor_viewer if include_grants else None,
+            cursor_granted=cursor_granted,
         )
 
     def get_session_owner_authority(
@@ -7220,6 +7272,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -7329,6 +7383,15 @@ class SqlAlchemyConversationStore(ConversationStore):
         # prefetch fallback.
         acl_pushdown = needs_meta_filter and self._conv_engine is self._engine
 
+        # Callers that can resolve private cursors validate before split-DB prefetch.
+        cursor_viewer = accessible_by if accessible_by is not None else owned_by
+        if cursor_viewer is not None and cursor_positions is not None:
+            for cursor_id in (after, before):
+                if cursor_id:
+                    self._require_cursor_grant(
+                        cursor_id, cursor_viewer, snapshot=(cursor_grants or {}).get(cursor_id)
+                    )
+
         qualifying_ids: list[str] | None = None
         if needs_meta_filter and not acl_pushdown:
             # Pre-fetch permission-qualifying IDs from the Omnigent DB
@@ -7372,11 +7435,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         accessible_set if accessible_set is not None else owned_set or set()
                     )
 
-        # A permission-scoped page only lists sessions the viewer has a grant
-        # on, so a cursor without one didn't come from a page. Resolving it
-        # anyway would reveal where that session sorts.
-        cursor_viewer = accessible_by if accessible_by is not None else owned_by
-        if cursor_viewer is not None:
+        # Preserve raw cursor validation after the split-DB prefetch.
+        if cursor_viewer is not None and cursor_positions is None:
             for cursor_id in (after, before):
                 if cursor_id:
                     self._require_cursor_grant(cursor_id, cursor_viewer)
@@ -7624,6 +7684,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=True,
+                    cursor_position=(cursor_positions or {}).get(after),
                 )
             if before:
                 stmt = self._apply_cursor(
@@ -7634,6 +7695,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     is_desc,
                     tiebreaker_col=self._tiebreaker_col,
                     forward=False,
+                    cursor_position=(cursor_positions or {}).get(before),
                 )
             stmt = stmt.order_by(
                 sort_fn(sort_col),
@@ -7685,7 +7747,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             has_more=has_more,
         )
 
-    def _require_cursor_grant(self, cursor_id: str, viewer: str) -> None:
+    def _require_cursor_grant(
+        self, cursor_id: str, viewer: str, *, snapshot: BoundedSessionOwner | None = None
+    ) -> None:
         """
         Reject a list cursor naming a session the viewer has no grant on.
 
@@ -7694,8 +7758,17 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         :param cursor_id: The ``after`` or ``before`` session ID.
         :param viewer: The user whose listing the cursor pages.
+        :param snapshot: A bounded scan with a database-collated cursor decision.
         :raises StaleCursorError: If the viewer has no grant on the session.
         """
+        if (
+            snapshot is not None
+            and snapshot.cursor_viewer == viewer
+            and snapshot.cursor_granted is not None
+        ):
+            if not snapshot.cursor_granted:
+                raise StaleCursorError(cursor_id)
+            return
         with self._session("authorize_session_list_cursor") as meta_sess:
             granted = meta_sess.execute(
                 select(SqlSessionPermission.conversation_id).where(
@@ -8019,6 +8092,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         is_desc: bool,
         tiebreaker_col: ColumnElement[Any],
         forward: bool,
+        cursor_position: SessionListCursor | None = None,
     ) -> Select[Any]:
         """
         Add a cursor-based WHERE clause to the query.
@@ -8046,21 +8120,28 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``__init__`` for the SQLite/non-SQLite choice.
         :param forward: ``True`` for ``after`` cursors, ``False`` for
             ``before`` cursors.
+        :param cursor_position: Ordering values already read for this request.
         :returns: The statement with the cursor WHERE clause applied.
         :raises StaleCursorError: If the cursor row no longer exists (it
             was deleted between two page fetches).
         """
         # Point lookup on the (workspace_id, id) key. For the non-SQLite id
         # tiebreaker this re-selects cursor_id; for SQLite it fetches rowid.
-        cursor_row = session.execute(
-            select(sort_col, tiebreaker_col).where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == cursor_id,
-            )
-        ).first()
-        if cursor_row is None:
-            raise StaleCursorError(cursor_id)
-        sort_val, tiebreaker_val = cursor_row
+        # The tiebreaker is a UUID string or a SQLite rowid, bound below by column kind.
+        tiebreaker_val: Any
+        if cursor_position is not None and cursor_position.id == cursor_id:
+            sort_val = getattr(cursor_position, sort_col.key)
+            tiebreaker_val = cursor_position.tiebreaker
+        else:
+            cursor_row = session.execute(
+                select(sort_col, tiebreaker_col).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == cursor_id,
+                )
+            ).first()
+            if cursor_row is None:
+                raise StaleCursorError(cursor_id)
+            sort_val, tiebreaker_val = cursor_row
         # "after" (forward=True) = further in sort direction;
         # "before" (forward=False) = opposite of sort direction.
         #

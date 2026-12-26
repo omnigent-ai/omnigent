@@ -4,6 +4,7 @@
 import {
   LEAD_IDENTITY_ID,
   TICKET_LABELS_MAX,
+  type FactoryWorkRules,
   type ProjectIdentity,
   type TicketEdit,
   type TicketLabel,
@@ -71,6 +72,16 @@ const COMMIT_SHA = /^[0-9a-f]{40}$/;
 /** Whether a label's value is a commit, which reads in its short form. */
 export function isCommitSha(value: string): boolean {
   return COMMIT_SHA.test(value);
+}
+
+/** A kind label showing its name from the work rules; an id the rules lack keeps its value. */
+export function labelWithKindName(
+  label: TicketLabel,
+  kinds: FactoryWorkRules["kinds"] | undefined,
+): TicketLabel {
+  if (label.key !== "kind") return label;
+  const kind = kinds?.find((item) => item.id === label.value);
+  return kind ? { ...label, value: kind.name } : label;
 }
 
 /** A label as it reads: "kind: fix", a commit as its short SHA, a bare key alone. */
