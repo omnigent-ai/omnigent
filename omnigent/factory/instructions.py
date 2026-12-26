@@ -40,6 +40,7 @@ from omnigent.factory import role_guidance
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.role_launch import UnsupportedRolePermissionMode, role_chosen_permission_mode
 from omnigent.factory.session_overlay import identity_session_launch_window
 from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runner.session_init_protocol import LaunchWindowState
@@ -360,7 +361,8 @@ class FactoryInstructionsProvider:
         )
         launch = session_init_launch()
         if launch is not None and identity is not None:
-            from omnigent.factory.identities import identity_launch_settings
+            from omnigent.factory.identities import _RoleAgents, identity_permission_modes
+            from omnigent.factory.identity_store import permission_mode_changed_at
             from omnigent.factory.role_launch import (
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
@@ -368,24 +370,61 @@ class FactoryInstructionsProvider:
                 role_permission_args,
                 role_permission_harness,
                 role_permission_launch_labels,
+                role_person_permission_choice,
+                role_saved_permission_mode,
                 role_session_permission_args,
             )
 
             try:
-                mode = identity_launch_settings(project, identity).get("permission_mode")
+                role_changed_at = permission_mode_changed_at(identity)
                 harness = role_permission_harness(conversation)
-                updates = role_permission_launch_labels(conversation, mode)
+                spec, spec_ready, permission_agent = None, True, None
+                if (
+                    harness in ROLE_PERMISSION_MODE_LABELS
+                    and conversation.parent_conversation_id is None
+                ):
+                    spec, spec_ready, permission_agent = _RoleAgents(
+                        self._runtime, project, None
+                    ).session_permission_spec(identity, conversation)
+                mode, project_mode = identity_permission_modes(
+                    project, identity, agent=permission_agent, spec=spec
+                )
+                updates = {}
                 args = None
                 if harness in ROLE_PERMISSION_MODE_LABELS:
-                    args = (
-                        role_permission_args(
-                            harness, updates[ROLE_PERMISSION_MODE_LABELS[harness]]
+                    resolved_mode = None
+                    if conversation.parent_conversation_id is None:
+                        choice = role_person_permission_choice(conversation.labels)
+                        try:
+                            if spec_ready:
+                                resolved_mode = role_saved_permission_mode(
+                                    harness,
+                                    mode,
+                                    project_mode,
+                                    spec=spec,
+                                    person_choice=choice,
+                                    role_changed_at=role_changed_at,
+                                )
+                            else:
+                                # Higher-tier choices do not depend on a cold agent spec.
+                                resolved_mode = role_chosen_permission_mode(
+                                    harness,
+                                    mode,
+                                    project_mode,
+                                    person_choice=choice,
+                                    role_changed_at=role_changed_at,
+                                )
+                        except UnsupportedRolePermissionMode:
+                            resolved_mode = None
+                    if resolved_mode is not None:
+                        args = role_permission_args(harness, resolved_mode)
+                        updates = role_permission_launch_labels(
+                            conversation, mode, project_mode, resolved_mode=resolved_mode
                         )
-                        if updates
-                        else role_session_permission_args(
+                    else:
+                        args = role_session_permission_args(
                             harness, conversation.labels, conversation.terminal_launch_args
                         )
-                    )
                 if updates:
                     revision_key = "omnigent.claude_native.permission_mode_revision"
                     if ROLE_PERMISSION_MODE_LABELS["claude-native"] in updates:

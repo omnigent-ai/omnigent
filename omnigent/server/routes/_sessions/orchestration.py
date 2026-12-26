@@ -3402,6 +3402,8 @@ async def _resolve_elicitation(
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
+    person_permission_choice: bool = False,
+    factory: FactoryRuntime | None = None,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3546,6 +3548,72 @@ async def _resolve_elicitation(
                     )
                 question_resolution_complete = True
                 return None
+        if (
+            person_permission_choice
+            and conversation is not None
+            and conversation_store is not None
+        ):
+            pending = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            params = pending[1].get("params", {}) if pending is not None else {}
+            content = data.get("content")
+            if (
+                data.get("action") == "accept"
+                and isinstance(content, dict)
+                and isinstance(params, dict)
+                and (
+                    (
+                        content.get("allow_auto_mode") is True
+                        and params.get("allow_auto_mode") is True
+                    )
+                    or (
+                        content.get("allow_all_edits") is True
+                        and params.get("allow_all_edits") is True
+                        and params.get("tool_name") == "ExitPlanMode"
+                    )
+                )
+            ):
+                from omnigent.factory.role_launch import (
+                    ROLE_PERMISSION_CONFIG_LABEL_KEY,
+                    role_permission_args,
+                    role_person_permission_labels,
+                )
+
+                updates = role_person_permission_labels(conversation, "auto")
+                if updates:
+                    from omnigent.factory.identities import role_fresh_permission_mode
+
+                    fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode, factory, conversation
+                    )
+                    updates = role_person_permission_labels(conversation, "auto", fresh=fresh_mode)
+                    updates["omnigent.claude_native.launch_permission_mode"] = "auto"
+                # Record the owner's choice before pinning args, so a label race cannot widen them.
+                if updates and not await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY
+                        )
+                    },
+                    updates,
+                ):
+                    raise OmnigentError(
+                        "The person permission choice changed; retry", code=ErrorCode.CONFLICT
+                    )
+                if updates and not await asyncio.to_thread(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=role_permission_args("claude-native", "auto"),
+                    expected_terminal_launch_args=conversation.terminal_launch_args,
+                ):
+                    _logger.info(
+                        "Launch args changed for %s; recorded owner choice applies at init",
+                        session_id,
+                    )
+        # Capture after the awaits so a hook that re-registered meanwhile gets the verdict.
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -16455,11 +16523,15 @@ async def _create_session_from_existing_agent(
         ROLE_PERMISSION_MODE_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABELS,
         role_permission_config_labels,
+        role_person_permission_choice,
     )
 
     permission_record = initial_labels.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
     if continuation is not None:
-        for key in (ROLE_PERMISSION_CONFIG_LABEL_KEY, ROLE_PERMISSION_MODE_LABEL_KEY):
+        for key in (
+            ROLE_PERMISSION_CONFIG_LABEL_KEY,
+            ROLE_PERMISSION_MODE_LABEL_KEY,
+        ):
             if key in continuation.labels:
                 initial_labels[key] = continuation.labels[key]
     if (
@@ -16482,7 +16554,14 @@ async def _create_session_from_existing_agent(
         )
         initial_labels.update(
             role_permission_config_labels(
-                selected_harness, json.loads(permission_record)["configured_mode"], default_args
+                selected_harness,
+                json.loads(permission_record)["configured_mode"],
+                default_args,
+                person=(
+                    role_person_permission_choice(continuation.labels)
+                    if continuation is not None
+                    else None
+                ),
             )
         )
         initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(

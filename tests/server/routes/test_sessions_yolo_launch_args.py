@@ -35,7 +35,10 @@ from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.routes._sessions.helpers import _inherited_parent_permission_launch_args
 from omnigent.server.routes.sessions import _derive_terminal_launch_args_from_spec
 from omnigent.spec.types import AgentSpec, ExecutorSpec
-from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
+)
 
 
 def _spec_with_config(config: dict[str, object]) -> AgentSpec:
@@ -578,6 +581,18 @@ def test_sub_agent_inherits_a_genie_parents_permission_mode(
             "codex-native",
             None,
             id="codex-report-disagrees-with-launch-args",
+        ),
+        pytest.param(
+            "codex-native",
+            {
+                **_CODEX_ASK_FOR_APPROVAL,
+                PROJECT_IDENTITY_LABEL_KEY: "reviewer",
+                "omnigent.role_permission_mode": "ask-for-approval",
+            },
+            _CODEX_APPROVE_ARGS,
+            "codex-native",
+            PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"],
+            id="role-live-mode-over-prepared-next-start",
         ),
         pytest.param(
             "codex-native",

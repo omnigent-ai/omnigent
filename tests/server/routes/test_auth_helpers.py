@@ -583,9 +583,39 @@ def test_only_the_owner_grant_on_the_root_makes_the_session_owner(
                     )
                     is owner
                 )
+                grant = grants.get(user) if user is not None else None
+                access = _auth_helpers.SessionAccess(
+                    level=LEVEL_OWNER,
+                    conversation=session,
+                    user_grant_level=grant[1] if grant and grant[0] == session.id else None,
+                )
+                assert _auth_helpers.granted_root_owner(
+                    access, session, auth_provider=auth, permission_store=perm_store
+                ) is (owner if session.id == root.id else None)
+    assert (
+        _auth_helpers.granted_root_owner(
+            _auth_helpers.SessionAccess(LEVEL_OWNER, child, LEVEL_OWNER),
+            root,
+            auth_provider=auth,
+            permission_store=perm_store,
+        )
+        is None
+    )
     with subtests.test(auth="off"):
         assert is_session_owner(None, child, auth_provider=None, permission_store=perm_store)
+        assert (
+            _auth_helpers.granted_root_owner(
+                None, child, auth_provider=None, permission_store=perm_store
+            )
+            is True
+        )
     with subtests.test(permissions="off"):
         assert is_session_owner(
             "viewer@example.com", child, auth_provider=auth, permission_store=None
+        )
+        assert (
+            _auth_helpers.granted_root_owner(
+                None, child, auth_provider=auth, permission_store=None
+            )
+            is True
         )

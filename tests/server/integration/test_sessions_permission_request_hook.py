@@ -52,6 +52,8 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._auth_helpers import granted_root_owner, is_session_owner
+from omnigent.server.routes.sessions import routes_elicitations, routes_events
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
@@ -866,24 +868,103 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "permission_mode"),
+    ("tool_name", "permission_mode", "answerer"),
     [
-        ("Bash", "default"),
-        ("Edit", "default"),
-        ("Write", "default"),
-        ("MultiEdit", "default"),
-        ("NotebookEdit", "default"),
-        ("WebFetch", "default"),
-        ("mcp__example__tool", "default"),
-        ("Bash", "acceptEdits"),
-        ("Bash", None),
+        ("Bash", "default", "owner"),
+        ("Edit", "default", "owner"),
+        ("Write", "default", "owner"),
+        ("MultiEdit", "default", "owner"),
+        ("NotebookEdit", "default", "owner"),
+        ("WebFetch", "default", "owner"),
+        ("mcp__example__tool", "default", "owner"),
+        ("Bash", "acceptEdits", "owner"),
+        ("Bash", None, "owner"),
+        ("Bash", "default", "editor"),
+        ("Bash", "default", "editor-url"),
+        ("Bash", "default", "owner-race"),
+        ("Bash", "default", "owner-reregisters"),
+        ("Bash", "default", "non-role-url"),
     ],
 )
 async def test_permission_request_hook_auto_mode_round_trip(
-    client: httpx.AsyncClient, tool_name: str, permission_mode: str | None
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    tool_name: str,
+    permission_mode: str | None,
+    answerer: str,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
+    from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.factory.role_launch import (
+        role_permission_config_labels,
+        role_person_permission_choice,
+        role_person_permission_labels,
+    )
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    client = auth_client
+    client.headers["X-Forwarded-Email"] = "owner@example.test"
     agent = await create_test_agent(client, "test-permission-auto-mode")
     session_id = await _create_session(client, agent["id"])
+    store = SqlAlchemyConversationStore(db_uri)
+    editor = answerer.startswith("editor")
+    role = tool_name == "Bash" and permission_mode == "default" and answerer != "non-role-url"
+    if role:
+        import uuid
+
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        project_id = uuid.uuid4().hex
+        projects = SqlAlchemyProjectStore(db_uri)
+        projects.create(project_id, "Factory", "owner@example.test")
+        factory = FactoryRuntime(
+            db_uri,
+            enabled_for=auth_app.state.factory_enabled_for,
+            access_provider=SqlProjectShareProvider(db_uri),
+            may_be_enabled=lambda: auth_app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            conversation_store=store,
+            project_store=projects,
+        )
+        monkeypatch.setattr(auth_app.state, "factory", factory)
+        request.addfinalizer(factory.close)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id="owner@example.test", changes={"enabled": True}
+        )
+        identity = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+            project_id,
+            actor_user_id="owner@example.test",
+            name="Reviewer",
+            session_overrides={"permission_mode": "default"},
+        )
+        store.set_conversation_project(session_id, project_id)
+        store.set_labels(
+            session_id,
+            {
+                PROJECT_IDENTITY_LABEL_KEY: identity.id,
+                "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
+                **role_permission_config_labels(
+                    "claude-native", "default", ["--permission-mode", "default"]
+                ),
+            },
+        )
+        store.update_conversation(
+            session_id, terminal_launch_args=["--permission-mode", "default"]
+        )
+    if editor:
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        permissions.ensure_user("editor@example.test")
+        permissions.grant("editor@example.test", session_id, LEVEL_EDIT)
+    before = store.get_conversation(session_id)
+    assert before is not None
     payload = await _claude_permission_payload(tool_name=tool_name)
     if permission_mode is None:
         payload.pop("permission_mode")
@@ -896,16 +977,124 @@ async def test_permission_request_hook_auto_mode_round_trip(
 
     event = await drain_task
     assert event["params"]["allow_auto_mode"] is True
-    verdict = await _post_approval(
-        client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
-    )
+    if answerer == "owner-reregisters":
+        from fastapi import Request
+
+        from omnigent.factory.identities import role_fresh_permission_mode
+        from omnigent.server.routes._sessions import orchestration
+        from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+        loop = asyncio.get_running_loop()
+        elicitation_id = event["elicitation_id"]
+        abandoned_future = orchestration._harness_elicitation_registry[elicitation_id]
+        replacement_task: asyncio.Task[ElicitationResult | None] | None = None
+
+        async def reregister() -> None:
+            nonlocal replacement_task
+            replacement_task = asyncio.create_task(
+                orchestration._publish_and_wait_for_harness_elicitation(
+                    Request(
+                        {"type": "http"},
+                        receive=asyncio.Queue().get,
+                    ),
+                    session_id=session_id,
+                    elicitation_id=elicitation_id,
+                    params=ElicitationRequestParams.model_validate(event["params"]),
+                    tool_name=tool_name,
+                    timeout_s=budget(5.0),
+                )
+            )
+            # Registration and its stored-verdict check run before the helper's first await.
+            await asyncio.sleep(0)
+            assert (
+                orchestration._harness_elicitation_registry[elicitation_id] is not abandoned_future
+            )
+
+        def fresh_and_reregister(*args: Any, **kwargs: Any) -> str | None:
+            fresh = role_fresh_permission_mode(*args, **kwargs)
+            asyncio.run_coroutine_threadsafe(reregister(), loop).result(timeout=budget(5.0))
+            return fresh
+
+        monkeypatch.setattr(
+            "omnigent.factory.identities.role_fresh_permission_mode", fresh_and_reregister
+        )
+    owner_calls: list[str] = []
+    grant_calls: list[str] = []
+    permission_reads: list[tuple[Any, ...]] = []
+    permissions = auth_app.state.permission_store
+    read_permission = permissions.get
+
+    def record_owner(*args: Any, **kwargs: Any) -> bool:
+        owner_calls.append(session_id)
+        return is_session_owner(*args, **kwargs)
+
+    def record_grant(*args: Any, **kwargs: Any) -> bool | None:
+        if answerer == "owner-race" and not grant_calls:
+            store.set_labels(session_id, role_person_permission_labels(before, "plan"))
+        grant_calls.append(session_id)
+        return granted_root_owner(*args, **kwargs)
+
+    def record_permission_read(*args: Any, **kwargs: Any) -> Any:
+        permission_reads.append(args)
+        return read_permission(*args, **kwargs)
+
+    monkeypatch.setattr(routes_events, "_is_session_owner", record_owner)
+    monkeypatch.setattr(routes_elicitations, "_is_session_owner", record_owner)
+    monkeypatch.setattr(routes_events, "_granted_root_owner", record_grant)
+    monkeypatch.setattr(routes_elicitations, "_granted_root_owner", record_grant)
+    monkeypatch.setattr(permissions, "get", record_permission_read)
+    if editor:
+        client.headers["X-Forwarded-Email"] = "editor@example.test"
+    if answerer.endswith("-url"):
+        verdict = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json={"action": "accept", "content": {"allow_auto_mode": True}},
+        )
+    else:
+        verdict = await _post_approval(
+            client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
+        )
+    if answerer == "owner-race":
+        assert verdict.status_code == 409, verdict.text
+        conflicted = store.get_conversation(session_id)
+        assert conflicted is not None
+        assert conflicted.terminal_launch_args == before.terminal_launch_args
+        person = role_person_permission_choice(conflicted.labels)
+        assert person is not None and person["mode"] == "plan"
+        # Retry the still-pending prompt with the current snapshot to release its hook.
+        verdict = await _post_approval(
+            client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
+        )
     assert verdict.status_code == 202, verdict.text
+    assert not owner_calls
+    assert not permission_reads
+    assert bool(grant_calls) == role
+    if answerer == "owner-reregisters":
+        assert replacement_task is not None
+        replacement_verdict = await asyncio.wait_for(replacement_task, timeout=budget(5.0))
+        assert replacement_verdict is not None and replacement_verdict.action == "accept"
+        assert replacement_verdict.content is not None
+        assert replacement_verdict.content["allow_auto_mode"] is True
+        # Release the abandoned request after checking delivery to the replacement waiter.
+        abandoned_future.set_result(replacement_verdict)
     response = await hook_task
     assert response.status_code == 200, response.text
     assert response.json()["hookSpecificOutput"]["decision"] == {
         "behavior": "allow",
         "updatedPermissions": [{"type": "setMode", "mode": "auto", "destination": "session"}],
     }
+    saved = store.get_conversation(session_id)
+    assert saved is not None
+    person = role_person_permission_choice(saved.labels)
+    assert (person is not None) == (role and not editor)
+    if role and not editor:
+        assert person is not None and person["mode"] == "auto"
+        assert person["fresh"] == "default"
+        assert saved.terminal_launch_args == ["--permission-mode", "auto"]
+    elif role:
+        assert saved.terminal_launch_args == before.terminal_launch_args
+        launch_memory = "omnigent.claude_native.launch_permission_mode"
+        assert saved.labels.get(launch_memory) == before.labels.get(launch_memory)
 
 
 @pytest.mark.parametrize(

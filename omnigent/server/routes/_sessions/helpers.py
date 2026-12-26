@@ -3538,9 +3538,10 @@ async def _persist_external_permission_mode_change(
     labels_to_set: dict[str, str] = {
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
     }
-    if identity_role and merged_args != conv.terminal_launch_args:
-        labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
+    if identity_role:
         labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
+        if merged_args != conv.terminal_launch_args:
+            labels_to_set[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = mode
     if conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) != mode:
         labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY] = mode
     changed = await asyncio.to_thread(
@@ -3677,7 +3678,11 @@ async def _persist_external_codex_approval_mode_change(
         PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
     )
     launch_labels = {}
-    if identity_role and ROLE_PERMISSION_CONFIG_LABEL_KEY in conv.labels and raw_args is not None:
+    if identity_role and raw_mode is not None:
+        launch_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = raw_mode
+    elif (
+        identity_role and ROLE_PERMISSION_CONFIG_LABEL_KEY in conv.labels and raw_args is not None
+    ):
         for mode, canonical in PERMISSION_LAUNCH_ARGS["codex-native"].items():
             if canonical == terminal_launch_args:
                 launch_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
@@ -12448,16 +12453,21 @@ def _session_live_permission_mode(
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    Claude Code's reported mode wins over launch flags, while Codex's preset counts
-    only when launch settings agree. Genie names its mode in its launch flags.
+    Claude's reported mode and a role's agreeing Codex reports win over launch flags.
+    Other Codex presets must agree with launch settings. Genie uses its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :param agent: The session's already-loaded agent, when available.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
         when the session has no supported, known mode.
     """
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
-    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
+    from omnigent.native.permission_modes import (
+        APPROVAL_SKIPPING_PERMISSION_MODES,
+        PERMISSION_LAUNCH_ARGS,
+        genie_permission_mode_from_launch_args,
+    )
     from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
 
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
@@ -12467,6 +12477,16 @@ def _session_live_permission_mode(
         list(conv.terminal_launch_args or [])
     )
     codex_mode = codex_confirmed_permission_mode(conv)
+    reported = conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
+    if (
+        PROJECT_IDENTITY_LABEL_KEY in conv.labels
+        and conv.parent_conversation_id is None
+        and reported == conv.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY)
+        and reported in PERMISSION_LAUNCH_ARGS["codex-native"]
+        and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
+    ):
+        # Role init prepares next-start args while these labels keep the live mode.
+        codex_mode = reported
     genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
     if not claude_mode and not codex_mode and genie_mode is None:
         return None
@@ -12816,18 +12836,31 @@ def _reject_server_reserved_label_seed(
         ROLE_PERMISSION_MODE_LABEL_KEY,
     )
 
-    server_permission_keys = (
-        ROLE_PERMISSION_CONFIG_LABEL_KEY,
-        ROLE_PERMISSION_MODE_LABEL_KEY,
-        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
-        _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
-    )
+    server_permission_keys = {
+        key.casefold()
+        for key in (
+            ROLE_PERMISSION_CONFIG_LABEL_KEY,
+            ROLE_PERMISSION_MODE_LABEL_KEY,
+            _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+            _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY,
+        )
+    }
+    if not at_creation:
+        server_permission_keys.add(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold())
+    permission_keys = [
+        key
+        for key in labels
+        if key.casefold() in server_permission_keys
+        or (
+            at_creation
+            and key != _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+            and key.casefold() == _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold()
+        )
+    ]
     if at_creation:
-        for key in server_permission_keys:
-            labels.pop(key, None)
-    elif _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels or any(
-        key in labels for key in server_permission_keys
-    ):
+        for key in permission_keys:
+            labels.pop(key)
+    elif permission_keys:
         raise OmnigentError(
             "permission-mode labels are server-internal", code=ErrorCode.INVALID_INPUT
         )

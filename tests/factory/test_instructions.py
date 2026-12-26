@@ -23,7 +23,11 @@ import pytest
 
 from omnigent.entities import Conversation, ErrorData
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    SqlAlchemyProjectIdentityStore,
+    permission_mode_changed_at,
+)
 from omnigent.factory.instructions import (
     UNTRUSTED_INPUT_NOTICE,
     WRAPPER_TAGS,
@@ -32,7 +36,7 @@ from omnigent.factory.instructions import (
     identity_block,
     mandate_block,
 )
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.role_guidance import (
     LEAD_SKILL,
     TICKET_WORK_INSTRUCTIONS,
@@ -44,6 +48,7 @@ from omnigent.factory.role_launch import (
     ROLE_PERMISSION_MODE_LABELS,
     role_permission_args,
     role_permission_config_labels,
+    role_person_permission_choice,
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -52,14 +57,17 @@ from omnigent.runner.session_init_protocol import (
     build_runner_session_init_payload,
 )
 from omnigent.runtime import session_stream
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import runner_session_init, session_instructions
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.session import bundle_files
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 #: The notice's bytes, so a change to its text is always a deliberate one.
 NOTICE_SHA256 = "9392da6fa8415c6908681aca54e97f700147aa7c84c9aa16f6e2b8cea3f8b245"
@@ -178,7 +186,6 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     # Start text is owner-written identity-level guidance, bounded and unable to replace gates.
     from omnigent.errors import OmnigentError
     from omnigent.factory import role_guidance
-    from omnigent.factory.project_settings import factory_settings
     from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
 
     def save_rules() -> None:
@@ -685,12 +692,29 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
 
 
 @pytest.mark.parametrize(
-    "harness,configured,running,changed",
+    "harness,configured,running,changed,resolved,project_mode",
     [
-        ("claude-native", "default", "auto", "plan"),
-        ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
-        ("claude-native", "read-only", "default", "plan"),
-        ("codex-native", "plan", "ask-for-approval", "read-only"),
+        ("claude-native", "default", "auto", "plan", "default", None),
+        (
+            "codex-native",
+            "approve-for-me",
+            "ask-for-approval",
+            "read-only",
+            "approve-for-me",
+            None,
+        ),
+        ("claude-native", "read-only", "default", "plan", "auto", None),
+        ("codex-native", "plan", "ask-for-approval", "read-only", "approve-for-me", None),
+        ("claude-native", "auto", "default", "plan", "auto", None),
+        pytest.param(
+            "claude-native",
+            "read-only",
+            "default",
+            "auto",
+            "plan",
+            "plan",
+            id="foreign-role-keeps-stored-project-plan",
+        ),
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])
@@ -699,7 +723,7 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     "split_database",
     [pytest.param(False, id="shared-store"), pytest.param(True, id="split-store")],
 )
-async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
+async def test_role_init_reapplies_saved_mode(
     db_uri: str,
     runtime: FactoryRuntime,
     tmp_path: Path,
@@ -707,24 +731,31 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
     configured: str,
     running: str,
     changed: str,
+    resolved: str,
+    project_mode: str | None,
     legacy: bool,
     configuration_source: str,
     split_database: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.errors import OmnigentError
+    from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
     from omnigent.runner.native.orchestration import _factory_launch_args
     from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 
     project_id = _project(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
-    if configuration_source == "project":
+    if configuration_source == "project" or project_mode is not None:
         project = projects.get(project_id, user_id=None)
         assert project is not None
         projects.update(
             project_id,
             user_id=None,
-            config={**project.config, "harness": harness, "permission_mode": configured},
+            config={
+                **project.config,
+                "harness": harness,
+                "permission_mode": project_mode if project_mode is not None else configured,
+            },
         )
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     role = identities.create_identity(
@@ -739,9 +770,20 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
     store = SqlAlchemyConversationStore(
         db_uri, f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None
     )
+    store_engines = (store._engine, store._conv_engine)
     monkeypatch.setattr(runtime, "_sessions", store)
     mode_label = ROLE_PERMISSION_MODE_LABELS[harness]
-    labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, mode_label: running}
+    labels = {
+        PROJECT_IDENTITY_LABEL_KEY: role.id,
+        mode_label: running,
+        ROLE_PERMISSION_MODE_LABEL_KEY: running,
+    }
+    if project_mode is not None:
+        assert role.agent_id is None
+        labels["omnigent.wrapper"] = CLAUDE_NATIVE_CODING_AGENT.wrapper_label
+    revision_key = "omnigent.claude_native.permission_mode_revision"
+    if harness == "claude-native":
+        labels[revision_key] = "live-revision"
     if not legacy:
         labels.update(
             role_permission_config_labels(
@@ -750,7 +792,7 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         )
     session = store.create_conversation(
         project_id=project_id,
-        harness_override=harness,
+        harness_override=None if project_mode is not None else harness,
         labels=labels,
         terminal_launch_args=role_permission_args(harness, running),
     )
@@ -769,30 +811,70 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         # No launch context runs the provider's unchanged pre-permission init path.
         current = dataclasses.replace(session, agent_id="agent_instr")
         payload = build_runner_session_init_payload(current, server_version="1.0")
-        with recorded_statements(db_uri, path=tmp_path / "baseline-init-sql.jsonl") as baseline:
+        with recorded_statements(
+            engines=store_engines, path=tmp_path / "baseline-init-sql.jsonl"
+        ) as baseline:
             await session_instructions.with_session_instructions(payload, current)
         baseline_reads = {
             table: sum(f"FROM {table}" in sql for sql in baseline)
             for table in ("projects", "project_identities")
         }
-        # Legacy baseline writes once; both paths reuse the provider's existing reads.
+        # Permission reconciliation reuses the provider's existing reads.
         with recorded_statements(
-            db_uri, path=tmp_path / "permission-init-sql.jsonl"
+            engines=store_engines, path=tmp_path / "permission-init-sql.jsonl"
         ) as statements:
             sent = await initialize()
         snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
-        assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, running)
+        undecided = configuration_source == "role" and configured in {"read-only", "plan"}
+        if undecided:
+            resolved = running
+        expected_args = role_permission_args(harness, resolved)
+        assert _factory_launch_args(snapshot, harness) == expected_args
+        assert snapshot["terminal_launch_args"] == expected_args
+        # A reconnect preserves the live mode; a new harness consumes the saved args.
+        assert snapshot["labels"][mode_label] == running
+        assert snapshot["labels"][ROLE_PERMISSION_MODE_LABEL_KEY] == running
+        saved = store.get_conversation(session.id)
+        assert saved is not None
+        assert saved.terminal_launch_args == expected_args
+        assert saved.labels[mode_label] == running
+        assert saved.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == running
+        if undecided:
+            assert saved == session
+            assert not any(is_write_statement(sql) for sql in statements)
+        if harness == "claude-native" and not undecided:
+            from omnigent.harnesses.claude_native.bridge import claude_effective_permission_mode
+
+            assert saved.labels["omnigent.claude_native.launch_permission_mode"] == resolved
+            assert saved.labels[revision_key] == "live-revision"
+            assert snapshot["labels"][revision_key] == "live-revision"
+            assert (
+                claude_effective_permission_mode(
+                    snapshot["terminal_launch_args"],
+                    snapshot["labels"]["omnigent.claude_native.launch_permission_mode"],
+                )
+                == resolved
+            )
         for table, baseline_count in baseline_reads.items():
             assert baseline_count > 0
             assert sum(f"FROM {table}" in sql for sql in statements) <= baseline_count
-        assert ROLE_PERMISSION_CONFIG_LABEL_KEY in store.get_labels(
-            session.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+        if not undecided:
+            assert ROLE_PERMISSION_CONFIG_LABEL_KEY in store.get_labels(
+                session.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+            )
+
+        with recorded_statements(engines=store_engines) as statements:
+            launch = await session_instructions.session_init_launch_window(saved)
+        assert launch.permission_launch_args == expected_args
+        assert launch.permission_labels is None
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
         )
 
         identities.update_identity(
             project_id, role.id, actor_user_id=None, instructions="Review carefully."
         )
-        with recorded_statements(db_uri) as statements:
+        with recorded_statements(engines=store_engines) as statements:
             await initialize()
         assert not any(
             sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
@@ -813,7 +895,7 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
             )
         # Ordinary instruction reads never apply permission settings or write metadata.
         current = store.get_conversation(session.id)
-        with recorded_statements(db_uri) as statements:
+        with recorded_statements(engines=store_engines) as statements:
             FactoryInstructionsProvider(runtime).current_instructions(current)
         assert not any(
             sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
@@ -822,14 +904,16 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
 
         # A newer live selection invalidates an init built from a stale snapshot.
         stale = dataclasses.replace(current, agent_id="agent_instr")
-        store.set_labels(session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed})
+        store.set_labels(
+            session.id, {ROLE_PERMISSION_MODE_LABEL_KEY: changed, mode_label: changed}
+        )
         with pytest.raises(OmnigentError, match="changed during initialization"):
             await session_instructions.session_init_payload_with_window(
                 build_runner_session_init_payload(stale, server_version="1.0"), stale
             )
 
         # An older replica's args-only picker also invalidates a stale init.
-        # The preceding label conflict may already have committed the narrowing.
+        # The preceding label conflict leaves the saved configuration authoritative.
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, running)
         )
@@ -845,8 +929,9 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         sent = await initialize()
         snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
         assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, changed)
+        # The newer live selection is preserved, rather than applied by init.
         assert store.get_labels(session.id, (mode_label,))[mode_label] == changed
-        with recorded_statements(db_uri) as statements:
+        with recorded_statements(engines=store_engines) as statements:
             await initialize()
         assert not any(
             sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
@@ -855,18 +940,18 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         current = store.get_conversation(session.id)
         assert current is not None
         assert current.terminal_launch_args == role_permission_args(harness, changed)
-        # An old replica's owner picker writes args only; stale labels cannot override it.
+        # A live args-only selection is replaced by the saved mode at the next init.
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, running)
         )
         sent = await initialize()
         assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
-            role_permission_args(harness, running)
+            role_permission_args(harness, changed)
         )
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, changed)
         )
-        # An unreadable pane does not discard the last known mode selected at init.
+        # An unreadable pane does not discard the prepared next-start mode.
         store.set_labels(session.id, {mode_label: "unknown"})
         sent = await initialize()
         assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
@@ -887,16 +972,17 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
                     user_id=None,
                     config={**project.config, "permission_mode": rejected_mode},
                 )
-                # Check both changed configuration and its recorded matching baseline.
+                fallback = "auto" if harness == "claude-native" else "approve-for-me"
+                # Refused project settings fall through to the Factory harness default.
                 for _ in range(2):
                     sent = await initialize()
                     assert _factory_launch_args(
                         sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness
-                    ) == role_permission_args(harness, changed)
+                    ) == role_permission_args(harness, fallback)
                     saved = store.get_conversation(session.id)
                     assert saved is not None
-                    assert saved.terminal_launch_args == role_permission_args(harness, changed)
-                    assert saved.labels[mode_label] == changed
+                    assert saved.terminal_launch_args == role_permission_args(harness, fallback)
+                    assert saved.labels[mode_label] == "unknown"
 
         # The read-back label cannot turn malformed persisted flags into a valid launch.
         store.update_conversation(session.id, terminal_launch_args=["--plugin-dir", "/tmp/plugin"])
@@ -921,6 +1007,190 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         assert ROLE_PERMISSION_CONFIG_LABEL_KEY not in store.get_labels(
             child.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
         )
+
+        if harness == "claude-native" and configuration_source == "role" and configured == "auto":
+            from omnigent.factory.identities import _RoleAgents
+
+            agents = SqlAlchemyAgentStore(db_uri)
+            agent = agents.create(uuid.uuid4().hex, "pinned-role", "pinned-role/bundle")
+            artifacts = LocalArtifactStore(str(tmp_path / "role-artifacts"))
+            cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "role-cache")
+            monkeypatch.setattr(runtime, "agent_store", agents)
+            monkeypatch.setattr(runtime, "agent_cache", cache)
+            identities.update_identity(
+                project_id, role.id, actor_user_id=None, agent_id=agent.id, session_overrides={}
+            )
+            for saved_mode, stored_mode in ((None, "default"), ("plan", "auto")):
+                identities.update_identity(
+                    project_id,
+                    role.id,
+                    actor_user_id=None,
+                    session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                )
+                store.update_conversation(
+                    session.id, terminal_launch_args=role_permission_args(harness, stored_mode)
+                )
+                store.set_labels(
+                    session.id, {"omnigent.claude_native.launch_permission_mode": stored_mode}
+                )
+                before = store.get_conversation(session.id)
+                with recorded_statements(engines=store_engines) as statements:
+                    sent = await initialize()
+                saved = store.get_conversation(session.id)
+                assert saved is not None
+                if saved_mode is None:
+                    assert saved == before
+                    assert not any(
+                        sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE"))
+                        for sql in statements
+                    )
+                else:
+                    assert saved.terminal_launch_args == role_permission_args(harness, "plan")
+                    assert saved.labels["omnigent.claude_native.launch_permission_mode"] == "plan"
+                    assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
+                        saved.terminal_launch_args
+                    )
+                assert sum("FROM agents" in sql for sql in statements) == 1
+
+            for pin, saved_mode, expected in (
+                ("read-only", None, None),
+                ("plan", None, "plan"),
+                ("plan", "auto", "auto"),
+            ):
+                artifacts.put(
+                    agent.bundle_location,
+                    bundle_files(
+                        {
+                            "config.yaml": (
+                                "spec_version: 1\nname: pinned-role\nexecutor:\n  config:\n"
+                                f"    harness: {harness}\n    permission_mode: {pin}\n"
+                            ).encode()
+                        }
+                    ),
+                )
+                cache.evict(agent.id)
+                cache.load_spec(agent.id, agent.bundle_location)
+                current_role = identities.update_identity(
+                    project_id,
+                    role.id,
+                    actor_user_id=None,
+                    session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                )
+                project = projects.get(project_id, user_id=None)
+                assert project is not None and current_role is not None
+                display = _RoleAgents(runtime, project, None).permission_view(
+                    current_role, owner=True
+                )
+                before = store.get_conversation(session.id)
+                with recorded_statements(engines=store_engines) as statements:
+                    sent = await initialize()
+                saved = store.get_conversation(session.id)
+                assert saved is not None
+                assert display["effective_permission_mode"] == expected
+                if expected is None:
+                    assert saved == before
+                    assert not any(is_write_statement(sql) for sql in statements)
+                    continue
+                assert saved.terminal_launch_args == role_permission_args(harness, expected)
+                assert saved.labels["omnigent.claude_native.launch_permission_mode"] == expected
+                assert (
+                    sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["labels"][
+                        "omnigent.claude_native.launch_permission_mode"
+                    ]
+                    == expected
+                )
+                assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
+                    saved.terminal_launch_args
+                )
+
+            for saved_mode, fresh, newer, edit, expected in (
+                ("plan", "plan", False, None, "auto"),
+                ("default", "plan", True, None, "default"),
+                ("plan", "plan", False, "instructions", "auto"),
+                ("plan", None, True, None, "auto"),
+                ("plan", None, False, None, "plan"),
+                ("plan", "read-only", True, None, "auto"),
+                ("plan", None, True, "base-forged-label", "plan"),
+                ("plan", None, True, "created-at", "auto"),
+                (None, "plan", True, "project-default", "default"),
+            ):
+                target = role
+                if edit == "created-at":
+                    before_create = projects.get(project_id, user_id=None)
+                    target = identities.create_identity(
+                        project_id,
+                        actor_user_id=None,
+                        name="Untouched",
+                        agent_id=agent.id,
+                        session_overrides={"permission_mode": "plan"},
+                    )
+                    assert projects.get(project_id, user_id=None).config == before_create.config
+                    assert target.updated_at is None
+                else:
+                    if edit == "project-default":
+                        project = projects.get(project_id, user_id=None)
+                        assert project is not None
+                        projects.update(
+                            project_id,
+                            user_id=None,
+                            config={
+                                **project.config,
+                                "agent_id": agent.id,
+                                "harness": harness,
+                                "permission_mode": "default",
+                            },
+                        )
+                    target = identities.update_identity(
+                        project_id,
+                        role.id,
+                        actor_user_id=None,
+                        agent_id=None if edit == "project-default" else agent.id,
+                        session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                    )
+                    assert target is not None
+                    if edit == "instructions":
+                        target = identities.update_identity(
+                            project_id, role.id, actor_user_id=None, instructions="Same mode."
+                        )
+                        assert target is not None
+                person = {
+                    "mode": "auto",
+                    "at": permission_mode_changed_at(target) + (1 if newer else -1),
+                }
+                if fresh is not None:
+                    person["fresh"] = fresh
+                updates = {
+                    PROJECT_IDENTITY_LABEL_KEY: target.id,
+                    **role_permission_config_labels(
+                        harness,
+                        saved_mode,
+                        role_permission_args(harness, None),
+                    ),
+                }
+                if edit != "base-forged-label":
+                    record = json.loads(updates[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+                    record["person"] = person
+                    updates[ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(record, sort_keys=True)
+                if fresh == "read-only":
+                    person = {key: value for key, value in person.items() if key != "fresh"}
+                if edit == "base-forged-label":
+                    updates["omnigent.role_person_permission"] = json.dumps(
+                        {"mode": "auto", "at": 10**30}
+                    )
+                    store.update_conversation(
+                        session.id, terminal_launch_args=role_permission_args(harness, "auto")
+                    )
+                store.set_labels(session.id, updates)
+                sent = await initialize()
+                assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"][
+                    "terminal_launch_args"
+                ] == role_permission_args(harness, expected)
+                resumed = store.get_conversation(session.id)
+                assert resumed is not None
+                assert role_person_permission_choice(resumed.labels) == (
+                    person if edit != "base-forged-label" else None
+                )
+            assert identities.delete_identity(project_id, role.id, actor_user_id=None)
     finally:
         unregister()
 

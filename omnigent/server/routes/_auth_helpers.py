@@ -113,6 +113,25 @@ def is_session_owner(
     )
 
 
+def granted_root_owner(
+    access: SessionAccess | None,
+    conversation: Conversation,
+    *,
+    auth_provider: AuthProvider | None,
+    permission_store: PermissionStore | None,
+) -> bool | None:
+    """Reuse this session's own grant on its root; None requires a separate owner check."""
+    if auth_provider is None or permission_store is None:
+        return True
+    if access is None or (
+        access.conversation is not None and access.conversation.id != conversation.id
+    ):
+        return None
+    if conversation.root_conversation_id == conversation.id:
+        return level_satisfies(access.user_grant_level, LEVEL_OWNER)
+    return None
+
+
 def is_root_owner(
     user_id: str | None,
     root_conversation_id: str,

@@ -74,6 +74,12 @@ from omnigent.errors import (
     StaleCursorError,
     WrongReplicaError,
 )
+from omnigent.factory.identities import role_fresh_permission_mode
+from omnigent.factory.role_launch import (
+    ROLE_PERMISSION_CONFIG_LABEL_KEY,
+    is_top_level_role_session,
+    role_person_permission_labels,
+)
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
 from omnigent.harnesses.codex_native.timeouts import (
     SETTINGS_FORWARD_TIMEOUT_SECONDS as _CODEX_SETTINGS_FORWARD_TIMEOUT_S,
@@ -5650,6 +5656,8 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
+        person_permission_mode: str | None = None
+        person_fresh_mode: str | None = None
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -6563,6 +6571,23 @@ def register_core_routes(
                 _codex_plan_enabled,
                 _runner_result,
             )
+        person_owner = False
+        if (
+            live_forward
+            and (
+                requested_permission_mode is not None or requested_codex_approval_mode is not None
+            )
+            and not request_from_agent(request)
+            and is_top_level_role_session(updated)
+        ):
+            # Read the owner grant live; the PATCH's access check doesn't cache grants either.
+            person_owner = await asyncio.to_thread(
+                _is_session_owner,
+                user_id,
+                updated,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
                 _mode_result = await _forward_session_change_to_runner(
@@ -6595,6 +6620,19 @@ def register_core_routes(
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
+            if person_owner:
+                person_permission_mode = _confirmed_permission_mode
+                if role_person_permission_labels(updated, _confirmed_permission_mode):
+                    person_fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode,
+                        getattr(request.app.state, "factory", None),
+                        updated,
+                    )
+                    labels_to_set.update(
+                        role_person_permission_labels(
+                            updated, _confirmed_permission_mode, fresh=person_fresh_mode
+                        )
+                    )
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default
@@ -6654,6 +6692,19 @@ def register_core_routes(
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
+            if person_owner:
+                person_permission_mode = requested_codex_approval_mode
+                if role_person_permission_labels(updated, requested_codex_approval_mode):
+                    person_fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode,
+                        getattr(request.app.state, "factory", None),
+                        updated,
+                    )
+                    labels_to_set.update(
+                        role_person_permission_labels(
+                            updated, requested_codex_approval_mode, fresh=person_fresh_mode
+                        )
+                    )
             if (
                 PROJECT_IDENTITY_LABEL_KEY in updated.labels
                 and updated.parent_conversation_id is None
@@ -6700,6 +6751,43 @@ def register_core_routes(
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
+        person_record = labels_to_set.pop(ROLE_PERMISSION_CONFIG_LABEL_KEY, None)
+        if person_record is not None and person_permission_mode is not None:
+            if not await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    ROLE_PERMISSION_CONFIG_LABEL_KEY: updated.labels.get(
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY
+                    )
+                },
+                {ROLE_PERMISSION_CONFIG_LABEL_KEY: person_record},
+            ):
+                fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                retry = (
+                    role_person_permission_labels(
+                        fresh, person_permission_mode, fresh=person_fresh_mode
+                    )
+                    if fresh is not None
+                    else {}
+                )
+                if (
+                    fresh is None
+                    or not retry
+                    or not await asyncio.to_thread(
+                        conversation_store.set_labels_if_match,
+                        session_id,
+                        {
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY: fresh.labels.get(
+                                ROLE_PERMISSION_CONFIG_LABEL_KEY
+                            )
+                        },
+                        retry,
+                    )
+                ):
+                    _logger.info(
+                        "Permission record changed for %s; live switch stands", session_id
+                    )
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
         # Only when the switch was forwarded: a silent PATCH writes no label,

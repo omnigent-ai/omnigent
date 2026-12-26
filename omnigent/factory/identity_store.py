@@ -272,6 +272,15 @@ def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
     return stored
 
 
+def permission_mode_changed_at(identity: ProjectIdentity) -> int:
+    """Conservatively date a legacy person choice against the role's last edit."""
+    return (
+        (identity.updated_at + 1) * 1_000_000
+        if identity.updated_at is not None
+        else identity.created_at * 1_000_000
+    )
+
+
 def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
     old, new = _stored_overrides(before), _stored_overrides(after)
     return sorted(
