@@ -104,7 +104,10 @@ from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
 from omnigent.native.mcp_startup_trace import trace as _startup_trace
-from omnigent.native.unprompted_tools import UNPROMPTED_MEMORY_TOOLS, UNPROMPTED_OMNIGENT_TOOLS
+from omnigent.native.unprompted_tools import (
+    FRAMEWORK_APPROVED_OMNIGENT_TOOLS,
+    UNPROMPTED_MEMORY_TOOLS,
+)
 from omnigent.runtime.ask_only_mcp import ask_only_mcp_calls
 from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.util.json_serialization import (
@@ -3264,19 +3267,9 @@ def build_hook_settings(
     # before reading them. Deny/ask rules and Omnigent policy hooks still apply.
     attachment_read_rule = _claude_read_rule(attachment_cache_dir(bridge_dir))
     allow_rules = [attachment_read_rule] if attachment_read_rule is not None else []
-    # Self-compaction is deferred until the turn ends; Omnigent policies still apply.
-    allow_rules.append("mcp__omnigent__sys_session_compact")
-    # Omnigent validates the change and decides whether human review is required.
-    # Don't let a second native prompt or classifier prevent that review.
-    allow_rules.extend(
-        (
-            "mcp__omnigent__sys_scheduled_task_create",
-            "mcp__omnigent__sys_scheduled_task_update",
-        )
-    )
-    # Unattended wakes and self-management call these; explicit ask/deny rules and Omnigent
-    # policies still apply. Plan mode still asks: its prompt reaches hooks like an explicit ask.
-    allow_rules.extend(f"mcp__omnigent__{name}" for name in UNPROMPTED_OMNIGENT_TOOLS)
+    # Explicit ask/deny rules and Omnigent policies still apply. Plan mode still asks: its
+    # prompt reaches hooks like an explicit ask.
+    allow_rules.extend(f"mcp__omnigent__{name}" for name in FRAMEWORK_APPROVED_OMNIGENT_TOOLS)
     permissions["allow"] = allow_rules
     config_edit_guard = _claude_config_edit_guard_enabled()
     if config_edit_guard:

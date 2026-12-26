@@ -47,8 +47,12 @@ from omnigent.harnesses.antigravity_native.bridge import (
     write_tmux_target,
 )
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.native.unprompted_tools import FRAMEWORK_APPROVED_OMNIGENT_TOOLS
 from omnigent.process_logging import data_dir
 from tests._helpers.native_bridge import write_dead_owner_marker
+
+# agy runs these relay tools unprompted, as Claude Code and Codex do, and asks before the rest.
+_RELAY_ALLOW_RULES = [f"mcp(omnigent/{name})" for name in FRAMEWORK_APPROVED_OMNIGENT_TOOLS]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -3665,7 +3669,8 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
 ) -> None:
     """A re-seed keeps the isolated settings file — per-session edits survive.
 
-    Only a ``statusLine`` an earlier seed copied is removed from it.
+    Only a ``statusLine`` an earlier seed copied, and the relay-wide allow rule an
+    earlier release seeded, are removed from it.
     """
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
@@ -3678,7 +3683,13 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     iso_settings = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "settings.json"
     iso_settings.parent.mkdir(parents=True)
     iso_settings.write_text(
-        json.dumps({"model": "session-pick", "statusLine": {"command": "status-line-script"}}),
+        json.dumps(
+            {
+                "model": "session-pick",
+                "statusLine": {"command": "status-line-script"},
+                "permissions": {"allow": ["mcp(omnigent/*)"]},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -3688,13 +3699,14 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     assert isolated["model"] == "session-pick"
     assert "statusLine" not in isolated
     assert "theme" not in isolated
-    assert isolated["permissions"]["allow"] == ["mcp(omnigent/*)"]
+    assert isolated["permissions"]["allow"] == _RELAY_ALLOW_RULES
+    assert "mcp(omnigent/sys_terminal_send)" not in _RELAY_ALLOW_RULES
 
 
 def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MCP allow-rule merges into permissions.allow idempotently without mutating real home."""
+    """Relay allow rules merge into permissions.allow idempotently without mutating real home."""
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
@@ -3718,7 +3730,7 @@ def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     assert isolated["theme"] == "dark"
     assert isolated["permissions"] == {
-        "allow": ["mcp(other/*)", "mcp(omnigent/*)"],
+        "allow": ["mcp(other/*)", *_RELAY_ALLOW_RULES],
         "ask": ["shell(git push *)", "mcp(omnigent/*)"],
         "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
     }
@@ -4188,7 +4200,7 @@ def test_settings_seeders_leave_settings_outside_the_bridge_unchanged(
 def test_seed_isolated_agy_home_populates_empty_settings_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An empty or whitespace-only settings.json still receives the Omnigent allow-rule."""
+    """An empty or whitespace-only settings.json still receives the relay allow rules."""
     fake_home = tmp_path / "real-home"
     fake_home.mkdir()
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
@@ -4202,7 +4214,7 @@ def test_seed_isolated_agy_home_populates_empty_settings_json(
     seed_isolated_agy_home(bridge_dir)
 
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
-    assert isolated["permissions"] == {"allow": ["mcp(omnigent/*)"]}
+    assert isolated["permissions"] == {"allow": _RELAY_ALLOW_RULES}
 
 
 @pytest.mark.parametrize(
