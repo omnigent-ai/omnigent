@@ -1,3 +1,4 @@
+import { FactoryConfigTemplate } from "@/projectHome/FactoryConfigTemplate";
 import { useState } from "react";
 import { ArrowRightIcon, ArrowUpIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -50,6 +51,15 @@ export default function FactoryHomeIdeas({
         disabled={disabled}
         onClick={() => onChooseCustom(CUSTOM_HOME_IDEA)}
       />
+      {!chosenTitle && (
+        <FactoryConfigTemplate
+          projectId={null}
+          disabled={disabled}
+          onChoose={(template) =>
+            onChooseCustom({ title: "Import YAML file", defaultName: "Imported Factory", template })
+          }
+        />
+      )}
       <Tabs value={activeSection} onValueChange={setActiveSection} className="home-ideas">
         <div className="home-ideas-tab-scroll">
           <TabsList variant="pill" aria-label="Project idea categories" className="home-ideas-tabs">

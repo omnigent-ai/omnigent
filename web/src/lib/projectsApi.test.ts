@@ -72,6 +72,19 @@ describe("projectAfterCreateConflict", () => {
 });
 
 describe("createProject", () => {
+  it("sends YAML only to the dedicated endpoint and never retries a missing route", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
+    const template = { body: "version: 1", revision: "reviewed" };
+    await expect(createProject("New", {}, true, { template })).rejects.toMatchObject({
+      status: 404,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [path, request] = fetchMock.mock.calls[0];
+    expect(path).toBe("/v1/projects/from-template");
+    expect(new Headers(request.headers).get("If-Match")).toBe(template.revision);
+    expect(JSON.parse(request.body)).toMatchObject({ template: template.body, name: "New" });
+  });
+
   it("POSTs the name and returns the project", async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", name: "New" }));
     const result = await createProject("New");

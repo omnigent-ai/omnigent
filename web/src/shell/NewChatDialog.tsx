@@ -7898,7 +7898,11 @@ function NewChatLandingContent({
     void handleCreateRef.current();
   }, [workflowToSend, message]);
 
-  const sendLabel = homeProjectDraft !== null ? "Create project" : "Start session";
+  const sendLabel = homeProjectDraft?.template
+    ? "Create project from YAML"
+    : homeProjectDraft !== null
+      ? "Create project"
+      : "Start session";
   const placeholderText = siblingSourceId
     ? "What should this agent work on?"
     : homeProjectDraft?.custom
@@ -8522,8 +8526,13 @@ function NewChatLandingContent({
       }}
       onChooseCustom={(idea) => {
         // A card's prompt goes; text the person wrote stays, with its tags.
-        if (message === cardPromptRef.current) replaceHomePrompt("");
-        cardPromptRef.current = null;
+        const useDefault = !message.trim() || message === cardPromptRef.current;
+        const brief =
+          idea.template && useDefault
+            ? "Review the imported Factory setup with me before starting work."
+            : null;
+        if (useDefault) replaceHomePrompt(brief ?? "");
+        cardPromptRef.current = brief;
         chooseHomeIdea(idea);
       }}
     />
@@ -9471,6 +9480,11 @@ function NewChatLandingContent({
             className="mt-1 flex w-full flex-col gap-1 max-md:empty:hidden"
             data-testid="new-chat-landing-notices"
           >
+            {homeProjectDraft?.template && (
+              <p className="text-sm text-muted-foreground">
+                YAML template selected. Create the project to apply it and start the Lead.
+              </p>
+            )}
             {homeProjectDraft !== null && (
               <HomeProjectNote
                 name={homeProjectDraft.name}

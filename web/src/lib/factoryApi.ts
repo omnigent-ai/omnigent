@@ -799,6 +799,54 @@ export function listTicketOwnerCandidates(
   return request(projectPath(projectId, `/tickets/owner-candidates${query({ after, limit: 50 })}`));
 }
 
+export interface FactoryTemplatePreview {
+  changes: string[];
+  conflicts: string[];
+  revision: string;
+}
+
+export async function exportFactoryTemplate(projectId: string): Promise<string> {
+  const response = await authenticatedFetch(projectPath(projectId, "/factory/template"), {
+    headers: { Accept: "application/yaml" },
+  });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  if (response.headers.get("content-type")?.split(";")[0] !== "application/yaml") {
+    throw new Error("This server does not support YAML templates yet.");
+  }
+  return response.text();
+}
+
+// Keep the exact YAML for the server's duplicate-key checks and the confirmed revision.
+export function previewFactoryTemplate(
+  projectId: string | null,
+  body: string,
+): Promise<FactoryTemplatePreview> {
+  return request(
+    projectId === null
+      ? "/v1/projects/from-template/preview"
+      : projectPath(projectId, "/factory/template/preview"),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/yaml" },
+      body,
+      retryRateLimited: true,
+    },
+  );
+}
+
+export function importFactoryTemplate(
+  projectId: string,
+  body: string,
+  revision: string,
+): Promise<FactoryTemplatePreview> {
+  return request(projectPath(projectId, "/factory/template"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/yaml", "If-Match": revision },
+    body,
+    retryRateLimited: true,
+  });
+}
+
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
   return request(
     projectPath(projectId, "/factory"),

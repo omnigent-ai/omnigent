@@ -97,6 +97,30 @@ beforeEach(() => {
 });
 
 describe("useCreateFactoryProject", () => {
+  it("creates from a preview once without a separate opt-in or a plain project fallback", async () => {
+    const template = { body: "version: 1", revision: "preview" };
+    const input = { name: "Imported", config: placement, template };
+    const { result, rerender } = renderCreate();
+    await expect(result.current.create(input)).rejects.toThrow("Template import is unavailable");
+    expect(mocks.createProject).not.toHaveBeenCalled();
+    mocks.serverInfo = {
+      ...serverInfo(),
+      features: { factory: true, factory_config_templates: true },
+    };
+    rerender();
+    await act(async () => {
+      await result.current.create(input);
+    });
+    expect(mocks.createProject).toHaveBeenCalledExactlyOnceWith(
+      "Imported",
+      placement,
+      true,
+      expect.objectContaining({ template }),
+    );
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+    expect(mocks.startIdentitySession).toHaveBeenCalledOnce();
+  });
+
   it("saves the launch settings with the agent's harness, then starts the Lead", async () => {
     const steps: string[] = [];
     const { result } = renderCreate();

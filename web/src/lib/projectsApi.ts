@@ -132,6 +132,11 @@ export async function getProject(id: string, signal?: AbortSignal): Promise<Proj
   return (await res.json()) as Project;
 }
 
+export interface NewFactoryTemplate {
+  body: string;
+  revision: string;
+}
+
 /**
  * Create a project, optionally with initial `config` defaults. Rejects with the
  * server's message on a duplicate name (409) so callers can surface it inline.
@@ -145,14 +150,21 @@ export async function createProject(
   name: string,
   config?: ProjectConfig,
   factoryEnabled = false,
-  { retryRateLimited = false }: { retryRateLimited?: boolean } = {},
+  {
+    retryRateLimited = false,
+    template,
+  }: { retryRateLimited?: boolean; template?: NewFactoryTemplate } = {},
 ): Promise<Project> {
-  const res = await authenticatedFetch("/v1/projects", {
+  const res = await authenticatedFetch(template ? "/v1/projects/from-template" : "/v1/projects", {
     method: "POST",
-    retryRateLimited,
-    headers: { "Content-Type": "application/json" },
+    retryRateLimited: template ? false : retryRateLimited,
+    headers: {
+      "Content-Type": "application/json",
+      ...(template ? { "If-Match": template.revision } : {}),
+    },
     body: JSON.stringify({
       name,
+      ...(template ? { template: template.body } : {}),
       ...(config ? { config } : {}),
       ...(factoryEnabled ? { factory_enabled: true } : {}),
     }),

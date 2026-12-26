@@ -24,6 +24,7 @@ import { FactoryAccessRow } from "./FactoryAccessRow";
 import { FactoryApprovalRules } from "./FactoryApprovalRules";
 import { FactoryWorkRulesEditor } from "./FactoryWorkRulesEditor";
 import { FactoryHelperLimitField } from "./FactoryHelperLimitField";
+import { FactoryConfigTemplate } from "./FactoryConfigTemplate";
 import { FactorySessionDefaults } from "./FactorySessionDefaults";
 import { AttentionCount } from "./FactoryAttentionBadges";
 import { pendingProposalsLabel, usePendingMandateProposals } from "./usePendingMandateProposals";
@@ -419,6 +420,7 @@ export function FactoryRulesOverview({
       </div>
       <div hidden={selected !== "advanced"}>
         <Section title="Advanced">
+          {owner && <FactoryConfigTemplate key={projectId} projectId={projectId} />}
           <div className="flex flex-wrap items-center gap-3">
             <Settings2Icon aria-hidden className="size-5 text-brand-accent" />
             <div className="min-w-0 flex-1">

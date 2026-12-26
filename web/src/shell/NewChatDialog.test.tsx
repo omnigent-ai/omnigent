@@ -1,3 +1,4 @@
+import * as factoryApi from "@/lib/factoryApi";
 import genieCodeLogo from "@/assets/genie-code-logo.svg";
 import { MOBILE_BREAKPOINT_PX } from "@/hooks/useIsMobileViewport";
 import { EditorView } from "@codemirror/view";
@@ -15935,6 +15936,46 @@ describe("starter card project mode", () => {
       );
     },
   );
+
+  it("previews YAML without creating, cancels and submits only the confirmed template", async () => {
+    const inspect = vi
+      .spyOn(factoryApi, "previewFactoryTemplate")
+      .mockResolvedValue({ revision: "snapshot", changes: ["Add role: Writer"], conflicts: [] });
+    renderLanding({
+      ...FACTORY_IDEAS_INFO,
+      features: { ...FACTORY_IDEAS_INFO.features, factory_config_templates: true },
+    });
+    await screen.findByRole("button", { name: "Import YAML file" });
+    const body = "version: 1";
+    const file = {
+      name: "setup.yml",
+      size: body.length,
+      arrayBuffer: async () => new TextEncoder().encode(body).buffer,
+    };
+    const choose = () =>
+      fireEvent.change(screen.getByLabelText("Template file"), { target: { files: [file] } });
+    choose();
+    await screen.findByText("Add role: Writer");
+    expect(inspect).toHaveBeenCalledWith(null, body);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByTestId("home-project-name")).toBeNull();
+    choose();
+    fireEvent.click(await screen.findByText("Continue with YAML"));
+    expect(factoryProject.create).not.toHaveBeenCalled();
+    expect(createDirectory).not.toHaveBeenCalled();
+    factoryProject.create.mockResolvedValueOnce(null);
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(factoryProject.create).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          name: "Imported Factory",
+          template: { body, revision: "snapshot" },
+        }),
+        expect.anything(),
+      ),
+    );
+    inspect.mockRestore();
+  });
 
   it("creates the project with the composer's settings, then briefs and opens its Lead", async () => {
     let finish: (created: unknown) => void = () => {};

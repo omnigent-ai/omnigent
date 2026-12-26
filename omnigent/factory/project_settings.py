@@ -12,8 +12,8 @@ Known settings are checked before they're stored, and those naming identities
 (``router_identity``, ``reviewer_identity``, ``extra_reviewer_identities``,
 ``retired_roles``) against the identities
 under the project row's lock. ``stages`` and the end stages' ``stage_outcomes`` change
-only through :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which also moves the
-tickets of removed stages.
+through :meth:`SqlAlchemyFactorySettingsStore.update_stages`, which moves tickets of
+removed stages. A template can also initialize stages on an empty, unconfigured board.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -41,7 +42,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketEvent,
     current_workspace_id,
 )
-from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row
+from omnigent.db.envelope_rows import flush_envelope_rows, get_envelope_row, select_envelope_rows
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -50,6 +51,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.config_template import ConfigTemplate, ImportPlan, TemplateRole, plan_import
 from omnigent.factory.file_lifecycle import FILES_DELETING
 from omnigent.factory.helper_limit import (
     MAX_CONCURRENT_HELPERS_SETTING,
@@ -97,7 +99,9 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     KindEdit,
+    NewTicketKind,
     WorkRules,
+    default_work_rules,
     project_work_rules,
     store_work_rules,
     validate_work_rules,
@@ -117,6 +121,7 @@ from omnigent.stores.project_store.factory_seal import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import (
     SealedConfigTooLargeError,
+    SqlAlchemyProjectStore,
     decode_config,
     encode_config,
     project_entity,
@@ -500,6 +505,146 @@ def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> 
     )
 
 
+@dataclass
+class _TemplateState:
+    row: SqlProject
+    config: dict[str, Any]
+    settings: dict[str, Any]
+    lead: SqlProjectIdentity
+    current: ConfigTemplate
+    rules: WorkRules
+    retired: set[str]
+
+
+def _template_state(
+    session: Session, project_id: str, actor_user_id: str | None, *, lock: bool
+) -> _TemplateState:
+    require_active_account(session, actor_user_id)
+    workspace = current_workspace_id()
+    row = session.get(SqlProject, (workspace, project_id), with_for_update=lock)
+    if row is None or row.user_id != actor_user_id:
+        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+    config = decode_config(row.config)
+    settings = factory_settings(config)
+    if not _enabled(settings) or settings.get(FILES_DELETING):
+        raise _invalid("An active Factory project is required.")
+    identities = select_envelope_rows(
+        session,
+        select(SqlProjectIdentity)
+        .where(
+            SqlProjectIdentity.workspace_id == workspace,
+            SqlProjectIdentity.project_id == project_id,
+        )
+        .order_by(SqlProjectIdentity.id)
+        .limit(IDENTITY_MAX_COUNT + 2),
+        SqlProjectIdentity,
+    )
+    lead = next((item for item in identities if item.id == LEAD_IDENTITY_UUID), None)
+    if lead is None or len(identities) > IDENTITY_MAX_COUNT + 1:
+        raise _invalid("Check the project team before transferring setup.")
+    retired = retired_identities(settings)
+    rules = project_work_rules(settings)
+    if not isinstance(rules, WorkRules):
+        raise _invalid("Repair invalid work rules before transferring setup.")
+    current = ConfigTemplate(
+        version=1,
+        mandate=settings.get("mandate", ""),
+        lead_charter=lead.instructions,
+        roles=[
+            TemplateRole(name=item.name, instructions=item.instructions)
+            for item in identities
+            if item is not lead and item.id not in retired
+        ],
+        kinds=[NewTicketKind(name=kind.name, start=kind.start) for kind in rules.kinds],
+        stages=project_stages(settings).stages,
+    )
+    return _TemplateState(
+        row,
+        config,
+        settings,
+        lead,
+        current,
+        rules,
+        {item.name.casefold() for item in identities if item.id in retired},
+    )
+
+
+def _template_plan(
+    session: Session, state: _TemplateState, incoming: ConfigTemplate
+) -> tuple[ImportPlan, dict[str, Any]]:
+    has_tickets = (
+        state.current.stages != incoming.stages
+        and session.scalar(
+            select(SqlProjectTicket.id)
+            .where(
+                SqlProjectTicket.workspace_id == current_workspace_id(),
+                SqlProjectTicket.project_id == state.row.id,
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    plan = plan_import(
+        state.current,
+        incoming,
+        state.settings,
+        state.rules,
+        state.retired,
+        has_tickets=has_tickets,
+    )
+    return plan, plan.preview(state.row.id, state.current, incoming, state.rules)
+
+
+def _apply_template(
+    session: Session,
+    row: SqlProject,
+    lead: SqlProjectIdentity,
+    config: dict[str, Any],
+    settings: dict[str, Any],
+    incoming: ConfigTemplate,
+    plan: ImportPlan,
+) -> None:
+    if not lead.instructions and incoming.lead_charter:
+        lead.instructions = incoming.lead_charter
+        lead.updated_at = now_epoch()
+    for role in plan.roles:
+        session.add(
+            SqlProjectIdentity(
+                project_id=row.id,
+                id=uuid4().hex,
+                name=role.name,
+                instructions=role.instructions,
+                created_at=now_epoch(),
+            )
+        )
+    config[FACTORY_CONFIG_KEY] = settings
+    row.config = _encode_within_room(config, "this setup", "the mandate or stages")
+    row.updated_at = now_epoch()
+    flush_envelope_rows(session)
+
+
+def _fresh_settings() -> dict[str, Any]:
+    return {REVIEWER_CHOICE_OPEN_SETTING: True}
+
+
+def new_factory_template(
+    incoming: ConfigTemplate,
+) -> tuple[dict[str, Any], ImportPlan, dict[str, Any]]:
+    """Preview against the same empty settings and Lead as a fresh opt-in."""
+    settings = {**_fresh_settings(), "enabled": True}
+    rules = default_work_rules()
+    current = ConfigTemplate(
+        version=1,
+        mandate="",
+        lead_charter="",
+        roles=[],
+        kinds=[],
+        stages=project_stages(settings).stages,
+    )
+    plan = plan_import(current, incoming, settings, rules, set(), has_tickets=False)
+    return settings, plan, plan.preview("new", current, incoming, rules)
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -589,6 +734,74 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 )
             )
+
+    def create_from_template(
+        self,
+        project_store: SqlAlchemyProjectStore,
+        name: str,
+        user_id: str | None,
+        config: dict[str, Any],
+        incoming: ConfigTemplate,
+        revision: str,
+    ) -> Project:
+        """Commit the new project, Lead and team in one transaction."""
+        project_id = uuid4().hex
+        settings, plan, preview = new_factory_template(incoming)
+        if plan.conflicts or revision != preview["revision"]:
+            raise OmnigentError(
+                "Preview the template again before creating.", code=ErrorCode.CONFLICT
+            )
+
+        def write(session: Session) -> Project:
+            row = project_store.insert_project(session, project_id, name, user_id, config)
+            lead = insert_lead_if_missing(session, row.id)
+            _apply_template(
+                session, row, lead, decode_config(row.config), settings, incoming, plan
+            )
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "create_from_template", write)
+
+    def read_config_template(
+        self,
+        project_id: str,
+        actor_user_id: str | None,
+        incoming: ConfigTemplate | None = None,
+    ) -> dict[str, Any]:
+        """Export a portable snapshot or compute a preview without making changes."""
+        with self._read_session("read_config_template") as session:
+            state = _template_state(session, project_id, actor_user_id, lock=False)
+            if incoming is None:
+                state.current.check()
+                return state.current.model_dump(mode="json")
+            return _template_plan(session, state, incoming)[1]
+
+    def import_config_template(
+        self,
+        project_id: str,
+        actor_user_id: str | None,
+        incoming: ConfigTemplate,
+        revision: str,
+    ) -> tuple[dict[str, Any], Project | None]:
+        """Recompute a confirmed preview under the same lock as role and settings edits."""
+
+        def write(session: Session) -> tuple[dict[str, Any], Project | None]:
+            state = _template_state(session, project_id, actor_user_id, lock=True)
+            plan, preview = _template_plan(session, state, incoming)
+            lead, row = state.lead, state.row
+            if plan.conflicts or revision != preview["revision"]:
+                raise OmnigentError(
+                    "Setup changed or conflicts remain. Preview again.", code=ErrorCode.CONFLICT
+                )
+            if not plan.changes:
+                return preview, None
+
+            _apply_template(session, row, lead, state.config, state.settings, incoming, plan)
+            return preview, project_entity(row)
+
+        result, project = run_write_transaction(self._session, "import_config_template", write)
+        self._committed(project)
+        return result, project
 
     def update_session_defaults(
         self,
@@ -753,8 +966,7 @@ class SqlAlchemyFactorySettingsStore:
                     )
                 # Discard keys an older server could have accepted before owner opt-in.
                 # A project set up from here may have the Lead choose its first reviewers.
-                fresh: dict[str, Any] = {REVIEWER_CHOICE_OPEN_SETTING: True}
-                settings = fresh
+                settings = _fresh_settings()
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
             for key, value in checked.items():

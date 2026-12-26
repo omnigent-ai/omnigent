@@ -92,6 +92,7 @@ import {
   clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
+  type NewFactoryTemplate,
   type ProjectConfig,
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
@@ -3512,11 +3513,17 @@ export function useCreateProject({ retryRateLimited = true }: { retryRateLimited
       name,
       config,
       factoryEnabled = false,
+      template,
     }: {
       name: string;
       config?: ProjectConfig;
       factoryEnabled?: boolean;
-    }) => apiCreateProject(name, config, factoryEnabled, { retryRateLimited }),
+      template?: NewFactoryTemplate;
+    }) =>
+      apiCreateProject(name, config, factoryEnabled, {
+        retryRateLimited,
+        ...(template ? { template } : {}),
+      }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["projects"] });
     },

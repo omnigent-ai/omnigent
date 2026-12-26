@@ -92,6 +92,7 @@ export type FeatureKey =
   | "workspace_api_server_access"
   | "quick_pick_palette"
   | "floating_composer"
+  | "factory_config_templates"
   | "factory_home_ideas"
   | "workspace_sidebar_v2"
   | "chrome_browser"
