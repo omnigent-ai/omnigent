@@ -567,12 +567,23 @@ def get_all_providers() -> list[str]:
     return popular + rest
 
 
+# Per provider: the catalog dicts its model list was last built from, and that list.
+_built_models: dict[str, tuple[tuple[dict[str, Any], ...], tuple[ModelInfo, ...]]] = {}
+
+
 def get_models(provider: str) -> list[ModelInfo]:
     """
     Return all models for a provider, loaded from the catalog JSON files.
 
     For consolidated providers (e.g. ``vertex_ai``), models from all
-    variant files are included.
+    variant files are included. Each call returns a new list, but the
+    :class:`ModelInfo` objects in it are shared between calls built from the
+    same catalog, so callers must treat them as read-only.
+
+    The catalogs are fetched on every call, and the list built from them is
+    reused only while every fetched catalog is the same dict object it was built
+    from. Every refresh, disk re-read, download or cache eviction hands out a new
+    dict, so a reused list is always built from the catalogs this call fetched.
 
     :param provider: Provider name, e.g. ``"anthropic"``.
     :returns: List of :class:`ModelInfo` for all models under that provider.
@@ -582,12 +593,19 @@ def get_models(provider: str) -> list[ModelInfo]:
         for p in _list_provider_names()
         if _normalize_provider(p) == provider and p not in _EXCLUDED_PROVIDERS
     ]
+    catalogs = tuple(_fetch_provider_catalog(file_provider) for file_provider in matching_files)
+    built = _built_models.get(provider)
+    if (
+        built is not None
+        and len(built[0]) == len(catalogs)
+        and all(previous is current for previous, current in zip(built[0], catalogs, strict=True))
+    ):
+        return list(built[1])
 
     models: list[ModelInfo] = []
     seen: set[str] = set()
 
-    for file_provider in matching_files:
-        catalog = _fetch_provider_catalog(file_provider)
+    for catalog in catalogs:
         for model_name, entry in catalog.get("models", {}).items():
             # Strip provider prefix if present (e.g. "gemini/gemini-2.5-flash")
             if model_name.startswith(f"{provider}/"):
@@ -623,6 +641,8 @@ def get_models(provider: str) -> list[ModelInfo]:
                 )
             )
 
+    if catalogs:
+        _built_models[provider] = (catalogs, tuple(models))
     return models
 
 
