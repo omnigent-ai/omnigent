@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -41,9 +41,9 @@ from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     agent_owner,
-    find_agent,
     require_agent_keeps_approval,
     resolved_agent,
+    usable_by_identities,
 )
 from omnigent.factory.background import OwnedProjects, ProjectFilter, ProjectOwnership
 from omnigent.factory.identity_store import (
@@ -318,11 +318,15 @@ class IdentityStart:
     :param fields: The create fields its overrides set.
     :param active_session_id: Its active session when this was read, so binding the
         new session can check that no other start bound one meanwhile.
+    :param project_agent_harness: Project harness resolved during unlocked preflight.
+    :param project_agents: Project-agent lookups already resolved, including misses.
     """
 
     identity_id: str
     fields: dict[str, Any]
     active_session_id: str | None
+    project_agent_harness: str | None = None
+    project_agents: dict[str, Agent | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1896,6 +1900,7 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
@@ -1912,12 +1917,14 @@ class FactoryRuntime:
             project,
             identity_id,
             explicit=explicit,
+            request_fields=request_fields,
             source_session_id=source_session_id,
             from_agent=from_agent,
             managed=managed,
             identity=identity,
             check_live=check_live,
             project_checked=True,
+            validate_own_agent=True,
         )
         if agent is not None:
             require_agent_keeps_approval(self, agent, identity.name if identity else "This role")
@@ -1929,14 +1936,17 @@ class FactoryRuntime:
         identity_id: str,
         *,
         explicit: Collection[str],
+        request_fields: Mapping[str, Any] | None = None,
         source_session_id: str | None = None,
         from_agent: bool = False,
         managed: bool = False,
         identity: ProjectIdentity | None = None,
         check_live: bool = True,
         project_checked: bool = False,
+        validate_own_agent: bool = False,
+        prepared: IdentityStart | None = None,
     ) -> tuple[IdentityStart, Agent | None]:
-        """Return the identity's create fields and agent without loading the agent artifact.
+        """Read agent rows and merge launch fields using cached specs outside preflight.
 
         The caller has already loaded *project* as its owner. An ``agent_id`` the
         project's identities may not run is ignored, so the project's agent applies.
@@ -1946,6 +1956,7 @@ class FactoryRuntime:
 
         :param explicit: The create fields the request sets; the identity's overrides
             apply to the rest.
+        :param request_fields: Explicit launch values used to check inherited model compatibility.
         :param source_session_id: The verified agent session the start route passes
             for the agent that called it.
         :param from_agent: Whether a runner sent the request, verified or not.
@@ -1954,6 +1965,9 @@ class FactoryRuntime:
         :param identity: A snapshot already read under the role's row lock.
         :param check_live: Whether to reject a live binding here. The role claim
             checks it while holding its own lock.
+        :param validate_own_agent: Run the start's approval check before merging an own
+            agent's launch defaults. Locked revalidation uses only the warmed cache.
+        :param prepared: Reuse project metadata from earlier unlocked preparation.
         :raises OmnigentError: ``INVALID_INPUT`` when the project hasn't turned Factory
             on, the identity is retired, or the overrides can't apply;
             ``FORBIDDEN`` for a start the
@@ -1977,9 +1991,68 @@ class FactoryRuntime:
             raise OmnigentError(
                 "This server can't check the agents identities run", code=ErrorCode.INVALID_INPUT
             )
-        from omnigent.factory.identities import identity_launch_settings
+        from omnigent.factory.identities import (
+            _RoleAgents,
+            agent_is_role_copy,
+            identity_launch_settings,
+        )
+        from omnigent.factory.role_agents import native_role_copy_source
 
-        launch_settings = identity_launch_settings(project, identity, managed=managed)
+        role_agents = _RoleAgents(self, project, None)
+        if prepared is not None and validate_own_agent:
+            # Copy claims reuse the source; locked validation rereads the launch agent.
+            role_agents.agents.update(prepared.project_agents)
+        configured = project.config.get("agent_id")
+        configured = parse_id(configured) if isinstance(configured, str) else None
+        agent = None
+        if "agent_id" not in explicit:
+            agent = resolved_agent(self, project, identity.agent_id)
+            if agent is not None:
+                role_agents.agents[agent.id] = agent
+            if configured is not None and (
+                agent is None
+                or native_role_copy_source(project, identity.id, identity.agent_id) is not None
+            ):
+                default = role_agents.get(configured)
+                if agent is None or (
+                    default is not None and usable_by_identities(default, project)
+                ):
+                    agent = default
+        if (
+            validate_own_agent
+            and agent is not None
+            and identity.agent_id is not None
+            and not agent_is_role_copy(project, identity)
+        ):
+            require_agent_keeps_approval(self, agent, identity.name)
+        if prepared is not None:
+            project_agent_harness = prepared.project_agent_harness
+        else:
+            project_agent_harness = role_agents.project_harness(memory_only=not validate_own_agent)
+        spec = role_agents.specs.get(agent.id) if agent is not None else None
+        if spec is None and agent is not None:
+            if validate_own_agent:
+                try:
+                    spec = role_agents.spec(agent, quiet=True)
+                except OmnigentError:
+                    # An unreadable bundle keeps the name-based harness.
+                    spec = None
+            elif self.agent_cache is not None:
+                spec = self.agent_cache.peek_spec(agent.id, agent.bundle_location)
+        project_agents = (
+            {configured: role_agents.agents[configured]}
+            if configured is not None and configured in role_agents.agents
+            else {}
+        )
+        launch_settings = identity_launch_settings(
+            project,
+            identity,
+            managed=managed,
+            agent=agent,
+            spec=spec,
+            project_agent_harness=project_agent_harness,
+            request_fields=request_fields,
+        )
         fields = identity_create_fields(launch_settings, explicit=explicit)
         fields["labels"] = identity_launch_labels(launch_settings)
         from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
@@ -1987,14 +2060,11 @@ class FactoryRuntime:
         fields["labels"][ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
             {"configured_mode": launch_settings.get("permission_mode")}
         )
-        agent = None
-        if "agent_id" not in explicit:
-            agent = resolved_agent(self, project, identity.agent_id)
-            if agent is not None:
-                fields["agent_id"] = agent.id
-            elif isinstance(project_agent := project.config.get("agent_id"), str):
-                agent = find_agent(self, project_agent)
-        return IdentityStart(identity.id, fields, identity.active_session_id), agent
+        if agent is not None and identity.agent_id == agent.id:
+            fields["agent_id"] = agent.id
+        return IdentityStart(
+            identity.id, fields, identity.active_session_id, project_agent_harness, project_agents
+        ), agent
 
     def _sharing_on_for(self, user_id: str | None) -> TypeGuard[str]:
         """Whether *user_id* may get access through others' projects. Runs no query."""
