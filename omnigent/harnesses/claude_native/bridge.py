@@ -586,6 +586,11 @@ _SHELL_MODE_SURFACE = "shell mode"
 # What :func:`_occupying_surface` reports when a draft taller than the pane or
 # the box's height cap has scrolled the box's glyph row out of view.
 _SCROLLED_DRAFT_SURFACE = "a draft taller than the terminal"
+# What :func:`_occupying_surface` reports when the box sends to a background agent.
+_SUBAGENT_VIEW_SURFACE = "a background agent's view"
+# The agent panel under the input box fills main's circle only while main is shown.
+_AGENT_PANEL_MAIN_ROW = re.compile(r"^(?:❯ |  )([●◯]) main(?:\s|$)")
+_SUBAGENT_COMPOSER_PLACEHOLDER = re.compile(r"^❯\s+Message @\S.*…$")
 # Surfaces drawn over the input box advertise their dismissal in the footer
 # ("Esc to cancel", "Esc/Enter/Space to close"), possibly wrapped between words.
 # Escape cannot clear a screen with neither this nor a composer, e.g. a launch wrapper's output.
@@ -818,8 +823,9 @@ class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
     """
     Claude Code's input box stayed in a mode the reclaim could not leave.
 
-    Shell mode, the prompt-history search and a draft taller than the pane
-    keep the box until the person leaves them in the embedded terminal.
+    Shell mode, the prompt-history search, a background agent's view and a
+    draft taller than the pane keep the box until the person leaves them in
+    the embedded terminal.
     Nothing was typed, so the input can still go once the box is free.
 
     :param message: Human-readable failure text.
@@ -7348,7 +7354,8 @@ def inject_user_message(
         # box held in another mode never frees itself, and timing out reaps the pane.
         raise ClaudeInputBoxOccupied(
             f"Claude Code's input box is occupied by {surface}, so the message was not "
-            "delivered. Open the terminal, dismiss it, then resend your message.",
+            f"delivered. Open the terminal, {_occupied_input_remedy(surface)}, then resend "
+            "your message.",
             surface=surface,
         )
     # tmux.json only means the tmux session exists; Claude Code's input
@@ -7554,6 +7561,7 @@ def _paste_and_submit(
         if transcript_path is not None and native_session_id is not None
         else None
     )
+    _refuse_if_subagent_view_opened(socket_path, tmux_target, bridge_dir=bridge_dir)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     delivery_diagnostics.record_details(submit_sent=True)
     if not draft_seen:
@@ -7769,6 +7777,8 @@ def _verify_submit_accepted(
         ``False`` when it is still there after the full window.
     :raises ClaudeSubmitBlockedUnconfirmed: A fresh matching refusal appeared;
         ownership of the web input remains unconfirmed.
+    :raises ClaudeInputBoxOccupied: A background agent's view opened with the draft
+        still unsent; the draft was cleared.
     :raises RuntimeError: Pane capture remains unavailable after submitting;
         delivery cannot be confirmed safely.
     """
@@ -7835,6 +7845,12 @@ def _verify_submit_accepted(
                 _SUBMIT_SLOW_ACCEPT_WARN_S,
                 _SUBMIT_VERIFY_TIMEOUT_S,
             )
+        if _subagent_view_shown(pane, draft_typed=True):
+            # The view opened before the Enter landed; the draft it kept would go to that agent.
+            delivery_diagnostics.record_details(verification="subagent_view")
+            if bridge_dir is not None:
+                _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+            raise _subagent_view_refusal()
         if now - last_enter >= retry_interval:
             _raise_if_user_prompt_pending(bridge_dir, pane)
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
@@ -8231,6 +8247,7 @@ def inject_slash_command(
         raise ClaudeUserPromptPending(
             "Claude is waiting for an explicit answer; settings command not sent."
         )
+    _refuse_if_subagent_view_opened(socket_path, tmux_target, bridge_dir=bridge_dir)
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
     if draft_seen:
         # Retry only while the command remains drafted and no user decision
@@ -9330,7 +9347,7 @@ def claude_pane_ready(bridge_dir: Path) -> bool:
         return False
     if any(text in pane for text in _CONFIRM_DIALOG_HINTS):
         return False
-    return _claude_prompt_rendered(pane)
+    return _claude_prompt_rendered(pane) and not _subagent_view_shown(pane)
 
 
 def claude_pane_text_ready(pane: str) -> bool:
@@ -9746,6 +9763,9 @@ def _restore_occupied_input(
             continue
         if surface is None:
             return None
+        if surface == _SUBAGENT_VIEW_SURFACE:
+            # Escape there interrupts the agent; going back to main is left to the person.
+            return surface
         now = time.monotonic()
         if now >= deadline:
             _logger.warning(
@@ -9832,7 +9852,9 @@ def _occupying_surface(pane: str) -> str | None:
     filter field, so the frame and ``❯`` glyph look exactly like a free
     input box while every keystroke filters history and Enter replays an
     old prompt. Its footer (:func:`_history_search_footer_shown`) is the
-    only tell, so that one surface is read from the footer region.
+    only tell, so that one surface is read from the footer region. A
+    background agent's view is likewise read from the agent panel under the
+    box (:func:`_subagent_view_shown`).
 
     :param pane: Captured pane text from :func:`_capture_pane`.
     :returns: A short description for the log, e.g. ``"shell mode"``, or
@@ -9844,6 +9866,8 @@ def _occupying_surface(pane: str) -> str | None:
         return None
     if _detailed_transcript_view_shown(pane):
         return _DETAILED_TRANSCRIPT_SURFACE
+    if _subagent_view_shown(pane):
+        return _SUBAGENT_VIEW_SURFACE
     if _history_search_footer_shown(pane):
         return "the prompt-history search"
     row = _composer_row(pane)
@@ -9853,6 +9877,63 @@ def _occupying_surface(pane: str) -> str | None:
     if row.strip().startswith(_CLAUDE_PROMPT_GLYPH):
         return None
     return _SHELL_MODE_SURFACE
+
+
+def _subagent_view_shown(pane: str, *, draft_typed: bool = False) -> bool:
+    """
+    Return whether the input box sends to a background agent instead of main.
+
+    Viewing an agent from the agent panel under the input box keeps an ordinary
+    framed composer, so only the panel tells: main's row reads ``◯ main`` rather
+    than ``● main``. A capture cut off above the panel still shows the empty
+    box's ``Message @<agent>…`` placeholder.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :param draft_typed: Whether the bridge typed into the box. Its draft replaces
+        the placeholder and may read like one, so only the panel tells.
+    :returns: ``True`` when the framed input box belongs to a background agent's view.
+    """
+    lines = pane.splitlines()
+    rules = _composer_frame_rule_indices(lines)
+    box = _composer_box(pane)
+    if len(rules) < 2 or box is None or not box.framed:
+        return False
+    for line in lines[rules[-1] + 1 :]:
+        main_row = _AGENT_PANEL_MAIN_ROW.match(line)
+        if main_row is not None:
+            return main_row.group(1) == "◯"
+    if draft_typed:
+        return False
+    return _SUBAGENT_COMPOSER_PLACEHOLDER.match(box.rows[0].strip()) is not None
+
+
+def _occupied_input_remedy(surface: str) -> str:
+    """Return what the person does in the terminal to free the input box, e.g. ``"dismiss it"``."""
+    if surface == _SUBAGENT_VIEW_SURFACE:
+        return "select main in the agent list under its input box"
+    return "dismiss it"
+
+
+def _subagent_view_refusal() -> ClaudeInputBoxOccupied:
+    """Refuse input whose submit would reach a background agent instead of main."""
+    return ClaudeInputBoxOccupied(
+        f"Claude Code's input box is occupied by {_SUBAGENT_VIEW_SURFACE}, so nothing was "
+        f"sent. Open the terminal, {_occupied_input_remedy(_SUBAGENT_VIEW_SURFACE)}, then retry.",
+        surface=_SUBAGENT_VIEW_SURFACE,
+    )
+
+
+def _refuse_if_subagent_view_opened(
+    socket_path: str, tmux_target: str, *, bridge_dir: Path
+) -> None:
+    """
+    Clear the draft and refuse it if a background agent's view opened since the readiness gate.
+
+    :raises ClaudeInputBoxOccupied: A fresh capture shows the view; its Enter sends to that agent.
+    """
+    if _subagent_view_shown(_capture_pane(socket_path, tmux_target), draft_typed=True):
+        _clear_composer(socket_path, tmux_target, bridge_dir=bridge_dir)
+        raise _subagent_view_refusal()
 
 
 def _shell_mode_draft(pane: str) -> bool:
@@ -10743,6 +10824,8 @@ def _wait_for_claude_prompt_ready(
             last_nonempty = pane
         else:
             empty_polls += 1
+        if bridge_dir is not None and _subagent_view_shown(pane):
+            raise _subagent_view_refusal()
         if _claude_prompt_rendered(pane):
             return
         remaining = hard_deadline - time.monotonic()
@@ -10777,7 +10860,7 @@ def _wait_for_claude_prompt_ready(
                 if surface != _OVERLAY_SURFACE:
                     raise ClaudeInputBoxOccupied(
                         f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
-                        "Open the terminal, dismiss it, then retry.",
+                        f"Open the terminal, {_occupied_input_remedy(surface)}, then retry.",
                         surface=surface,
                     )
                 raise ClaudeTerminalDialog(
@@ -10967,7 +11050,7 @@ def _reclaim_and_wait_for_prompt(
         # could only poll out its whole budget on them.
         raise ClaudeInputBoxOccupied(
             f"Claude Code's input box is occupied by {surface}, so the command was "
-            "not sent. Open the terminal, dismiss it, then retry.",
+            f"not sent. Open the terminal, {_occupied_input_remedy(surface)}, then retry.",
             surface=surface,
         )
     # Launcher output is waited out below, but a footer-less dialog would only be
