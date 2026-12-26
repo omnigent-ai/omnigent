@@ -4830,3 +4830,42 @@ async def test_send_chunks_each_carry_the_end_of_options_marker() -> None:
     operands = [_operand_after_marker(call) for call in calls]
     assert operands[0] == "a" * (_SEND_KEYS_LITERAL_CHARS_PER_CALL - 1) + r"\;"
     assert operands[1:] == ["-b", "Enter"]
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
+async def test_replaced_watcher_after_deferred_start_reports_activity_real_tmux(
+    tmp_path: Path, short_tmp_parent: Path
+) -> None:
+    """A watcher replaced after the first attach must not wait for another attach."""
+    script = (
+        "import sys, time\nsys.stdin.readline()\nprint('after-replace', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    instance = TerminalInstance(
+        name="repl",
+        session_key="main",
+        socket_path=short_tmp_parent / "tmux.sock",
+        private_dir=tmp_path,
+        command=sys.executable,
+        args=["-u", "-c", script],
+        tmux_start_on_attach=True,
+    )
+    try:
+        await instance.launch(cwd=tmp_path)
+        instance.start_idle_watcher_thread(on_activity=lambda: None)
+        await instance._tmux("set-hook", "-gu", "client-attached")
+        await instance._tmux("wait-for", "-S", terminal_mod._TMUX_START_ON_ATTACH_CHANNEL)
+        await instance._tmux("wait-for", "-S", terminal_mod._TMUX_STARTED_ON_ATTACH_CHANNEL)
+        async with asyncio.timeout(5):
+            while not instance._deferred_start_seen:
+                await asyncio.sleep(0.05)
+        activity = threading.Event()
+        replaced_at = time.monotonic()
+        instance.start_idle_watcher_thread(on_activity=activity.set, replace=True)
+        async with asyncio.timeout(5):
+            while (instance._screen_watched_at or 0.0) <= replaced_at:
+                await asyncio.sleep(0.05)
+        await instance._tmux("send-keys", "-t", "main", "go", "Enter")
+        assert await asyncio.to_thread(activity.wait, 5)
+    finally:
+        await instance.close()
