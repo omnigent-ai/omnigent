@@ -264,6 +264,57 @@ def test_truncated_image_detection_keys_on_shape_not_tokens() -> None:
         assert strip(output) == output, label
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+@pytest.mark.parametrize("whitespace", ["", " \t\r\n", "\u2003\v"])
+def test_clipped_envelope_decodes_blocks_without_copying_suffixes(
+    monkeypatch: pytest.MonkeyPatch, is_error: bool, whitespace: str
+) -> None:
+    """Each complete block is decoded from the original envelope at its offset."""
+    blocks: list[dict[str, object]] = [
+        {"type": "text", "text": f"row {index}: commas, braces {{}}"} for index in range(64)
+    ]
+    prefix = trc.encode_mcp_image_result([], is_error=is_error)[:-2]
+    output = (
+        prefix
+        + whitespace
+        + f",{whitespace}".join(json.dumps(block) for block in blocks)
+        + f',{whitespace}{{"type":"image","data":"clipped'
+    )
+    decode = json.JSONDecoder.raw_decode
+    calls: list[tuple[bool, int]] = []
+
+    def record_decode(decoder: json.JSONDecoder, text: str, idx: int = 0) -> tuple[Any, int]:
+        calls.append((text is output, idx))
+        return decode(decoder, text, idx)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(json.JSONDecoder, "raw_decode", record_decode)
+        normalized = trc.strip_unparseable_image_output(output)
+
+    assert len(calls) == len(blocks) + 1
+    assert all(original and offset > 0 for original, offset in calls)
+    assert [offset for _, offset in calls] == sorted(offset for _, offset in calls)
+    expected: list[dict[str, object]] = [
+        *([{"type": "text", "text": "Error:"}] if is_error else []),
+        *blocks,
+        {"type": "text", "text": trc.image_omitted_placeholder(None)},
+    ]
+    assert json.loads(normalized) == expected
+    assert trc.tool_result_content_blocks(output) == trc.RehydratedContent(
+        expected, dropped_oversized_image=True
+    )
+
+
+@pytest.mark.parametrize(
+    "tail",
+    ["", " \t", ",", ", \t", "]}", " invalid", ',{"type":"text","text":"clipped'],
+)
+def test_clipped_envelope_does_not_recover_without_an_image_payload(tail: str) -> None:
+    prefix = trc.encode_mcp_image_result([], is_error=False)[:-2]
+    output = prefix + '{"type":"text","text":"complete"}' + tail
+    assert trc._clipped_image_envelope(output) is None
+
+
 @pytest.mark.parametrize(
     "spell",
     ["canonical", "line-wrapped", "unpadded", "spaced"],
