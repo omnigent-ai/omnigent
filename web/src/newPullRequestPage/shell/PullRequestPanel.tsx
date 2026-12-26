@@ -3192,6 +3192,8 @@ export function PullRequestPanelDetails({
     info.data?.auth?.selected_account ?? info.data?.selected_account,
     revision,
     reviewThreadsWanted,
+    info.data?.pr?.updated_at,
+    info.data?.dispatched_at,
   );
 
   const themeType = useResolvedThemeMode();

@@ -26,8 +26,12 @@ import html
 import logging
 import re
 import secrets
+import threading
 import unicodedata
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.db_models import current_workspace_id
@@ -43,10 +47,14 @@ from omnigent.server.session_instructions import session_init_launch
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation, Project
+    from omnigent.entities import Conversation, ConversationItem, Project
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
+_NOTICE_HISTORY_LIMIT = 1024
+_notice_owner: ContextVar[tuple[str | None] | None] = ContextVar(
+    "instructions_notice_owner", default=None
+)
 
 #: Factory's own notice, always first in a session's Factory text. It's fixed, not
 #: project text, so no setting changes it and it isn't defused.
@@ -205,6 +213,11 @@ def _launch_window(
         return identity_session_launch_window(conversation.labels, {}, {})
 
 
+@dataclass
+class _NoticeReservation:
+    pending: bool = True
+
+
 class FactoryInstructionsProvider:
     """The notice, mandate, role and saved state for sessions in active Factory projects.
 
@@ -218,6 +231,8 @@ class FactoryInstructionsProvider:
     ) -> None:
         self._runtime = runtime
         self._spaces_on = spaces_on or (lambda: False)
+        self._notice_history: OrderedDict[tuple[int, str], _NoticeReservation] = OrderedDict()
+        self._notice_lock = threading.Lock()
 
     def applies(self, conversation: Conversation) -> bool:
         """Skip the worker only when no project exists or the flag is globally off.
@@ -241,14 +256,79 @@ class FactoryInstructionsProvider:
     def current_instructions(self, conversation: Conversation) -> str | None:
         return self.current_launch(conversation)[0]
 
+    def on_read_failure(
+        self, conversation: Conversation
+    ) -> Callable[[], list[ConversationItem]] | None:
+        """Reserve the failure now; recovery invalidates this writer before it runs."""
+        owner = _notice_owner.get()
+        if owner is None or not self._runtime.enabled_for(owner[0]):
+            return None
+        key = (current_workspace_id(), conversation.id)
+        with self._notice_lock:
+            token = self._notice_history.get(key)
+            if token is None:
+                token = self._notice_history[key] = _NoticeReservation()
+                if len(self._notice_history) > _NOTICE_HISTORY_LIMIT:
+                    self._notice_history.popitem(last=False)
+            else:
+                self._notice_history.move_to_end(key)
+                if not token.pending:
+                    return None
+        return functools.partial(self._write_notice, conversation.id, key, token, owner[0])
+
+    def _write_notice(
+        self,
+        session_id: str,
+        key: tuple[int, str],
+        token: _NoticeReservation,
+        owner_id: str | None,
+    ) -> list[ConversationItem]:
+        from omnigent.db.utils import generate_task_id
+        from omnigent.entities import ErrorData, NewConversationItem
+
+        with self._notice_lock:
+            if self._notice_history.get(key) is not token or not token.pending:
+                return []
+            store = self._runtime.conversation_store
+            if store is None or not self._runtime.enabled_for(owner_id):
+                self._notice_history.pop(key)
+                return []
+            token.pending = False
+        notice = NewConversationItem(
+            type="error",
+            response_id=generate_task_id(),
+            data=ErrorData(
+                source="execution",
+                code="project_instructions_unavailable",
+                message=(
+                    "The project instructions couldn't be read for this launch. "
+                    "They'll be retried when the runner reconnects and initializes "
+                    "this session. "
+                    "Instruction edits may also refresh them in sessions that support "
+                    "live updates."
+                ),
+                level="info",
+            ),
+        )
+        try:
+            return store.append(session_id, [notice])
+        except Exception:
+            with self._notice_lock:
+                if self._notice_history.get(key) is token:
+                    self._notice_history.pop(key)
+            raise
+
     def current_launch(self, conversation: Conversation) -> tuple[str | None, int | None]:
         """The instructions and the launch window, from one read in the workspace's scope."""
+        _notice_owner.set(None)
         project_id = conversation.project_id
         if not project_id or not self.applies(conversation):
             return None, None
         # Session-init reads run with no principal, so the sealed settings need the scope.
         with background_scope(current_workspace_id()):
             text, window, disabled = self._instructions_in_scope(conversation, project_id)
+        with self._notice_lock:
+            self._notice_history.pop((current_workspace_id(), conversation.id), None)
         window = None if disabled else window
         # Published only after the whole read, so a failed read leaves the stored window.
         launch = session_init_launch()
@@ -265,6 +345,8 @@ class FactoryInstructionsProvider:
         self, conversation: Conversation, project_id: str
     ) -> tuple[str | None, int | None, bool]:
         project = self._runtime.project(project_id)
+        if project is not None and self._runtime.enabled_for(project.user_id):
+            _notice_owner.set((project.user_id,))
         if project is None or not self._runtime.project_active(project):
             return None, None, True
         blocks = []

@@ -106,8 +106,11 @@ class Uuid16(TypeDecorator[str]):
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
-        del dialect, coltype
-        return id_bytes_to_hex
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return id_bytes_to_hex
+        # D1 returns blobs as base64 text, which its LargeBinary processor decodes.
+        return lambda value: id_bytes_to_hex(to_bytes(value))
 
 
 class OmnigentBase(DeclarativeBase):
@@ -634,8 +637,10 @@ class SqlSessionPermission(OmnigentBase):
     :param conversation_id: The session being shared, e.g.
         ``"conv_e4f5a6b7..."``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Each level subsumes the
-        ones below it (comparison is ``>=``).
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Each level subsumes the ones ranked below it; ``5`` ranks between
+        read and edit, so compare levels by rank, never by their stored
+        integers.
     """
 
     __tablename__ = "session_permissions"
@@ -659,7 +664,7 @@ class SqlSessionPermission(OmnigentBase):
     level: Mapped[int] = mapped_column(Integer, nullable=False)
 
     __table_args__ = (
-        CheckConstraint("level IN (1, 2, 3, 4)", name="ck_session_permissions_level"),
+        CheckConstraint("level IN (1, 2, 3, 4, 5)", name="ck_session_permissions_level"),
         # Lookups by conversation (get_session_owner) filter workspace_id +
         # conversation_id; user_id trails to complete the PK.
         Index(
