@@ -199,9 +199,9 @@ modal = ["modal>=1.0,<2"]
 # Same lazy-import posture as the modal extra. The launcher uses SDK 2.x's
 # v0 namespace, which needs the v0-sdk extra.
 daytona = ["daytona[v0-sdk]>=2,<3"]
-# Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
-# server-managed `sandbox.provider: blaxel`).
-blaxel = ["blaxel>=0.4.1,<0.5"]
+# Baseten Sandboxes launcher (`omnigent sandbox --provider baseten` and
+# server-managed `sandbox.provider: baseten`). Pre-1.0 SDK: pin minor.
+baseten = ["baseten>=0.14.0,<0.15"]
 # Boxlite sandbox launcher: server-managed `sandbox.provider: boxlite`, either
 # local embedded micro-VMs (KVM/HVF, no daemon) or a remote `boxlite serve`
 # pool. Same lazy-import posture as the modal/daytona extras. Pre-1.0 SDK: pin
@@ -388,6 +388,7 @@ test = [
     # and execute the real packages against mocks.
     "hindsight-client>=0.4.0",
     "nimble-python>=1.2.0,<2",
+    "baseten>=0.14.0,<0.15",
     "webrouter>=0.17,<1",
     "connectrpc>=0.13,<0.14",
     "pytest-asyncio>=0.21",
