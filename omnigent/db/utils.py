@@ -1193,6 +1193,27 @@ def rollback_shared_reads() -> None:
         session.rollback()
 
 
+def release_shared_read_session(engine: Engine) -> None:
+    """End and return *engine*'s checkout from an enclosing :func:`shared_read_scope`.
+
+    Multi-page reads that open independent short-lived transactions
+    (``reuse_shared_reads=False``) call this before paging so they never hold a
+    second pooled connection concurrently with the ambient scope's checkout
+    (which would deadlock on ``pool_size=1, max_overflow=0``). Subsequent reads
+    in the same scope lazily open a fresh shared session. No-op outside a scope.
+    """
+    shared = _shared_read_sessions.get()
+    if shared is None:
+        return
+    session = shared.pop(id(engine), None)
+    if session is None:
+        return
+    try:
+        _end_session_transaction(session)
+    finally:
+        _close_managed_session(session)
+
+
 def make_managed_session_maker(
     engine: Engine,
     *,

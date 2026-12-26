@@ -15,6 +15,7 @@ import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Spinner } from "@/components/ui/spinner";
@@ -26,11 +27,19 @@ import { isLastingRefusal } from "@/lib/queryRetry";
 import { Link } from "@/lib/routing";
 import { LIST_ROW_QUERY_ROOTS, type ConversationsInfiniteData } from "@/lib/sessionListCache";
 import { AttentionDot } from "./FactoryAttentionBadges";
+import {
+  FactoryHarnessIcon,
+  FactoryHarnessLabel,
+  factorySessionHarness,
+} from "./FactoryHarnessLabel";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { reviewerEmptyStateText, TEAM_ROUTING } from "./FactoryTeamDialog";
+import { TEAM_ROUTING } from "./FactoryTeamDialog";
 import { teamMembers, useRefusedTeams } from "./useFactorySessionRole";
 import { useFactoryFeature } from "./useFactoryProject";
 import { useTicketSessionRow } from "./FactoryTicketRoles";
+import { useHosts, type Host } from "@/hooks/useHosts";
+import { harnessDisplayName } from "@/lib/agentLabels";
+import { SessionMetaLine, sessionLocationLabel } from "@/shell/sessionRowMeta";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 import { cn } from "@/lib/utils";
@@ -211,22 +220,21 @@ export function useTeamAttention(projectId: string, roles: ProjectIdentity[] | u
 }
 
 /**
- * A role session's status. A loaded session list's row is used when one holds it, with
- * no request; otherwise the session's own row, read and kept current as ticket cards
- * do. Empty until that read settles; "Unknown" when a read fails or finds no session.
+ * Reuses a listed role session or reads its row as ticket cards do.
+ * Undefined means not read yet; null means the read failed or found no session.
  */
-function useTeamSessionStatus(
-  sessionId: string | null,
-  listed: Conversation | null | undefined,
-): string {
+function useTeamSessionRow(sessionId: string | null, listed: Conversation | null | undefined) {
   const { query, denied } = useTicketSessionRow(listed === undefined ? sessionId : null);
-  if (listed === null) return "Unknown";
-  let row = listed;
-  if (row === undefined) {
-    if (denied || (query.isError && query.dataUpdatedAt === 0)) return "Unknown";
-    row = query.data ?? undefined;
-    if (!row) return "";
-  }
+  if (listed !== undefined) return listed;
+  if (denied || (query.isError && query.dataUpdatedAt === 0)) return null;
+  return query.data;
+}
+
+/** Empty before a read settles; "Unknown" when no readable row is available. */
+function teamSessionStatus(row: Conversation | null | undefined): string {
+  if (row === null) return "Unknown";
+  if (!row) return "";
+
   const state = rowSessionState(row);
   if (state?.kind === "awaiting") return "Needs response";
   if (state?.kind === "running") return state.background ? "Running in background" : "Running";
@@ -238,14 +246,16 @@ function useTeamSessionStatus(
 export function FactoryTeamPanel({
   projectId,
   reviewerSetupNeeded,
+  reviewStageName,
   focusOnOpen,
   onClose,
   onEditTeam,
   onOpenSession,
 }: {
   projectId: string;
-  /** Owner-only notice when required technical review has no configured reviewer. */
+  /** Owner-only notice when the project has a review stage and no reviewer. */
   reviewerSetupNeeded: boolean;
+  reviewStageName?: string | null;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
@@ -267,7 +277,16 @@ export function FactoryTeamPanel({
   }, []);
   const rows = useTeamCache(identities.data?.data, panelRows);
   const all = identities.data?.data ?? [];
-  // Retired roles start no sessions, so they stay in the full editor only.
+  // Team only observes host metadata loaded elsewhere.
+  const { data: hosts } = useHosts({
+    includeSandbox: true,
+    enabled: false,
+  });
+  const hostsById = useMemo(
+    () => new Map((hosts ?? []).map((host) => [host.host_id, host])),
+    [hosts],
+  );
+  // Retired roles stay out of the compact session list.
   const members = teamMembers(all);
   const pinnedMembers = featureOn ? members.filter((role) => isPinned(projectId, role)) : [];
   const groups = pinnedMembers.length
@@ -278,7 +297,7 @@ export function FactoryTeamPanel({
     : [{ name: null, members }];
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex min-h-16 shrink-0 items-center gap-2 border-b px-4 py-3">
+      <header className="flex min-h-16 shrink-0 flex-wrap items-center gap-2 border-b px-4 py-3">
         <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
           Team
         </h2>
@@ -308,14 +327,17 @@ export function FactoryTeamPanel({
             className="flex items-start gap-2 rounded-md border p-3 text-sm"
           >
             <AttentionDot className="mt-1.5" />
-            <div className="flex min-w-0 flex-col items-start gap-2">
-              <p>
-                <span className="font-medium">{reviewerEmptyStateText(true)}</span>
-              </p>
-              <Button variant="outline" size="sm" onClick={() => onEditTeam(TEAM_ROUTING)}>
-                Choose reviewer
-              </Button>
-            </div>
+            <p>
+              No reviewer —{" "}
+              <Button
+                variant="link"
+                className="h-auto p-0 text-sm"
+                onClick={() => onEditTeam(TEAM_ROUTING)}
+              >
+                Set up a reviewer
+              </Button>{" "}
+              for tickets in {reviewStageName ? `the ${reviewStageName} stage` : "the review stage"}
+            </p>
           </section>
         )}
         {identities.data !== undefined && (
@@ -335,6 +357,7 @@ export function FactoryTeamPanel({
                     <TeamMemberRow
                       identity={identity}
                       hasPinButton={featureOn}
+                      hostsById={hostsById}
                       listed={
                         identity.active_session_id
                           ? rows.get(identity.active_session_id)
@@ -383,22 +406,83 @@ export function FactoryTeamPanel({
   );
 }
 
+function environmentLabel(
+  session:
+    | Pick<
+        NonNullable<ProjectIdentity["active_session"]>,
+        "host_id" | "sandbox_status" | "is_sandbox"
+      >
+    | null
+    | undefined,
+  hostsById: ReadonlyMap<string, Host>,
+) {
+  if (!session) return "Unknown";
+  if (!session.host_id && session.sandbox_status) return `Sandbox (${session.sandbox_status})`;
+  if (session.host_id === undefined) return "Unknown";
+  if (session.host_id && !hostsById.has(session.host_id)) {
+    return session.is_sandbox ? "Sandbox" : "Remote host";
+  }
+  if (session.is_sandbox && !session.host_id) return "Sandbox";
+  return sessionLocationLabel(session, hostsById);
+}
+
+/** An unbound sandbox's live startup label wins over the roster's, both on failure and on retry. */
+function liveSandboxStatus(
+  rosterStatus: "starting" | "failed" | null | undefined,
+  row: { host_id?: string | null; labels?: Record<string, string> | null } | null | undefined,
+  isSandbox: boolean | undefined,
+) {
+  if ((!rosterStatus && !isSandbox) || !row || row.host_id) return rosterStatus;
+  const startup = row.labels?.["omnigent.startup"];
+  if (startup === "failed") return "failed" as const;
+  if (startup === "pending") return "starting" as const;
+  return rosterStatus;
+}
+
 function TeamMemberRow({
   identity,
   hasPinButton,
+  hostsById,
   listed,
   onOpenInTeam,
   onOpenSession,
 }: {
   identity: ProjectIdentity;
   hasPinButton: boolean;
+  hostsById: ReadonlyMap<string, Host>;
   listed: Conversation | null | undefined;
   onOpenInTeam: () => void;
   onOpenSession: () => void;
 }) {
   const sessionId = identity.active_session_id;
-  const status = useTeamSessionStatus(sessionId, listed);
+  const row = useTeamSessionRow(sessionId, listed);
+  const status = teamSessionStatus(row);
+  const metadataId = useId();
+  const summary = identity.active_session;
+  const session = summary
+    ? {
+        ...summary,
+        ...(row && Object.hasOwn(row, "host_id") ? { host_id: row.host_id ?? null } : {}),
+        sandbox_status: liveSandboxStatus(summary.sandbox_status, row, summary.is_sandbox),
+      }
+    : row;
+  const liveHarness = factorySessionHarness(row);
+  const summaryHarness =
+    summary?.harness && summary.harness !== "auto" ? { name: "", harness: summary.harness } : null;
+  const harness =
+    liveHarness?.harness && liveHarness.harness !== "auto"
+      ? liveHarness
+      : summary
+        ? summaryHarness
+        : liveHarness?.harness === "auto"
+          ? null
+          : liveHarness;
+  const harnessLabel = (harness && harnessDisplayName(harness.harness, harness.name)) || "Unknown";
+  const environment = environmentLabel(session, hostsById);
+  const showMetadata = hasPinButton && !!sessionId;
+  const state = row ? rowSessionState(row) : null;
   const statusId = useId();
+  const harnessId = useId();
   const statusClassName = cn(
     "shrink-0",
     hasPinButton &&
@@ -410,10 +494,60 @@ function TeamMemberRow({
     "min-w-0 w-full",
     hasPinButton && "pointer-coarse:pr-9",
   );
-  const name = (
+  const name = !hasPinButton ? (
     <>
       <FactoryAvatar name={identity.name} colorKey={identity.id} />
-      <span className="min-w-0 flex-1 truncate">{identity.name}</span>
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{identity.name}</span>
+        <span id={harnessId} className="text-xs text-muted-foreground">
+          <FactoryHarnessLabel agent={liveHarness} />
+        </span>
+      </span>
+    </>
+  ) : (
+    <>
+      <FactoryAvatar name={identity.name} colorKey={identity.id} />
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{identity.name}</span>
+        {showMetadata && (
+          <>
+            <span id={metadataId} className="sr-only">
+              Harness: {harnessLabel}. Environment: {environment}.
+            </span>
+            <span className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span role="img" aria-label={`Harness: ${harnessLabel}`} className="flex min-w-0">
+                    {/* FactoryHarnessLabel's look, without its native title beside this tooltip. */}
+                    <span className="inline-flex min-w-0 items-center gap-1">
+                      {harness && <FactoryHarnessIcon agent={harness} className="size-3.5" />}
+                      <span className="truncate">{harnessLabel}</span>
+                    </span>
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{harnessLabel}</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span
+                    role="img"
+                    aria-label={`Environment: ${environment}`}
+                    className="flex shrink-0"
+                  >
+                    <SessionMetaLine
+                      project={null}
+                      environment={environment}
+                      repo={null}
+                      branch={null}
+                    />
+                  </span>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{environment}</TooltipContent>
+              </Tooltip>
+            </span>
+          </>
+        )}
+      </span>
     </>
   );
   // With no session to open, the row opens the member in the full editor, where it starts.
@@ -423,11 +557,16 @@ function TeamMemberRow({
         type="button"
         className={`${rowClassName} text-left`}
         aria-label={identity.name}
-        aria-describedby={statusId}
+        aria-describedby={!hasPinButton && liveHarness ? `${statusId} ${harnessId}` : statusId}
         onClick={onOpenInTeam}
       >
         {name}
-        <span id={statusId} className={cn(statusClassName, "text-xs text-muted-foreground")}>
+        <span
+          id={statusId}
+          className={
+            hasPinButton ? "sr-only" : cn(statusClassName, "text-xs text-muted-foreground")
+          }
+        >
           No session
         </span>
       </button>
@@ -444,12 +583,31 @@ function TeamMemberRow({
       to={`/c/${encodeURIComponent(sessionId)}`}
       className={rowClassName}
       aria-label={identity.name}
-      aria-describedby={statusId}
+      aria-describedby={
+        showMetadata
+          ? `${metadataId} ${statusId}`
+          : !hasPinButton && liveHarness
+            ? `${statusId} ${harnessId}`
+            : statusId
+      }
       title="Open session"
       onClick={openBesideBoard}
     >
       {name}
-      {status === "Needs response" ? (
+      {hasPinButton && (
+        <span id={statusId} className="sr-only">
+          {status}
+        </span>
+      )}
+      {hasPinButton ? (
+        state ? (
+          <span className={statusClassName}>
+            <SessionStateBadge state={state.kind === "running" ? { kind: "running" } : state} />
+          </span>
+        ) : status === "Unknown" ? (
+          <span className={cn(statusClassName, "text-xs text-muted-foreground")}>{status}</span>
+        ) : null
+      ) : status === "Needs response" ? (
         <Badge
           id={statusId}
           className={cn(
