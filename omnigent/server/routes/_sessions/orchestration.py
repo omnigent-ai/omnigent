@@ -3508,7 +3508,8 @@ async def _resolve_elicitation(
                 return outcome
             # Delivery is committed before any projection or notification can suspend.
             committed()
-            # Defensive: built-in runner waiters and hooks use independently assigned prompt IDs.
+            # Defensive: no built-in path gives a hook the id of a runner waiter. Ids can recur
+            # for a different question, so the fingerprint gates adoption.
             retry = _harness_parked_elicitations.get(elicitation_id)
             retry_future = _harness_elicitation_registry.get(elicitation_id)
             if (
