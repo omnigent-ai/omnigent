@@ -573,7 +573,7 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
     # Old enough to be eligible for the tunnel-health check, and online.
     monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: True)
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", lambda record, **_kw: _ONLINE)
     torn_down: list[str] = []
     monkeypatch.setattr(
         cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
@@ -1399,26 +1399,226 @@ def test_daemon_host_online_false_when_socks_extra_missing(
     assert cli._daemon_host_online(_online_record()) is False
 
 
+_ONLINE = cli._HostHttpResult(status_code=200, body={"status": "online"})
+_OFFLINE = cli._HostHttpResult(status_code=200, body={"status": "offline"})
+_TIMED_OUT = cli._HostHttpResult(status_code=0, body="ReadTimeout: timed out")
+_REFUSED = cli._HostHttpResult(status_code=0, body="ConnectError: [Errno 61] Connection refused")
+_LOCAL_REFUSED = cli._HostHttpResult(
+    status_code=0, body="ConnectError: [Errno 61] Connection refused", unreachable=True
+)
+
+
+class _FakeClock:
+    """Monotonic clock that only advances when ``time.sleep`` is called."""
+
+    def __init__(self) -> None:
+        self.now = 100.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _patch_probe_sequence(
+    monkeypatch: pytest.MonkeyPatch, results: list[cli._HostHttpResult | None]
+) -> tuple[_FakeClock, list[int]]:
+    """Feed *results* to the host-status probe (repeating the last) on a fake clock."""
+    clock = _FakeClock()
+    monkeypatch.setattr(cli.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(cli.time, "sleep", clock.sleep)
+    calls: list[int] = []
+
+    def _probe(record: object, **_kw: object) -> cli._HostHttpResult | None:
+        calls.append(1)
+        return results[min(len(calls), len(results)) - 1]
+
+    monkeypatch.setattr(cli, "_daemon_host_status_probe", _probe)
+    return clock, calls
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        pytest.param(_ONLINE, "online", id="online"),
+        pytest.param(_OFFLINE, "offline", id="explicit-offline"),
+        pytest.param(
+            cli._HostHttpResult(status_code=404, body={"detail": "host not found"}),
+            "offline",
+            id="host-not-found",
+        ),
+        pytest.param(_TIMED_OUT, "unknown", id="timeout"),
+        pytest.param(_REFUSED, "unknown", id="remote-connect-error"),
+        pytest.param(_LOCAL_REFUSED, "offline", id="loopback-connect-refused"),
+        pytest.param(
+            cli._HostHttpResult(status_code=404, body={"detail": "Not Found"}),
+            "unknown",
+            id="generic-404",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=403, body={"detail": "forbidden"}),
+            "unknown",
+            id="auth-forbidden",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=503, body={"detail": "busy"}), "unknown", id="5xx"
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=500, body="<html>error</html>"),
+            "unknown",
+            id="5xx-html",
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=200, body="not json"), "unknown", id="unparseable"
+        ),
+        pytest.param(
+            cli._HostHttpResult(status_code=401, body={"detail": "unauthorized"}),
+            "unknown",
+            id="auth-rejected",
+        ),
+        pytest.param(None, "unknown", id="nothing-to-probe"),
+    ],
+)
+def test_host_status_state_classifies_probe_results(
+    result: cli._HostHttpResult | None, expected: str
+) -> None:
+    """Offline is the server's own answer or a loopback ``unreachable`` (local server refused).
+
+    Every other failure to get an answer is unknown.
+    """
+    assert cli._host_status_state(result) == expected
+
+
+def test_daemon_host_status_probe_timeout_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A timed-out request is reported as unknown, not offline (#17975)."""
+    import httpx
+
+    class _TimingOutClient:
+        def __init__(self, *_a: object, **_kw: object) -> None:
+            pass
+
+        def __enter__(self) -> _TimingOutClient:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def request(self, *_a: object, **_kw: object) -> object:
+            raise httpx.ReadTimeout("timed out")
+
+    monkeypatch.setattr(httpx, "Client", _TimingOutClient)
+    monkeypatch.setattr(cli, "_host_http_headers_cache", {})
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kw: {})
+    result = cli._daemon_host_status_probe(_online_record())
+    assert result is not None and result.status_code == 0
+    assert cli._host_status_state(result) == "unknown"
+
+
 def test_daemon_tunnel_recovers_returns_true_on_immediate_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When the host is already online, recovery returns without polling."""
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: True)
-
-    def _must_not_sleep(_s: float) -> None:
-        raise AssertionError("must not sleep when already online")
-
-    monkeypatch.setattr(cli.time, "sleep", _must_not_sleep)
+    clock, calls = _patch_probe_sequence(monkeypatch, [_ONLINE])
     assert cli._daemon_tunnel_recovers(_online_record()) is True
+    assert len(calls) == 1 and clock.sleeps == []
 
 
 def test_daemon_tunnel_recovers_false_when_never_online(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A persistently-offline host fails recovery within the grace window."""
-    monkeypatch.setattr(cli, "_daemon_host_online", lambda record, **_kw: False)
-    monkeypatch.setattr(cli.time, "sleep", lambda _s: None)
-    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=0.0) is False
+    """A host the server reports offline throughout the grace window fails recovery."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_OFFLINE])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is False
+    assert clock.now >= 105.0 and len(calls) > 1
+
+
+def test_daemon_tunnel_recovers_offline_then_online_within_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that reconnects inside the grace window is reused."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_OFFLINE, _OFFLINE, _ONLINE])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is True
+    assert len(calls) == 3 and clock.now < 105.0
+
+
+@pytest.mark.parametrize("result", [_TIMED_OUT, _REFUSED], ids=["timeout", "remote-connect-error"])
+def test_daemon_tunnel_recovers_unknown_status_keeps_daemon(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    result: cli._HostHttpResult,
+) -> None:
+    """A probe that gets no answer from the server must not condemn the daemon (#17975)."""
+    _patch_probe_sequence(monkeypatch, [_OFFLINE, result])
+    with caplog.at_level("WARNING", logger="omnigent.cli"):
+        assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is True
+    assert "host status unknown (no definitive answer from server); reusing daemon" in caplog.text
+
+
+def test_daemon_tunnel_recovers_false_when_local_server_refuses_throughout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loopback refusal held through the grace window means the local server is gone."""
+    clock, calls = _patch_probe_sequence(monkeypatch, [_LOCAL_REFUSED])
+    assert cli._daemon_tunnel_recovers(_online_record(), grace_s=5.0) is False
+    assert clock.now >= 105.0 and len(calls) > 1
+
+
+def _old_background_daemon(tmp_path: Path) -> None:
+    _write_daemon_registry_record(
+        tmp_path,
+        pid=4242,
+        target="local",
+        mode="local",
+        server_url=None,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1_000_000,
+        config_sig=cli.server_config_signature(),
+        resolved_server_url="http://127.0.0.1:8123",
+        host_id="host_abc",
+    )
+
+
+@pytest.mark.parametrize(
+    ("results", "expect_terminated"),
+    [
+        pytest.param([_TIMED_OUT], False, id="timeout-reused"),
+        pytest.param([_REFUSED], False, id="remote-connect-error-reused"),
+        pytest.param([_LOCAL_REFUSED], True, id="loopback-refused-through-grace-terminated"),
+        pytest.param([_OFFLINE], True, id="offline-through-grace-terminated"),
+        pytest.param([_OFFLINE, _OFFLINE, _ONLINE], False, id="offline-then-online-reused"),
+        pytest.param([_ONLINE], False, id="online-reused"),
+    ],
+)
+def test_ensure_host_daemon_reuse_by_host_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    results: list[cli._HostHttpResult],
+    expect_terminated: bool,
+) -> None:
+    """Only offline (including loopback unreachable) held through the grace window tears down."""
+    captured: dict[str, object] = {}
+    _patch_daemon_spawn(monkeypatch, tmp_path, captured)
+    _old_background_daemon(tmp_path)
+    monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
+    monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(cli.time, "time", lambda: 1_000_100.0)
+    _patch_probe_sequence(monkeypatch, results)
+    torn_down: list[str] = []
+    monkeypatch.setattr(
+        cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
+    )
+
+    _ensure_host_daemon(None)
+
+    if expect_terminated:
+        assert torn_down == ["host tunnel is offline"]
+        assert "args" in captured  # fresh daemon spawned
+    else:
+        assert torn_down == []
+        assert "args" not in captured  # existing daemon reused
 
 
 def test_ensure_backend_exits_clean_on_config_change(
@@ -2904,6 +3104,8 @@ def test_host_http_json_loopback_timeout_is_not_unreachable(
             raise httpx.ReadTimeout("timed out")
 
     monkeypatch.setattr(httpx, "Client", _TimingOutClient)
+    monkeypatch.setattr(cli, "_host_http_headers_cache", {})
+    monkeypatch.setattr("omnigent.chat._remote_headers", lambda **_kw: {})
 
     result = cli._host_http_json(
         base_url="http://127.0.0.1:6767",
