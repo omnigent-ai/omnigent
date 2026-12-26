@@ -408,6 +408,24 @@ and lets it fire on its own, so the actual create path (labels and all) runs for
 real. Standing up the missing precondition is part of reproducing the user's
 journey, not a workaround for it.
 
+**Never stop processes by command-line pattern in your own process namespace.**
+Your CLI and any sandbox launcher around it carry these instructions in their
+command lines, so a `pkill -f` or `pgrep -f` pattern matching a phrase here,
+such as `omnigent host`, also matches your agent. Product code does this:
+`DatabricksSandboxLauncher.start_host` first runs `pkill -f '[o]mnigent host'`.
+Before running product code through a local stand-in, such as a fake sandbox
+exec API, check which commands it executes. Run pattern kills in a separate PID
+namespace, such as the workflow's process-isolation lane when one is provided,
+or make the stand-in stop only processes it started, by exact PID, and disclose
+that substitution in `evidence`. If your turn fails with exit code 143 (SIGTERM)
+soon after you launched such a command, suspect that it killed your agent, but
+exit status and timing do not show who sent the signal: executor cleanup also
+sends SIGTERM. Corroborate it, for example with the stand-in's log of the
+pattern kill it ran and a `pgrep -f` with the same pattern that lists your own
+CLI or launcher. When the evidence confirms it, do not report an infrastructure
+outage; rerun the step isolated or with exact-PID stops. Otherwise report the
+cause as unresolved and cite what you checked.
+
 **Stamp each sub-symptom with the user-facing surface it shows on.** Alongside
 the verdict you will give each facet (Step 2), record where a user *sees* the
 failure: `web` (the web SPA), `terminal` (a TUI or shell pane rendered inside
