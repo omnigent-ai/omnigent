@@ -71,7 +71,7 @@ import {
   isComposerInput,
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
-import { ComposerMicButton } from "@/components/ComposerMicButton";
+import { ComposerMicButton, type ComposerMicButtonHandle } from "@/components/ComposerMicButton";
 import { FileMentionMenu } from "@/components/FileMentionMenu";
 import {
   BUILTIN_SLASH_COMMANDS,
@@ -1311,6 +1311,12 @@ function SideChatComposer({
     [activeTextId, composerKey, editText, reconcileVoiceEdits],
   );
   const dictation = useDictationInsert(activeText, setActiveText, textareaRef);
+  const micRef = useRef<ComposerMicButtonHandle>(null);
+  // A send ends any voice take, so later speech can't land in the next draft.
+  const endVoiceTake = () => {
+    dictation.commitPending();
+    micRef.current?.endTake();
+  };
   const composerEngine = useRequestedComposerEngine();
   // An engine switch replaces every input; keep the active one current even without focus.
   const rebindActiveInput = useCallback((target: ComposerTextTarget) => {
@@ -1599,6 +1605,7 @@ function SideChatComposer({
     };
     if (pending) {
       if (!canSend || starting || !onStart || refused()) return;
+      endVoiceTake();
       // Keep the text so a failed fork can be retried without re-typing.
       void onStart(serializeReplyDraft({ quotes, text: trimmed }));
       return;
@@ -1612,6 +1619,7 @@ function SideChatComposer({
     // A lone command token with skill discovery in flight has nothing to run
     // yet; only hold when the submission would route locally.
     if (routeLocally && slashCompletion.pendingCompletion) return;
+    endVoiceTake();
     const builtin = routeLocally
       ? matchSlashCommandInvocation(trimmed, Object.keys(sideChatBuiltins))
       : null;
@@ -1998,6 +2006,7 @@ function SideChatComposer({
               )}
               {gridComposer?.trailing}
               <ComposerMicButton
+                ref={micRef}
                 className="size-8 md:size-7"
                 disabled={!ready}
                 onVoiceStart={() => voiceEditsRef.current.clear()}
