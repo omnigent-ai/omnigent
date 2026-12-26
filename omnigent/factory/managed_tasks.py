@@ -4,26 +4,30 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from sqlalchemy.orm import Session
 
-from omnigent.factory.slack_trigger import (
-    _HEADER,
-    _HEADER_PREFIX,
-    _MAX_HEADER_CHARS,
-    factory_target,
-)
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
-#: ``managed_by`` kind for a rule-marked task whose ownership the server can't verify.
+#: ``managed_by`` kind for a marked task whose ownership the server can't verify.
 UNVERIFIED = "unverified"
-MANAGED_CONNECTION_MESSAGE = (
-    "This automation is managed by a connection. Use Connections to manage it."
-)
+_HEADER_PREFIX = "<!-- omnigent-trigger v1 "
+_HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+# A manager's header is under 500 characters; a longer one is never decoded.
+_MAX_HEADER_CHARS = 4096
+#: Each known provider, with how messages name its connection and the action that removes it.
+PROVIDERS = {
+    "slack": ("Slack link", "unlink"),
+    "jira": ("Jira connection", "disconnect"),
+    "linear": ("Linear connection", "disconnect"),
+    "github": ("GitHub connection", "disconnect"),
+    "pagerduty": ("PagerDuty connection", "disconnect"),
+}
 _logger = logging.getLogger(__name__)
 
 
@@ -32,6 +36,8 @@ class WatcherTarget:
     project_id: str
     connection_id: str
     kind: Literal["slack_binding", "connection_rule"]
+    # The header's provider when it fits the kind; not part of the document's key.
+    provider: str | None = field(default=None, compare=False)
 
 
 def watcher_target(prompt: str) -> WatcherTarget | None:
@@ -39,19 +45,25 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     if not prompt.startswith(_HEADER_PREFIX):
         return None
     end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
-    match = _HEADER.fullmatch(prompt, 0, end + 1) if end >= 0 else None
+    if end < 0:
+        if len(prompt) >= _MAX_HEADER_CHARS:
+            # Debug only: an ordinary trigger with long instructions is read on every poll.
+            _logger.debug("Ignoring a watcher header longer than %d characters", _MAX_HEADER_CHARS)
+        return None
+    match = _HEADER.fullmatch(prompt, 0, end + 1)
     if match is None:
         return None
     try:
         config = json.loads(match[1])
-    except ValueError:
+    except (ValueError, TypeError):
         return None
     if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
         return None
+    source = config.get("source")
     project = target.get("projectId")
     binding, rule = target.get("bindingId"), target.get("ruleId")
     if binding is not None:
-        if config.get("source") != "slack":
+        if source != "slack":
             return None
         connection, kind = binding, "slack_binding"
     else:
@@ -63,7 +75,10 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
         return None
     if parse_id(project) != project or parse_id(connection) != connection:
         return None
-    return WatcherTarget(project, connection, kind)
+    provider = source if isinstance(source, str) and source in PROVIDERS else None
+    if kind == "connection_rule" and provider == "slack":
+        provider = None  # Slack watchers are links, never rules.
+    return WatcherTarget(project, connection, kind, provider)
 
 
 def management_documents(
@@ -112,32 +127,23 @@ def managed_run_problem(
         )
     ):
         return None
-    return managed_task_message(ownership)
+    return managed_task_message(ownership["provider"])
 
 
-def managed_task_message(managed_by: dict[str, Any]) -> str:
-    """Return the Connections action appropriate to this watcher's provider."""
-    if managed_by["kind"] == "slack_binding":
-        return (
-            "This automation is run by the project's Slack link. "
-            "Use Connections to pause, resume, repair or unlink it."
-        )
-    provider = {"jira": "Jira", "linear": "Linear", "github": "GitHub", "pagerduty": "PagerDuty"}[
-        managed_by["provider"]
-    ]
+def managed_task_message(provider: str | None) -> str:
+    """Name the connection that runs a watcher, and the Connections actions for it."""
+    if provider not in PROVIDERS:
+        return "This automation is managed by a connection. Use Connections to manage it."
+    connection, remove = PROVIDERS[provider]
     return (
-        f"This automation is run by the project's {provider} connection. "
-        "Use Connections to pause, resume, repair or disconnect it."
+        f"This automation is run by the project's {connection}. "
+        f"Use Connections to pause, resume, repair or {remove} it."
     )
 
 
-def unverified_rule_watchers(tasks: list[Any]) -> dict[str, dict[str, Any]]:
-    """Rule-marked tasks whose ownership wasn't read; the guard refuses changes to them."""
-    return {
-        task.id: {"kind": UNVERIFIED}
-        for task in tasks
-        if (target := watcher_target(task.prompt)) is not None and target.kind == "connection_rule"
-    }
+def unverified_watchers(tasks: list[Any]) -> dict[str, dict[str, Any]]:
+    """Marked tasks whose ownership wasn't read; the guard refuses changes to them."""
+    return {task.id: {"kind": UNVERIFIED} for task in tasks if watcher_target(task.prompt)}
 
 
 def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:
@@ -157,7 +163,7 @@ def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str,
     if not selected:
         return {}
     if not factory.beta_ready():
-        return unverified_rule_watchers(selected)
+        return unverified_watchers(selected)
     from omnigent.factory.beta.watcher_ownership import resolve_managed_tasks
 
     return resolve_managed_tasks(factory, selected)
@@ -166,32 +172,29 @@ def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str,
 def managed_task_header_message(prompt: str, operation: str) -> str | None:
     """Keep marked watchers private even when their owning document is unavailable."""
     target = watcher_target(prompt)
-    if target is None:
-        return None
+    return None if target is None else _header_message(target, operation)
+
+
+def _header_message(target: WatcherTarget, operation: str) -> str:
+    """The share or clone refusal for a marked watcher, read from its header alone."""
     if target.kind == "slack_binding":
         return (
             "Slack managers must remain private"
             if operation == "share"
             else "Slack managers cannot be cloned"
         )
-    end = prompt.find("\n", 0, _MAX_HEADER_CHARS)
-    match = _HEADER.fullmatch(prompt, 0, end + 1)
-    assert match is not None
-    source = json.loads(match[1]).get("source")
-    if isinstance(source, str) and source in ("jira", "linear", "github", "pagerduty"):
-        return managed_task_message({"kind": target.kind, "provider": source})
-    return MANAGED_CONNECTION_MESSAGE
+    return managed_task_message(target.provider)
 
 
 def manager_ownership_policy(_request: Any, task: Any, operation: str) -> None:
     """Keep marked watchers private and prevent independent clones."""
     from omnigent.errors import ErrorCode, OmnigentError
 
-    message = managed_task_header_message(task.prompt, operation)
-    if message is None:
+    target = watcher_target(task.prompt)
+    if target is None:
         return
-    if factory_target(task.prompt) is not None:
+    if target.kind == "slack_binding":
         code = ErrorCode.FORBIDDEN if operation == "share" else ErrorCode.INVALID_INPUT
     else:
         code = ErrorCode.CONFLICT
-    raise OmnigentError(message, code=code)
+    raise OmnigentError(_header_message(target, operation), code=code)

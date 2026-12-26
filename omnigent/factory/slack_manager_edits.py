@@ -1,4 +1,4 @@
-"""Server guards for automations owned by a Factory Slack link."""
+"""Server guards for automations owned by a Factory connection."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.managed_tasks import (
-    MANAGED_CONNECTION_MESSAGE,
     UNVERIFIED,
     managed_run_problem,
     managed_task_message,
@@ -28,12 +27,6 @@ if TYPE_CHECKING:
     from omnigent.entities import ScheduledTask
 
 
-WATCHER_SETTINGS_MESSAGE = (
-    "This automation is run by the project's Slack link. "
-    "Use Connections to pause, resume, repair or unlink it."
-)
-
-
 def manager_mutation_guard(
     request: Request, task: ScheduledTask, action: str
 ) -> Callable[[ScheduledTask], None] | None:
@@ -52,7 +45,7 @@ def manager_mutation_guard(
             return None
 
         if not factory.beta_ready():
-            raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+            raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT)
 
         from omnigent.factory.beta.watcher_ownership import OWNERSHIP_READ_ERRORS
 
@@ -61,7 +54,7 @@ def manager_mutation_guard(
             project = runtime.project(marker.project_id, refresh_gate=False)
             opted_in = project is not None and factory_enabled(project.config)
         except OWNERSHIP_READ_ERRORS as error:
-            raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
+            raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT) from error
 
         def rule_guard(current: ScheduledTask) -> None:
             if current.prompt != task.prompt or current.user_id != task.user_id:
@@ -69,7 +62,7 @@ def manager_mutation_guard(
             if not runtime.may_be_enabled() or not runtime.enabled_for(current.user_id):
                 return
             if not runtime.beta_ready():
-                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+                raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT)
             try:
                 with runtime.beta._session("resolve_managed_automation") as session:
                     documents = management_documents(session, [(current.id, current.prompt)])
@@ -77,15 +70,15 @@ def manager_mutation_guard(
                         session, [(current.id, current.prompt)], documents=documents
                     ).get(current.id)
             except OWNERSHIP_READ_ERRORS as error:
-                raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT) from error
+                raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT) from error
             payload = documents.get(marker)
             if ownership is not None:
                 if ownership["kind"] == UNVERIFIED:
-                    raise OmnigentError(MANAGED_CONNECTION_MESSAGE, code=ErrorCode.CONFLICT)
+                    raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT)
                 problem = (
                     managed_run_problem(ownership, payload, current.id, opted_in)
                     if action == "run"
-                    else managed_task_message(ownership)
+                    else managed_task_message(ownership["provider"])
                 )
                 if problem is not None:
                     raise OmnigentError(problem, code=ErrorCode.CONFLICT)
@@ -109,10 +102,12 @@ def manager_mutation_guard(
         if not factory.may_be_enabled() or not factory.enabled_for(current.user_id):
             return
         if action == "run" and not opted_in:
-            raise OmnigentError(WATCHER_SETTINGS_MESSAGE, code=ErrorCode.CONFLICT)
+            raise OmnigentError(managed_task_message("slack"), code=ErrorCode.CONFLICT)
         policy = factory.slack_manager_mutation_problem
         problem = (
-            policy(current, target, action) if policy is not None else WATCHER_SETTINGS_MESSAGE
+            policy(current, target, action)
+            if policy is not None
+            else managed_task_message("slack")
         )
         if problem is not None:
             raise OmnigentError(problem, code=ErrorCode.CONFLICT)

@@ -11,16 +11,13 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine, LargeBinary, event, literal, update
+from sqlalchemy import Engine, event
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
     get_envelope_cipher,
     set_envelope_cipher,
 )
-from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     ConnectionAccountRef,
@@ -29,17 +26,17 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.managed_tasks import (
-    MANAGED_CONNECTION_MESSAGE,
     MAX_MANAGED_LOOKUPS,
+    managed_task_message,
     manager_ownership_policy,
     request_managed_tasks,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE, manager_mutation_guard
+from omnigent.factory.slack_manager_edits import manager_mutation_guard
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
@@ -51,7 +48,7 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import opt_in_runtime
+from tests.factory._beta_helpers import _damage, opt_in_runtime
 
 UNVERIFIED_OWNER = {"kind": "unverified"}
 
@@ -131,7 +128,7 @@ def _owned(
     )
     display = {"jira": "Jira", "linear": "Linear", "github": "GitHub", "pagerduty": "PagerDuty"}
     message = (
-        WATCHER_SETTINGS_MESSAGE
+        managed_task_message("slack")
         if provider == "slack"
         else f"This automation is run by the project's {display[provider]} connection. "
         "Use Connections to pause, resume, repair or disconnect it."
@@ -221,6 +218,7 @@ def test_rule_revisions_do_not_change_watcher_generation(
 @pytest.mark.parametrize(
     ("provider", "document_state"),
     [(provider, "readable") for provider in ("slack", "jira", "linear", "github", "pagerduty")]
+    + [("slack", "damaged")]
     + [
         ("jira", state)
         for state in (
@@ -242,17 +240,7 @@ def test_owned_watcher_refuses_mutations(
     request, project, beta, tasks, permissions = connections
     task, expected = _owned(connections, provider, watcher)
     if document_state == "damaged":
-        with get_or_create_engine(db_uri).begin() as connection:
-            connection.execute(
-                update(SqlBetaFactoryDoc)
-                .where(
-                    SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
-                    SqlBetaFactoryDoc.project_id == project,
-                    SqlBetaFactoryDoc.kind == DOC_KINDS["connection_rule"].code,
-                    SqlBetaFactoryDoc.doc_key == expected["connection_id"].encode(),
-                )
-                .values(payload=literal(b"damaged", type_=LargeBinary))
-            )
+        _damage(db_uri, project, expected["kind"])
     elif document_state != "readable":
         document = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
         assert document is not None
@@ -282,10 +270,10 @@ def test_owned_watcher_refuses_mutations(
         assert not any(is_write_statement(sql) for sql in statements)
         if action not in ("clone", "share"):
             assert refused.value.code == "conflict"
-            if document_state != "readable":
-                assert refused.value.message == MANAGED_CONNECTION_MESSAGE
-            elif provider == "slack":
-                assert refused.value.message == WATCHER_SETTINGS_MESSAGE
+            if provider == "slack":
+                assert refused.value.message == managed_task_message("slack")
+            elif document_state != "readable":
+                assert refused.value.message == managed_task_message(None)
             else:
                 display = {
                     "jira": "Jira",
@@ -302,7 +290,7 @@ def test_owned_watcher_refuses_mutations(
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
-    # An unreadable rule may still name this task, so its ownership is unverified.
+    # An unreadable document may still name this task, so its ownership is unverified.
     assert request_managed_tasks(request, [task]) == (
         {task.id: expected} if document_state == "readable" else {task.id: UNVERIFIED_OWNER}
     )
@@ -391,7 +379,7 @@ def test_watcher_run_requires_active_current_ownership(
         expected_problem = refused.value.message
         assert refused.value.code == "conflict"
         if provider == "slack":
-            assert refused.value.message == WATCHER_SETTINGS_MESSAGE
+            assert refused.value.message == managed_task_message("slack")
         else:
             assert "connection. Use Connections" in refused.value.message
     assert tasks.get(task.id) == task
@@ -641,18 +629,18 @@ def test_managed_watcher_lock_with_hidden_connections(
                         manager_mutation_guard(request, task, action)
                     assert refused.value.code == "conflict"
                     assert refused.value.message == (
-                        WATCHER_SETTINGS_MESSAGE
+                        managed_task_message("slack")
                         if provider == "slack"
-                        else MANAGED_CONNECTION_MESSAGE
+                        else managed_task_message(None)
                     )
                 if locked_guard is not None:
                     with pytest.raises(OmnigentError) as refused:
                         locked_guard(task)
                     assert refused.value.code == "conflict"
                     assert refused.value.message == (
-                        WATCHER_SETTINGS_MESSAGE
+                        managed_task_message("slack")
                         if provider == "slack"
-                        else MANAGED_CONNECTION_MESSAGE
+                        else managed_task_message(None)
                     )
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in refused_statements)
@@ -664,7 +652,7 @@ def test_managed_watcher_lock_with_hidden_connections(
                 "pagerduty": "PagerDuty",
             }
             message = (
-                WATCHER_SETTINGS_MESSAGE
+                managed_task_message("slack")
                 if provider == "slack"
                 else f"This automation is run by the project's {display[provider]} connection. "
                 "Use Connections to pause, resume, repair or disconnect it."
@@ -684,7 +672,7 @@ def test_managed_watcher_lock_with_hidden_connections(
             assert managed == {}
             assert not [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
         elif gate in ("cipher-unavailable", "beta-not-ready"):
-            assert managed == ({} if provider == "slack" else {task.id: UNVERIFIED_OWNER})
+            assert managed == {task.id: UNVERIFIED_OWNER}
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in statements)
         else:

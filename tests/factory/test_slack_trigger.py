@@ -25,7 +25,7 @@ def test_an_oversized_trigger_header_is_not_decoded(monkeypatch: pytest.MonkeyPa
         decoded.append(text)
         return real_loads(text, *args, **kwargs)
 
-    monkeypatch.setattr(slack_trigger.json, "loads", loads)
+    monkeypatch.setattr(json, "loads", loads)
 
     assert slack_trigger.factory_target(manager) == (project_id, binding_id)
     decoded.clear()
