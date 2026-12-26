@@ -2132,7 +2132,7 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     :param reasoning_effort: Optional per-session reasoning-effort
         hint. Accepted metadata values are ``"none"``,
         ``"minimal"``, ``"low"``, ``"medium"``, ``"high"``,
-        ``"xhigh"``, ``"max"``, and ``"ultra"``. Provider-specific support is
+        ``"xhigh"``, ``"max"``, ``"ultra"``, and ``"persistent"``. Provider-specific support is
         validated when a turn executes. ``None`` means use the agent
         default.
     :param model_override: Optional per-session LLM model override, e.g.
