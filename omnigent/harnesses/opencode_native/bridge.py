@@ -355,6 +355,8 @@ class OpenCodeNativeBridgeState:
     workspace: str | None = None
     last_event_id: str | None = None
     last_applied_model: str | None = None
+    server_pid: int | None = None
+    server_start_id: str | None = None
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -805,14 +807,8 @@ def state_path(bridge_dir: Path) -> Path:
     return bridge_dir / _STATE_FILE
 
 
-def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
-    """
-    Persist shared native OpenCode state atomically.
-
-    :param bridge_dir: Native OpenCode bridge directory.
-    :param state: State payload to persist.
-    :returns: None.
-    """
+def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
+    """Persist ``state.json`` atomically while caller holds ``bridge_dir_preparation_lock``."""
     bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = state_path(bridge_dir)
     fd, tmp_name = tempfile.mkstemp(prefix=f"{_STATE_FILE}.", dir=str(bridge_dir))
@@ -833,6 +829,8 @@ def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> No
                     "workspace": state.workspace,
                     "last_event_id": state.last_event_id,
                     "last_applied_model": state.last_applied_model,
+                    "server_pid": state.server_pid,
+                    "server_start_id": state.server_start_id,
                 },
                 handle,
                 sort_keys=True,
@@ -844,23 +842,38 @@ def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> No
             os.unlink(tmp_name)
 
 
+def write_bridge_state(bridge_dir: Path, state: OpenCodeNativeBridgeState) -> None:
+    """
+    Persist shared native OpenCode state atomically under the cross-process bridge lock.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param state: State payload to persist.
+    :returns: None.
+    """
+    bridge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        _write_bridge_state_unlocked(bridge_dir, state)
+
+
 def clear_bridge_state(bridge_dir: Path) -> None:
     """
     Remove stale native OpenCode runtime state for a bridge directory.
 
     New server launches reuse the same bridge directory for a conversation
     id, but the old ``state.json`` may point at a server URL from a
-    previous process. Clear it before starting the new server so web
-    message forwarding waits for the new launch to publish its current URL
-    and session instead of injecting into stale state.
+    previous process. Clear it under the cross-process bridge lock so an
+    in-flight state update cannot recreate ``state.json`` after a clear.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: None.
     """
-    try:
-        state_path(bridge_dir).unlink()
-    except FileNotFoundError:
+    if not bridge_dir.is_dir():
         return
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        try:
+            state_path(bridge_dir).unlink()
+        except FileNotFoundError:
+            return
 
 
 def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
@@ -896,6 +909,12 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         value = raw.get(key)
         return value if isinstance(value, str) and value else None
 
+    raw_pid = raw.get("server_pid")
+    server_pid = (
+        raw_pid
+        if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+        else None
+    )
     status = raw.get("status")
     return OpenCodeNativeBridgeState(
         session_id=session_id,
@@ -910,6 +929,8 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         workspace=_opt_str("workspace"),
         last_event_id=_opt_str("last_event_id"),
         last_applied_model=_opt_str("last_applied_model"),
+        server_pid=server_pid,
+        server_start_id=_opt_str("server_start_id"),
     )
 
 
@@ -928,19 +949,22 @@ def update_active_message_id(
         leaves the existing status untouched.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return
     import dataclasses
 
-    write_bridge_state(
-        bridge_dir,
-        dataclasses.replace(
-            state,
-            active_message_id=active_message_id,
-            status=status if status is not None else state.status,
-        ),
-    )
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir,
+            dataclasses.replace(
+                state,
+                active_message_id=active_message_id,
+                status=status if status is not None else state.status,
+            ),
+        )
 
 
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
@@ -951,12 +975,17 @@ def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     :param last_event_id: Last SSE event id, e.g. ``"evt_..."``.
     :returns: None.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return
     import dataclasses
 
-    write_bridge_state(bridge_dir, dataclasses.replace(state, last_event_id=last_event_id))
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, last_event_id=last_event_id)
+        )
 
 
 def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
@@ -975,14 +1004,19 @@ def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present (server not launched yet).
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return False
     import dataclasses
 
-    normalized = model_override.strip() if isinstance(model_override, str) else None
-    write_bridge_state(bridge_dir, dataclasses.replace(state, model_override=normalized or None))
-    return True
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        normalized = model_override.strip() if isinstance(model_override, str) else None
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, model_override=normalized or None)
+        )
+        return True
 
 
 def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
@@ -995,16 +1029,19 @@ def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
     :returns: ``True`` when the state existed and was updated, ``False`` when
         no bridge state is present.
     """
-    state = read_bridge_state(bridge_dir)
-    if state is None:
+    if not bridge_dir.is_dir():
         return False
     import dataclasses
 
-    normalized = model.strip() if isinstance(model, str) else None
-    write_bridge_state(
-        bridge_dir, dataclasses.replace(state, last_applied_model=normalized or None)
-    )
-    return True
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        normalized = model.strip() if isinstance(model, str) else None
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, last_applied_model=normalized or None)
+        )
+        return True
 
 
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
