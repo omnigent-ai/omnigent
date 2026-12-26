@@ -6794,30 +6794,147 @@ def create_app(
                 )
         return _HostOfflineHold(outcome, mid_turn_sessions, owners)
 
+    # Every relay of a dropped runner reaches its grace deadline together and asks
+    # the probe below. They share its reads: one batched binding read for their
+    # sessions, and one read per host or sub-agent parent, each only while in flight.
+    from omnigent.server.relay_host_probe import InflightBatch, InflightShare
+
+    _relay_probe_bindings = InflightBatch(
+        lambda ids: conversation_store.get_session_connectivity(ids)
+    )
+    _relay_probe_shared: InflightShare[tuple[object, ...]] = InflightShare()
+
+    async def _relay_routing_host(
+        scope: tuple[object, ...],
+        session_id: str,
+        conv: "Conversation | None",
+        side_chat: bool | None,
+    ) -> str | None:
+        """The routing host of a relayed session that has no host binding of its own.
+
+        :param side_chat: Whether the session's binding read found it a side chat;
+            ``None`` when that read did not cover it.
+        """
+        from omnigent.server.routes._sessions.common import _runner_relay_tasks
+
+        if conv is None:
+            handle = _runner_relay_tasks.get(session_id)
+            snapshot = handle.status_snapshot if handle is not None else None
+            # Kind and parent never change. Only sub-agents and side chats route
+            # through other sessions; a sub-agent's parent is shared by its siblings.
+            if snapshot is not None and snapshot.kind != "sub_agent" and side_chat is False:
+                return None
+            if (
+                snapshot is not None
+                and snapshot.kind == "sub_agent"
+                and snapshot.parent_conversation_id is not None
+                and snapshot.root_conversation_id is not None
+            ):
+                from omnigent.entities import Conversation as _Conversation
+                from omnigent.runner.routing import routing_host_id
+
+                # The sub-agent's own walk, from the fields it reads: siblings with the
+                # same parent and root walk the same ancestors with the same budget.
+                walk_from = _Conversation(
+                    id=session_id,
+                    created_at=0,
+                    updated_at=0,
+                    root_conversation_id=snapshot.root_conversation_id,
+                    kind="sub_agent",
+                    parent_conversation_id=snapshot.parent_conversation_id,
+                    runner_id=snapshot.runner_id,
+                )
+                try:
+                    return await _relay_probe_shared.run(
+                        (
+                            "route",
+                            *scope,
+                            snapshot.parent_conversation_id,
+                            snapshot.root_conversation_id,
+                        ),
+                        lambda: asyncio.to_thread(routing_host_id, walk_from, conversation_store),
+                    )
+                except Exception:  # noqa: BLE001 — retried below on the session's own row
+                    pass
+            try:
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before
+                return None
+            if conv is None:
+                return None
+        return await _routing_host_id([conv])
+
     async def _relay_turn_held_for_host(runner_id: str, session_id: str) -> bool:
-        """Whether host recovery owns the lost relay's outcome."""
+        """Whether host recovery owns the lost relay's outcome.
+
+        Reads the session's binding in a batch shared with the outage's other
+        relays, not its full conversation row. The full row is read only
+        when the batch lacks the session, when its host recovers interrupted
+        sessions, or to route a side chat through its source.
+        """
+        from omnigent.db.db_models import current_workspace_id
+        from omnigent.debug_logging import current_user_id
         from omnigent.server.routes._sessions.orchestration import _host_recovery_owns_turn
 
         task = _disconnect_grace_tasks.get(runner_id)
         if (task is None or task.done()) and host_session_recoverer is None:
             return False
+        # Shared reads never cross a workspace or a caller.
+        scope = (current_workspace_id(), current_user_id())
+        conv: Conversation | None = None
+        side_chat: bool | None = None
         try:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            try:
+                binding = await _relay_probe_bindings.get(scope, session_id)
+            except Exception:  # noqa: BLE001 — the full read below decides
+                binding = None
+            if binding is None:
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if conv is None:
+                    return False
+                host_id = conv.host_id
+            else:
+                host_id, side_chat = binding.host_id, binding.side_chat
+            recoverer = host_session_recoverer
             if (
-                conv is not None
-                and host_session_recoverer is not None
-                and await asyncio.to_thread(host_session_recoverer.enabled, conv.host_id)
-            ):
-                recovery = await asyncio.to_thread(
-                    conversation_store.get_session_recovery, session_id
+                recoverer is not None
+                and host_id is not None
+                and await _relay_probe_shared.run(
+                    ("recovery", *scope, host_id),
+                    lambda: asyncio.to_thread(recoverer.enabled, host_id),
                 )
-                if _host_recovery_owns_turn(recovery, conv):
-                    return True
+            ):
+                # Recovery decides from the session's own row and recovery record.
+                if conv is None:
+                    conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if conv is None:
+                    return False
+                if conv.host_id == host_id or await asyncio.to_thread(
+                    recoverer.enabled, conv.host_id
+                ):
+                    recovery = await asyncio.to_thread(
+                        conversation_store.get_session_recovery, session_id
+                    )
+                    if _host_recovery_owns_turn(recovery, conv):
+                        return True
+                host_id = conv.host_id
         except Exception:  # noqa: BLE001 — unreadable: the relay fails the turn as before
             return False
         if task is None or task.done():
             return False
-        return conv is not None and await _host_offline(await _routing_host_id([conv])) is True
+        routing = (
+            host_id
+            if host_id is not None
+            else await _relay_routing_host(scope, session_id, conv, side_chat)
+        )
+        if routing is None:
+            return False
+        return (
+            await _relay_probe_shared.run(
+                ("offline", *scope, routing), lambda: _host_offline(routing)
+            )
+            is True
+        )
 
     set_relay_host_offline_probe(_relay_turn_held_for_host)
 

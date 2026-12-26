@@ -13645,6 +13645,7 @@ def _ensure_runner_relay(
             host_id=conversation.host_id,
             updated_at=conversation.updated_at,
             parent_owned=is_parent_owned_subagent(conversation),
+            root_conversation_id=conversation.root_conversation_id,
         )
         if conversation is not None
         and conversation.id == session_id

@@ -1013,6 +1013,8 @@ class _RelayStatusSnapshot:
     updated_at: int
     # Mirrors an in-process sub-agent whose native parent owns its turn.
     parent_owned: bool = False
+    # Never changes; a sub-agent's routing walk falls back to it.
+    root_conversation_id: str | None = None
 
 
 @dataclass
