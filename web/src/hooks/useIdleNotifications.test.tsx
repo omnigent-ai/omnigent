@@ -17,6 +17,25 @@ vi.mock("@/hooks/useSidebarData", () => ({
 }));
 import { cleanup, renderHook, act } from "@testing-library/react";
 
+// The tab's desktop-app hand-off state, set directly instead of reaching a real app.
+const desktopHandoff = vi.hoisted(() => ({
+  conversation: null as string | null,
+  listeners: new Set<() => void>(),
+}));
+vi.mock("@/lib/desktopAppHandoff", () => ({
+  handedOverConversationId: () => desktopHandoff.conversation,
+  subscribeToDesktopAppHandoff: (listener: () => void) => {
+    desktopHandoff.listeners.add(listener);
+    return () => desktopHandoff.listeners.delete(listener);
+  },
+}));
+function setHandedOver(conversationId: string | null): void {
+  act(() => {
+    desktopHandoff.conversation = conversationId;
+    for (const listener of desktopHandoff.listeners) listener();
+  });
+}
+
 const navigateMock = vi.fn();
 // The hook consumes `useNavigate` from the routing IoC seam (@/lib/routing),
 // not react-router-dom directly, so mock the seam. Mocking react-router-dom
@@ -167,6 +186,7 @@ function setWindowFocused(focused: boolean): void {
 
 beforeEach(() => {
   serverRowsOverride.rows = undefined;
+  desktopHandoff.conversation = null;
   // Fake only the timers the settle uses, leaving Date/microtasks/etc. real so
   // React's act scheduling and the preview promise keep working.
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -1497,4 +1517,58 @@ it("cancels a deferred notification when its scope leaves the loaded rows", asyn
   expect(showMock).not.toHaveBeenCalled();
   expect(fetchPreviewMock).not.toHaveBeenCalled();
   expect(setBadgeMock).toHaveBeenLastCalledWith(0);
+});
+
+describe("useIdleNotifications after a desktop-app hand-off", () => {
+  it("does not notify while the tab shows the hand-off page", async () => {
+    setHandedOver("x");
+    setConversations([conv("a", "running"), conv("b", "idle")]);
+    const { rerender } = renderHook(() => useIdleNotifications("x"));
+    setConversations([conv("a", "idle"), conv("b", "idle", 1)]);
+    rerender();
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("drops a turn-end that was settling when the hand-off happened", async () => {
+    setConversations([conv("a", "running")]);
+    const { rerender } = renderHook(() => useIdleNotifications("x"));
+    setConversations([conv("a", "idle")]);
+    rerender();
+    setHandedOver("x");
+    await settle();
+    expect(showMock).not.toHaveBeenCalled();
+  });
+
+  it("notifies again once the user chooses the browser", async () => {
+    setHandedOver("x");
+    setConversations([conv("a", "running"), conv("b", "running")]);
+    const { rerender } = renderHook(() => useIdleNotifications("x"));
+    setConversations([conv("a", "idle"), conv("b", "running")]);
+    rerender();
+    await settle();
+    setHandedOver(null);
+    setConversations([conv("a", "idle"), conv("b", "idle")]);
+    rerender();
+    await settle();
+    // Only b, which finished after the user came back; a's earlier finish stays quiet.
+    expect(showMock).toHaveBeenCalledOnce();
+    expect(showMock.mock.calls[0][0]).toMatchObject({ title: "b" });
+  });
+
+  it("does not ask for permission from a click on the hand-off page", () => {
+    getPermMock.mockReturnValue("default");
+    setHandedOver("x");
+    renderHook(() => useIdleNotifications("x"));
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).not.toHaveBeenCalled();
+
+    setHandedOver(null);
+    act(() => {
+      window.dispatchEvent(new Event("pointerdown"));
+    });
+    expect(requestPermMock).toHaveBeenCalledOnce();
+  });
 });
