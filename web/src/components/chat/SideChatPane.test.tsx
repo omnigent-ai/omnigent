@@ -202,7 +202,7 @@ const renderPane = (ui: ReactNode) =>
     ),
   });
 
-/** The child's sent user message, as the transcript shows it for "Edit and resend". */
+/** The child's sent user message, as the transcript shows it for "Copy to composer". */
 function seedSentMessage(text = "Why did this build fail?") {
   conversationRegistry.acquire(childId).setState({
     sessionStatus: "idle",
@@ -331,7 +331,7 @@ describe("editing a sent side-chat message", () => {
     });
     renderPane(<SideChatPane childId={childId} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
 
     const input = screen.getByTestId("side-chat-input");
     await waitFor(() => expect(input).toHaveValue(withMention));
@@ -353,7 +353,7 @@ describe("editing a sent side-chat message", () => {
     useChatStore.setState({ sideChatComposers: { [childId]: draft } });
     renderPane(<SideChatPane childId={childId} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",
@@ -363,7 +363,7 @@ describe("editing a sent side-chat message", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(useChatStore.getState().sideChatComposers[childId]?.quotes).toEqual(draft.quotes);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     const dialog = await screen.findByRole("dialog", { name: "Replace your draft?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace draft" }));
 
@@ -378,7 +378,7 @@ describe("editing a sent side-chat message", () => {
     seedSentMessage();
     renderPane(<SideChatPane childId={childId} readOnly />);
     expect(screen.getByText("Why did this build fail?")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
   });
 });
 
@@ -2250,7 +2250,7 @@ describe("grid cell composer shares its session's draft", () => {
     seedCell("Old draft");
     gridCell();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",
@@ -2277,7 +2277,7 @@ describe("grid cell composer shares its session's draft", () => {
     });
     gridCell();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",

@@ -555,14 +555,14 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
   for editing remain drafts.
-- `edit-sent-message`: Edit and resend (pencil) on your own sent message copies
+- `edit-sent-message`: Copy to composer (arrow) on your own sent message copies
   its text and "@"-mentions into that pane's composer; attachments stay with the
   original message, which the agent already has. The transcript is unchanged.
-  Sending is a new message, steered or queued like any mid-turn send, and Edit
+  Sending is a new message, steered or queued like any mid-turn send, and copying
   never stops the agent. A non-empty draft asks "Replace your draft?" first.
-  Side chats and writable sub-agent Workspace tabs edit into their own composer,
+  Side chats and writable sub-agent Workspace tabs copy into their own composer,
   where "@"-mentions return as attachment markers. A grid session pane edits its
-  session's shared draft, where "@"-mentions return as tokens. Edit
+  session's shared draft, where "@"-mentions return as tokens. The button
   is hidden on messages the server hasn't accepted yet, messages with no text,
   other contributors' messages (shared session or not), and read-only composers.
 - `delivered-send-recovery`: a sent message stays out of the composer when its
@@ -721,7 +721,7 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - While the agent is working, type a message and press ⌘⌥↵ (Ctrl+Alt+↵): the
   turn stops and the message is answered next. Or click the zap button on a
   queued message to do the same with it.
-- Hover one of your sent messages and click Edit and resend (pencil) to copy
+- Hover one of your sent messages and click Copy to composer (arrow) to copy
   its text into the message box, revise, and send it as a new message.
   Attachments stay on the original message.
 - With the in-session message box empty, press Up to recall a previous prompt
@@ -959,7 +959,7 @@ pill; later selections apply on the next turn. For other supported harnesses,
 open the side-chat model pill to choose model/effort before or after its
 first message. Follow the **Side-chat settings** recipe in [Sessions](sessions.md)
 for draft persistence and parent-isolation checks. The microphone beside
-**Ask a side question...** starts dictation. Edit and resend (pencil) on a sent
+**Ask a side question...** starts dictation. Copy to composer (arrow) on a sent
 side-chat message loads it into that side chat's composer, not the main one.
 
 **Grid cell** (desktop session grids, see [Sessions](sessions.md)): each cell's
