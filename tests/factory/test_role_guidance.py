@@ -430,8 +430,7 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
-    assert "edit-shared session cannot create independent helper sessions" in text
-    assert "including with `same_host`" in text
+    assert "edit-shared" not in text
     assert "use supported native subagents within existing authority" in text
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
