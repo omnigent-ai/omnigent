@@ -117,16 +117,35 @@ export function FactoryHarnessLabel({
   if (!label) return null;
   return (
     <span className="inline-flex min-w-0 items-center gap-1" title={label}>
-      <ComposerAgentIcon
-        agent={{
-          name: nativeCodingAgentForAvailableAgent(agent)?.agentName ?? "",
-          harness: agent.harness,
-        }}
-        className="size-3.5"
-      />
+      <FactoryHarnessIcon agent={agent} className="size-3.5 shrink-0" />
       <span className="truncate">{label}</span>
     </span>
   );
+}
+
+export function FactoryHarnessIcon({
+  agent,
+  className,
+}: {
+  agent: { name: string; harness: string | null };
+  className?: string;
+}) {
+  return (
+    <ComposerAgentIcon
+      agent={{
+        name: nativeCodingAgentForAvailableAgent(agent)?.agentName ?? "",
+        harness: agent.harness,
+      }}
+      className={className}
+    />
+  );
+}
+
+export function useCachedFactoryHarness(sessionId: string | null) {
+  const session = useCachedFactorySession(sessionId);
+  const agent = factorySessionHarness(session);
+  const label = agent ? harnessDisplayName(agent.harness, agent.name) : null;
+  return agent && label ? { agent, label } : null;
 }
 
 /** Agent settings keep custom names, even when their harness is a native product. */
@@ -150,16 +169,16 @@ export function FactoryCachedHarnessLabel({
   hideIfName?: string;
   textOnly?: boolean;
 }) {
-  const session = useCachedFactorySession(sessionId);
-  const agent = factorySessionHarness(session);
-  if (!agent) return null;
-  const label = harnessDisplayName(agent.harness, agent.name);
+  const harness = useCachedFactoryHarness(sessionId);
+  if (!harness) return null;
+  const { agent, label } = harness;
   if (label === hideIfName) return null;
   if (textOnly) return label;
   return (
     <span className="inline-flex min-w-0 items-center gap-1">
       <FactoryHarnessLabel agent={agent} />
-      {working && <span>working</span>}
+      {/* A narrow card shortens the harness name before the word "working". */}
+      {working && <span className="shrink-0">working</span>}
     </span>
   );
 }

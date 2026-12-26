@@ -1904,6 +1904,49 @@ async def test_external_session_superseded_publishes_redirect_event(
     assert event["reason"] == "clear"
 
 
+async def test_external_session_superseded_carries_the_reason(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native ``/rewind`` reports its reason so clients can tell it from ``/clear``."""
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {
+                "target_conversation_id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "reason": "rewind",
+            },
+        },
+    )
+    assert resp.status_code in (200, 202)
+
+    superseded = [ev for _sid, ev in published if ev.get("type") == "session.superseded"]
+    assert [event["reason"] for event in superseded] == ["rewind"]
+
+
+async def test_external_session_superseded_rejects_unknown_reason(
+    client: httpx.AsyncClient,
+) -> None:
+    """A reason outside the supersession vocabulary is rejected, not published."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": "conv_new", "reason": "teleport"},
+        },
+    )
+    assert resp.status_code == 400
+
+
 async def test_external_session_superseded_requires_target(
     client: httpx.AsyncClient,
 ) -> None:

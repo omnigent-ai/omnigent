@@ -9,6 +9,7 @@ import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateSchedule
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
+import type { ProjectSummary } from "@/hooks/useConversations";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { TaskDetailPage } from "@/pages/TaskDetailPage";
 import { TasksPage } from "@/pages/TasksPage";
@@ -40,6 +41,7 @@ import {
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   decodeTriggerPrompt,
@@ -48,7 +50,6 @@ import {
   encodeTriggerPrompt,
   emptyTriggerFields,
   stripTriggerHeader,
-  type TriggerSource,
 } from "@/components/scheduled/triggerTemplates";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
@@ -176,7 +177,7 @@ function serve({
   const state = {
     enabled,
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
-    ownedProjects: [{ id: PROJECT_ID, name: "Payments" }],
+    ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
@@ -427,6 +428,7 @@ function serve({
           snapshot: "a".repeat(64),
           last_position: state.ticket.last_position,
           pending: [],
+          approvals: [],
           stored_commits: [],
         },
       );
@@ -644,14 +646,21 @@ function BoardView() {
 }
 
 it.each([
-  { name: "non-Factory with projectId", withProjectId: true, result: "sessions" },
-  { name: "non-Factory without projectId", withProjectId: false, result: "sessions" },
+  { name: "ordinary project with projectId", withProjectId: true, result: "sessions" },
+  { name: "ordinary project without projectId", withProjectId: false, result: "sessions" },
+  { name: "legacy ordinary project", withProjectId: false, result: "legacy-sessions" },
   { name: "Factory with projectId", withProjectId: true, result: "board" },
   { name: "HTTP 500 with projectId", withProjectId: true, result: 500 },
   { name: "network failure with projectId", withProjectId: true, result: "network" },
   { name: "unowned projectId with HTTP 404", withProjectId: true, result: 404 },
 ] as const)("renders the correct project view for $name", async ({ withProjectId, result }) => {
-  const server = serve({ enabled: result !== "sessions" && result !== 404 });
+  const showsSessions = result === "sessions" || result === "legacy-sessions";
+  const server = serve({ enabled: !showsSessions && result !== 404 });
+  if (result === "sessions") {
+    // A failing Factory settings endpoint must not replace this project's Sessions board.
+    server.ownedProjects = [{ id: PROJECT_ID, name: "Payments", factory_enabled: false }];
+    server.refuseSettings = true;
+  }
   if (result === 404) server.ownedProjects = [];
   if (result === 500 || result === "network") server.settingsFailure = result;
   await resolveIdentity();
@@ -662,7 +671,7 @@ it.each([
     `/projects/Payments${withProjectId ? `?projectId=${PROJECT_ID}` : ""}`,
   );
 
-  if (result === "sessions") {
+  if (showsSessions) {
     expect(await screen.findByText("Sessions")).toBeVisible();
   } else if (result === "board") {
     expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
@@ -672,21 +681,22 @@ it.each([
       "Couldn’t load this project’s board.",
     );
   }
-  if (result !== "sessions") expect(screen.queryByText("Sessions")).toBeNull();
+  if (!showsSessions) expect(screen.queryByText("Sessions")).toBeNull();
   if (result !== "board") expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
-  if (result === "sessions" || result === "board")
+  if (showsSessions || result === "board")
     expect(screen.queryByText("Couldn’t load this project’s board.")).toBeNull();
-  expect(server.requests.filter((request) => request === `GET ${PROJECT}/factory`)).toEqual([
-    `GET ${PROJECT}/factory`,
-  ]);
+  const expectedSettingsRequests = result === "sessions" ? [] : [`GET ${PROJECT}/factory`];
+  expect(server.requests.filter((request) => request === `GET ${PROJECT}/factory`)).toEqual(
+    expectedSettingsRequests,
+  );
   expect(server.requests.filter((request) => request === "GET /v1/sessions/projects")).toEqual([
     "GET /v1/sessions/projects",
   ]);
   expect(server.requests).not.toContain("GET /v1/factory/shared-projects");
   if (result !== "board") {
-    expect(server.requests.filter((request) => request.includes("/factory"))).toEqual([
-      `GET ${PROJECT}/factory`,
-    ]);
+    expect(server.requests.filter((request) => request.includes("/factory"))).toEqual(
+      expectedSettingsRequests,
+    );
     expect(server.requests.filter((request) => /\/tickets\b/.test(request))).toEqual([]);
   }
 });
@@ -1438,34 +1448,48 @@ it("hands the Connections menu off to Slack channel links and keeps settings fre
 });
 
 // Source-comment consent crosses saved headers, legacy prompts and the real HTTP PATCH.
-it("keeps source-comment choices and untouched defaults through edit and save", async () => {
-  const server = serve();
-  await resolveIdentity();
-  server.taskRows = [{ ...sourceAutomation(), id: "consent", name: "Source consent" }];
-  const task = (await listScheduledTasks())[0];
-  async function editAndSave({
-    headers,
-    savedHeader = headers,
-    editingTask = task,
-    factory = true,
-    next = "linear",
-    linkBack = false,
-  }: {
-    headers: boolean;
-    savedHeader?: boolean;
-    editingTask?: typeof task;
-    factory?: boolean;
-    next?: TriggerSource;
-    linkBack?: boolean;
-  }) {
-    const editor = mount(
+it.each([
+  ["opt-out", true, true, true, "linear", false],
+  ["opt-out", false, true, true, "linear", false],
+  ["opt-in", false, true, true, "google_calendar", false],
+  ["untouched default", false, true, true, "jira", true],
+  ["untouched default", false, false, false, "jira", true],
+  ["untouched default", true, true, false, "jira", true],
+] as const)(
+  "keeps source-comment choices and untouched defaults through edit and save (%s, Factory=%s, headers=%s, saved header=%s, destination=%s)",
+  async (choice, factory, headers, savedHeader, next, linkBack) => {
+    const server = serve();
+    await resolveIdentity();
+    const automation = sourceAutomation(choice === "opt-in");
+    // Older calendar tasks leave the source-comment choice at its destination's default.
+    if (choice === "untouched default") {
+      automation.prompt = encodeTriggerPrompt(
+        {
+          source: "google_calendar",
+          ...emptyTriggerFields("google_calendar"),
+          scope: "primary",
+          instructions: "Triage incoming work.",
+          worker: {
+            placement: "same_host",
+            agentId: null,
+            model: "",
+            effort: "",
+            permissionMode: "",
+          },
+        },
+        { sessionLink: "https://omni.example.test/c/example" },
+      );
+    }
+    server.taskRows = [{ ...automation, id: "consent", name: "Source consent" }];
+    const task = (await listScheduledTasks())[0];
+    mount(
       <SidebarDataProvider identityReady={false}>
         <CreateScheduledTaskDialog
           open
           onOpenChange={() => undefined}
           editingTask={{
-            ...editingTask,
-            prompt: savedHeader ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
+            ...task,
+            prompt: savedHeader ? task.prompt : stripTriggerHeader(task.prompt),
           }}
         />
       </SidebarDataProvider>,
@@ -1485,12 +1509,11 @@ it("keeps source-comment choices and untouched defaults through edit and save", 
       "aria-checked",
       String(linkBack),
     );
-    const editsBefore = server.taskEdits.length;
     const update = screen.getByTestId("create-scheduled-task-submit");
     await waitFor(() => expect(update).toBeEnabled());
     fireEvent.click(update);
-    await waitFor(() => expect(server.taskEdits).toHaveLength(editsBefore + 1));
-    const updatedPrompt = String(server.taskEdits[editsBefore].prompt);
+    await waitFor(() => expect(server.taskEdits).toHaveLength(1));
+    const updatedPrompt = String(server.taskEdits[0].prompt);
     if (headers) {
       expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe(next);
       expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(linkBack);
@@ -1500,64 +1523,8 @@ it("keeps source-comment choices and untouched defaults through edit and save", 
     }
     if (linkBack) expect(updatedPrompt).toContain("Post each pending link-back");
     else expect(updatedPrompt).not.toContain("Post each pending link-back");
-    editor.unmount();
-  }
-  await editAndSave({ headers: true });
-  await editAndSave({ headers: true, factory: false });
-  const explicitOn = {
-    ...task,
-    prompt: String(sourceAutomation(true).prompt),
-  };
-  await editAndSave({
-    headers: true,
-    editingTask: explicitOn,
-    factory: false,
-    next: "google_calendar",
-    linkBack: false,
-  });
-  // Ordinary older tasks keep destination defaults regardless of Factory availability.
-  const calendar = {
-    ...task,
-    prompt: encodeTriggerPrompt(
-      {
-        source: "google_calendar",
-        ...emptyTriggerFields("google_calendar"),
-        scope: "primary",
-        instructions: "Triage incoming work.",
-        worker: {
-          placement: "same_host",
-          agentId: null,
-          model: "",
-          effort: "",
-          permissionMode: "",
-        },
-      },
-      { sessionLink: "https://omni.example.test/c/example" },
-    ),
-  };
-  await editAndSave({
-    headers: true,
-    editingTask: calendar,
-    factory: false,
-    next: "jira",
-    linkBack: true,
-  });
-  await editAndSave({
-    headers: false,
-    editingTask: calendar,
-    factory: false,
-    next: "jira",
-    linkBack: true,
-  });
-  await editAndSave({
-    headers: true,
-    savedHeader: false,
-    editingTask: calendar,
-    factory: true,
-    next: "jira",
-    linkBack: true,
-  });
-});
+  },
+);
 
 // The real save must retain intake instructions and consent without changing ordinary trigger defaults.
 it.each([
@@ -1876,67 +1843,108 @@ it.each([
   },
 );
 
-it("reads activity, loads earlier history and follows an output link", async () => {
-  // Paging through rendered Markdown and outputs exercises the real activity/query composition.
-  const server = serve();
-  server.eventPageSize = 2;
-  const diagnosis = `Internal diagnosis\n\n${"Supporting details. ".repeat(60)}`;
-  server.events.push(
-    comment(1, "Earlier **diagnosis**"),
-    {
-      ...comment(2, "Ready for review"),
-      session_id: "unbound-worker",
-    },
-    {
-      ...comment(3, ""),
-      kind: "output",
-      payload: { type: "pull_request", url: PR },
-    },
-    {
-      ...comment(4, ""),
-      kind: "ask",
-      payload: { question: "Ready for review" },
-    },
-    {
-      ...comment(5, diagnosis),
-      session_id: "unbound-worker",
-      payload: { text: diagnosis, audience: "agents" },
-    },
-  );
-  server.ticket.last_position = 5;
-  await resolveIdentity();
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-      viewerId={OWNER}
-    />,
-  );
-  await screen.findByText("Ready for review");
-  expect(await screen.findByText("Internal diagnosis")).toBeVisible();
-  expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
-  expect(screen.queryByText("Initial report")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  await screen.findByRole("link", { name: /example\/repo #7/ });
-  expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute("href", PR);
-  fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
-  expect(await screen.findByText("Initial report")).toBeVisible();
-  expect(screen.getByText("diagnosis", { selector: '[data-streamdown="strong"]' })).toBeVisible();
-  await waitFor(() => expect(server.seen).toBe(5));
-  expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
-  expect(screen.getAllByText("Ready for review")).toHaveLength(2);
-  expect(screen.queryByText(/, for you/)).toBeNull();
-  expect(screen.getAllByTitle("An agent, on behalf of you")).toHaveLength(2);
-  expect(screen.getAllByRole("img", { name: "Agent" })).toHaveLength(2);
-  expect(screen.getByRole("button", { name: "Hide 1 agent note" })).toHaveAttribute(
-    "aria-expanded",
-    "true",
-  );
-  expect(
-    screen.getAllByTestId("factory-ticket-event").map((entry) => entry.dataset.ticketEventPosition),
-  ).toEqual(["0", "1", "2", "3", "4", "5"]);
-});
+it.each(["missing", "cached", "refused"])(
+  "reads activity, loads earlier history and follows an output link (%s harness)",
+  async (harnessState) => {
+    // Paging through rendered Markdown and outputs exercises the real activity/query composition.
+    const server = serve();
+    server.eventPageSize = 2;
+    const diagnosis = `Internal diagnosis\n\n${"Supporting details. ".repeat(60)}`;
+    server.events.push(
+      comment(1, "Earlier **diagnosis**"),
+      {
+        ...comment(2, "Ready for review"),
+        session_id: "unbound-worker",
+      },
+      {
+        ...comment(3, ""),
+        kind: "output",
+        system: true,
+        payload: { type: "pull_request", url: PR },
+      },
+      {
+        ...comment(4, ""),
+        kind: "ask",
+        payload: { question: "Ready for review" },
+      },
+      {
+        ...comment(5, diagnosis),
+        session_id: "unbound-worker",
+        payload: { text: diagnosis, audience: "agents" },
+      },
+    );
+    server.ticket.last_position = 5;
+    await resolveIdentity();
+    const { client } = mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+        viewerId={OWNER}
+      />,
+    );
+    await screen.findByText("Ready for review");
+    expect(await screen.findByText("Internal diagnosis")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Show more" })).toBeVisible();
+    expect(screen.queryByText("Initial report")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    await screen.findByRole("link", { name: /example\/repo #7/ });
+    expect(screen.getByRole("link", { name: /example\/repo #7/ })).toHaveAttribute("href", PR);
+    fireEvent.click(screen.getByRole("button", { name: "Load earlier activity" }));
+    expect(await screen.findByText("Initial report")).toBeVisible();
+    expect(screen.getByText("diagnosis", { selector: '[data-streamdown="strong"]' })).toBeVisible();
+    await waitFor(() => expect(server.seen).toBe(5));
+    expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
+    expect(screen.getAllByText("Ready for review")).toHaveLength(2);
+    expect(screen.queryByText(/, for you/)).toBeNull();
+    expect(screen.getAllByTitle("An agent, on behalf of you")).toHaveLength(2);
+    if (harnessState !== "missing") {
+      act(() => {
+        client.setQueryData(["conversation-backfill", "unbound-worker"], {
+          id: "unbound-worker",
+          harness: "codex-native",
+        });
+      });
+      if (harnessState === "refused") {
+        await act(async () => {
+          await client
+            .fetchQuery({
+              queryKey: ["conversation-backfill", "unbound-worker"],
+              queryFn: () => {
+                throw new ApiError("Forbidden", 403, null);
+              },
+              retry: false,
+            })
+            .catch(() => undefined);
+        });
+      }
+    }
+    const harnessResolved = harnessState === "cached";
+    expect(
+      screen.getAllByTitle(`${harnessResolved ? "Codex" : "An agent"}, on behalf of you`),
+    ).toHaveLength(2);
+    for (const position of [2, 5]) {
+      const row = document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+      expect(row.querySelector('[data-harness-icon="codex"]') !== null).toBe(harnessResolved);
+      if (harnessResolved) {
+        expect(row).not.toHaveTextContent("An agent");
+        expect(row.querySelector('[data-harness-icon="codex"]')).toHaveClass("size-5");
+      } else expect(row.querySelector(".lucide-bot")).not.toBeNull();
+    }
+    expect(screen.getByText("System")).toBeVisible();
+    expect(server.requests.some((request) => request.includes("/v1/sessions/"))).toBe(false);
+    expect(screen.getAllByRole("img", { name: "Agent" })).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Hide 1 agent note" })).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(
+      screen
+        .getAllByTestId("factory-ticket-event")
+        .map((entry) => entry.dataset.ticketEventPosition),
+    ).toEqual(["0", "1", "2", "3", "4", "5"]);
+  },
+);
 
 it("folds edits after intervening notes and preserves the unread marker", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -1980,6 +1988,12 @@ it("folds edits after intervening notes and preserves the unread marker", async 
       />
     </>,
   );
+  act(() => {
+    client.setQueryData(["session", "lead-session"], {
+      id: "lead-session",
+      harness: "codex-native",
+    });
+  });
   const loneRow = await waitFor(() => {
     const row = document.querySelector('[data-ticket-event-position="5"]');
     expect(row).not.toBeNull();
@@ -1993,6 +2007,7 @@ it("folds edits after intervening notes and preserves the unread marker", async 
   await waitFor(() => expect(summary).toHaveTextContent(/Lead.*edited the description 3 times/));
   expect(summary).not.toHaveTextContent("for you");
   const folded = summary.closest("li")!;
+  expect(folded.querySelector("[data-harness-icon]")).toBeNull();
   expect(within(folded).getByText("Lead")).toHaveAttribute("title", "Lead, on behalf of you");
   const actor = within(folded).getByText("Lead");
   expect(actor).toHaveTextContent("Lead, on behalf of you");
@@ -2991,10 +3006,10 @@ it("combines a sign-off ask and pending approval into one card and submits the a
     raised_by_session_id: "conv_lead",
   };
   const approval = {
-    key: "risk-ok",
+    id: "risk-ok",
     name: "Risk approval",
     scope: "ticket" as const,
-    required: true,
+    stages: [],
     applies: true,
     recorded: false,
     eligible: true,
@@ -3010,16 +3025,16 @@ it("combines a sign-off ask and pending approval into one card and submits the a
   };
   await resolveIdentity();
   mount(<TicketView />);
-  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  const card = await screen.findByRole("region", { name: "Your approval is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
-  expect(screen.getAllByRole("region", { name: /sign-off.*needed/ })).toHaveLength(1);
-  expect(within(card).getAllByText("Your sign-off is needed")).toHaveLength(1);
+  expect(screen.getAllByRole("region", { name: /approval.*needed/ })).toHaveLength(1);
+  expect(within(card).getAllByText("Your approval is needed")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   expect(within(card).queryByRole("button", { name: "Reply" })).toBeNull();
   fireEvent.click(approve);
   expect(await screen.findByRole("region", { name: "Approvals" })).toHaveTextContent("Approved");
   await waitFor(() =>
-    expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull(),
+    expect(screen.queryByRole("region", { name: "Your approval is needed" })).toBeNull(),
   );
   expect(
     server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
