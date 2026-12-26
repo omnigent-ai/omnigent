@@ -27000,6 +27000,18 @@
               ],
               "title": "Type"
             }
+          },
+          {
+            "description": "`\"full\"` (default) returns items as stored. `\"preview\"` cuts each `function_call_output` whose `output` is longer than 400 characters to its first 400 and sets `output_truncated: true`; read the full item from `GET /sessions/{id}/items/{item_id}`.",
+            "in": "query",
+            "name": "tool_output",
+            "required": false,
+            "schema": {
+              "default": "full",
+              "pattern": "^(full|preview)$",
+              "title": "Tool Output",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -27035,6 +27047,60 @@
           }
         },
         "summary": "List Session Items",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/items/{item_id}": {
+      "get": {
+        "description": "Return one committed item of a session in full.\n\n**Returns:** The item in the flat shape of the list route.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists or the item is not a committed item of it.",
+        "operationId": "get_session_item_v1_sessions__session_id__items__item_id__get",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier, e.g. `\"conv_abc123\"`.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Item identifier from the list route, e.g. `\"fco_abc123\"`.",
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Item",
         "tags": [
           "sessions"
         ]

@@ -2029,6 +2029,35 @@ describe("buildBubbles — tool joining", () => {
     expect(item.output).toBe("Interrupted");
   });
 
+  it("names the result item of a truncated history output on its tool item", () => {
+    const toolItems = (truncated: boolean) =>
+      buildBubbles(
+        itemsToBlocks([
+          {
+            id: "fc_1",
+            response_id: "resp_1",
+            type: "function_call",
+            status: "completed",
+            name: "Read",
+            arguments: "{}",
+            call_id: "c1",
+          },
+          {
+            id: "fco_1",
+            response_id: "resp_1",
+            type: "function_call_output",
+            status: "completed",
+            call_id: "c1",
+            output: "head",
+            ...(truncated ? { output_truncated: true } : {}),
+          },
+        ]),
+        null,
+      ).flatMap((bubble) => (bubble.kind === "assistant" ? bubble.items : []));
+    expect(toolItems(true)).toMatchObject([{ kind: "tool", truncatedOutputItemId: "fco_1" }]);
+    expect(toolItems(false)[0]).not.toHaveProperty("truncatedOutputItemId");
+  });
+
   it("tool_group without matching result, lifecycle cancelled → state cancelled", () => {
     const active: ActiveResponse = { responseId: "resp_1", state: "cancelled", error: null };
     const blocks: AnyBlock[] = [

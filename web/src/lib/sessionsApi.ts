@@ -11,7 +11,16 @@ import type { SandboxProfile } from "./sandboxProfilesApi";
 // helpers below convert at the boundary so callers never see raw
 // wire fields.
 
-import { isMessageItem, type ConversationItem } from "./conversationItems";
+import {
+  isFunctionCallItem,
+  isFunctionCallOutputItem,
+  isMessageItem,
+  type ConversationItem,
+  type FunctionCallOutputItem,
+} from "./conversationItems";
+import { MARKED_JOURNAL_WRITES } from "./taskActivity";
+import { FILE_EDIT_TOOL_NAMES } from "./toolEditDiff";
+import { splitToolName } from "./toolTitle";
 import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
@@ -2110,18 +2119,77 @@ export async function fetchSessionItemsPage(
     olderThan,
     limit = SESSION_HISTORY_PAGE_SIZE,
     signal,
-  }: { olderThan?: string; limit?: number; signal?: AbortSignal } = {},
+    previewToolOutput = false,
+  }: { olderThan?: string; limit?: number; signal?: AbortSignal; previewToolOutput?: boolean } = {},
 ): Promise<SessionItemsPage> {
   const params = new URLSearchParams({ limit: String(limit), order: "desc" });
   // "Older than the cursor" within a descending scan = items after it.
   if (olderThan) params.set("after", olderThan);
+  if (previewToolOutput) params.set("tool_output", "preview");
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
     { signal },
   );
   const page = await readJsonOrThrow<SessionItemsResponseWire>(res);
   // Server returns newest-first; reverse to chronological for rendering.
-  return { items: [...page.data].reverse(), hasMore: page.has_more };
+  const items = [...page.data].reverse();
+  return {
+    items: previewToolOutput ? await withFullCardOutputs(sessionId, items, signal) : items,
+    hasMore: page.has_more,
+  };
+}
+
+const FULL_OUTPUT_TOOLS: ReadonlySet<string> = new Set([
+  "AskUserQuestion",
+  "ExitPlanMode",
+  "sys_advise_models",
+  "sys_session_create",
+  "sys_session_message",
+  ...MARKED_JOURNAL_WRITES,
+]);
+
+async function withFullCardOutputs(
+  sessionId: string,
+  items: ConversationItem[],
+  signal?: AbortSignal,
+): Promise<ConversationItem[]> {
+  const toolNameByCallId = new Map<string, string>();
+  for (const item of items) {
+    if (isFunctionCallItem(item)) toolNameByCallId.set(item.call_id, item.name);
+  }
+  const needsFull = (item: ConversationItem): boolean => {
+    if (!isFunctionCallOutputItem(item) || !item.output_truncated) return false;
+    const name = toolNameByCallId.get(item.call_id);
+    if (name === undefined) return true;
+    const { server, tool } = splitToolName(name);
+    if (server !== undefined) return false;
+    return (
+      FULL_OUTPUT_TOOLS.has(tool) ||
+      (FILE_EDIT_TOOL_NAMES.includes(tool) && /^\s*[[{]/.test(item.output))
+    );
+  };
+  const results = await Promise.allSettled(
+    items.filter(needsFull).map((item) => fetchSessionItem(sessionId, item.id, signal)),
+  );
+  signal?.throwIfAborted();
+  const full = new Map(
+    results.flatMap((result) =>
+      result.status === "fulfilled" ? [[result.value.id, result.value] as const] : [],
+    ),
+  );
+  return items.map((item) => full.get(item.id) ?? item);
+}
+
+export async function fetchSessionItem(
+  sessionId: string,
+  itemId: string,
+  signal?: AbortSignal,
+): Promise<FunctionCallOutputItem> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/items/${encodeURIComponent(itemId)}`,
+    { signal },
+  );
+  return readJsonOrThrow<FunctionCallOutputItem>(res);
 }
 
 /**
