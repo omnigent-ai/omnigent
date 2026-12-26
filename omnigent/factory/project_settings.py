@@ -682,6 +682,9 @@ class SqlAlchemyFactorySettingsStore:
         unknown = sorted(set(changes) - SETTINGS_KEYS)
         if unknown:
             raise _invalid(f"Unknown Factory settings: {', '.join(unknown)}")
+        # A hidden suggestion stays hidden: clearing it with null is refused like false.
+        if changes.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING, True) is not True:
+            raise _invalid(f"{HOME_SPACE_SUGGESTION_DISMISSED_SETTING} can only be set to true")
         checked = {
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()

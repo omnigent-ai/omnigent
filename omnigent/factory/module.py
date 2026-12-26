@@ -103,7 +103,7 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     expected_home_space_id: str | None = Field(default=None, max_length=64)
-    # Only true is accepted; the settings store checks it.
+    # Only true is accepted; the settings store refuses false and null.
     home_space_suggestion_dismissed: StrictBool | None = None
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.

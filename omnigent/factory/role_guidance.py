@@ -658,7 +658,7 @@ def home_space_section(
     if suggestion_dismissed:
         return (
             "## Home space\n"
-            "The project's Home tab shows a Space, but none is linked and the owner hid "
+            "The project's Home tab can show a Space, but none is linked and the owner hid "
             "the suggested one. Don't build or suggest a Home space unless the owner asks; "
             "they can link one from the project's ⋯ menu → **Home space**."
         )

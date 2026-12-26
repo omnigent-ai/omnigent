@@ -148,9 +148,16 @@ async def test_only_the_owner_hides_the_suggestion_and_only_with_true(
     tmp_path: Path,
 ) -> None:
     client, project, _, _ = await _lead_with_spaces(client_for, db_uri, tmp_path)
-    refused = await _owner_patch(client, project, home_space_suggestion_dismissed=False)
-    assert refused.status_code == 400, refused.text
+    for value in (False, None):
+        refused = await _owner_patch(client, project, home_space_suggestion_dismissed=value)
+        assert refused.status_code == 400, (value, refused.text)
+    hidden = await _owner_patch(client, project, home_space_suggestion_dismissed=True)
+    assert hidden.status_code == 200, hidden.text
+    # Null can't undo a dismissal either.
+    undo = await _owner_patch(client, project, home_space_suggestion_dismissed=None)
+    assert undo.status_code == 400, undo.text
+    assert _suggested(await _owner_view(client, project)) == (None, True)
     for forbidden in ({"home_space_suggestion_id": "overview_1"}, {"dismissed": True}):
         response = await _owner_patch(client, project, **forbidden)
         assert response.status_code == 422, (forbidden, response.text)
-    assert _suggested(await _owner_view(client, project)) == (None, False)
+    assert _suggested(await _owner_view(client, project)) == (None, True)

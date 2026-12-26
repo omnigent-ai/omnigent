@@ -147,12 +147,13 @@ Removal asks for confirmation first and doesn’t delete the Space. Cancel leave
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
 While no Home space is linked and the Lead has recorded a suggested Home Space
-(`home_space_suggestion_id`), the owner sees it above the board lanes once neither the mandate
-notice nor the team setup prompt shows, if the Space still exists, is theirs and isn't a template.
+(`home_space_suggestion_id`) that the owner hasn't hidden, the project owner sees it above the
+board lanes when Spaces and the Factory beta are on, once neither the mandate notice nor the team
+setup prompt shows, if the Space still exists, is theirs and isn't a template.
 It offers **Set as Home** (links it only if Home is still empty; servers from before this check
 link it anyway) and **Choose…**, which opens the same picker. **✕** saves
-`home_space_suggestion_dismissed` on the project, so no later suggestion shows; the ⋯ menu still
-links one. The board reads one Space for it and no Space list; older servers send no suggestion.
+`home_space_suggestion_dismissed` on the project, which can't be cleared, so no later suggestion
+shows; the ⋯ menu still links one. The board reads one Space for it and no Space list; older servers send no suggestion.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
