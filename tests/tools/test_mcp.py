@@ -2581,23 +2581,35 @@ def test_open_stdio_transport_spawns_unwrapped() -> None:
     assert params.args == ["--flag", "value"]
 
 
-def test_open_stdio_transport_overlays_env_on_parent() -> None:
+@pytest.mark.parametrize(
+    ("declared", "expected_profile"),
+    [
+        ({"GITHUB_TOKEN": "ghp_xyz"}, None),
+        (
+            {"GITHUB_TOKEN": "ghp_xyz", "DATABRICKS_CONFIG_PROFILE": "server-profile"},
+            "server-profile",
+        ),
+    ],
+    ids=["ambient-profile-dropped", "declared-profile-wins"],
+)
+def test_open_stdio_transport_overlays_env_on_parent(
+    declared: dict[str, str], expected_profile: str | None
+) -> None:
     """
     ``config.env`` is overlaid on ``os.environ`` so the spawned
     subprocess inherits ``PATH``, ``HOME``, etc., plus the
-    MCP-specific overrides.
+    MCP-specific overrides, but not the runner's
+    ``DATABRICKS_CONFIG_PROFILE`` unless the server declares one.
 
     What breaks if this fails: an MCP subprocess that needs
     ``GITHUB_TOKEN=ghp_xyz`` but also needs ``PATH`` to resolve
     its own binaries would lose PATH (getting only the caller's
     env overlay) and fail at spawn with "fake-mcp: command not
-    found".
+    found". An inherited runner profile makes the Databricks SDK
+    fail auth for a server that passes its own host and token.
     """
 
-    config = _make_stdio_config(
-        command="fake-mcp",
-        env={"GITHUB_TOKEN": "ghp_xyz"},
-    )
+    config = _make_stdio_config(command="fake-mcp", env=declared)
     captured: dict[str, Any] = {}
 
     def _capture_stdio_client(params: Any) -> Any:
@@ -2609,12 +2621,12 @@ def test_open_stdio_transport_overlays_env_on_parent() -> None:
 
     conn = McpServerConnection(config=config)
 
-    with patch("omnigent.tools.mcp.stdio_client", side_effect=_capture_stdio_client):
-        with patch(
-            "omnigent.tools.mcp.ClientSession",
-            return_value=_mock_session(),
-        ):
-            asyncio.run(conn.connect())
+    with (
+        patch.dict("os.environ", {"DATABRICKS_CONFIG_PROFILE": "runner-profile"}),
+        patch("omnigent.tools.mcp.stdio_client", side_effect=_capture_stdio_client),
+        patch("omnigent.tools.mcp.ClientSession", return_value=_mock_session()),
+    ):
+        asyncio.run(conn.connect())
 
     env = captured["params"].env
     # Config overlay reached the subprocess
@@ -2623,6 +2635,7 @@ def test_open_stdio_transport_overlays_env_on_parent() -> None:
     # realistic test runner, so its presence confirms the dict
     # union didn't wipe the inherited environment.
     assert "PATH" in env
+    assert env.get("DATABRICKS_CONFIG_PROFILE") == expected_profile
 
 
 def test_open_stdio_transport_empty_env_inherits_fully() -> None:
