@@ -7527,8 +7527,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     project = board.project()
-    if delivery_error is None:
-        board.lead(project)
+    lead = board.lead(project)
     peer = None
     if creation_state == "settled":
         ticket = board.ticket(project)
@@ -7545,7 +7544,9 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
             board.sent.turns.clear()
         peer = tickets.create_ticket(board.factory, board.person(project), title="Healthy peer")
     bad = board.comment(project, ticket, "bad")
-    good = board.comment(project, ticket, "@Lead good" if peer else "good")
+    # Address the router directly so delivery need not read the damaged comment for context.
+    direct = peer is not None or delivery_error is not None
+    good = board.comment(project, ticket, "@Lead good" if direct else "good")
     with get_or_create_engine(board.db_uri).begin() as connection:
         connection.execute(
             update(SqlProjectTicketEvent)
@@ -7558,20 +7559,11 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
             .values(payload=type_coerce(b"broken", LargeBinary))
         )
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
-    delivered = []
 
-    async def deliver(_project, event):
-        if delivery_error is not None:
-            raise delivery_error("private failure details")
-        delivered.append(event.id)
-        return event, NOTIFICATION_QUEUED
-
-    if delivery_error is not None:
-        monkeypatch.setattr(board.worker, "_event", deliver)
     if delivery_error is None:
         cipher.failure = "decrypt"
         assert await board.worker.run_pass()
-        assert delivered == []
+        assert board.sent.turns == []
         assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
         cipher.failure = None
         if peer is not None:
@@ -7621,16 +7613,28 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         }
         assert board.sent.turns == []
         return
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        if delivery_error is not None:
+            raise delivery_error("private failure details")
+        return await board.sent(session, text, **options)
+
+    board.worker._deliver = deliver
     if delivery_error is envelope.EnvelopeWorkspaceError:
         with pytest.raises(envelope.EnvelopeWorkspaceError):
             await board.worker.run_pass()
         delivery_error = None
     elif delivery_error in {envelope.EnvelopeCipherUnavailableError, envelope.EnvelopeDecodeError}:
         assert await board.worker.run_pass()
-        assert delivered == []
+        assert board.sent.turns == []
         delivery_error = None
     assert not await board.worker.run_pass()
-    assert set(delivered) == {event.id for event in pending} - {bad["id"]}
+    assert board.sent.to() == [lead]
+    assert "@Lead good" in board.sent.turns[0].text
+    assert good["id"] in {
+        event.id
+        for event in board.factory.tickets.pending_notifications([NOTIFICATION_QUEUED]).items
+    }
     assert [
         event.id
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items
@@ -9079,6 +9083,7 @@ async def test_notification_skips_distinguish_routine_from_unstaffed_role(
     ticket = board.ticket(project)
     author = board.session(project)
     target = board.role(project, "Specialist", running=False)
+    caplog.set_level(logging.INFO, logger=notifications.__name__)
     [plain] = _written(lambda: board.comment(project, ticket, "Private details", by=author))
     [named] = _written(
         lambda: board.comment(project, ticket, "@Specialist private question", by=author)
@@ -9087,17 +9092,20 @@ async def test_notification_skips_distinguish_routine_from_unstaffed_role(
     await board.worker.run_pass()
     assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_SKIPPED]
     assert notification_outcomes(by_reason=True) == {"skipped:routine": 1, "skipped:no_taker": 1}
-    records = [
-        r
-        for r in caplog.records
-        if r.name == notifications.__name__ and r.levelno == logging.WARNING
-    ]
-    assert {r.getMessage() for r in records} == {
-        f"Ticket notification skipped reason={reason} project={project.id} "
-        f"ticket={ticket} position={change.events[0].position} role_id={role}"
-        for reason, change, role in (("routine", plain, "-"), ("no_taker", named, target.id))
-    }
+    records = [r for r in caplog.records if r.name == notifications.__name__]
     assert len(records) == 2
+    assert {(r.levelno, r.getMessage()) for r in records} == {
+        (
+            logging.INFO,
+            f"Ticket notification skipped reason=routine project={project.id} "
+            f"ticket={ticket} position={plain.events[0].position} role_id=-",
+        ),
+        (
+            logging.WARNING,
+            f"Ticket notification skipped reason=no_taker project={project.id} "
+            f"ticket={ticket} position={named.events[0].position} role_id={target.id}",
+        ),
+    }
     for record in records:
         assert "private" not in repr(vars(record)).lower()
         assert target.name not in repr(vars(record))

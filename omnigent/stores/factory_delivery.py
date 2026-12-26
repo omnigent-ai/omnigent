@@ -1,7 +1,6 @@
 """Bounded, private receipts for Factory inputs whose item may later disappear."""
 
 import base64
-import contextvars
 import hashlib
 import json
 import struct
@@ -18,13 +17,6 @@ DELIVERY_RETRY_WINDOW = 24 * 60 * 60
 DELIVERY_SAVE_GRACE = 60 * 60
 RECEIPT_MAX_AGE = DELIVERY_RETRY_WINDOW + DELIVERY_SAVE_GRACE
 _ENTRY = struct.Struct(">16s16sI")
-
-
-# Only the local transport knows which retry came from a missing host. Keep its
-# signal scoped to the attempt without changing the delivery protocol.
-no_host_retry: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
-    "factory_no_host_retry", default=None
-)
 
 
 class FactoryDeliveryCollision(OmnigentError):

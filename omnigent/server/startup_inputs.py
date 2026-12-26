@@ -31,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -73,7 +74,6 @@ from omnigent.stores.factory_delivery import (
     FactoryDeliveryCollision,
     FactoryDeliveryDeferred,
     delivery_matches,
-    no_host_retry,
 )
 from omnigent.stores.host_store import host_is_live
 from omnigent.util.backoff import retry_delay
