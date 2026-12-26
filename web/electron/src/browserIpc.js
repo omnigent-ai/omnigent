@@ -963,6 +963,20 @@ function registerBrowserIpc({
     return { host: parsed.hostname };
   };
 
+  // The site this tab was explicitly opened to, when a redirect (such as to a
+  // sign-in provider) left it for `host`.
+  const openedUrlForEntry = (entry, host) => {
+    if (entry.requestedNavigation !== "committed") return null;
+    let opened;
+    try {
+      opened = new URL(entry.lastRequestedUrl);
+    } catch {
+      return null;
+    }
+    if (opened.protocol !== "https:" && opened.protocol !== "http:") return null;
+    return opened.hostname && opened.hostname !== host ? opened.href : null;
+  };
+
   ipcMain.handle("omnigent:browser-chrome-cookie-preview", async (event, args) => {
     const g = gateRegistry(event);
     if (g.error) return { ok: false, error: g.error };
@@ -974,10 +988,11 @@ function registerBrowserIpc({
     const site = siteForEntry(entry);
     if (site.error) return { ok: false, error: site.error };
     try {
-      const preview = await chromeCookieStore.previewSiteCookies({ host: site.host });
-      if (!preview?.ok || typeof chromeCookieStore.previewAllSitesCookies !== "function") {
-        return preview;
-      }
+      const sitePreview = await chromeCookieStore.previewSiteCookies({ host: site.host });
+      if (!sitePreview?.ok) return sitePreview;
+      const openedUrl = openedUrlForEntry(entry, site.host);
+      const preview = openedUrl ? { ...sitePreview, openedUrl } : sitePreview;
+      if (typeof chromeCookieStore.previewAllSitesCookies !== "function") return preview;
       // Additive, so a pane that predates "All websites" reads the same site preview.
       const allSites = await chromeCookieStore.previewAllSitesCookies().catch(() => null);
       // A failed lookup leaves the field out: an empty list would claim no website has cookies.

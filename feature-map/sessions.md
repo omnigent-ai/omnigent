@@ -801,7 +801,9 @@ the header menu), and each place is a separate entry point.
   per-tab. On macOS the browser toolbar can also import cookies from a local
   Chrome profile into that same session jar (Site scope picks all websites, the
   default, or the current host or a parent domain); the copy is in-memory and
-  never written back to Chrome.
+  never written back to Chrome. When a redirect such as a sign-in page left the
+  site the tab was opened to, the import then reopens that site (unless "Then
+  open" is unchecked) instead of reloading the sign-in page.
 - `canvas-workspace`: Main and project boards show only your sessions, including
   cached previews and reloads. Canvas collapses the shared sidebar on entry; clicking a
   card opens its session beside the project board. Switching cards keeps
@@ -2559,7 +2561,9 @@ feature overrides cannot enable unavailable ticket routes.
   cookies from Chrome), confirm the native prompt for all websites, and check
   both sites are signed in. In another session pick the current site
   as Site scope instead, and check the page is signed in while the unrelated
-  site is not.
+  site is not. Open a site that redirects to its sign-in provider, import all
+  websites from the sign-in page, and check the tab returns to that site signed
+  in.
 - **`canvas-workspace` (sidebar entry, project cards, chat, focus, and history):**
   `tests/e2e_ui/sessions/test_canvas_workspace.py::test_canvas_keeps_board_drafts_and_sidebar_while_switching_sessions`.
   Workspace open/close, independent focus, maximizing, and pane sizing on wide
