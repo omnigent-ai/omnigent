@@ -9890,6 +9890,30 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
         "session_mode": "new",
         "permission_mode": "default",
     }
+    activation_reads = []
+    if caller == "lead":
+        # A native CLI's PreToolUse hook reviews the same arguments before its MCP call.
+        with recorded_statements(db_uri) as reads:
+            verdict = await asyncio.wait_for(
+                auth_client.post(
+                    f"/v1/sessions/{source}/policies/evaluate",
+                    headers=headers,
+                    json={
+                        "event": {
+                            "type": "PHASE_TOOL_CALL",
+                            "data": {"name": "sys_scheduled_task_create", "arguments": arguments},
+                        }
+                    },
+                ),
+                timeout=5,
+            )
+        assert verdict.json()["result"] == "POLICY_ACTION_ALLOW", verdict.text
+        activation_reads.append(
+            (
+                sum("FROM projects" in sql for sql in reads),
+                sum("FROM project_identities" in sql for sql in reads),
+            )
+        )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
         base_url="http://test",
@@ -9903,7 +9927,6 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
             set_runner_client(runner_client)
             params = {"name": "sys_scheduled_task_create", "arguments": arguments}
             asked = False
-            activation_reads = []
             try:
                 for rpc_id in (1, 2):
                     with recorded_statements(db_uri) as reads:
@@ -9953,8 +9976,56 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
         assert "continue a session" in output["details"], output
         assert asked
         assert all(task.project_id != project for task in tasks.list())
-    # One activation read per MCP request; a dispatched create adds its own.
-    assert activation_reads == ([(2, 2)] if caller == "lead" else [(1, 1), (2, 2)])
+    # One activation read per reviewed request; the Lead's dispatched create adds its own.
+    assert activation_reads == [(1, 1), (2, 2)]
+
+
+async def test_role_automation_default_project_lookup_failure_keeps_the_approval(
+    auth_app, auth_client, db_uri, monkeypatch
+):
+    from omnigent import automation_permissions
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Factory project")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert auth_app.state.factory.identities.set_active_session(
+        project, LEAD_IDENTITY_UUID, source
+    )
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+
+    def unavailable(*_args):
+        raise RuntimeError("project store unavailable")
+
+    monkeypatch.setattr(automation_permissions, "active_automation_project", unavailable)
+    response = await auth_client.post(
+        f"/v1/sessions/{source}/mcp",
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "sys_scheduled_task_create",
+                "arguments": {
+                    "name": "Poll CI",
+                    "prompt": "Poll CI and merge when green",
+                    "rrule": "FREQ=HOURLY",
+                    "timezone": "UTC",
+                    "agent_id": conversations.get_conversation(source).agent_id,
+                    "session_mode": "new",
+                    "permission_mode": "default",
+                },
+            },
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["result"]["resultType"] == "input_required", response.text
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)

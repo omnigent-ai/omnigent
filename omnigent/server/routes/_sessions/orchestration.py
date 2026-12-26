@@ -17861,9 +17861,16 @@ async def _handle_mcp_tools_call(
                 partial(active_automation_project, automation_context["automation_factory"], conv)
             )
             # Before review, so the first call and its retry carry the same arguments.
-            role_project = await asyncio.to_thread(
-                role_automation_default_project, conv, arguments, automation_project
-            )
+            try:
+                role_project = await asyncio.to_thread(
+                    role_automation_default_project, conv, arguments, automation_project
+                )
+            except Exception as error:  # noqa: BLE001
+                # The review rereads the project and keeps the human approval.
+                logging.getLogger(__name__).warning(
+                    "Could not resolve the role automation project (%s)", type(error).__name__
+                )
+                role_project = None
             if role_project is not None:
                 arguments = {**arguments, "project_id": role_project}
 

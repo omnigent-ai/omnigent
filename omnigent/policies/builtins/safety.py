@@ -1186,6 +1186,7 @@ def role_automation_review(
         is_plain_automation_pause,
         may_manage_automation,
         resolve_automation_input,
+        role_automation_default_project,
     )
     from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
     from omnigent.server.routes.scheduled_task_permissions import (
@@ -1246,6 +1247,14 @@ def role_automation_review(
                 if tool == "sys_scheduled_task_delete"
                 else "update"
             )
+            role_project = (
+                role_automation_default_project(source, args, lambda: project)
+                if action == "create"
+                else None
+            )
+            if role_project is not None:
+                # The MCP route files this create into the role's project before it runs.
+                args = {**args, "project_id": role_project}
             recorded_actor = (event.get("context") or {}).get("actor")
             actor = (
                 {"level_cap": recorded_actor["level_cap"]}
