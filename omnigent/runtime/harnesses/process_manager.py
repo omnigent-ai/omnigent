@@ -1153,6 +1153,13 @@ class HarnessProcessManager:
         """
         return conversation_id in self._entries
 
+    def has_any_session(self) -> bool:
+        """Check whether any harness subprocess is registered.
+
+        :returns: ``True`` while at least one conversation has a subprocess entry.
+        """
+        return bool(self._entries)
+
     def claude_sdk_preapproved(self, conversation_id: str, client: httpx.AsyncClient) -> bool:
         """Read the live worker's launch setting, which can differ from the current spec."""
         entry = self._entries.get(conversation_id)

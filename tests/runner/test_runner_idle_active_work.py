@@ -1236,6 +1236,142 @@ async def test_required_native_terminal_exit_releases_idle_pin() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "still_held",
+    [
+        pytest.param(None, id="required-exit-releases-empty-runner"),
+        pytest.param("terminal", id="other-terminal-holds-runner"),
+        pytest.param("harness_session", id="harness-session-holds-runner"),
+    ],
+)
+async def test_required_terminal_exit_releases_runtime_only_when_nothing_else_is_held(
+    tmp_path: Path, still_held: str | None
+) -> None:
+    """The runner reports its runtime released only after a required exit leaves it empty."""
+    from omnigent.runner.resource_registry import TerminalExitEvent, TerminalLifecycle
+    from omnigent.spec.types import AgentSpec, ExecutorSpec
+    from omnigent.terminals import TerminalRegistry
+    from tests.runner.conftest import _build_app_for_spec
+    from tests.runner.helpers import make_test_terminal_instance
+
+    terminals = TerminalRegistry()
+    app, process_manager = await _build_app_for_spec(
+        AgentSpec(
+            spec_version=1,
+            name="native-release-test",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+        ),
+        terminal_registry=terminals,
+    )
+    if still_held == "terminal":
+        shell = make_test_terminal_instance("bash", "main", tmp_path)
+        terminals._by_conversation["conv_shell"] = {("bash", "main"): shell}
+    elif still_held == "harness_session":
+        process_manager._sessions.add("conv_subagent")
+    assert app.state.runtime_released_at() is None
+
+    before_exit = asyncio.get_running_loop().time()
+    app.state.session_resource_registry._terminal_exit_publisher(
+        TerminalExitEvent(
+            session_id="conv_native_exit",
+            terminal_id="terminal:pi:main",
+            terminal_name="pi",
+            session_key="main",
+            lifecycle=TerminalLifecycle.REQUIRED,
+            session_was_idle=True,
+        )
+    )
+
+    released_at = app.state.runtime_released_at()
+    if still_held is None:
+        assert released_at is not None and released_at >= before_exit
+    else:
+        assert released_at is None
+    terminals._by_conversation.clear()
+    process_manager._sessions.clear()
+    assert app.state.runtime_released_at() is not None
+
+
+@contextlib.asynccontextmanager
+async def _serve_runner_tunnel(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch, *, idle_timeout_s: float
+) -> AsyncIterator[tuple[asyncio.Task[None], asyncio.Event]]:
+    """Run the runner's tunnel loop for *app* against a tunnel that serves until closed.
+
+    :param app: Runner app the loop serves.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param idle_timeout_s: Configured ``runner.idle_timeout_s``, e.g. ``3600.0``.
+    :returns: The running loop task and the tunnel's graceful-shutdown event.
+    """
+    import omnigent.runner._entry as entry_mod
+    from omnigent.runner.transports.ws_tunnel import serve
+
+    tunnel_started: asyncio.Future[asyncio.Event] = asyncio.get_running_loop().create_future()
+
+    async def _serve_until_shutdown(
+        _app: Any, *, shutdown_event: asyncio.Event, **_kwargs: Any
+    ) -> None:
+        tunnel_started.set_result(shutdown_event)
+        await shutdown_event.wait()
+
+    monkeypatch.setattr(serve, "serve_tunnel", _serve_until_shutdown)
+    monkeypatch.setattr(entry_mod, "create_app", lambda **_kwargs: app)
+    monkeypatch.setattr(
+        entry_mod, "_load_runner_idle_timeout_s_from_config", lambda: idle_timeout_s
+    )
+    monkeypatch.setattr(entry_mod, "_RUNNER_IDLE_MONITOR_MAX_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(entry_mod, "_runner_auth_factory", None)
+    monkeypatch.setattr(entry_mod, "_server_url_from_env", lambda: "http://runner.test")
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(entry_mod, "_runner_tunnel_binding_token_from_env", lambda: None)
+    monkeypatch.setattr(entry_mod, "_runner_parent_pid_from_env", lambda: None)
+    monkeypatch.setattr(entry_mod, "_install_signal_handlers", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test")
+    monkeypatch.setattr("omnigent.runner.direct_attach.allowed_origin_for_server", lambda _: None)
+    monkeypatch.setattr("omnigent.runtime.telemetry.init", lambda *_args: None)
+    monkeypatch.setattr("gc.freeze", lambda: None)
+    runner = asyncio.create_task(entry_mod._run_tunnel_from_env())
+    try:
+        yield runner, await asyncio.wait_for(tunnel_started, timeout=5.0)
+    finally:
+        runner.cancel()
+        await asyncio.gather(runner, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_runner_exits_soon_after_its_required_terminal_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner emptied by its required terminal's exit does not wait out the idle timeout."""
+    import omnigent.runner._entry as entry_mod
+    from omnigent.runner.resource_registry import CLAUDE_NATIVE_TERMINAL_ROLE, TerminalLifecycle
+
+    conv_id = "conv_required_exit"
+    monkeypatch.setattr(entry_mod, "_RELEASED_RUNTIME_IDLE_TIMEOUT_S", 0.1)
+    async with (
+        _claude_native_pane_app(tmp_path, monkeypatch, conv_id) as (app, instance),
+        _serve_runner_tunnel(app, monkeypatch, idle_timeout_s=3600.0) as (runner, shutdown),
+    ):
+        await asyncio.sleep(0.3)
+        assert not shutdown.is_set(), "a live required terminal must keep its runner"
+
+        instance.running = False
+        await app.state.session_resource_registry._handle_terminal_exit(
+            session_id=conv_id,
+            terminal_name="claude",
+            session_key="main",
+            lifecycle=TerminalLifecycle.REQUIRED,
+            instance=instance,
+            resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+        )
+        done, _ = await asyncio.wait({runner}, timeout=5.0)
+
+        assert runner in done, "runner kept serving after its required terminal exited"
+        runner.result()
+        assert shutdown.is_set(), "the runner must close its tunnel gracefully"
+
+
+@pytest.mark.asyncio
 async def test_deleted_native_session_late_status_does_not_pin() -> None:
     """A status callback that lands after DELETE cannot keep the runner alive."""
     from tests.runner.conftest import _runner_client

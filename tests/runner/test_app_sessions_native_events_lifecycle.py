@@ -5852,6 +5852,7 @@ async def test_auxiliary_codex_tui_exit_preserves_app_server(
         "session_id": conv_id,
     } in events
     assert not [event for event in events if event.get("type") == "session.status"]
+    assert app.state.runtime_released_at() is None
 
 
 @pytest.mark.parametrize("terminal_name", ["qwen", "antigravity"])

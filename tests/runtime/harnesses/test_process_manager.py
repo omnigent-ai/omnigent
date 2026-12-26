@@ -540,8 +540,10 @@ async def test_conditional_release_rechecks_ownership_after_spawn_lock(
     try:
         session_id = "conditional-release"
         assert manager.registered_client(session_id) is None
+        assert not manager.has_any_session()
         original = await manager.get_client(session_id, _TEST_HARNESS_NAME)
         assert manager.registered_client(session_id) is original
+        assert manager.has_any_session()
         original_epoch = 1
         current_epoch = original_epoch
         spawn_lock = await manager._get_spawn_lock(session_id)
@@ -566,11 +568,13 @@ async def test_conditional_release_rechecks_ownership_after_spawn_lock(
         await closing
         if change in {"replacement", "late_registration", "ownership"}:
             assert manager.has_session(session_id)
+            assert manager.has_any_session()
             assert manager.has_active_turn(session_id)
             assert not original.is_closed
             assert session_id not in manager._release_generations
         else:
             assert not manager.has_session(session_id)
+            assert not manager.has_any_session()
             assert not manager.has_active_turn(session_id)
             assert original.is_closed
         await original.aclose()

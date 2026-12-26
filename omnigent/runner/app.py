@@ -3106,6 +3106,27 @@ def create_runner_app(
         task.add_done_callback(_background_tasks.discard)
         _background_tasks.add(task)
 
+    _required_terminal_exited_at: list[float | None] = [None]
+
+    def _runtime_released_at() -> float | None:
+        """Return when a required terminal last exited, once the runner holds nothing else.
+
+        :returns: Exit time on the event-loop clock, or ``None`` while any terminal, harness
+            session or Codex app-server remains, or before any required exit.
+        """
+        exited_at = _required_terminal_exited_at[0]
+        terminals = resource_registry.terminal_registry
+        if (
+            exited_at is None
+            or (terminals is not None and terminals.active_conversation_ids())
+            or (process_manager is not None and process_manager.has_any_session())
+            or _native_runtime._AUTO_CODEX_APP_SERVERS
+        ):
+            return None
+        return exited_at
+
+    app.state.runtime_released_at = _runtime_released_at
+
     def _publish_terminal_exit(event: TerminalExitEvent) -> None:
         _publish_event(
             event.session_id,
@@ -3121,6 +3142,7 @@ def create_runner_app(
         # app-server turn; the native-terminal ensure path can recreate it.
         if event.lifecycle != TerminalLifecycle.REQUIRED:
             return
+        _required_terminal_exited_at[0] = asyncio.get_running_loop().time()
 
         exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
         exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
