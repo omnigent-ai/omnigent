@@ -116,3 +116,15 @@ def test_caption_absence_claims_stay_scoped_to_the_checked_element() -> None:
     assert "name the checked element" in instructions
     assert "after checking only the chat pane" in instructions
     assert "unless every place showing that state was checked" in instructions
+
+
+def test_an_unviewed_last_frame_ends_the_clip_on_the_drivers_last_assertion() -> None:
+    lanes = _normalized(_DEV / "recording-lanes.md")
+    assert "Extracting the last frame is not checking it" in lanes
+    assert "`sys_os_read` does not, and for a PNG returns only a" in lanes
+    assert (
+        "make the driver's assertion of the captioned state the last step before "
+        "the recording stops, and caption only that asserted state" in lanes
+    )
+    assert "assert the state again at the end of the pause" in lanes
+    assert "Re-record a clip that keeps running after its last such assertion" in lanes
