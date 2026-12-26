@@ -11,6 +11,7 @@ The Linux shape was confirmed live against agy 1.0.10 on k3s.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 from omnigent.onboarding import gemini_auth as ga
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.harness_install import harness_cli_logged_in
+from omnigent.onboarding.provider_config import GEMINI_FAMILY
 
 
 def _write(path: Path, payload: object) -> Path:
@@ -353,3 +355,88 @@ def test_cli_fallback_failure_reads_as_no_credential(
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _raise)
     assert ga.gemini_login_detected() is False
+
+
+def test_oauth_login_detected_ignores_ambient_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bare ``GEMINI_API_KEY`` is a credential, not an OAuth login."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    assert ga.gemini_oauth_login_detected() is False
+
+
+def test_oauth_login_detected_sees_token_file_despite_api_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """OAuth detection is orthogonal to a stray ambient key."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    _write(
+        tmp_path / "gemini-home" / "oauth_creds.json",
+        {"access_token": "ya29.abc", "token_type": "Bearer"},
+    )
+    assert ga.gemini_oauth_login_detected() is True
+
+
+def _agy_that_accepts_api_keys(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Run the real login probe against an ``agy`` that lists models on a key alone.
+
+    :param monkeypatch: pytest's env/attr patching fixture.
+    :returns: The mocked ``run_isolated``; it exits 0 only when ``GEMINI_API_KEY``
+        is in the environment it was given.
+    """
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", harness_cli_logged_in)
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_NEGATIVE_CACHE", {})
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: "/mock/bin/agy")
+
+    def _run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        env = kwargs.get("env", os.environ)
+        return subprocess.CompletedProcess(argv, 0 if env.get("GEMINI_API_KEY") else 1)
+
+    run = Mock(side_effect=_run)
+    monkeypatch.setattr(harness_install, "run_isolated", run)
+    return run
+
+
+def test_oauth_probe_runs_without_api_key_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``agy models`` passing on an ambient key alone is not an OAuth login."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    monkeypatch.setenv("OMNIGENT_GEMINI_API_KEY", "explicit-fake")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini")
+    monkeypatch.setenv("UNRELATED_SETTING", "kept")
+    run = _agy_that_accepts_api_keys(monkeypatch)
+
+    assert ga.gemini_oauth_login_detected() is False
+    env = run.call_args.kwargs["env"]
+    assert {"GEMINI_API_KEY", "OMNIGENT_GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"}.isdisjoint(env)
+    assert env["UNRELATED_SETTING"] == "kept"
+
+
+def test_oauth_probe_caches_its_negative_verdict(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A key-only user doesn't re-run ``agy models`` on every credential resolve."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    run = _agy_that_accepts_api_keys(monkeypatch)
+
+    assert ga.gemini_oauth_login_detected() is False
+    assert ga.gemini_oauth_login_detected() is False
+    run.assert_called_once()
+
+
+def test_oauth_probe_ignores_a_key_backed_cached_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached plain-probe pass, earned by the key, doesn't answer the OAuth probe."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    run = _agy_that_accepts_api_keys(monkeypatch)
+
+    assert harness_cli_logged_in(GEMINI_FAMILY) is True
+    assert ga.gemini_oauth_login_detected() is False
+    assert run.call_count == 2
+
+
+def test_oauth_probe_sees_keyring_login_despite_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A real login still reads as OAuth when an ambient key is also set."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    run = _agy_that_accepts_api_keys(monkeypatch)
+    run.side_effect = lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0)
+
+    assert ga.gemini_oauth_login_detected() is True
+    assert "GEMINI_API_KEY" not in run.call_args.kwargs["env"]

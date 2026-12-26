@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -14,10 +16,12 @@ from omnigent.harnesses.antigravity_native.credentials import (
     antigravity_credentials_ready,
     resolve_antigravity_credentials,
 )
-from omnigent.harnesses.antigravity_native.launch import build_agy_launch
-from omnigent.onboarding import secrets
+from omnigent.harnesses.antigravity_native.launch import agy_native_env_unset, build_agy_launch
+from omnigent.onboarding import gemini_auth, harness_install, secrets
 from omnigent.onboarding.configure_models import build_gateway_provider_entry
 from omnigent.onboarding.gemini_gateway import GEMINI_API_BASE_URL, validate_gemini_base_url
+
+_REAL_GEMINI_OAUTH_LOGIN_DETECTED = gemini_auth.gemini_oauth_login_detected
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +35,9 @@ def isolated_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
         "omnigent.harnesses.antigravity_native.launch.agy_binary_path", lambda: "/test/agy"
     )
     monkeypatch.setattr("omnigent.onboarding.gemini_auth.gemini_login_detected", lambda: False)
+    monkeypatch.setattr(
+        "omnigent.onboarding.gemini_auth.gemini_oauth_login_detected", lambda: False
+    )
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.launch.gemini_auth_has_credential", lambda: False
     )
@@ -156,6 +163,59 @@ def test_ambient_gateway(monkeypatch: pytest.MonkeyPatch, prefix: str) -> None:
     monkeypatch.setenv(prefix + "GEMINI_API_KEY", "ambient-fake")
     monkeypatch.setenv(prefix + "GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini/")
     assert resolve_antigravity_credentials().base_url == "https://ambient.example/gemini"
+
+
+def test_ambient_key_loses_to_persisted_oauth_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stray ambient key must not preempt the subscription login (#13925)."""
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini/")
+    monkeypatch.setattr(
+        "omnigent.onboarding.gemini_auth.gemini_oauth_login_detected", lambda: True
+    )
+    assert resolve_antigravity_credentials() is None
+
+
+def test_ambient_key_without_oauth_login_is_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With no OAuth login, the ambient key is used and not stripped from agy's env."""
+    monkeypatch.setattr(
+        gemini_auth, "gemini_oauth_login_detected", _REAL_GEMINI_OAUTH_LOGIN_DETECTED
+    )
+    monkeypatch.setattr(
+        gemini_auth, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "none" / "oauth_creds.json",)
+    )
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_NEGATIVE_CACHE", {})
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: "/mock/bin/agy")
+    # ``agy models`` lists models whenever a key is in its environment.
+    monkeypatch.setattr(
+        harness_install,
+        "run_isolated",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0 if kwargs.get("env", os.environ).get("GEMINI_API_KEY") else 1
+        ),
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "ambient-fake")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://ambient.example/gemini/")
+
+    credentials = resolve_antigravity_credentials()
+    assert credentials is not None
+    assert credentials.api_key == "ambient-fake"
+    assert agy_native_env_unset() == ()
+
+
+def test_prefixed_key_stays_an_explicit_opt_in_over_oauth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``OMNIGENT_GEMINI_API_KEY`` is deliberate, so it keeps precedence."""
+    monkeypatch.setenv("OMNIGENT_GEMINI_API_KEY", "explicit-fake")
+    monkeypatch.setattr(
+        "omnigent.onboarding.gemini_auth.gemini_oauth_login_detected", lambda: True
+    )
+    credentials = resolve_antigravity_credentials()
+    assert credentials is not None
+    assert credentials.api_key == "explicit-fake"
 
 
 def test_oauth_fallback_removes_bridge_owned_gemini_provider(
