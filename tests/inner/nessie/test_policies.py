@@ -9,6 +9,9 @@ the per-turn cap broken, or a worktree escape let through).
 
 from __future__ import annotations
 
+import os
+import subprocess
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -315,6 +318,103 @@ def test_blast_radius_safe_commands_allow(command: str) -> None:
     subcommand / flags.
     """
     assert _result(blast_radius()(_tool_call("Bash", command=command), {})) == "ALLOW"
+
+
+_CREATE_LEASE = "--force-with-lease=refs/heads/feat:"
+_CREATE_REF = "HEAD:refs/heads/feat"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"git push {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"git push --porcelain --no-follow-tags {_CREATE_LEASE} origin {'0' * 40}:refs/heads/feat",
+        (
+            "git -C /opt/work/repo push -u --force-with-lease=refs/heads/a: "
+            "--force-with-lease=refs/heads/b: origin HEAD:refs/heads/a HEAD:refs/heads/b"
+        ),
+        f"git push -o ci.skip --atomic {_CREATE_LEASE} -- origin {_CREATE_REF}",
+        f"CI=1 /usr/bin/git push {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"bash -c 'git push {_CREATE_LEASE} origin {_CREATE_REF}'",
+    ],
+)
+def test_blast_radius_create_only_lease_asks_not_denies(command: str) -> None:
+    """Create-only ``--force-with-lease=refs/...:`` classifies as outward ASK, not DENY."""
+    assert _result(blast_radius()(_tool_call("Bash", command=command), {})) == "ASK"
+    assert (
+        _result(blast_radius(gate_pushes=False)(_tool_call("Bash", command=command), {}))
+        == "ALLOW"
+    )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"git push --force-with-lease origin {_CREATE_REF}",
+        f"git push --force-with-lease=refs/heads/feat origin {_CREATE_REF}",
+        f"git push --force-with-lease=refs/heads/feat:deadbeef origin {_CREATE_REF}",
+        "git push --force-with-lease=feat: origin HEAD:feat",
+        f"git push {_CREATE_LEASE} origin feat",
+        f"git push {_CREATE_LEASE} origin HEAD:refs/heads/main",
+        "git push --force-with-lease=refs/heads/a: origin HEAD:refs/heads/a HEAD:refs/heads/b",
+        (
+            "git push --force-with-lease=refs/heads/a: "
+            "--force-with-lease=refs/heads/b: origin HEAD:refs/heads/a"
+        ),
+        f"git push {_CREATE_LEASE} --no-force-with-lease origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} --force origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} -f origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} --force-if-includes origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} origin +{_CREATE_REF}",
+        f"git push {_CREATE_LEASE} --delete origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} --all origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} --tags origin {_CREATE_REF}",
+        f"git -c remote.origin.push=+HEAD:refs/heads/m push {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"git --config-env=remote.origin.push=P push {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"git push --repo=other {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"git push --unknown-flag {_CREATE_LEASE} origin {_CREATE_REF}",
+        f"git push {_CREATE_LEASE} origin HEAD:$TARGET",
+        f"git push {_CREATE_LEASE} origin {_CREATE_REF} $(echo --force)",
+        f"git push {_CREATE_LEASE} origin '{_CREATE_REF}",
+        f"git push {_CREATE_LEASE} origin {_CREATE_REF} && git push --force origin main",
+    ],
+)
+def test_blast_radius_create_only_lease_rejects_unsafe_variants(command: str) -> None:
+    """Overwriting, mismatched, broad, canceled, or unparsed lease pushes remain DENY."""
+    assert _result(blast_radius()(_tool_call("Bash", command=command), {})) == "DENY"
+    assert (
+        _result(blast_radius(gate_pushes=False)(_tool_call("Bash", command=command), {})) == "DENY"
+    )
+
+
+def test_blast_radius_create_only_lease_matches_git_create_vs_overwrite(tmp_path: Path) -> None:
+    """Real Git accepts create-only lease for a new ref and rejects overwriting an existing ref."""
+    bare, work = tmp_path / "remote.git", tmp_path / "work"
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": str(tmp_path / "empty.gitconfig"),
+    }
+
+    def run_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", *args], capture_output=True, text=True, check=check, env=env)
+
+    run_git("init", "--bare", str(bare))
+    run_git("init", str(work))
+    run_git("-C", str(work), "config", "user.email", "t@example.com")
+    run_git("-C", str(work), "config", "user.name", "Test")
+    (work / "a.txt").write_text("v1\n")
+    run_git("-C", str(work), "add", "a.txt")
+    run_git("-C", str(work), "commit", "-m", "v1")
+    run_git("-C", str(work), "remote", "add", "origin", str(bare))
+
+    push_args = ("-C", str(work), "push", "--porcelain", _CREATE_LEASE, "origin", _CREATE_REF)
+    cmd = f"git -C {work} push --porcelain {_CREATE_LEASE} origin {_CREATE_REF}"
+    assert _result(blast_radius(gate_pushes=False)(_tool_call("Bash", command=cmd), {})) == "ALLOW"
+    assert run_git(*push_args, check=False).returncode == 0
+    (work / "a.txt").write_text("v2\n")
+    run_git("-C", str(work), "commit", "-am", "v2")
+    assert run_git(*push_args, check=False).returncode != 0
 
 
 def test_spawn_bounds_caps_then_resets_per_turn() -> None:

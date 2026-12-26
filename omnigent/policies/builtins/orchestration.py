@@ -145,9 +145,43 @@ _SUDO_VALUE_OPTS: frozenset[str] = frozenset(
     }
 )
 _GIT_GLOBAL_VALUE_OPTS: frozenset[str] = frozenset(
-    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
+    {"-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--exec-path"}
 )
+_GIT_GLOBAL_UNSAFE_FOR_LEASE_PREFIXES: tuple[str, ...] = ("-c", "--config-env", "--exec-path")
 _PUSH_SHORT_VALUE_OPTS: frozenset[str] = frozenset({"o"})
+_PUSH_SAFE_SHORT_OPTS: frozenset[str] = frozenset({"v", "q", "n", "u", "4", "6"})
+_PUSH_LONG_VALUE_OPTS: frozenset[str] = frozenset(
+    {"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"}
+)
+_PUSH_SAFE_LONG_VALUE_OPTS: frozenset[str] = frozenset({"--push-option"})
+_PUSH_SHELL_EXPANSION_CHARS: frozenset[str] = frozenset("${}`<>?*[]")
+_PUSH_SAFE_LONG_NAMES: tuple[str, ...] = (
+    "verbose",
+    "quiet",
+    "dry-run",
+    "porcelain",
+    "thin",
+    "set-upstream",
+    "progress",
+    "verify",
+    "signed",
+    "atomic",
+    "ipv4",
+    "ipv6",
+)
+_PUSH_SAFE_LONG_FLAGS: frozenset[str] = frozenset(f"--{n}" for n in _PUSH_SAFE_LONG_NAMES)
+_PUSH_SAFE_NEGATED_LONG_FLAGS: frozenset[str] = frozenset(
+    f"--no-{n}"
+    for n in (
+        *_PUSH_SAFE_LONG_NAMES,
+        "follow-tags",
+        "tags",
+        "recurse-submodules",
+        "prune",
+        "all",
+        "branches",
+    )
+)
 _ENV_ASSIGNMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
 _SHELL_TOOLS: frozenset[str] = SHELL_TOOLS
 
@@ -230,7 +264,9 @@ def _interpreter_command_string(tokens: list[str]) -> tuple[str | None, bool] | 
     return tokens[i], noexec and not interactive
 
 
-def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
+def _shell_statements(
+    command: str, _depth: int = 0, _exact: list[bool] | None = None
+) -> list[list[str]]:
     """
     Best-effort split of a shell command line into per-statement token lists.
 
@@ -247,26 +283,35 @@ def _shell_statements(command: str, _depth: int = 0) -> list[list[str]]:
 
     :param command: A shell command string, e.g. ``"cd repo && rm -rf build"``.
     :param _depth: Internal recursion guard for nested shell wrappers.
+    :param _exact: Optional single-element bool box cleared on any parser fallback.
     :returns: One token list per statement, e.g.
         ``[["cd", "repo"], ["rm", "-rf", "build"]]``.
     """
     statements = _quote_blind_statements(command)
     if _depth > MAX_SHELL_NESTING:
+        if _exact is not None:
+            _exact[0] = False
         return statements
     try:
         segments = split_command_segments(command)
     except UnsupportedShellSyntax as exc:
         segments = exc.completed_segments
+        if _exact is not None:
+            _exact[0] = False
     for segment in segments:
         try:
             argv = shlex.split(segment)
         except ValueError:
             argv = segment.split()
-        statements.extend(_argv_statements(argv, _depth))
+            if _exact is not None:
+                _exact[0] = False
+        statements.extend(_argv_statements(argv, _depth, _exact))
     return statements
 
 
-def _argv_statements(argv: list[str], depth: int) -> list[list[str]]:
+def _argv_statements(
+    argv: list[str], depth: int, exact: list[bool] | None = None
+) -> list[list[str]]:
     """
     Classify one already-tokenized invocation, unwrapping what it really runs.
 
@@ -276,6 +321,7 @@ def _argv_statements(argv: list[str], depth: int) -> list[list[str]]:
 
     :param argv: Tokens of one statement, e.g. ``["env", "-S", "rm -rf /etc"]``.
     :param depth: Recursion depth of the enclosing :func:`_shell_statements`.
+    :param exact: Optional single-element bool box cleared on any parser fallback.
     :returns: Token lists to classify, e.g. ``[["rm", "-rf", "/etc"]]``.
     """
     resolved = real_invocation_tokens(argv)
@@ -295,17 +341,21 @@ def _argv_statements(argv: list[str], depth: int) -> list[list[str]]:
         if inner is not None:
             if resolved[0].rsplit("/", 1)[-1] == "env":
                 if depth > MAX_SHELL_NESTING:
+                    if exact is not None:
+                        exact[0] = False
                     return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
                 try:
                     split_argv = shlex.split(inner)
                 except ValueError:
                     split_argv = inner.split()
-                return _argv_statements(split_argv, depth + 1)
-            return _shell_statements(inner, depth + 1)
+                    if exact is not None:
+                        exact[0] = False
+                return _argv_statements(split_argv, depth + 1, exact)
+            return _shell_statements(inner, depth + 1, exact)
     else:
         body, syntax_only = parsed
         if body is not None and not syntax_only:
-            return _shell_statements(body, depth + 1)
+            return _shell_statements(body, depth + 1, exact)
     return [[resolved[0].rsplit("/", 1)[-1], *resolved[1:]]]
 
 
@@ -452,43 +502,133 @@ def _push_short_option_is_destructive(token: str) -> bool:
     return False
 
 
-def _push_severity(argv: list[str]) -> str | None:
+def _canonical_push_ref(ref: str) -> str | None:
+    """Validate a fully qualified ``refs/<ns>/<name>`` ref for create-only lease matching."""
+    if not ref or not ref.startswith("refs/") or ref.endswith(("/", ".")):
+        return None
+    if any(part in ref for part in ("..", "@{", "//")):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F or ch in "~^:?*[\\" for ch in ref):
+        return None
+    parts = ref.split("/")
+    if len(parts) < 3 or any(not p or p.startswith(".") or p.endswith(".lock") for p in parts):
+        return None
+    return ref
+
+
+def _parse_create_only_lease_ref(token: str) -> str | None:
+    """Parse ``--force-with-lease=<ref>:`` (empty expected value) into its canonical ref."""
+    ref, sep, expect = token.removeprefix("--force-with-lease=").partition(":")
+    return _canonical_push_ref(ref) if sep == ":" and expect == "" else None
+
+
+def _push_refspec_destination(refspec: str) -> str | None:
+    """Extract the canonical destination ref from an explicit non-force ``src:dst`` refspec."""
+    if not refspec or refspec == "tag" or refspec[0] in "+:" or ":" not in refspec:
+        return None
+    src, _, dst = refspec.partition(":")
+    return _canonical_push_ref(dst) if src and dst and ":" not in dst else None
+
+
+def _push_severity(argv: list[str], *, allow_create_only_lease: bool = True) -> str | None:
     """
     Classify a single ``git push`` statement by blast radius.
 
     A force-push (``--force`` / ``--force-with-lease`` / ``-f`` / a
     ``+``-prefixed refspec / ``--mirror``) or a remote-branch deletion
     (``--delete`` / ``--prune`` / ``-d`` / a ``:``-prefixed refspec) is
-    irreversible → ``"DENY"``. Any other ``git push`` is outward → ``"ASK"``.
-    The ``git`` subcommand is resolved past global options
-    (``git -C <path> push …``) so ``"push"`` appearing as an argument value
-    (e.g. a commit message) is not mistaken for the subcommand. Anything that
-    is not a ``git push`` returns ``None``.
+    irreversible → ``"DENY"``. The sole exception (when *allow_create_only_lease*
+    is ``True``) is an explicit create-only lease
+    (``--force-with-lease=refs/...:``, empty expected value) whose fully
+    qualified lease ref matches every explicit ``src:dst`` pushed destination
+    ref with no other force, delete, broad, canceling, or ambiguous option: Git
+    rejects that push if the remote ref already exists, so it cannot overwrite or
+    delete and classifies as outward ``"ASK"``. Anything that is not a
+    ``git push`` returns ``None``.
 
     :param argv: One statement's tokens, e.g.
         ``["git", "push", "origin", "+main"]``.
+    :param allow_create_only_lease: When ``False`` (e.g. after a shell parse
+        fallback), withhold the create-only lease exemption and fail closed.
     :returns: ``"DENY"``, ``"ASK"``, or ``None``.
     """
     i = _command_index_after_shell_prefixes(argv)
     if i >= len(argv) or argv[i] != "git":
         return None
     j = i + 1
+    global_unsafe_for_lease = False
     while j < len(argv) and argv[j].startswith("-"):
+        if argv[j].startswith(_GIT_GLOBAL_UNSAFE_FOR_LEASE_PREFIXES):
+            global_unsafe_for_lease = True
         j += 2 if argv[j] in _GIT_GLOBAL_VALUE_OPTS and j + 1 < len(argv) else 1
     if j >= len(argv) or argv[j] != "push":
         return None
-    for tok in argv[j + 1 :]:
-        if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
-            return "DENY"
-        if (
-            tok.startswith("-")
-            and not tok.startswith("--")
-            and _push_short_option_is_destructive(tok)
-        ):
-            return "DENY"
+
+    push_args = argv[j + 1 :]
+    create_only_leases: list[str] = []
+    positionals: list[str] = []
+    positional_only = False
+    ambiguous_for_lease = global_unsafe_for_lease
+    idx = 0
+    while idx < len(push_args):
+        tok = push_args[idx]
+        idx += 1
+        if positional_only:
+            if len(tok) > 1 and tok[0] in "+:":
+                return "DENY"
+            positionals.append(tok)
+            continue
+        if tok == "--":
+            positional_only = True
+            continue
+        if tok.startswith("--"):
+            if allow_create_only_lease and tok.startswith("--force-with-lease="):
+                lease_ref = _parse_create_only_lease_ref(tok)
+                if lease_ref is None:
+                    return "DENY"
+                create_only_leases.append(lease_ref)
+                continue
+            if tok.startswith("--force") or tok in ("--delete", "--mirror", "--prune"):
+                return "DENY"
+            name, equal, _attached = tok.partition("=")
+            if name in _PUSH_LONG_VALUE_OPTS:
+                ambiguous_for_lease = ambiguous_for_lease or name not in _PUSH_SAFE_LONG_VALUE_OPTS
+                if not equal:
+                    ambiguous_for_lease = ambiguous_for_lease or idx >= len(push_args)
+                    idx += 1
+            elif name in _PUSH_SAFE_LONG_FLAGS:
+                ambiguous_for_lease = ambiguous_for_lease or (bool(equal) and name != "--signed")
+            elif name in _PUSH_SAFE_NEGATED_LONG_FLAGS:
+                ambiguous_for_lease = ambiguous_for_lease or bool(equal)
+            else:
+                ambiguous_for_lease = True
+            continue
+        if tok.startswith("-") and tok != "-":
+            if _push_short_option_is_destructive(tok):
+                return "DENY"
+            for offset, opt in enumerate(tok[1:]):
+                if opt in _PUSH_SHORT_VALUE_OPTS:
+                    if offset == len(tok) - 2:
+                        ambiguous_for_lease = ambiguous_for_lease or idx >= len(push_args)
+                        idx += 1
+                    break
+                if opt not in _PUSH_SAFE_SHORT_OPTS:
+                    ambiguous_for_lease = True
+            continue
         if len(tok) > 1 and tok[0] in "+:":  # +refspec (force) / :refspec (delete)
             return "DENY"
-    return "ASK"
+        positionals.append(tok)
+
+    if not create_only_leases:
+        return "ASK"
+    if (
+        ambiguous_for_lease
+        or len(positionals) < 2
+        or any(ch in _PUSH_SHELL_EXPANSION_CHARS for tok in argv[i + 1 :] for ch in tok)
+    ):
+        return "DENY"
+    dest_refs = {_push_refspec_destination(refspec) for refspec in positionals[1:]}
+    return "ASK" if None not in dest_refs and dest_refs == set(create_only_leases) else "DENY"
 
 
 def blast_radius(
@@ -546,10 +686,15 @@ def blast_radius(
         # rm + git push are classified by flag/refspec-robust helpers (a regex
         # missed split/long rm flags, root children, and force/delete refspecs);
         # the remaining regex patterns cover git-reset / gh / infra tools.
-        statements = _shell_statements(command)
-        severities = {
-            sev for stmt in statements for sev in (_rm_severity(stmt), _push_severity(stmt))
-        }
+        exact_box = [True]
+        statements = _shell_statements(command, _exact=exact_box)
+        exact = exact_box[0]
+        push_severities = [
+            _push_severity(stmt, allow_create_only_lease=exact) for stmt in statements
+        ]
+        severities = {*(_rm_severity(stmt) for stmt in statements), *push_severities}
+        if not exact and any(sev is not None for sev in push_severities) and "--force" in command:
+            severities.add("DENY")
         if "DENY" in severities or any(p.search(command) for p in _DENY_PATTERNS):
             return _decision("DENY", f"{deny_reason} (irreversible: {command!r})")
         if gate_pushes and ("ASK" in severities or any(p.search(command) for p in _ASK_PATTERNS)):
