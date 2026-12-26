@@ -78,6 +78,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    NATIVE_PARENT_AGENT_ID,
     PROJECT_AGENT_ID,
     SDK_BYPASS_AGENT_ID,
     _agent_in,
@@ -1569,6 +1570,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         "automatic-copy",
         "managed-automatic",
         "legacy-wrapper",
+        "own-claude-codex-project",
+        "own-claude-saved-codex",
     ],
 )
 async def test_restart_uses_current_model(
@@ -1582,7 +1585,8 @@ async def test_restart_uses_current_model(
             IDENTITY_AGENT_ID,
             (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
         )
-    if model_source == "automatic-copy":
+    own_claude = model_source.startswith("own-claude")
+    if model_source == "automatic-copy" or own_claude:
         codex_agent_id = uuid.uuid4().hex
         monkeypatch.setitem(
             AGENT_SPECS,
@@ -1598,16 +1602,37 @@ async def test_restart_uses_current_model(
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_claude else None,
         automatic_copy=model_source == "automatic-copy" or managed,
         host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        unset_source_model = model_source in {"role-null", "own-claude-codex-project"}
         case.store.update_conversation(
             case.source,
-            model_override="example-model-b" if model_source != "role-null" else None,
-            _unset_model_override=model_source == "role-null",
+            model_override=None if unset_source_model else "example-model-b",
+            _unset_model_override=unset_source_model,
         )
+        if own_claude:
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={
+                    "config": {
+                        **project.config,
+                        "agent_id": codex_agent_id,
+                        "model": "example-project-model",
+                        **(
+                            {"harness": "codex-native"}
+                            if model_source == "own-claude-saved-codex"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         if model_source == "legacy-wrapper":
             source = case.store.get_conversation(case.source)
             assert source.harness_override is None
@@ -1673,7 +1698,11 @@ async def test_restart_uses_current_model(
                     "model": "example-codex-model",
                 },
             )
-        elif model_source.startswith("role") or model_source == "legacy-wrapper" or managed:
+        elif (
+            model_source.startswith("role")
+            or model_source in {"legacy-wrapper", "own-claude-saved-codex"}
+            or managed
+        ):
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
@@ -1740,7 +1769,9 @@ async def test_restart_uses_current_model(
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
         expected_model = (
-            "example-model-b"
+            None
+            if model_source == "own-claude-codex-project"
+            else "example-model-b"
             if model_source in {"inherit", "harness-change", "automatic-copy"}
             else "example-model-c"
         )
@@ -1926,7 +1957,7 @@ def _configure_managed_project(case: Any, db_uri: str) -> FakeSandboxLauncher:
     return fake
 
 
-@pytest.mark.parametrize("state", ["pending", "failed"])
+@pytest.mark.parametrize("state", ["pending", "failed", "inflight-only", "startup-only"])
 async def test_restart_before_managed_role_binds(
     restart_case, db_uri: str, monkeypatch: pytest.MonkeyPatch, state: str
 ) -> None:
@@ -1988,7 +2019,14 @@ async def test_restart_before_managed_role_binds(
                     await asyncio.wait_for(launches[1], timeout=5)
                     next_launch.clear()
             labels = case.store.get_conversation(source).labels
-            assert labels[STARTUP_LABEL] == state
+            assert labels[STARTUP_LABEL] == ("failed" if state == "failed" else "pending")
+            if state == "inflight-only":
+                case.store.delete_label(source, STARTUP_LABEL)
+            elif state == "startup-only":
+                # A different replica has the persisted startup label but no local launch.
+                monkeypatch.setattr(
+                    case.app.state, "managed_launches", managed_hosts.ManagedLaunchTracker()
+                )
             assert not launches[0].done()
             failed, result = await asyncio.wait_for(
                 _call(
@@ -2027,6 +2065,7 @@ async def test_restart_before_managed_role_binds(
             assert old.labels[STARTUP_LABEL] == "failed"
             assert old.labels[STARTUP_SETTLED_BY_LABEL] == labels[STARTUP_SETTLED_BY_LABEL]
         else:
+            # Archiving the replaced session withdraws its startup unless it failed.
             assert old.labels[STARTUP_LABEL] == STARTUP_WITHDRAWN
 
 

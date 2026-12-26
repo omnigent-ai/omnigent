@@ -9,9 +9,8 @@ The project's Lead is the identity with the reserved id :data:`LEAD_IDENTITY_UUI
 shown in the API as :data:`LEAD_IDENTITY_ID`, so the primary key allows one per
 project. The store keeps the data rules: name and size limits, the override
 allowlist, and the owner-only rules, checked against the locked project row.
-Callers check Manager and Editor levels before calling it. The first reviewer stays in
-a scalar setting; extra reviewers are bound to it in a separate setting and must be
-roles created by people, so older servers also protect them from agent edits.
+Callers check Manager and Editor levels before calling it. The first reviewer stays
+in a scalar setting; extra reviewers are bound to it in a separate setting.
 """
 
 from __future__ import annotations

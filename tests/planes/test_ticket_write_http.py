@@ -1,6 +1,7 @@
 """Private ticket writes keep service attribution and never replay ambiguous outcomes."""
 
 import asyncio
+import contextlib
 import json
 import ssl
 import threading
@@ -712,8 +713,10 @@ async def test_first_writes_build_one_client_off_event_loop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["local", "remote", "fallback"])
-async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -> None:
+@pytest.mark.parametrize("mode", ["local", "remote", "fallback", "slow-push"])
+async def test_stale_forwarded_cap_off_preserves_update(
+    plane: Any, mode: str, caplog: pytest.LogCaptureFixture
+) -> None:
     factory = plane.board.factory
     plane.app.state.factory_forwarded_caps_enabled = lambda: False
     ticket_id = plane.board.ticket(plane.project)
@@ -732,14 +735,18 @@ async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -
     async with HttpTicketWrites(token=TOKEN, transport=httpx.MockTransport(network)) as writer:
         factory.ticket_writes = writer
         factory.ticket_writes_enabled = mode != "local"
-        with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
-            result = await FactoryTools(factory).call(
-                source,
-                "ticket_update",
-                {"ticket_id": ticket_id, "title": "Updated"},
-                {"run_as": OWNER},
-                request=Request({"type": "http", "app": plane.app}),
-            )
+        # The plane pushes the write before it responds; a held push lock keeps that push
+        # waiting until its own cap ends it, and the client's deadline must outlast it.
+        held = plane.board.worker._push_lock if mode == "slow-push" else contextlib.nullcontext()
+        async with held:
+            with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
+                result = await FactoryTools(factory).call(
+                    source,
+                    "ticket_update",
+                    {"ticket_id": ticket_id, "title": "Updated"},
+                    {"run_as": OWNER},
+                    request=Request({"type": "http", "app": plane.app}),
+                )
     assert not result["isError"], result
     assert len(attempts) == int(mode != "local")
     assert sum("FROM projects" in sql for sql in statements) == (3 if mode == "remote" else 2)
@@ -747,6 +754,8 @@ async def test_stale_forwarded_cap_off_preserves_update(plane: Any, mode: str) -
     assert saved.id == ticket_id and saved.title == "Updated"
     events = factory.tickets.list_events(plane.project.id, ticket_id).items
     assert [event.kind for event in events] == ["created", "updated"]
+    # One push ran, for the plane's write, and the push cap ended it.
+    assert caplog.text.count("Ticket activity push timed out") == int(mode == "slow-push")
 
 
 @pytest.mark.asyncio

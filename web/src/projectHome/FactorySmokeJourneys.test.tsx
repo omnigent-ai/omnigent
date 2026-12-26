@@ -3025,16 +3025,16 @@ it("combines a sign-off ask and pending approval into one card and submits the a
   };
   await resolveIdentity();
   mount(<TicketView />);
-  const card = await screen.findByRole("region", { name: "Your sign-off is needed" });
+  const card = await screen.findByRole("region", { name: "Your approval is needed" });
   const approve = await within(card).findByRole("button", { name: "Approve Risk approval" });
-  expect(screen.getAllByRole("region", { name: /sign-off.*needed/ })).toHaveLength(1);
-  expect(within(card).getAllByText("Your sign-off is needed")).toHaveLength(1);
+  expect(screen.getAllByRole("region", { name: /approval.*needed/ })).toHaveLength(1);
+  expect(within(card).getAllByText("Your approval is needed")).toHaveLength(1);
   expect(card).toHaveTextContent("Please review the release risk.");
   expect(within(card).queryByRole("button", { name: "Reply" })).toBeNull();
   fireEvent.click(approve);
   expect(await screen.findByRole("region", { name: "Approvals" })).toHaveTextContent("Approved");
   await waitFor(() =>
-    expect(screen.queryByRole("region", { name: "Your sign-off is needed" })).toBeNull(),
+    expect(screen.queryByRole("region", { name: "Your approval is needed" })).toBeNull(),
   );
   expect(
     server.calls.filter((call) => call.method === "POST" && call.path.endsWith("/sign-offs")),
