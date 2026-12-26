@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
 import logging
@@ -839,8 +840,9 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
     """Ensure ``permissions.allow`` in isolated ``settings.json`` permits the unprompted tools.
 
     Merges :data:`_AGY_MCP_ALLOW_RULES` and drops the legacy relay-wide rule, without
-    disturbing other permission rules or keys. Malformed or non-object files are
-    left untouched.
+    disturbing other permission rules or keys. A tool the user's own ``ask`` or
+    ``deny`` rules name gets no allow rule, so agy never has to rank the two.
+    Malformed or non-object files are left untouched.
 
     :param bridge_dir: The session-owned bridge directory.
     """
@@ -873,8 +875,23 @@ def _seed_isolated_agy_mcp_permissions(bridge_dir: Path) -> None:
         )
         return
 
+    # Patterns inside the user's mcp(...) ask and deny rules, e.g. "omnigent/*".
+    explicit = [
+        rule[len("mcp(") : -1]
+        for key in ("ask", "deny")
+        if isinstance(rules := perms.get(key), list)
+        for rule in rules
+        if isinstance(rule, str) and rule.startswith("mcp(") and rule.endswith(")")
+    ]
     kept = [rule for rule in allow if rule != _LEGACY_AGY_MCP_ALLOW_RULE]
-    missing = [rule for rule in _AGY_MCP_ALLOW_RULES if rule not in kept]
+    missing = [
+        rule
+        for name, rule in zip(FRAMEWORK_APPROVED_OMNIGENT_TOOLS, _AGY_MCP_ALLOW_RULES, strict=True)
+        if rule not in kept
+        and not any(
+            fnmatch.fnmatchcase(f"{_MCP_SERVER_NAME}/{name}", pattern) for pattern in explicit
+        )
+    ]
     if not missing and len(kept) == len(allow):
         return
     perms["allow"] = [*kept, *missing]

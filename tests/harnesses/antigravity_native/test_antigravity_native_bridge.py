@@ -3703,10 +3703,27 @@ def test_seed_isolated_agy_home_never_clobbers_existing_isolated_settings(
     assert "mcp(omnigent/sys_terminal_send)" not in _RELAY_ALLOW_RULES
 
 
+@pytest.mark.parametrize(
+    ("ask", "deny", "unallowed"),
+    [
+        pytest.param(
+            ["mcp(omnigent/sys_terminal_list)"],
+            ["mcp(omnigent/sys_session_get_info)", "mcp(omnigent/memory_search)"],
+            {"mcp(omnigent/sys_terminal_list)", "mcp(omnigent/sys_session_get_info)"},
+            id="named-tools",
+        ),
+        pytest.param(["mcp(omnigent/*)"], [], set(_RELAY_ALLOW_RULES), id="every-relay-tool"),
+    ],
+)
 def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ask: list[str],
+    deny: list[str],
+    unallowed: set[str],
 ) -> None:
-    """Relay allow rules merge into permissions.allow idempotently without mutating real home."""
+    """Relay allow rules merge idempotently, except for tools the user's ask or deny rules name."""
+    assert unallowed <= set(_RELAY_ALLOW_RULES)
     fake_home = tmp_path / "real-home"
     real_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
     real_settings.parent.mkdir(parents=True)
@@ -3714,8 +3731,8 @@ def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
         "theme": "dark",
         "permissions": {
             "allow": ["mcp(other/*)"],
-            "ask": ["shell(git push *)", "mcp(omnigent/*)"],
-            "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
+            "ask": ["shell(git push *)", *ask],
+            "deny": ["shell(rm -rf *)", *deny],
         },
     }
     real_settings.write_text(json.dumps(real_payload), encoding="utf-8")
@@ -3730,9 +3747,9 @@ def test_seed_isolated_agy_home_merges_omnigent_mcp_allow_rule(
     isolated = json.loads(iso_settings.read_text(encoding="utf-8"))
     assert isolated["theme"] == "dark"
     assert isolated["permissions"] == {
-        "allow": ["mcp(other/*)", *_RELAY_ALLOW_RULES],
-        "ask": ["shell(git push *)", "mcp(omnigent/*)"],
-        "deny": ["shell(rm -rf *)", "mcp(omnigent/memory_search)"],
+        "allow": ["mcp(other/*)", *(rule for rule in _RELAY_ALLOW_RULES if rule not in unallowed)],
+        "ask": ["shell(git push *)", *ask],
+        "deny": ["shell(rm -rf *)", *deny],
     }
     assert json.loads(real_settings.read_text(encoding="utf-8")) == real_payload
 
