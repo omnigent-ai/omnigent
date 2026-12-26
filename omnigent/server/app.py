@@ -1799,6 +1799,41 @@ def _tar_gz_dir(bundle_dir: Path) -> bytes:
     return buf.getvalue()
 
 
+def _scan_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
+    """Logs literal MCP credentials in a built-in agent's bundle; never raises."""
+    import tempfile
+
+    from omnigent.spec import load
+    from omnigent.spec.literal_credentials import report_literal_credentials
+
+    # The temporary directory is inside the boundary too: its creation or cleanup can fail.
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_spec = load(bundle_bytes, dest=Path(tmpdir), expand_env=False)
+            report_literal_credentials(raw_spec, name, enforced=False)
+    except Exception as exc:  # noqa: BLE001 - counting must not stop a built-in registering
+        # Parser errors can quote the offending line, so log only the exception class.
+        _logger.warning(
+            "literal MCP credential check failed for built-in %s (%s)",
+            name,
+            type(exc).__name__,
+        )
+
+
+def _report_builtin_mcp_literal_credentials(name: str, bundle_bytes: bytes) -> None:
+    """Scans a built-in agent's bundle for literal MCP credentials; never raises.
+
+    Inside a running event loop the scan, which extracts and parses the bundle, runs on the
+    default executor, which the loop joins at shutdown; it only logs, so nothing waits for it.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _scan_builtin_mcp_literal_credentials(name, bundle_bytes)
+        return
+    loop.run_in_executor(None, _scan_builtin_mcp_literal_credentials, name, bundle_bytes)
+
+
 def _ensure_builtin_agent(
     agent_store: AgentStore,
     artifact_store: ArtifactStore,
@@ -1860,6 +1895,10 @@ def _ensure_builtin_agent(
             # Evict so a lagging replica's stale cache reloads the bundle.
             agent_cache.evict(existing.id)
             return
+        # A built-in is a server agent too, so its literal MCP credentials reach every runner
+        # that loads it. Counted only, and only for a new or changed bundle: a refusal here
+        # would stop the server from starting.
+        _report_builtin_mcp_literal_credentials(name, bundle_bytes)
         artifact_store.put(new_loc, bundle_bytes)
         agent_store.update(existing.id, new_loc)
         # Warm-swap, not evict: a bare evict leaves the stale on-disk cache tier.
@@ -1874,6 +1913,7 @@ def _ensure_builtin_agent(
         )
         return
 
+    _report_builtin_mcp_literal_credentials(name, bundle_bytes)
     # Name-derived (not random) so it survives a per-pod reseed; see builtin_agent_id.
     agent_id = builtin_agent_id(name)
     bundle_key = f"{agent_id}/{bundle_hash}"
