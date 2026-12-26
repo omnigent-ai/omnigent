@@ -14,6 +14,7 @@ import shlex
 import socket
 import sys
 import tempfile
+import tomllib
 import uuid
 from collections.abc import (
     AsyncIterator,
@@ -64,6 +65,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     absolute_codex_path,
     canonical_codex_launch_args,
     codex_config_profile,
+    codex_launch_selects_model,
     codex_workspace_roots,
     materialize_codex_config_profile,
     read_codex_mcp_servers,
@@ -6174,6 +6176,22 @@ def codex_remote_resume_omits_permission_args(
     )
 
 
+def _codex_override_model(config_overrides: Sequence[str]) -> str | None:
+    """Return the model selected by the last ``model=`` config override, if any."""
+    model: str | None = None
+    for override in config_overrides:
+        key, separator, value = override.partition("=")
+        if not separator or key.strip() != "model":
+            continue
+        try:
+            parsed: object = tomllib.loads(f"value = {value}")["value"]
+        except tomllib.TOMLDecodeError:
+            # Codex reads an unparseable ``-c`` value as a literal string.
+            parsed = value.strip()
+        model = parsed if isinstance(parsed, str) and parsed else None
+    return model
+
+
 def build_codex_remote_args(
     *,
     codex_args: tuple[str, ...],
@@ -6184,6 +6202,7 @@ def build_codex_remote_args(
     bypass_sandbox: bool = False,
     bypass_hook_trust: bool = False,
     configured_codex_args: tuple[str, ...] = (),
+    wrapper_args: tuple[str, ...] = (),
 ) -> list[str]:
     """
     Build Codex CLI args for an app-server-backed TUI session.
@@ -6209,7 +6228,9 @@ def build_codex_remote_args(
     through makes the TUI resolve the Omnigent provider
     (``requires_openai_auth = false``), skip onboarding, and start the
     thread immediately. Codex global ``-c`` flags must precede the
-    ``resume`` subcommand, so they are emitted first.
+    ``resume`` subcommand, so they are emitted first. Fresh threads also
+    get the override model as ``--model``, which outranks a managed config;
+    resumes and caller-chosen models are left alone.
 
     :param codex_args: Raw Codex CLI args that precede the attach flags,
         e.g. ``("--model", "gpt-5.4-mini")``. Empty when the thread's own
@@ -6252,6 +6273,8 @@ def build_codex_remote_args(
     :param configured_codex_args: Codex args from the harness config that
         lead the argv verbatim, e.g. ``("--sandbox", "danger-full-access")``.
         A resume that omits permission args strips them from these too.
+    :param wrapper_args: Configured wrapper args the caller emits before this
+        argv, e.g. ``("codex", "--")``. Only checked for a model they choose.
     :returns: Codex argv tail after the executable.
     """
     # The runner owns the app-server and the TUI ``--remote`` attach it appends
@@ -6279,11 +6302,22 @@ def build_codex_remote_args(
     if bypass_hook_trust:
         passthrough = [_CODEX_BYPASS_HOOK_TRUST_FLAG, *passthrough]
     if thread_id is None:
+        # A system managed_config.toml outranks ``-c model=``; ``--model`` outranks both.
+        model = _codex_override_model(config_overrides)
+        # Codex rejects a repeated ``--model``; keep a caller-chosen model authoritative.
+        # Configured args may wrap Codex as ``wrapper -- <codex args>``; only the tail is Codex's.
+        configured = (*wrapper_args, *configured_codex_args)
+        configured = configured[configured.index("--") + 1 :] if "--" in configured else configured
+        caller_model = codex_launch_selects_model(passthrough) or codex_launch_selects_model(
+            configured, include_config=False
+        )
+        model_args = ["--model", model] if model and not caller_model else []
         # Codex refuses --add-dir with --remote; app-server startup writes
         # those roots into the private config (see CodexNativeAppServer.start).
         return [
             *configured_codex_args,
             *override_args,
+            *model_args,
             *without_codex_add_dirs(passthrough),
             "--remote",
             remote_url,
