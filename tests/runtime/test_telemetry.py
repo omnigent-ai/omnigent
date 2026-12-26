@@ -1263,13 +1263,43 @@ def test_record_message_payload_truncates(
     An oversized payload is capped so the trace backend never becomes a
     payload store.
     """
+    import json
+
     monkeypatch.setattr(telemetry, "_capture_content", True)
+    encoded_lengths: list[int] = []
+    escape = json.encoder.encode_basestring_ascii
+
+    def record_escape(text: str) -> str:
+        encoded_lengths.append(len(text))
+        return escape(text)
+
+    monkeypatch.setattr(json.encoder, "encode_basestring_ascii", record_escape)
     with telemetry.span("x") as span:
-        telemetry.record_message_payload({"blob": "A" * 9000}, span=span)
+        telemetry.record_message_payload({"content": {"result": "A" * 7_000_000}}, span=span)
     out = in_memory_exporter.get_finished_spans()[-1]
     payload = (out.attributes or {})["omnigent.message.payload"]
+    assert isinstance(payload, str)
     assert payload.endswith("…[truncated]")
     assert len(payload) <= telemetry._CONTENT_MAX_LEN + len("…[truncated]")
+    assert encoded_lengths and max(encoded_lengths) <= telemetry._CONTENT_MAX_LEN + 20
+
+
+@pytest.mark.parametrize("shape", ["wide", "deep", "non-json"])
+def test_payload_preview_bounds_container_traversal(shape: str) -> None:
+    class Unprintable:
+        def __str__(self) -> str:
+            raise AssertionError("Telemetry must not stringify an unbounded object")
+
+    if shape == "wide":
+        content = list(range(10_000))
+    elif shape == "deep":
+        content = []
+        content.append(content)
+    else:
+        content = Unprintable()
+    text = telemetry._payload_to_attribute({"content": content, "binding_token": "SECRET"})
+    assert "SECRET" not in text
+    assert len(text) <= telemetry._CONTENT_MAX_LEN + len("…[truncated]")
 
 
 def test_span_helper_emits_named_span_with_attributes(

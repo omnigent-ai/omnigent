@@ -17,9 +17,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 from sqlalchemy import bindparam, event, text
 from sqlalchemy.dialects import mysql, postgresql, sqlite
-from sqlalchemy.exc import DBAPIError, OperationalError
+from sqlalchemy.exc import DBAPIError, MultipleResultsFound, OperationalError
 from sqlalchemy.orm import Session
 
+from omnigent.db.db_models import SqlConversationItem
+from omnigent.db.enum_codecs import encode_item_status, encode_item_type
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import (
     CompactionData,
@@ -32,8 +34,9 @@ from omnigent.entities import (
     ReasoningData,
     ResourceEventData,
 )
-from omnigent.errors import StaleCursorError
+from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
     IMPORT_SOURCE_LABEL_KEY,
@@ -41,6 +44,7 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
@@ -65,6 +69,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 _SEARCHER = "searcher@example.com"
@@ -855,6 +860,129 @@ def test_create_persists_initial_labels_and_overrides(
     assert fetched.harness_override == "codex-native"
 
 
+def test_bounded_fetch_labels_pages_keyset_and_chunks_keys(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bounded _fetch_labels pages by primary key, skips receipt buckets, and chunks IN keys."""
+    from omnigent.db.db_models import SqlConversationLabel, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store.sqlalchemy_store import _fetch_labels
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    conv = conversation_store.create_conversation()
+    bystander = conversation_store.create_conversation()
+    conversation_store.set_labels(bystander.id, {"a_other": "1", "z_other": "2"})
+    with workspace_scope(7):
+        other_ws = conversation_store.create_conversation()
+        conversation_store.set_labels(other_ws.id, {"a_ws": "1"})
+
+    # Seed labels on both sides of RECEIPT_LABEL_PREFIX: 520 in the lower range (500 + 20)
+    # and 500 ordinary + 1 hidden recovery key = 501 in the upper range (500 + 1), plus a
+    # receipt key that must be skipped. A second conversation holds exactly 500 upper-range
+    # keys with no hidden rows to exercise the exact 500 + 0 page-boundary termination.
+    exact_500_conv = conversation_store.create_conversation()
+    low_keys = [f"a_{idx:04d}" for idx in range(520)]
+    high_keys = [f"z_{idx:04d}" for idx in range(500)]
+    rows = [
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=k,
+            value=f"v_{k}",
+            updated_at=1_700_000_000,
+        )
+        for k in (*low_keys, *high_keys)
+    ]
+    rows.extend(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=exact_500_conv.id,
+            key=k,
+            value=f"e_{k}",
+            updated_at=1_700_000_000,
+        )
+        for k in high_keys
+    )
+    rows.append(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=f"{RECEIPT_LABEL_PREFIX}001",
+            value="receipt_payload",
+            updated_at=1_700_000_000,
+        )
+    )
+    rows.append(
+        SqlConversationLabel(
+            workspace_id=0,
+            conversation_id=conv.id,
+            key=f"{RECOVERY_LABEL_PREFIX}phase",
+            value="hidden",
+            updated_at=1_700_000_000,
+        )
+    )
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(rows)
+
+    expected_all = {k: f"v_{k}" for k in (*low_keys, *high_keys)}
+    requested_keys = tuple(low_keys[:210] + high_keys[:240] + ["missing_key", low_keys[0]])
+
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[conversation_store._conv_engine]) as off_all_stmts:
+            off_conv = conversation_store.get_conversation(conv.id)
+            assert off_conv is not None
+            off_all = off_conv.labels
+        with recorded_statements(engines=[conversation_store._conv_engine]) as off_keys_stmts:
+            off_keys = conversation_store.get_labels(conv.id, requested_keys)
+        assert off_all == expected_all
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_all_stmts:
+            on_conv = conversation_store.get_conversation(conv.id)
+            assert on_conv is not None
+            on_all = on_conv.labels
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_keys_stmts:
+            on_keys = conversation_store.get_labels(conv.id, requested_keys)
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_exact_stmts:
+            exact_conv = conversation_store.get_conversation(exact_500_conv.id)
+            assert exact_conv is not None
+            assert exact_conv.labels == {k: f"e_{k}" for k in high_keys}
+        with recorded_statements(engines=[conversation_store._conv_engine]) as on_empty_stmts:
+            assert conversation_store.get_labels(conv.id, ()) == {}
+
+        assert on_all == off_all == expected_all
+        assert on_keys == off_keys
+
+        # Also verify for_update=True works for both full reads and chunked key lookups.
+        with conversation_store._conv_session("test_for_update") as sess:
+            assert _fetch_labels(sess, conv.id, for_update=True) == expected_all
+            assert _fetch_labels(sess, conv.id, keys=requested_keys, for_update=True) == off_keys
+
+    off_label_stmts = [s for s in off_all_stmts if "FROM conversation_labels" in s]
+    assert len(off_label_stmts) == 1 and "LIMIT" not in off_label_stmts[0]
+    assert len([s for s in off_keys_stmts if "FROM conversation_labels" in s]) == 1
+
+    on_label_stmts = [s for s in on_all_stmts if "FROM conversation_labels" in s]
+    # Lower range: 520 rows -> 2 pages (500 + 20); upper range: 501 rows (500 z_* + 1 recovery)
+    # -> 2 pages (500 + 1).
+    assert len(on_label_stmts) == 4
+    assert all("ORDER BY conversation_labels" in s and "LIMIT" in s for s in on_label_stmts)
+    assert not any(" OR " in s for s in on_label_stmts)
+
+    # Exact-500 upper range with no hidden rows: lower range 0 (1 stmt) + upper 500 + 0 (2 stmts).
+    on_exact_label_stmts = [s for s in on_exact_stmts if "FROM conversation_labels" in s]
+    assert len(on_exact_label_stmts) == 3
+
+    on_key_stmts = [s for s in on_keys_stmts if "FROM conversation_labels" in s]
+    # 451 unique keys -> ceil(451 / 200) = 3 chunks.
+    assert len(on_key_stmts) == 3
+    if conversation_store._conv_engine.dialect.name == "mysql":
+        assert all("FORCE INDEX (PRIMARY)" in s for s in on_label_stmts)
+        assert all("FORCE INDEX (PRIMARY)" in s for s in on_key_stmts)
+    assert [s for s in on_empty_stmts if "FROM conversation_labels" in s] == []
+
+
 def test_create_with_existing_caller_supplied_id_raises(db_uri: str) -> None:
     """A stable caller id turns a retry from another store into a typed conflict."""
     from omnigent.stores.conversation_store import ConversationAlreadyExistsError
@@ -1332,6 +1460,161 @@ def test_latest_message_ranking_reads_only_the_covering_index(
     ], plan
 
 
+def test_bounded_list_latest_message_items_uses_per_conversation_limit_and_matches_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded latest-message reads replace ROW_NUMBER() with per-conversation LIMIT reads."""
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    convs = [conversation_store.create_conversation(title=f"c{i}") for i in range(5)]
+    # Seed varied counts: 15 messages interleaved with reasoning, 2 messages, 0 messages, etc.
+    conversation_store.append(
+        convs[0].id,
+        [
+            item
+            for idx in range(15)
+            for item in (_message(f"c0-{idx}"), *([_reasoning()] if idx % 3 == 0 else []))
+        ],
+    )
+    conversation_store.append(convs[1].id, [_reasoning(), _message("c1-0"), _message("c1-1")])
+    conversation_store.append(convs[2].id, [_reasoning(), _reasoning()])
+    conversation_store.append(convs[3].id, [_message(f"c3-{idx}") for idx in range(6)])
+    with workspace_scope(7):
+        other_ws = conversation_store.create_conversation(title="other-ws")
+        conversation_store.append(other_ws.id, [_message("ws7-msg")])
+
+    from omnigent.db.utils import shared_read_scope
+
+    assert store_mod._LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION <= 10_001
+
+    unknown_id = uuid.uuid4().hex
+    # Include both canonical-before-hyphenated and hyphenated-before-canonical UUID spellings
+    # to prove equivalent DB identities are queried once and never duplicate messages.
+    query_ids = [
+        str(uuid.UUID(convs[1].id)).upper(),
+        *[c.id for c in convs],
+        unknown_id,
+        convs[0].id,
+        str(uuid.UUID(convs[0].id)),
+        other_ws.id,
+    ]
+
+    monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 4)
+    monkeypatch.setattr(store_mod, "_LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION", 8)
+    monkeypatch.setattr(store_mod, "_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION", 4)
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    @contextmanager
+    def _capture_sql_and_txns() -> Iterator[tuple[list[tuple[str, Any]], list[int]]]:
+        captured: list[tuple[str, Any]] = []
+        # [begins, ends]
+        txn_counts = [0, 0]
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txn_counts[0] += 1
+
+        def _on_end(_conn: Any) -> None:
+            txn_counts[1] += 1
+
+        eng = conversation_store._conv_engine
+        event.listen(eng, "before_cursor_execute", _on_exec)
+        event.listen(eng, "begin", _on_begin)
+        event.listen(eng, "rollback", _on_end)
+        event.listen(eng, "commit", _on_end)
+        try:
+            yield captured, txn_counts
+        finally:
+            event.remove(eng, "before_cursor_execute", _on_exec)
+            event.remove(eng, "begin", _on_begin)
+            event.remove(eng, "rollback", _on_end)
+            event.remove(eng, "commit", _on_end)
+
+    with serving_features(set()) as active:
+        for limit in (0, 1, 3, 4, 10, 20):
+            active.discard(Feature.BOUNDED_STORE_READS)
+            expected = conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=limit
+            )
+            active.add(Feature.BOUNDED_STORE_READS)
+            actual = conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=limit
+            )
+            assert actual == expected, limit
+            assert list(actual) == list(expected)
+            assert len(actual[convs[0].id]) <= limit
+            assert len(actual[convs[1].id]) <= limit
+
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_and_txns() as (off_stmts, _):
+            conversation_store.list_latest_message_items_for_conversations(
+                query_ids, per_conversation_limit=3
+            )
+        off_selects = [s for s, _ in off_stmts if "FROM conversation_items" in s]
+        assert len(off_selects) == 1 and "row_number()" in off_selects[0].lower()
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        # Run inside an active shared_read_scope() to prove page-level transaction rollover
+        # starts and closes real DB transactions instead of sharing the ambient scope.
+        with shared_read_scope():
+            assert conversation_store.get_conversation(convs[0].id) is not None
+            with _capture_sql_and_txns() as (on_stmts, multi_txns):
+                multi_res = conversation_store.list_latest_message_items_for_conversations(
+                    query_ids, per_conversation_limit=10
+                )
+            # Single conversation spanning multiple transactions (15 msgs -> 4+4 in txn 1,
+            # then keyset-continued 4+3 in txn 2) must return all 15 newest-first messages.
+            with _capture_sql_and_txns() as (single_stmts, single_txns):
+                single_res = conversation_store.list_latest_message_items_for_conversations(
+                    [convs[0].id], per_conversation_limit=15
+                )
+
+        assert len(multi_res[convs[0].id]) == 10
+        assert len(single_res[convs[0].id]) == 15
+        assert [item.data.content[0]["text"] for item in single_res[convs[0].id]] == [
+            f"c0-{idx}" for idx in range(14, -1, -1)
+        ]
+        # 4 chunks (4+4 | 4+3) under 8-row transaction budget -> 2 isolated DB transactions.
+        assert len([s for s, _ in single_stmts if "FROM conversation_items" in s]) == 4
+        assert single_txns == [2, 2]
+
+        selects = [(s, p) for s, p in on_stmts if "FROM conversation_items" in s]
+        # 7 unique DB conversations (equivalent UUID spellings queried once):
+        # c1(1) + c0(3: 4+4+2) + c2(1) + c3(2: 4+2) + c4(1) + unknown(1) + other_ws(1) = 10 reads.
+        assert len(selects) == 10
+        # Row budget 8 splits across 5 isolated DB transactions (mid-conversation on c0 and c3).
+        assert multi_txns == [5, 5]
+        assert not any("row_number()" in s.lower() for s, _ in selects)
+        cursor_pages = [s for s, _ in selects if "<" in s]
+        assert len(cursor_pages) == 3  # c0 pages 2 & 3 + c3 page 2
+        for stmt, params in selects:
+            assert "ORDER BY conversation_items.position DESC" in stmt
+            assert "search_text" not in stmt.split("FROM", 1)[0]
+            limits = _extract_limits(stmt, params)
+            assert len(limits) == 1 and 1 <= limits[0] <= 4
+            if conversation_store._conv_engine.dialect.name == "mysql":
+                assert "FORCE INDEX (ix_conversation_items_conv_type_position)" in stmt
+
+
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
     conv = conversation_store.create_conversation()
     updated = conversation_store.update_conversation(conv.id, title="Chat 1")
@@ -1660,6 +1943,303 @@ def test_append_and_list_items(conversation_store: SqlAlchemyConversationStore) 
     assert len(page.data) == 2
     assert page.data[0].data.role == "user"
     assert page.data[1].data.role == "assistant"
+
+
+def _extract_sql_limits(sql: str, params: Any) -> list[int]:
+    """Return every numeric LIMIT value bound in *sql* across pyformat, format, and qmark."""
+    if isinstance(params, dict):
+        return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+    values: list[int] = []
+    for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+        if match.group(1) is not None:
+            values.append(int(match.group(1)))
+        elif match.group(2) is not None:
+            values.append(int(params[sql[: match.start()].count("?")]))
+        else:
+            values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+    return values
+
+
+@contextmanager
+def _capture_sql_with_params(engine: Any) -> Iterator[list[tuple[str, Any]]]:
+    """Capture ``(sql, params)`` tuples executed against *engine*."""
+    captured: list[tuple[str, Any]] = []
+
+    def _on_exec(_conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        captured.append((stmt, params))
+
+    event.listen(engine, "before_cursor_execute", _on_exec)
+    try:
+        yield captured
+    finally:
+        event.remove(engine, "before_cursor_execute", _on_exec)
+
+
+def test_bounded_append_stable_id_probe_pages_multi_timestamp_ids(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded append probes newest-first via UNION ALL and bounds pending-replacement walks."""
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.db.enum_codecs import encode_item_status, encode_item_type
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    assert store_mod._APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL <= 10_001
+
+    conv = conversation_store.create_conversation()
+    other = conversation_store.create_conversation()
+
+    # Deterministic fixed UUIDs so sort order and batch splits never vary across runs.
+    multi_id_a = "00000000000040008000000000000001"
+    multi_id_b = "00000000000040008000000000000002"
+    single_id = "00000000000040008000000000000003"
+    unseen_id = "00000000000040008000000000000004"
+    pending_collision_id = "00000000000040008000000000000005"
+
+    def _encoded_text(label: str) -> Any:
+        return conversation_store._encode_item_data(
+            f'{{"role":"user","content":[{{"type":"input_text","text":"{label}"}}]}}'
+        )
+
+    # Seed multi_id_a in non-chronological insertion order with distinct payloads so the test
+    # proves O(1) newest-first max(created_at) selection regardless of heap insertion order.
+    rows: list[SqlConversationItem] = []
+    pos = 0
+    for ts in (5, 2, 0, 4, 1, 3):
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=multi_id_a,
+                created_at=1_700_000_000 + ts,
+                response_id=f"resp_a_{ts}",
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(f"saved_a_{ts}"),
+                search_text="",
+            )
+        )
+        pos += 1
+    for ts in (2, 0, 1):
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=multi_id_b,
+                created_at=1_700_000_100 + ts,
+                response_id=f"resp_b_{ts}",
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(f"saved_b_{ts}"),
+                search_text="",
+            )
+        )
+        pos += 1
+    rows.append(
+        SqlConversationItem(
+            workspace_id=0,
+            conversation_id=conv.id,
+            id=single_id,
+            created_at=1_700_000_200,
+            response_id="resp_3",
+            status=encode_item_status("completed"),
+            position=pos,
+            type=encode_item_type("message"),
+            data=_encoded_text("saved_single"),
+            search_text="",
+        )
+    )
+    pos += 1
+    # Collision + pending-row exclusion: 6 newer pending_input timestamps over 1 older eligible
+    # row (ts=1_700_000_400) plus an even older row (ts=1_700_000_399) to test descending walk
+    # stopping at the first eligible row and candidate-budget exhaustion.
+    for ts, resp, label in [
+        (1_700_000_399, "resp_older", "older_eligible"),
+        (1_700_000_400, "resp_eligible", "newest_eligible"),
+        *((1_700_000_401 + idx, PENDING_INPUT_RESPONSE_ID, f"pending_{idx}") for idx in range(6)),
+    ]:
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=pending_collision_id,
+                created_at=ts,
+                response_id=resp,
+                status=encode_item_status("completed"),
+                position=pos,
+                type=encode_item_type("message"),
+                data=_encoded_text(label),
+                search_text="",
+            )
+        )
+        pos += 1
+    rows.append(
+        SqlConversationItem(
+            workspace_id=0,
+            conversation_id=other.id,
+            id=multi_id_a,
+            created_at=1_700_000_900,
+            response_id="resp_other",
+            status=encode_item_status("completed"),
+            position=0,
+            type=encode_item_type("message"),
+            data=_encoded_text("saved_other"),
+            search_text="",
+        )
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(rows)
+        sess.execute(
+            text("UPDATE conversations SET next_position = :p WHERE id = :cid"),
+            {"p": pos + 1, "cid": uuid.UUID(conv.id).bytes},
+        )
+
+    monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_PROBE_BATCH", 3)
+
+    # Dashed/uppercase UUID inputs still match bare hex rows and return only newest row per ID.
+    query_ids = [
+        str(uuid.UUID(multi_id_a)).upper(),
+        multi_id_b,
+        single_id,
+        unseen_id,
+    ]
+    with conversation_store._conv_session("test_probe") as sess:
+        found_pairs = [
+            (r.id, r.created_at)
+            for r in store_mod._latest_eligible_stored_items_by_id(sess, conv.id, query_ids)
+        ]
+    assert found_pairs == [
+        (multi_id_a, 1_700_000_005),
+        (multi_id_b, 1_700_000_102),
+        (single_id, 1_700_000_200),
+    ]
+
+    def _retry_items() -> list[NewConversationItem]:
+        return [
+            NewConversationItem(
+                type="message",
+                response_id="resp_retry",
+                stable_id=sid,
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "retry"}]),
+            )
+            for sid in (multi_id_a, multi_id_b, single_id)
+        ]
+
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    with serving_features(set()) as active:
+        with _capture_sql_with_params(conversation_store._conv_engine) as off_stmts:
+            off_res = conversation_store.append(conv.id, _retry_items())
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params(conversation_store._conv_engine) as on_stmts:
+            on_res = conversation_store.append(conv.id, _retry_items())
+
+        assert [r.id for r in on_res] == [r.id for r in off_res]
+        assert all(r.deduplicated for r in on_res)
+        # Newest-first probe deterministically selects max(created_at) in O(1) (no continuation).
+        assert (on_res[0].created_at, on_res[0].response_id) == (1_700_000_005, "resp_a_5")
+        assert on_res[0].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "saved_a_5"}]
+        )
+        assert (on_res[1].created_at, on_res[1].response_id) == (1_700_000_102, "resp_b_2")
+        assert on_res[1].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "saved_b_2"}]
+        )
+        assert (on_res[2].created_at, on_res[2].response_id) == (1_700_000_200, "resp_3")
+
+        # Collision + pending-row exclusion: skips 6 newer pending_input timestamps in bounded
+        # descending chunks and selects the newest eligible row (ts=1_700_000_400), stopping
+        # before reading older history.
+        replace_item = NewConversationItem(
+            type="message",
+            response_id="resp_replace",
+            stable_id=pending_collision_id,
+            replaces_pending_id=pending_collision_id,
+            data=MessageData(role="user", content=[{"type": "input_text", "text": "replace"}]),
+        )
+        with _capture_sql_with_params(conversation_store._conv_engine) as repl_stmts:
+            repl_res = conversation_store.append(conv.id, [replace_item])
+        assert len(repl_res) == 1 and repl_res[0].deduplicated is True
+        assert (repl_res[0].created_at, repl_res[0].response_id) == (
+            1_700_000_400,
+            "resp_eligible",
+        )
+        assert repl_res[0].data == MessageData(
+            role="user", content=[{"type": "input_text", "text": "newest_eligible"}]
+        )
+        repl_probes = [(s, p) for s, p in repl_stmts if "FROM conversation_items" in s]
+        # 1 LIMIT 1 probe (ts=406 pending) + 2 LIMIT 3 tails (405..403, 402..400).
+        assert len(repl_probes) == 3
+        assert _extract_sql_limits(*repl_probes[0]) == [1]
+        assert all(_extract_sql_limits(s, p) == [3] for s, p in repl_probes[1:])
+        assert all("ORDER BY conversation_items.created_at DESC" in s for s, _ in repl_probes)
+        if dialect_name == "mysql":
+            assert all("FORCE INDEX (PRIMARY)" in s for s, _ in repl_probes)
+
+        # Exhausting the aggregate candidate budget fails explicitly with CONFLICT rather than
+        # silently truncating and inserting a duplicate row.
+        monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL", 5)
+        with _capture_sql_with_params(conversation_store._conv_engine) as budget_stmts:
+            with pytest.raises(OmnigentError) as exc_info:
+                conversation_store.append(conv.id, [replace_item])
+        assert exc_info.value.code == ErrorCode.CONFLICT
+        budget_probes = [(s, p) for s, p in budget_stmts if "FROM conversation_items" in s]
+        budget_limits = [lim for s, p in budget_probes for lim in _extract_sql_limits(s, p)]
+        # Probe (1) + tail 1 (3) + tail 2 clamped to remaining budget (1) = 5 <= 5.
+        assert sum(budget_limits) <= 5
+        monkeypatch.setattr(store_mod, "_APPEND_STABLE_ID_MAX_CANDIDATES_PER_CALL", 10_000)
+
+        # Appending a fresh stable_id alongside existing ones inserts only the new item.
+        fresh_res = conversation_store.append(
+            conv.id,
+            [
+                *_retry_items()[:1],
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_new",
+                    stable_id=unseen_id,
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": "new"}]),
+                ),
+            ],
+        )
+        assert [r.deduplicated for r in fresh_res] == [True, False]
+        assert fresh_res[1].id == unseen_id
+
+    off_probes = [s for s, _ in off_stmts if "FROM conversation_items" in s]
+    assert len(off_probes) == 1 and "LIMIT" not in off_probes[0]
+
+    # Ordinary multi-timestamp collisions resolve in a single subquery-wrapped UNION ALL
+    # statement with LIMIT 1 per branch across every engine (including SQLite & Cloudflare D1).
+    on_probes = [(s, p) for s, p in on_stmts if "FROM conversation_items" in s]
+    assert len(on_probes) == 1
+    assert "UNION ALL" in on_probes[0][0]
+    assert _extract_sql_limits(*on_probes[0]) == [1, 1, 1]
+    assert "conversation_items.id IN" not in on_probes[0][0]
+    assert "ORDER BY conversation_items.created_at DESC" in on_probes[0][0]
+    if dialect_name == "mysql":
+        assert "FORCE INDEX (PRIMARY)" in on_probes[0][0]
+
+    # Verify Cloudflare D1 (SQLite compiler subclass reporting dialect name "cloudflare_d1")
+    # stays within its 100-bind ceiling and executes without SQLite parenthesized-UNION errors.
+    monkeypatch.undo()
+    assert store_mod._append_stable_id_batch_size("cloudflare_d1", True) == 20
+    assert store_mod._append_stable_id_batch_size("sqlite", True) == 199
+    assert store_mod._append_stable_id_batch_size("mysql", False) == 200
+    if dialect_name == "sqlite":
+        d1_ids = [f"000000000000400080000000000001{idx:02x}" for idx in range(25)]
+        monkeypatch.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+        with _capture_sql_with_params(conversation_store._conv_engine) as d1_stmts:
+            with conversation_store._conv_session("test_d1_probe") as sess:
+                assert store_mod._latest_eligible_stored_items_by_id(sess, conv.id, d1_ids) == []
+        d1_probes = [(s, p) for s, p in d1_stmts if "FROM conversation_items" in s]
+        # 25 IDs split into 20 + 5 batches, each strictly <= 100 bound parameters on D1.
+        assert len(d1_probes) == 2
+        assert all(len(p) <= store_mod._D1_MAX_BOUND_PARAMETERS for _, p in d1_probes)
 
 
 @pytest.mark.parametrize("scheduled_run", [False, True])
@@ -2611,31 +3191,42 @@ def test_list_items_cursor_scoped_to_conversation(
             conversation_store.list_items(conv.id, after=items[1].id)
 
 
-def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
+def _captured_item_statements(
+    store: SqlAlchemyConversationStore, run
+) -> list[tuple[str, int | None]]:
     """
-    Capture the LIMIT value of every ``conversation_items`` SELECT that
-    ``run()`` sends to the database.
+    Capture the compiled SQL and LIMIT value (``None`` when unlimited) of every
+    ``conversation_items`` SELECT that ``run()`` sends to the database.
 
     Values are read from the statement objects at the engine boundary — the
     same place a backend sees them — so the assertion holds for exactly what
     each SQL statement asked for, not what the store returned.
     """
-    limits: list[int] = []
+    captured: list[tuple[str, int | None]] = []
 
     def _before(conn, clauseelement, multiparams, params, execution_options):
-        limit_clause = getattr(clauseelement, "_limit_clause", None)
-        if limit_clause is None:
+        sql = str(
+            clauseelement.compile(dialect=store._conv_engine.dialect)
+            if hasattr(clauseelement, "compile")
+            else clauseelement
+        )
+        if "FROM conversation_items" not in sql or not sql.lstrip().upper().startswith("SELECT"):
             return
-        value = getattr(limit_clause, "value", None)
-        if isinstance(value, int) and "conversation_items" in str(clauseelement):
-            limits.append(value)
+        limit_clause = getattr(clauseelement, "_limit_clause", None)
+        value = getattr(limit_clause, "value", None) if limit_clause is not None else None
+        captured.append((sql, value if isinstance(value, int) else None))
 
     event.listen(store._conv_engine, "before_execute", _before)
     try:
         run()
     finally:
         event.remove(store._conv_engine, "before_execute", _before)
-    return limits
+    return captured
+
+
+def _captured_item_statement_limits(store: SqlAlchemyConversationStore, run) -> list[int]:
+    """Capture the LIMIT value of every limited ``conversation_items`` SELECT."""
+    return [lim for _, lim in _captured_item_statements(store, run) if lim is not None]
 
 
 def _append_n_messages(conversation_store: SqlAlchemyConversationStore, conv_id: str, n: int):
@@ -2760,6 +3351,282 @@ def test_list_items_small_page_stays_single_statement(
     assert "search_text" not in projection
     assert "workspace_id" not in projection
     assert "conversation_id" not in projection
+
+
+def test_bounded_list_items_filters_pending_in_python_and_matches_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Bounded list_items skips pending rows in Python over <=200-row chunks and bounds cursors."""
+    from omnigent.server.feature_flags import Feature
+
+    conv = conversation_store.create_conversation()
+    payload = conversation_store._encode_item_data(
+        '{"role":"user","content":[{"type":"input_text","text":"m"}]}'
+    )
+    reasoning_payload = conversation_store._encode_item_data(
+        json.dumps(ReasoningData(agent="test", summary=[]).model_dump(exclude_none=True))
+    )
+    msg_type = encode_item_type("message")
+    rsn_type = encode_item_type("reasoning")
+    status_done = encode_item_status("completed")
+    status_prog = encode_item_status("in_progress")
+
+    # Mix 240 ordinary items (messages + reasoning) with pending runs at head, middle (130 in a
+    # row, exceeding MAX_PENDING_INPUTS), and tail.
+    rows: list[SqlConversationItem] = []
+    ordinary_ids: list[str] = []
+    pending_ids: list[str] = []
+    pos = 0
+
+    def add_row(
+        *,
+        pending: bool,
+        is_reasoning: bool = False,
+        response_id_override: str | None = None,
+    ) -> str:
+        nonlocal pos
+        item_id = uuid.uuid4().hex
+        rows.append(
+            SqlConversationItem(
+                workspace_id=0,
+                conversation_id=conv.id,
+                id=item_id,
+                created_at=1_700_000_000 + pos,
+                response_id=(
+                    response_id_override
+                    if response_id_override is not None
+                    else (PENDING_INPUT_RESPONSE_ID if pending else f"resp_{pos // 10}")
+                ),
+                status=status_prog if pending else status_done,
+                position=pos,
+                type=rsn_type if is_reasoning else msg_type,
+                data=reasoning_payload if is_reasoning else payload,
+                search_text="",
+            )
+        )
+        pos += 1
+        if response_id_override is None:
+            (pending_ids if pending else ordinary_ids).append(item_id)
+        return item_id
+
+    for _ in range(15):
+        add_row(pending=True)
+    # Imported case-variant response_id: excluded by legacy SQL on case-insensitive MySQL,
+    # kept on case-sensitive SQLite/PostgreSQL. Bounded reads must match the active dialect.
+    case_variant_id = add_row(
+        pending=False, response_id_override=PENDING_INPUT_RESPONSE_ID.upper()
+    )
+    for idx in range(120):
+        add_row(pending=False, is_reasoning=(idx % 5 == 0))
+    for _ in range(130):
+        add_row(pending=True)
+    for idx in range(120):
+        add_row(pending=False, is_reasoning=(idx % 7 == 0))
+    for _ in range(25):
+        add_row(pending=True)
+
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(rows)
+
+    with serving_features(set()) as active:
+        cases: list[dict[str, Any]] = [
+            {"limit": 1, "order": "asc"},
+            {"limit": 1, "order": "desc"},
+            {"limit": 20, "order": "asc"},
+            {"limit": 20, "order": "desc"},
+            {"limit": 199, "order": "asc"},
+            {"limit": 200, "order": "asc"},
+            {"limit": 201, "order": "asc"},
+            {"limit": 240, "order": "asc"},
+            {"limit": 500, "order": "desc"},
+            {"limit": 50, "order": "asc", "type": "message"},
+            {"limit": 50, "order": "desc", "type": "reasoning"},
+            {"limit": 60, "order": "asc", "after": ordinary_ids[100]},
+            {"limit": 60, "order": "desc", "after": ordinary_ids[140]},
+            {"limit": 40, "order": "asc", "after": pending_ids[50]},
+            {"limit": 40, "order": "asc", "before": ordinary_ids[150]},
+            {"limit": 40, "order": "asc", "after": ordinary_ids[10], "before": ordinary_ids[200]},
+            {"limit": 40, "order": "asc", "before_position": 200},
+        ]
+        for kwargs in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            expected = conversation_store.list_items(conv.id, **kwargs)
+            active.add(Feature.BOUNDED_STORE_READS)
+            actual = conversation_store.list_items(conv.id, **kwargs)
+            assert actual == expected, kwargs
+
+        # Confirm case-variant parity exercised the active backend's collation.
+        active.add(Feature.BOUNDED_STORE_READS)
+        all_bounded_ids = {
+            item.id for item in conversation_store.list_items(conv.id, limit=500).data
+        }
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert case_variant_id not in all_bounded_ids
+        else:
+            assert case_variant_id in all_bounded_ids
+
+        with pytest.raises(StaleCursorError):
+            conversation_store.list_items(conv.id, after=uuid.uuid4().hex)
+
+        # Verify SQL shape with flag OFF vs ON (flag OFF keeps 2-query budget with unlimited
+        # legacy cursor lookup; flag ON bounds every SELECT, data LIMIT <= 200, cursor LIMIT == 2,
+        # != absent from WHERE, and MySQL FORCE INDEX hints).
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_captured = _captured_item_statements(
+            conversation_store,
+            lambda: conversation_store.list_items(conv.id, limit=25, after=ordinary_ids[5]),
+        )
+        assert len(off_captured) == 2
+        off_cursors = [
+            (s, lim) for s, lim in off_captured if "SELECT conversation_items.position" in s
+        ]
+        off_chunks = [
+            (s, lim) for s, lim in off_captured if "ORDER BY conversation_items.position" in s
+        ]
+        assert len(off_cursors) == 1 and off_cursors[0][1] is None
+        assert len(off_chunks) == 1 and off_chunks[0][1] == 26
+        assert "response_id !=" in off_chunks[0][0].split("WHERE", 1)[1]
+        assert not any("FORCE INDEX" in s for s, _ in off_captured)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        captured = _captured_item_statements(
+            conversation_store,
+            lambda: conversation_store.list_items(
+                conv.id, limit=250, after=ordinary_ids[5], type="message"
+            ),
+        )
+
+        assert captured and all(lim is not None for _, lim in captured), captured
+        chunk_entries = [
+            (s, lim) for s, lim in captured if "ORDER BY conversation_items.position" in s
+        ]
+        cursor_entries = [
+            (s, lim) for s, lim in captured if "SELECT conversation_items.position" in s
+        ]
+        assert len(chunk_entries) + len(cursor_entries) == len(captured)
+        assert chunk_entries
+        assert all(lim is not None and lim <= 200 for _, lim in chunk_entries)
+        assert all("response_id !=" not in s.split("WHERE", 1)[1] for s, _ in chunk_entries)
+        assert len(cursor_entries) == 1 and cursor_entries[0][1] == 2
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert all(
+                "FORCE INDEX (ix_conversation_items_conv_type_position)" in s
+                for s, _ in chunk_entries
+            )
+            assert "FORCE INDEX (PRIMARY)" in cursor_entries[0][0]
+            with recorded_statements(engines=[conversation_store._conv_engine]) as untyped_stmts:
+                conversation_store.list_items(conv.id, limit=10)
+            untyped_chunks = [
+                s for s in untyped_stmts if "ORDER BY conversation_items.position" in s
+            ]
+            assert untyped_chunks and all(
+                "FORCE INDEX (ix_conversation_items_conversation_id_position)" in s
+                for s in untyped_chunks
+            )
+
+
+def test_bounded_list_items_cursor_raises_on_duplicate_id_and_handles_pending_only(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIMIT 2 preserves MultipleResultsFound, pending-only stays empty, refills cap raw rows."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    assert store_mod._LIST_ITEMS_MAX_RAW_ROWS_PER_CALL <= 10_001
+
+    empty = conversation_store.create_conversation()
+    pending_only = conversation_store.create_conversation()
+    dup_conv = conversation_store.create_conversation()
+    over_budget = conversation_store.create_conversation()
+    payload = conversation_store._encode_item_data(
+        '{"role":"user","content":[{"type":"input_text","text":"x"}]}'
+    )
+    dup_id = uuid.uuid4().hex
+    # On MySQL's case-insensitive collation, uppercase PENDING_INPUT bypasses append's exact-match
+    # cap yet is hidden by the DB visibility projection; seed > MAX_PENDING_INPUTS such rows
+    # followed by visible rows to verify the aggregate raw-row refill budget fails explicitly.
+    hidden_response_id = (
+        PENDING_INPUT_RESPONSE_ID.upper()
+        if conversation_store._conv_engine.dialect.name == "mysql"
+        else PENDING_INPUT_RESPONSE_ID
+    )
+    with Session(conversation_store._conv_engine) as session, session.begin():
+        session.add_all(
+            [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=pending_only.id,
+                    id=uuid.uuid4().hex,
+                    created_at=1_700_000_000 + idx,
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    status=encode_item_status("in_progress"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(5)
+            ]
+            + [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=dup_conv.id,
+                    id=dup_id,
+                    created_at=1_700_000_000 + idx,
+                    response_id="resp_dup",
+                    status=encode_item_status("completed"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(2)
+            ]
+            + [
+                SqlConversationItem(
+                    workspace_id=0,
+                    conversation_id=over_budget.id,
+                    id=uuid.uuid4().hex,
+                    created_at=1_700_000_000 + idx,
+                    response_id=hidden_response_id if idx < 150 else "resp_visible",
+                    status=encode_item_status("completed"),
+                    position=idx,
+                    type=encode_item_type("message"),
+                    data=payload,
+                    search_text="",
+                )
+                for idx in range(165)
+            ]
+        )
+
+    with serving_features({Feature.BOUNDED_STORE_READS}):
+        for cid in (empty.id, pending_only.id):
+            page = conversation_store.list_items(cid, limit=10)
+            assert page.data == [] and page.first_id is None and page.last_id is None
+            assert page.has_more is False
+        with pytest.raises(MultipleResultsFound):
+            conversation_store.list_items(dup_conv.id, after=dup_id)
+
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 40)
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 120)
+        budget_captured: list[tuple[str, int | None]] = []
+
+        def _run_over_budget() -> None:
+            with pytest.raises(OmnigentError) as exc_info:
+                conversation_store.list_items(over_budget.id, limit=10)
+            assert exc_info.value.code == ErrorCode.CONFLICT
+
+        budget_captured = _captured_item_statements(conversation_store, _run_over_budget)
+        limits = [lim for _, lim in budget_captured if lim is not None]
+        assert len(limits) == len(budget_captured) and len(limits) <= 5
+        assert sum(limits) <= 120
+
+        # When the budget covers the hidden run plus target + sentinel, the page succeeds cleanly.
+        monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_RAW_ROWS_PER_CALL", 165)
+        ok_page = conversation_store.list_items(over_budget.id, limit=10)
+        assert len(ok_page.data) == 10 and ok_page.has_more is True
 
 
 # ── Conversation ID / response ID lookups ────────────
@@ -4539,6 +5406,313 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     ]
 
 
+def test_bounded_list_child_conversation_ids_by_parent_pages_and_chunks(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bounded child lookup uses UNION ALL equality seeks and keyset pagination on index order."""
+    from omnigent.db.db_models import SqlConversation, workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    parents = [conversation_store.create_conversation() for _ in range(9)]
+    # Varied child counts: 0, 1, 4 (exact page), 11 (multi-page tail with timestamp ties), etc.
+    counts = [0, 1, 4, 11, 0, 5, 2, 0, 7]
+    children_rows: list[SqlConversation] = []
+    expected_by_parent: dict[str, list[tuple[int, str]]] = {p.id: [] for p in parents}
+    for p_idx, (parent, child_count) in enumerate(zip(parents, counts, strict=True)):
+        for c_idx in range(child_count):
+            cid = uuid.uuid4().hex
+            # Force timestamp ties across page boundaries on the heavy parent.
+            stamp = 1_700_000_000 + (c_idx // 3 if p_idx == 3 else c_idx)
+            expected_by_parent[parent.id].append((stamp, cid))
+            children_rows.append(
+                SqlConversation(
+                    workspace_id=0,
+                    id=cid,
+                    root_conversation_id=parent.id,
+                    parent_conversation_id=parent.id,
+                    created_at=stamp,
+                    updated_at=stamp,
+                    title="",
+                    next_position=0,
+                    archived=False,
+                )
+            )
+    # Grandchild and another workspace's child under same parent id must never leak.
+    grandchild_parent = children_rows[0].id
+    children_rows.append(
+        SqlConversation(
+            workspace_id=0,
+            id=uuid.uuid4().hex,
+            root_conversation_id=parents[1].id,
+            parent_conversation_id=grandchild_parent,
+            created_at=1_700_000_500,
+            updated_at=1_700_000_500,
+            title="",
+            next_position=0,
+            archived=False,
+        )
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(children_rows)
+    with workspace_scope(7):
+        other_ws_parent = conversation_store.create_conversation()
+        conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=other_ws_parent.id
+        )
+
+    # Production defaults must stay within the 10,001-row bound and D1's 100-bind limit.
+    assert (
+        store_mod._CHILD_IDS_UNION_PARENTS * store_mod._CHILD_IDS_MAX_ROWS_PER_STATEMENT <= 10_001
+    )
+    assert store_mod._CHILD_IDS_UNION_PARENTS * 4 <= store_mod._D1_MAX_BOUND_PARAMETERS
+
+    monkeypatch.setattr(store_mod, "_CHILD_IDS_UNION_PARENTS", 4)
+    monkeypatch.setattr(store_mod, "_CHILD_IDS_MAX_ROWS_PER_STATEMENT", 4)
+
+    missing_id = uuid.uuid4().hex
+    query_ids = [p.id for p in parents] + [missing_id, parents[3].id, other_ws_parent.id]
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    @contextmanager
+    def _capture_sql_with_params() -> Iterator[list[tuple[str, Any]]]:
+        captured: list[tuple[str, Any]] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        event.listen(conversation_store._conv_engine, "before_cursor_execute", _on_exec)
+        try:
+            yield captured
+        finally:
+            event.remove(conversation_store._conv_engine, "before_cursor_execute", _on_exec)
+
+    from omnigent.db.utils import shared_read_scope
+
+    with serving_features(set()) as active:
+        with _capture_sql_with_params() as off_stmts:
+            off_result = conversation_store.list_child_conversation_ids_by_parent(query_ids)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        txn_events: list[str] = []
+
+        def _on_begin(_conn: Any) -> None:
+            txn_events.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txn_events.append("end")
+
+        # Exercise inside an active shared_read_scope() (matching routes_core._read_page) and
+        # observe real DB transaction boundaries rather than counting session-factory calls.
+        with shared_read_scope():
+            # Warm the ambient shared-read transaction first so any reuse or concurrent
+            # checkout is directly visible in the event sequence.
+            assert conversation_store.get_conversation(parents[0].id) is not None
+            event.listen(conversation_store._conv_engine, "begin", _on_begin)
+            event.listen(conversation_store._conv_engine, "rollback", _on_end)
+            event.listen(conversation_store._conv_engine, "commit", _on_end)
+            try:
+                with _capture_sql_with_params() as on_stmts:
+                    on_result = conversation_store.list_child_conversation_ids_by_parent(query_ids)
+            finally:
+                event.remove(conversation_store._conv_engine, "begin", _on_begin)
+                event.remove(conversation_store._conv_engine, "rollback", _on_end)
+                event.remove(conversation_store._conv_engine, "commit", _on_end)
+            # Subsequent reads in the same shared_read_scope() lazily reopen a shared session.
+            assert conversation_store.get_conversation(parents[0].id) is not None
+
+        expected_ordered = {
+            pid: [cid for _, cid in sorted(entries, reverse=True)]
+            for pid, entries in expected_by_parent.items()
+        }
+        expected_ordered[missing_id] = []
+        expected_ordered[other_ws_parent.id] = []
+        assert on_result == expected_ordered
+        assert list(on_result) == list(dict.fromkeys(query_ids))
+        assert [len(on_result[p.id]) for p in parents] == counts
+        if dialect_name != "sqlite":
+            assert on_result == off_result
+        else:
+            # On SQLite, legacy ties on rowid while bounded aligns with
+            # list_child_conversation_ids_page on (created_at DESC, id DESC).
+            for pid in expected_ordered:
+                assert sorted(on_result[pid]) == sorted(off_result[pid])
+
+        # Ambient shared checkout ends first, then 3 first-page batches + 5 continuation tails
+        # each run in their own strictly sequential transaction (never two concurrent checkouts).
+        assert txn_events == ["end"] + ["begin", "end"] * 8
+
+        # Multiple equivalent spellings of one heavy parent (11 children crossing continuation
+        # boundaries) must deduplicate into one SQL branch with no duplicate children.
+        heavy_id = parents[3].id
+        alias_keys = [str(uuid.UUID(heavy_id)), heavy_id, f"conv_{heavy_id}"]
+        with _capture_sql_with_params() as alias_stmts:
+            alias_res = conversation_store.list_child_conversation_ids_by_parent(alias_keys)
+        assert list(alias_res) == alias_keys
+        for key in alias_keys:
+            assert alias_res[key] == expected_ordered[heavy_id]
+        alias_selects = [s for s, _ in alias_stmts if "FROM conversations" in s]
+        # 1 single-parent first page + 2 continuation pages (4 + 4 + 3 = 11), zero UNION ALL.
+        assert len(alias_selects) == 3
+        assert not any("UNION ALL" in s for s in alias_selects)
+
+        # Prove supplied-session reuse across BOTH first page and continuation via >4 uncommitted
+        # children visible only inside ap_sess, then roll back and confirm none persisted.
+        uncommitted_entries = [(1_700_000_990 + idx, uuid.uuid4().hex) for idx in range(5)]
+        with Session(conversation_store._conv_engine) as supplied_sess:
+            supplied_sess.add_all(
+                [
+                    SqlConversation(
+                        workspace_id=0,
+                        id=cid,
+                        root_conversation_id=parents[0].id,
+                        parent_conversation_id=parents[0].id,
+                        created_at=stamp,
+                        updated_at=stamp,
+                        title="",
+                        next_position=0,
+                        archived=False,
+                    )
+                    for stamp, cid in uncommitted_entries
+                ]
+            )
+            supplied_sess.flush()
+            in_tx = conversation_store._child_conversation_ids_by_parent(
+                supplied_sess, [parents[0].id]
+            )
+            assert in_tx[parents[0].id] == [
+                cid for _, cid in sorted(uncommitted_entries, reverse=True)
+            ]
+            supplied_sess.rollback()
+        assert conversation_store.list_child_conversation_ids_by_parent([parents[0].id]) == {
+            parents[0].id: []
+        }
+
+        # Cascade deletion via canonical, dashed, and legacy conv_-prefixed root IDs must delete
+        # the entire subtree (root, child, and grandchild) without leaving descendants orphaned.
+        assert asyncio.run(conversation_store.delete_conversation(parents[1].id)) is True
+        assert conversation_store.get_conversation(grandchild_parent) is None
+        for fmt in (lambda cid: str(uuid.UUID(cid)), lambda cid: f"conv_{cid}"):
+            sub_root = conversation_store.create_conversation()
+            sub_child = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=sub_root.id
+            )
+            sub_grand = conversation_store.create_conversation(
+                kind="sub_agent", parent_conversation_id=sub_child.id
+            )
+            assert asyncio.run(conversation_store.delete_conversation(fmt(sub_root.id))) is True
+            assert conversation_store.get_conversation(sub_root.id) is None
+            assert conversation_store.get_conversation(sub_child.id) is None
+            assert conversation_store.get_conversation(sub_grand.id) is None
+
+        # Cover Cloudflare D1 dialect path on SQLite across multiple parents + continuation.
+        if dialect_name == "sqlite":
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+                with _capture_sql_with_params() as d1_stmts:
+                    d1_res = conversation_store.list_child_conversation_ids_by_parent(
+                        [parents[2].id, parents[3].id, parents[5].id]
+                    )
+            assert d1_res[parents[2].id] == expected_ordered[parents[2].id]
+            assert d1_res[parents[3].id] == expected_ordered[parents[3].id]
+            assert d1_res[parents[5].id] == expected_ordered[parents[5].id]
+            d1_selects = [(s, p) for s, p in d1_stmts if "FROM conversations" in s]
+            assert any("UNION ALL" in s for s, _ in d1_selects)
+            assert all(len(p) <= store_mod._D1_MAX_BOUND_PARAMETERS for _, p in d1_selects)
+
+        # Finite-pool regression: pool_size=1, max_overflow=0 inside a warmed shared_read_scope()
+        # must complete pagination without pool TimeoutError and allow subsequent scoped reads.
+        from sqlalchemy import create_engine as sa_create_engine
+        from sqlalchemy.pool import QueuePool
+
+        from omnigent.db.utils import make_named_managed_session_maker
+
+        finite_db = tmp_path / "finite_pool.db"
+        finite_store = SqlAlchemyConversationStore(f"sqlite:///{finite_db}")
+        finite_engine = sa_create_engine(
+            f"sqlite:///{finite_db}",
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        try:
+            finite_store._engine = finite_engine
+            finite_store._conv_engine = finite_engine
+            finite_store._session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store"
+            )
+            finite_store._conv_session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store"
+            )
+            finite_store._conv_unshared_session = make_named_managed_session_maker(
+                finite_engine,
+                query_name_prefix="omnigent.conversation_store",
+                reuse_shared_reads=False,
+            )
+            finite_store._conv_session_immediate = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.conversation_store", immediate=True
+            )
+            fp = finite_store.create_conversation()
+            f_children = [
+                finite_store.create_conversation(kind="sub_agent", parent_conversation_id=fp.id)
+                for _ in range(6)
+            ]
+            with shared_read_scope():
+                assert finite_store.get_conversation(fp.id) is not None
+                f_res = finite_store.list_child_conversation_ids_by_parent([fp.id])
+                assert sorted(f_res[fp.id]) == sorted(c.id for c in f_children)
+                assert finite_store.get_conversation(fp.id) is not None
+        finally:
+            finite_engine.dispose()
+
+    off_selects = [s for s, _ in off_stmts if "FROM conversations" in s]
+    assert len(off_selects) == 1 and "LIMIT" not in off_selects[0]
+
+    on_selects = [(s, p) for s, p in on_stmts if "FROM conversations" in s]
+    # 3 UNION ALL first-page batches + 5 continuation tails = 8 bounded statements on all dialects.
+    assert len(on_selects) == 8
+    union_stmts = [s for s, _ in on_selects if "UNION ALL" in s]
+    assert len(union_stmts) == 3
+    assert all(s.count("UNION ALL") + 1 <= 4 for s in union_stmts)
+    for stmt, params in on_selects:
+        assert "parent_conversation_id IN" not in stmt
+        assert "rowid" not in stmt.lower()
+        assert "ORDER BY conversations.created_at DESC, conversations.id DESC" in stmt
+        limits = _extract_limits(stmt, params)
+        assert limits and all(1 <= val <= 4 for val in limits)
+        assert sum(limits) <= 4 * 4
+        if dialect_name == "mysql":
+            assert "FORCE INDEX (idx_conversations_parent)" in stmt
+
+    if dialect_name == "sqlite":
+        with conversation_store._conv_engine.connect() as conn:
+            for stmt, params in on_selects:
+                plan = "\n".join(
+                    str(row[-1])
+                    for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + stmt, params).all()
+                )
+                assert "idx_conversations_parent" in plan, plan
+                assert "TEMP B-TREE" not in plan.upper(), plan
+
+
 def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -4707,9 +5881,8 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     db_uri: str,
 ) -> None:
     """
-    Filtering by agent name resolves the agent ids in their own session before
-    the listing session opens. Holding both at once would take two pooled
-    connections per request and can exhaust the pool under concurrency.
+    Filtering by agent name must not hold two pooled connections at once,
+    which can exhaust the pool under concurrency.
 
     :param conversation_store: The conversation store fixture.
     :param agent_store: The agent store fixture.
@@ -4737,6 +5910,40 @@ def test_list_conversations_agent_name_holds_one_connection_at_a_time(
     assert {c.id for c in page.data} == {conv.id}
     assert peak_checked_out, "the listing must check out a connection"
     assert max(peak_checked_out) == 1
+
+
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
+def test_list_conversations_pages_same_name_agents_in_workspace(
+    request: pytest.FixtureRequest, store_fixture: str
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    store: SqlAlchemyConversationStore = request.getfixturevalue(store_fixture)
+
+    def create(name: str, agent_id: str) -> Conversation:
+        return store.create_session_with_agent(
+            agent_id=agent_id,
+            agent_name=name,
+            agent_bundle_location="bundle",
+            agent_description=None,
+        ).conversation
+
+    copies = [create("worker", uuid.uuid4().hex) for _ in range(2)]
+    other_id = uuid.uuid4().hex
+    create("other", other_id)
+    with workspace_scope(17):
+        create("worker", other_id)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        first = store.list_conversations(agent_name="worker", limit=1)
+    second = store.list_conversations(agent_name="worker", limit=1, after=first.last_id)
+    assert first.has_more and not second.has_more
+    assert {c.id for c in first.data + second.data} == {c.id for c in copies}
+    assert not store.list_conversations(agent_name="missing").data
+
+    # A shared database should not send every same-named agent id to the client.
+    reads = [s for s in statements if re.search(r"\b(?:agents|conversations)\b", s)]
+    assert len(reads) == (1 if store._engine is store._conv_engine else 2), reads
 
 
 def test_list_conversations_agent_id_none_disables_filter(
@@ -5324,6 +6531,291 @@ def test_list_conversations_by_runner_id_hydrates_labels(
         "omnigent.fork.carry_history": "1",
         "omnigent.fork.source_external_session_id": "src-claude-sid",
     }
+
+
+def test_bounded_list_conversations_by_runner_id_pages_and_chunks_matching_legacy(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded runner listing pages metadata, chunks conversations/labels, and matches legacy."""
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        workspace_scope,
+    )
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from omnigent.stores.factory_delivery import RECEIPT_LABEL_PREFIX
+
+    runner = "runner_bounded_target"
+    created = [conversation_store.create_conversation(runner_id=runner) for _ in range(18)]
+    # Bystander runner and another workspace must never leak into results.
+    conversation_store.create_conversation(runner_id="runner_other")
+    with workspace_scope(7):
+        conversation_store.create_conversation(runner_id=runner)
+
+    # Orphan metadata row with no matching conversations row must still be skipped.
+    orphan_id = uuid.uuid4().hex
+    with Session(conversation_store._engine) as sess, sess.begin():
+        sess.add(
+            SqlConversationMetadata(
+                workspace_id=0,
+                id=orphan_id,
+                kind=1,
+                runner_id=runner,
+            )
+        )
+
+    # Seed varied labels: 0 on first, heavy (14 labels across both receipt sides) on one session
+    # to force multi-page continuation, exact page-size (4 lower labels) on another to cover the
+    # empty-tail continuation boundary, normal labels on others, plus hidden receipt/recovery.
+    label_rows: list[SqlConversationLabel] = []
+    heavy_conv = created[3]
+    for idx in range(7):
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"a_heavy_{idx:02d}",
+                value=f"low_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"z_heavy_{idx:02d}",
+                value=f"high_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+    boundary_conv = created[4]
+    for idx in range(3):
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=boundary_conv.id,
+                key=f"a_bound_{idx:02d}",
+                value=f"bound_{idx}",
+                updated_at=1_700_000_000,
+            )
+        )
+    for conv in created[1:]:
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=conv.id,
+                key="a_common",
+                value=conv.id[:6],
+                updated_at=1_700_000_000,
+            )
+        )
+        label_rows.append(
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=conv.id,
+                key="z_common",
+                value=conv.id[-6:],
+                updated_at=1_700_000_000,
+            )
+        )
+    label_rows.extend(
+        [
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"{RECEIPT_LABEL_PREFIX}001",
+                value="receipt",
+                updated_at=1_700_000_000,
+            ),
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=f"{RECOVERY_LABEL_PREFIX}phase",
+                value="hidden",
+                updated_at=1_700_000_000,
+            ),
+            SqlConversationLabel(
+                workspace_id=0,
+                conversation_id=heavy_conv.id,
+                key=EXPIRED_AUTOMATIC_LABEL,
+                value="2",
+                updated_at=1_700_000_000,
+            ),
+        ]
+    )
+    with Session(conversation_store._conv_engine) as sess, sess.begin():
+        sess.add_all(label_rows)
+
+    # Production defaults must keep each UNION ALL label batch within the 10,001-row bound.
+    assert (
+        2
+        * store_mod._RUNNER_SESSION_LABELS_UNION_CONVS
+        * store_mod._RUNNER_SESSION_LABELS_PAGE_SIZE
+        <= 10_001
+    )
+
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSIONS_PAGE_SIZE", 7)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSIONS_ID_CHUNK_SIZE", 5)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSION_LABELS_PAGE_SIZE", 4)
+    monkeypatch.setattr(store_mod, "_RUNNER_SESSION_LABELS_UNION_CONVS", 3)
+
+    sorted_ids = sorted(c.id for c in created)
+    exact_keys = (
+        "a_common",
+        "z_common",
+        "a_heavy_00",
+        "z_heavy_06",
+        "missing_k",
+        "a_common",
+        EXPIRED_AUTOMATIC_LABEL,
+    )
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    def _count_in_items(sql: str, pattern: str) -> int:
+        match = re.search(pattern, sql)
+        assert match is not None, sql
+        return match.group(1).count(",") + 1
+
+    @contextmanager
+    def _capture_sql_with_params() -> Iterator[list[tuple[str, Any]]]:
+        captured: list[tuple[str, Any]] = []
+        engines = list(
+            dict.fromkeys([conversation_store._engine, conversation_store._conv_engine])
+        )
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((stmt, params))
+
+        for eng in engines:
+            event.listen(eng, "before_cursor_execute", _on_exec)
+        try:
+            yield captured
+        finally:
+            for eng in engines:
+                event.remove(eng, "before_cursor_execute", _on_exec)
+
+    dialect_name = conversation_store._conv_engine.dialect.name
+
+    with serving_features(set()) as active:
+        cases: list[dict[str, Any]] = [
+            {},
+            {"limit": 1},
+            {"limit": 7},
+            {"limit": 12},
+            {"after": sorted_ids[5]},
+            {"after": sorted_ids[-1]},
+            {"limit": 5, "after": sorted_ids[3]},
+            {"label_keys": ()},
+            {"label_keys": exact_keys},
+            {"limit": 10, "label_keys": ("a_common",)},
+        ]
+        for kwargs in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off = conversation_store.list_conversations_by_runner_id(runner, **kwargs)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = conversation_store.list_conversations_by_runner_id(runner, **kwargs)
+            if kwargs.get("limit") is not None:
+                assert on == off, kwargs
+            else:
+                # Legacy limit=None has no ORDER BY; bounded always returns id order.
+                assert on == sorted(off, key=lambda c: c.id), kwargs
+                assert [c.id for c in on] == sorted(c.id for c in on)
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        assert conversation_store.list_conversations_by_runner_id(runner, limit=0) == []
+
+        # Verify SQL shape: flag OFF has unpaged metadata query; flag ON bounds every statement
+        # and isolates each batch/continuation read into its own short-lived session.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params() as off_stmts:
+            conversation_store.list_conversations_by_runner_id(runner)
+        off_meta = [s for s, _ in off_stmts if "FROM omnigent_conversation_metadata" in s]
+        assert len(off_meta) == 1 and "LIMIT" not in off_meta[0]
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        conv_session_calls = 0
+        orig_conv_session = conversation_store._conv_session
+
+        def _counting_conv_session(*args: Any, **kwargs: Any) -> Any:
+            nonlocal conv_session_calls
+            conv_session_calls += 1
+            return orig_conv_session(*args, **kwargs)
+
+        monkeypatch.setattr(conversation_store, "_conv_session", _counting_conv_session)
+        with _capture_sql_with_params() as on_stmts:
+            conversation_store.list_conversations_by_runner_id(runner)
+        on_meta = [(s, p) for s, p in on_stmts if "FROM omnigent_conversation_metadata" in s]
+        on_convs = [(s, p) for s, p in on_stmts if "FROM conversations" in s]
+        on_labels = [(s, p) for s, p in on_stmts if "FROM conversation_labels" in s]
+        # 19 metadata rows (18 + 1 orphan) with page size 7 -> 3 pages (7 + 7 + 5).
+        assert len(on_meta) == 3
+        for stmt, params in on_meta:
+            assert "ORDER BY omnigent_conversation_metadata.id" in stmt
+            limits = _extract_limits(stmt, params)
+            assert len(limits) == 1 and 1 <= limits[0] <= 7
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (ix_conversation_metadata_runner_id)" in stmt
+        # 19 ids with chunk size 5 -> 4 chunks, each probing <= 5 PKs.
+        assert len(on_convs) == 4
+        for stmt, _ in on_convs:
+            assert _count_in_items(stmt, r"conversations\.id IN \(([^)]+)\)") <= 5
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        # Every label read uses equality seeks (no IN on conversation_id, no OR) with LIMIT <= 4.
+        assert on_labels
+        union_stmts = [(s, p) for s, p in on_labels if "UNION ALL" in s]
+        tail_stmts = [(s, p) for s, p in on_labels if "UNION ALL" not in s and ">" in s]
+        if dialect_name != "sqlite":
+            assert union_stmts
+            assert all(s.count("UNION ALL") + 1 <= 2 * 3 for s, _ in union_stmts)
+        # heavy_conv (7 low + 7 high -> 2 tails) + boundary_conv (4 low -> 1 empty tail) = 3 tails.
+        assert len(tail_stmts) >= 3
+        for stmt, params in on_labels:
+            assert "conversation_labels.conversation_id IN" not in stmt
+            assert " OR " not in stmt
+            limits = _extract_limits(stmt, params)
+            assert limits and all(1 <= val <= 4 for val in limits)
+            assert sum(limits) <= 2 * 3 * 4
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        # Conversations chunks (4) + separate label batches + continuation tails must each open
+        # their own short-lived session rather than sharing one transaction across pages.
+        assert conv_session_calls > len(on_convs) + 3
+
+        # Exact-key label reads bound (id_count * key_count) <= chunk size and force PRIMARY.
+        with _capture_sql_with_params() as exact_stmts:
+            conversation_store.list_conversations_by_runner_id(runner, label_keys=exact_keys)
+        exact_labels = [s for s, _ in exact_stmts if "FROM conversation_labels" in s]
+        assert exact_labels
+        for stmt in exact_labels:
+            id_count = _count_in_items(
+                stmt, r"conversation_labels\.conversation_id IN \(([^)]+)\)"
+            )
+            key_count = _count_in_items(stmt, r'conversation_labels\.[`"]?key[`"]? IN \(([^)]+)\)')
+            assert id_count * key_count <= 5
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+
+        with _capture_sql_with_params() as no_label_stmts:
+            conversation_store.list_conversations_by_runner_id(runner, label_keys=())
+        assert [s for s, _ in no_label_stmts if "FROM conversation_labels" in s] == []
 
 
 # ── Host id ─────────────────────────────────────────
@@ -6172,7 +7664,7 @@ def test_update_conversation_share_workspace_files_round_trips(
 ) -> None:
     """The share-workspace-files opt-in persists as a two-state flag.
 
-    ``True`` stores the share, ``False`` clears it back to the edit-only
+    ``True`` stores the share, ``False`` clears it back to the unshared
     default, and ``None`` (the default arg) leaves whatever was stored
     untouched — the same "None = unchanged" contract as the other
     per-session overrides. A fresh session starts unshared.
@@ -6198,7 +7690,7 @@ def test_update_conversation_share_workspace_files_round_trips(
     assert untouched is not None
     assert untouched.share_workspace_files is True
 
-    # False clears it back to edit-only.
+    # False clears it back to the default.
     cleared = conversation_store.update_conversation(conv_id, share_workspace_files=False)
     assert cleared is not None
     assert cleared.share_workspace_files is False
@@ -9200,32 +10692,79 @@ def test_append_persists_batch_in_single_insert(
     assert [row.created_by for row in persisted] == [item.created_by for item in items]
 
 
-@pytest.mark.parametrize("preexisting", [0, 1, 3])
+@pytest.mark.parametrize(
+    ("preexisting", "bounded"),
+    [(0, False), (1, False), (3, False), (0, True), (3, True)],
+)
 def test_append_falls_back_to_scan_when_counter_null(
     conversation_store: SqlAlchemyConversationStore,
     preexisting: int,
+    bounded: bool,
 ) -> None:
     """A conversation written before the counter existed has
     next_position = NULL. The next append falls back to a one-time
-    MAX(position) scan to place items correctly, then persists the advanced
-    counter so subsequent appends are scan-free.
+    position read (MAX(position) when bounded_store_reads is off, or
+    ORDER BY position DESC LIMIT 1 when on) to place items correctly,
+    then persists the advanced counter so subsequent appends are scan-free.
     """
-    from omnigent.db.db_models import SqlConversation
+    from sqlalchemy import update as sa_update
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationItem
+    from omnigent.server.feature_flags import Feature
 
     conv = conversation_store.create_conversation()
+    expected_existing: list[int] = []
     if preexisting:
-        conversation_store.append(conv.id, [_user_message(f"pre{i}") for i in range(preexisting)])
+        persisted = conversation_store.append(
+            conv.id, [_user_message(f"pre{i}") for i in range(preexisting)]
+        )
+        # Introduce a position gap on multi-row cases so tests distinguish max(position)
+        # from row count.
+        if preexisting == 3:
+            gapped = [0, 5, 10]
+            with conversation_store._conv_session("test_setup") as session:
+                for item, new_pos in zip(persisted, gapped, strict=True):
+                    session.execute(
+                        sa_update(SqlConversationItem)
+                        .where(
+                            SqlConversationItem.workspace_id == 0,
+                            SqlConversationItem.conversation_id == conv.id,
+                            SqlConversationItem.id == item.id,
+                        )
+                        .values(position=new_pos)
+                    )
+            expected_existing = gapped
+        else:
+            expected_existing = list(range(preexisting))
     # Simulate a pre-counter row: clear the maintained counter.
-    with conversation_store._session("test_setup") as session:
+    with conversation_store._conv_session("test_setup") as session:
         session.get(SqlConversation, (0, conv.id)).next_position = None
     assert _stored_next_position(conversation_store, conv.id) is None
 
-    conversation_store.append(conv.id, [_user_message("new")])
+    features = {Feature.BOUNDED_STORE_READS} if bounded else set()
+    with (
+        serving_features(features),
+        _capture_sql_with_params(conversation_store._conv_engine) as stmts,
+    ):
+        conversation_store.append(conv.id, [_user_message("new")])
 
-    # The fallback scan placed the new item right after the existing max...
-    assert _stored_positions(conversation_store, conv.id) == list(range(preexisting + 1))
+    next_expected = (expected_existing[-1] + 1) if expected_existing else 0
+    # The fallback read placed the new item right after the existing max...
+    assert _stored_positions(conversation_store, conv.id) == [*expected_existing, next_expected]
     # ...and the counter is now backfilled, so the next append won't scan.
-    assert _stored_next_position(conversation_store, conv.id) == preexisting + 1
+    assert _stored_next_position(conversation_store, conv.id) == next_expected + 1
+
+    pos_sql = [(s, p) for s, p in stmts if "FROM conversation_items" in s]
+    assert len(pos_sql) == 1
+    if bounded:
+        assert "ORDER BY conversation_items.position DESC" in pos_sql[0][0]
+        assert _extract_sql_limits(*pos_sql[0]) == [1]
+        assert "max(" not in pos_sql[0][0].lower()
+        if conversation_store._conv_engine.dialect.name == "mysql":
+            assert "FORCE INDEX (ix_conversation_items_conversation_id_position)" in pos_sql[0][0]
+    else:
+        assert "max(" in pos_sql[0][0].lower()
+        assert "FORCE INDEX" not in pos_sql[0][0]
 
 
 def test_fork_seeds_next_position_from_copied_items(
@@ -11143,6 +12682,28 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
     assert a.deduplicated is False
     assert b.deduplicated is True
     assert len(conversation_store.list_items(conv.id).data) == 1
+
+    # Differing duplicate statuses can make admission disagree with the inserted row.
+    features = resolve_feature_flags({"OMNIGENT_FEATURES": "saved_message_delivery"})
+    conversation_store.saved_message_delivery_enabled = lambda: features.enabled(
+        Feature.SAVED_MESSAGE_DELIVERY
+    )
+    waiting = item.model_copy(
+        update={"response_id": PENDING_INPUT_RESPONSE_ID, "status": "in_progress"}
+    )
+    conversation_store.append(
+        conv.id,
+        [
+            waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    twin = waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+    with pytest.raises(OmnigentError, match="Undelivered messages are piling up"):
+        conversation_store.append(conv.id, [twin, twin.model_copy(update={"status": "failed"})])
+    assert len(conversation_store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+    assert conversation_store.get_item(conv.id, twin.stable_id) is None
+    assert conversation_store.settle_pending_inputs(conv.id, cancel=True) == []
 
 
 def test_repeated_persisted_twin_batch_leaves_conversation_metadata_alone(

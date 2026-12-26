@@ -5,7 +5,7 @@ Every route answers 404 before reading its body unless the server enables the
 :class:`~omnigent.spaces.service.SpaceService` for the caller, who in
 single-user mode is the local user. Agents reach these routes through the
 runner's ``sys_space_*`` tools as the session's owner; an agent's call, read or
-write, from a session shared with edit access is refused, as for memory. Current,
+write, from a session shared with edit or comment access is refused, as for memory. Current,
 uncapped Factory roles may maintain their project's linked Home regardless of project shares.
 
 Errors use the space error shape the web app and the sandboxed frame read:
@@ -2090,6 +2090,7 @@ def create_spaces_router(
                 home_router=home_router,
                 is_home_delivery=is_home_delivery,
                 home_reads=home_reads,
+                home_space_restricted=getattr(request.state, "home_space_restricted", False),
             )
             if not getattr(request.state, "write_fenced", False):
                 # Admitted with the feature off: no deadline or fence.
@@ -2313,6 +2314,7 @@ def create_spaces_router(
             result = {
                 **result,
                 "items": [item for item in result["items"] if item["id"] == app_id],
+                "next_cursor": None,
             }
         return _json(result)
 
