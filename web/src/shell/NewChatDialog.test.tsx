@@ -15887,6 +15887,30 @@ describe("starter card project mode", () => {
     expect(screen.getByTestId("home-project-note")).not.toHaveTextContent("instead of");
   });
 
+  it("swaps Antigravity's Skip permissions for Ask every time, not agy's own default", async () => {
+    mockAgents([
+      testAgent("a_agy", "antigravity-native-ui", {
+        display_name: "Antigravity",
+        harness: "antigravity-native",
+      }),
+    ]);
+    localStorage.setItem(
+      HARNESS_OPTIONS_KEY,
+      JSON.stringify({ "antigravity-native": { mode: "skip" } }),
+    );
+    renderLanding({ ...FACTORY_IDEAS_INFO, factory_project_permission_modes: true });
+    fireEvent.click(await screen.findByRole("button", { name: CARD }));
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+        "Permission mode: Ask every time",
+      ),
+    );
+    fireEvent.click(screen.getByTestId("home-project-close"));
+    expect(screen.getByTestId("new-chat-landing-permission-chip")).toHaveAccessibleName(
+      "Permission mode: Skip permissions",
+    );
+  });
+
   const MODES_INFO: Partial<ServerInfo> = {
     ...FACTORY_IDEAS_INFO,
     factory_project_permission_modes: true,

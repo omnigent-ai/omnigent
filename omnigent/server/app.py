@@ -493,6 +493,9 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept explicit modes that skip approval; servers that omit
     # this may reject them, so clients hide those modes.
     scheduled_task_approval_skipping_modes: bool = True
+    # Antigravity accepts its request-review permission mode; servers that omit this
+    # reject it, so clients keep offering only agy's default and skip there.
+    antigravity_request_review_mode: bool = True
     scheduled_task_sandbox_workspaces: bool = True
     # Owner-private families and reuse of the source session's sandbox.
     sibling_sessions: bool = False

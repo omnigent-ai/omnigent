@@ -16,7 +16,7 @@ import {
 } from "@/lib/nativeCodingAgents";
 import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
-  nativePermissionOptions,
+  scheduledPermissionOptions,
 } from "@/lib/nativeHarnessModes";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
 import { harnessUnconfiguredOnHost } from "@/lib/harnessSetup";
@@ -125,10 +125,15 @@ export function useScheduledHarnessSettings(
     harness === "claude-native" ||
     (info !== "loading" && info.scheduled_task_harness_settings === true);
   const approvalSkippingAccepted = acceptsApprovalSkippingModes(info);
+  // An older server rejects Antigravity's request-review, so it keeps only agy's default.
+  const requestReviewAccepted = info !== "loading" && info.antigravity_request_review_mode === true;
   const permissions = supportsHarnessPermissions
-    ? nativePermissionOptions(harness).filter(
+    ? scheduledPermissionOptions(harness).filter(
         (option) =>
-          approvalSkippingAccepted || !APPROVAL_SKIPPING_PERMISSION_MODES.has(option.value),
+          (approvalSkippingAccepted || !APPROVAL_SKIPPING_PERMISSION_MODES.has(option.value)) &&
+          (requestReviewAccepted ||
+            harness !== "antigravity-native" ||
+            option.value !== "request-review"),
       )
     : [];
   const loading = sandbox ? sandboxModels.isLoading : hostModels.isLoading;

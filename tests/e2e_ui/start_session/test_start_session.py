@@ -56,6 +56,7 @@ import pytest
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Request, Route, async_playwright, expect
 
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from tests._helpers.async_thread import run_in_fresh_loop as _run_in_fresh_loop
 from tests._helpers.picker_routes import OWN_AGENTS
 from tests._helpers.polling import poll_until_async
@@ -3374,8 +3375,7 @@ async def _drive_native_permissions_without_edit(
 def test_start_session_agy_skip_permissions(seeded_session: tuple[str, str]) -> None:
     """Arming agy's DANGEROUS permission bypass rides along to the create.
 
-    ``--dangerously-skip-permissions`` is agy's only pre-emptive permission
-    control and is all-or-nothing: once armed, Omnigent cannot re-gate
+    ``--dangerously-skip-permissions`` is all-or-nothing: once armed, Omnigent cannot re-gate
     individual tools, because agy fires no pre-tool hook for it to intercept.
     The red banner is therefore the only guardrail between the user and an
     agent that edits any file and runs any command without asking — so this
@@ -3434,7 +3434,7 @@ async def _drive_agy_skip_permissions(base_url: str, session_id: str) -> None:
             # carrying weight when it matters.
             await expect(banner).not_to_be_visible()
 
-            # agy has exactly two states: its own prompt, or no prompt at all.
+            # agy has exactly two states: Ask every time (Request review), or no prompt at all.
             await skip.click()
             for label in ("Ask every time", "Skip permissions"):
                 await expect(
@@ -3450,7 +3450,7 @@ async def _drive_agy_skip_permissions(base_url: str, session_id: str) -> None:
                 page.get_by_test_id("new-chat-landing-permission-menu")
             ).not_to_be_visible()
             await skip.click()
-            await page.get_by_test_id("new-chat-landing-permission-option-default").click()
+            await page.get_by_test_id("new-chat-landing-permission-option-request-review").click()
             await expect(banner).not_to_be_visible()
             await expect(
                 page.get_by_test_id("new-chat-landing-permission-menu")
@@ -3472,15 +3472,15 @@ async def _drive_agy_skip_permissions(base_url: str, session_id: str) -> None:
             await browser.close()
 
 
-def test_start_session_agy_default_sends_no_permission_flag(
+def test_start_session_agy_default_pins_request_review(
     seeded_session: tuple[str, str],
 ) -> None:
-    """Leaving agy's permission toggle alone launches it with no extra flags.
+    """Leaving agy's toggle at Ask every time launches agy pinned to Request review.
 
-    The default must stay agy's own request-review prompt: a session that
-    silently inherited the bypass would strip every confirmation without the
-    user ever choosing it. Pins that the untouched toggle sends NO
-    ``terminal_launch_args`` at all, not an empty-string or default-valued one.
+    Without a mode flag agy starts in Auto or the user's saved mode, and a saved
+    always-proceed approves every tool, so Ask every time sends the session-only
+    settings that pin Request review: exactly the server's ``request-review``
+    args, never the bypass or no flags at all.
     """
     base_url, session_id = seeded_session
     _run_in_fresh_loop(_drive_agy_default_permissions(base_url, session_id))
@@ -3532,6 +3532,7 @@ async def _drive_agy_default_permissions(base_url: str, session_id: str) -> None
             await poll_until_async(lambda: len(create_bodies) == 1)
             body = create_bodies[0]
             assert body["agent_id"] == "ag_antigravity_e2e", body
-            assert not body.get("terminal_launch_args"), body
+            request_review = PERMISSION_LAUNCH_ARGS["antigravity-native"]["request-review"]
+            assert body.get("terminal_launch_args") == request_review, body
         finally:
             await browser.close()

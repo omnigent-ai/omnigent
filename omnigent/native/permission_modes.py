@@ -53,7 +53,16 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
         "ask": ["--mode", "ask"],
         "yolo": ["--yolo"],
     },
-    "antigravity-native": {"default": [], "skip": ["--dangerously-skip-permissions"]},
+    # agy starts in Auto, or the user's saved mode, unless told otherwise. Its
+    # session-only --settings pins Request review: it asks before edits and commands.
+    "antigravity-native": {
+        "default": [],
+        "request-review": [
+            "--settings",
+            '{"agentMode":"","toolPermission":"request-review"}',
+        ],
+        "skip": ["--dangerously-skip-permissions"],
+    },
     # Genie is headless: the runner reads this token and starts Genie's thread with the
     # matching sandbox and approval settings (see genie_session_permission_mode).
     "genie": {
@@ -209,7 +218,11 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "ask": "read-only",
         "yolo": "full-access",
     },
-    "antigravity-native": {"default": "manual", "skip": "full-access"},
+    "antigravity-native": {
+        "default": "manual",
+        "request-review": "manual",
+        "skip": "full-access",
+    },
     "genie": {
         "ask-for-approval": "manual",
         "approve-for-me": "automatic",
@@ -355,6 +368,7 @@ def automatic_review_launch_args(harness: str | None) -> list[str] | None:
 MANUAL_REVIEW_PERMISSION_MODES: dict[str, str] = {
     "claude-native": "default",
     "codex-native": "ask-for-approval",
+    "antigravity-native": "request-review",
 }
 
 

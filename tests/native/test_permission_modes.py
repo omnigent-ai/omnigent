@@ -141,6 +141,10 @@ def test_automatic_review_launch_args(harness: str, expected: list[str] | None) 
     [
         ("claude-native", ["--permission-mode", "default"]),
         ("codex-native", PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        (
+            "antigravity-native",
+            PERMISSION_LAUNCH_ARGS["antigravity-native"]["request-review"],
+        ),
         # No flag names their prompting default, so they keep it.
         ("cursor-native", None),
         ("devin-native", None),
