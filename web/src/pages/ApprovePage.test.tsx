@@ -78,7 +78,7 @@ describe("ApprovePage states", () => {
                 { error: { code: "parent_answer_in_flight", retryable: true } },
                 { ok: false, status },
               )
-            : jsonResponse({ queued: false, already_answered: true });
+            : jsonResponse({ queued: false, already_answered: true }, { status });
         }
         return jsonResponse({
           status: "pending",

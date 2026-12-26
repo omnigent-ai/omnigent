@@ -281,7 +281,7 @@ async def test_unsupported_accepts(client_for, db_uri, kind):  # noqa: F811
 
 @pytest.mark.parametrize("kind", ["permission", "mcp", "codex-question"])
 async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noqa: F811
-    """Uncited permissions deliver once; input controls and private content stay out of logs."""
+    """Answers deliver once; input controls and private content stay out of logs."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, kind)
     content = {
@@ -1001,8 +1001,8 @@ async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_ur
         sa.event.remove(engine, "before_cursor_execute", slow_read)
 
 
-async def test_duplicate_ui_answers_keep_main_status(client_for, db_uri):  # noqa: F811
-    """Duplicate UI approval events retain HTTP 202 and cannot replace the first verdict."""
+async def test_sequential_ui_answers_keep_the_first_verdict(client_for, db_uri):  # noqa: F811
+    """Sequential UI approvals retain HTTP 202 and cannot replace the first verdict."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, "mcp")
     for value in ("first", "second"):
