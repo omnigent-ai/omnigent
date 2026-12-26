@@ -1143,6 +1143,29 @@ def _with_tmux_requirement(
     return HARNESS_TMUX_UNAVAILABLE
 
 
+def _readiness_cache_key(canonical: str) -> tuple[str, ...]:
+    """Group canonical spellings whose availability runs the same CLI probes.
+
+    ``cursor-native`` / ``native-cursor`` (and the Claude and Pi pairs) are not
+    folded by :func:`_canonical_harness`, yet each pair probes one CLI the same way.
+
+    :param canonical: A canonical harness spelling, e.g. ``"native-cursor"``.
+    :returns: The key shared by every spelling with that availability, e.g.
+        ``("cli-login", "cursor", "")``.
+    """
+    windows_native = IS_WINDOWS and canonical in NATIVE_HARNESSES
+    # Windows-native Codex must not share plain Codex's readiness cache entry.
+    if _is_codex_family_harness(canonical) and not windows_native:
+        return ("codex",)
+    install_key = _AUTH_AWARE_NATIVE_HARNESSES.get(canonical)
+    if install_key is not None:
+        return ("cli-login", install_key, _HARNESS_FAMILY.get(canonical) or "")
+    # Pi-native is native (unavailable on Windows); plain pi is not.
+    if canonical in _PI_HARNESSES and not IS_WINDOWS:
+        return ("pi",)
+    return ("harness", canonical)
+
+
 def configured_harness_map() -> dict[str, HarnessAvailability]:
     """Return per-harness readiness for every accepted harness spelling.
 
@@ -1190,13 +1213,7 @@ def configured_harness_map() -> dict[str, HarnessAvailability]:
     cache_key_by_spelling: dict[str, tuple[str, ...]] = {}
     for spelling in spellings:
         canonical = _canonical_harness(spelling)
-        # Windows-native Codex must not share plain Codex's readiness cache entry.
-        if _is_codex_family_harness(canonical) and not (
-            IS_WINDOWS and canonical in NATIVE_HARNESSES
-        ):
-            cache_key: tuple[str, ...] = ("codex",)
-        else:
-            cache_key = ("harness", canonical)
+        cache_key = _readiness_cache_key(canonical)
         canonical_by_cache_key.setdefault(cache_key, canonical)
         cache_key_by_spelling[spelling] = cache_key
 

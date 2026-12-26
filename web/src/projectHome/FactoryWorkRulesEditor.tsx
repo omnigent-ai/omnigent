@@ -47,7 +47,7 @@ function kindProblem(kind: Kind, bytes: number) {
 export function FactoryWorkRulesEditor({
   projectId,
   rules,
-  canEdit,
+  canEdit: allowedToEdit,
   limitReached,
   slots,
   fingerprint: currentRevision,
@@ -60,6 +60,7 @@ export function FactoryWorkRulesEditor({
   fingerprint?: string;
 }) {
   const client = useQueryClient();
+  const canEdit = allowedToEdit && rules.format !== 2;
   const [preview, setPreview] = useState<{
     revision: string;
     selected: typeof softwareKinds;
@@ -256,6 +257,9 @@ export function FactoryWorkRulesEditor({
   }
   return (
     <>
+      {rules.format === 2 && (
+        <p>This server runs an older version. Update it to edit ticket kinds here.</p>
+      )}
       {!rules.kinds.length && !draft && <p>No ticket kinds configured.</p>}
       {canEdit && (
         <>

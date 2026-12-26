@@ -20,7 +20,7 @@ from omnigent.llms.adapters.gemini import (
     _translate_part_to_gemini,
 )
 from omnigent.llms.errors import ContextWindowExceededError
-from omnigent.llms.types import FunctionCallOutput
+from omnigent.llms.types import FunctionCallOutput, ResponseCompletedEvent, Usage
 from omnigent.runtime.llm_retry import classify_llm_error
 
 # ── Request translation ──────────────────────────────────
@@ -494,6 +494,79 @@ def test_gemini_stream_usage_only_chunk() -> None:
     assert len(chunks) == 1
     assert chunks[0]["usage"]["prompt_tokens"] == 10
     assert chunks[0]["usage"]["completion_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_preserves_usage_with_candidates() -> None:
+    """Usage metadata emitted alongside candidates reaches the completed response."""
+    intermediate = {
+        "candidates": [{"content": {"parts": [{"text": "Hel"}], "role": "model"}}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 12,
+        },
+    }
+    final = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "lo"}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 15,
+        },
+    }
+
+    intermediate_chunks = list(_gemini_stream_chunk_to_chat(intermediate))
+    assert len(intermediate_chunks) == 2
+    assert intermediate_chunks[0]["choices"][0]["delta"]["content"] == "Hel"
+    assert intermediate_chunks[1]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+    }
+
+    final_chunks = list(_gemini_stream_chunk_to_chat(final))
+    assert len(final_chunks) == 2
+    assert final_chunks[0]["choices"][0]["delta"]["content"] == "lo"
+    assert final_chunks[1]["choices"][0]["finish_reason"] == "stop"
+    assert final_chunks[1]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+
+    async def _chunks():
+        for chunk in (*intermediate_chunks, *final_chunks):
+            yield chunk
+
+    events = [
+        event async for event in chat_stream_to_response_events(_chunks(), model="gemini-test")
+    ]
+    completed = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.usage == Usage(
+        input_tokens=10,
+        output_tokens=5,
+        total_tokens=15,
+    )
+
+    empty_usage_final = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "Done"}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {},
+    }
+    empty_usage_chunks = list(_gemini_stream_chunk_to_chat(empty_usage_final))
+    assert len(empty_usage_chunks) == 2
+    assert "usage" not in empty_usage_chunks[1]
 
 
 def test_gemini_stream_empty_candidates_no_usage() -> None:

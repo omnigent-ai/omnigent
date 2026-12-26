@@ -976,6 +976,45 @@ def test_configured_harness_map_probes_codex_readiness_once(
     assert result["native-codex"] == "needs-auth"
 
 
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+def test_configured_harness_map_runs_each_cli_probe_once_per_alias_pair(
+    monkeypatch: pytest.MonkeyPatch,
+    windows: bool,
+) -> None:
+    """Spelling pairs such as cursor-native/native-cursor share one CLI probe."""
+    import omnigent.onboarding.harness_readiness as readiness
+
+    lock = threading.Lock()
+    login_probes: Counter[str] = Counter()
+    binary_probes: Counter[str] = Counter()
+
+    def _binary_reason(install_key: str) -> HarnessAvailability:
+        with lock:
+            binary_probes[install_key] += 1
+        return True
+
+    def _cli_family(canonical: str, install_key: str) -> HarnessAvailability:
+        with lock:
+            login_probes[install_key] += 1
+        return HARNESS_NEEDS_AUTH
+
+    monkeypatch.setattr(readiness, "IS_WINDOWS", windows)
+    monkeypatch.setattr(readiness, "_binary_availability_reason", _binary_reason)
+    monkeypatch.setattr(readiness, "_cli_family_availability", _cli_family)
+    monkeypatch.setattr(readiness, "_family_provider_configured", lambda harness: False)
+    monkeypatch.setattr(readiness, "tmux_unavailable_reason", lambda: None)
+
+    result = configured_harness_map()
+
+    native_pair_state = False if windows else HARNESS_NEEDS_AUTH
+    for pair in (("cursor-native", "native-cursor"), ("claude-native", "native-claude")):
+        assert [result[spelling] for spelling in pair] == [native_pair_state] * 2
+    assert result["pi"] == HARNESS_NEEDS_AUTH
+    assert result["pi-native"] == (False if windows else HARNESS_NEEDS_AUTH)
+    assert dict(login_probes) == ({} if windows else {"cursor": 1, "anthropic": 1, "opencode": 1})
+    assert binary_probes["pi"] == 1
+
+
 def test_genie_readiness_never_shares_the_codex_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """A missing genie binary must not mark Codex unavailable, or vice versa.
 
@@ -1118,7 +1157,7 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
             active -= 1
         if "codex" in canonical:
             return "needs-auth"
-        return canonical != "claude-native"
+        return canonical != "goose"
 
     monkeypatch.setattr(
         "omnigent.onboarding.harness_readiness._harness_availability",
@@ -1136,8 +1175,8 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
     assert executor.call_count == 1
     assert executor.call_args.kwargs["max_workers"] == _READINESS_PROBE_MAX_WORKERS
     assert all(count == 1 for count in calls.values())
-    assert result["claude-native"] is False
-    assert result["native-claude"] is True
+    assert result["goose"] is False
+    assert result["claude-native"] is True
     assert result["codex"] == "needs-auth"
     assert result["codex-native"] == "needs-auth"
     assert result["native-codex"] == "needs-auth"

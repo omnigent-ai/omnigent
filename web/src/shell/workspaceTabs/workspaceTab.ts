@@ -59,6 +59,8 @@ export function refusalForTab(tab: WorkspaceTab): string {
       return "That tab shows a shell.";
     case "browser-view":
       return "That tab shows a web page.";
+    case "chrome":
+      return "That tab shows the Chrome browser.";
     case "chat":
       return "That tab shows a side chat.";
     case "agent":

@@ -500,7 +500,8 @@ export function AskUserQuestionForm({
         key={currentKey}
         ref={questionRef}
         tabIndex={-1}
-        className="flex flex-col gap-2 mb-2 focus:outline-none"
+        // A fieldset defaults to min-width: min-content, so a long URL would widen it past the card.
+        className="flex min-w-0 flex-col gap-2 mb-2 wrap-anywhere focus:outline-none"
         data-testid="ask-user-question-section"
         onKeyDown={(event) => {
           if (!event.key.startsWith("Arrow")) return;

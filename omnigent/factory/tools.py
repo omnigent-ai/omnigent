@@ -76,8 +76,16 @@ from omnigent.planes.api import (
     TicketIntakeRequest,
     TicketUpdateRequest,
 )
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.planes.ticket_writes import dispatch_ticket_write, ticket_write_actor
-from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
+from omnigent.runtime.content_resolver import (
+    IMAGE_UNCOMPRESSED_UPLOAD_BYTES,
+    MAX_TEXT_UPLOAD_BYTES,
+)
+from omnigent.runtime.mcp_tool_result import (
+    encode_mcp_image_bytes_result,
+    valid_native_image_bytes,
+)
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.stores.conversation_store import (
@@ -87,7 +95,7 @@ from omnigent.stores.conversation_store import (
 if TYPE_CHECKING:
     from fastapi import Request
 
-    from omnigent.entities import Project
+    from omnigent.entities import Project, StoredFile
     from omnigent.factory.runtime import FactoryRuntime
 
 _logger = logging.getLogger(__name__)
@@ -101,6 +109,7 @@ _SCOPE = " Works on this session's project."
 _PAGING = ("after", "limit")
 #: Most characters of a text file one ``file_view`` call returns.
 FILE_VIEW_MAX_CHARS = 50_000
+_FILE_VIEW_IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
 
 Id = Field(min_length=1, max_length=_ID_MAX_CHARS)
 
@@ -476,7 +485,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     }
 
     rules = project_work_rules(settings)
-    result["work_rules"] = rules.document()
+    result["work_rules"] = rules.api_document()
     if rules.error:
         result["work_rules_error"] = rules.error
     return result
@@ -573,7 +582,7 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
     """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
     bounded number of grant pages and refuses when they don't settle it, when the cursor
     stalls, or when the check can't be answered."""
-    from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL
+    from omnigent.server.auth import LEVEL_COMMENT, RESERVED_USER_LOCAL, level_satisfies
 
     refusal = OmnigentError(
         "The Home space is linked only from a Lead session that is the owner's alone",
@@ -591,7 +600,10 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
             grants, next_cursor = permission_store.list_for_session(
                 source.id, after_user_id=cursor
             )
-            if any(grant.user_id != owner and grant.level >= LEVEL_EDIT for grant in grants):
+            if any(
+                grant.user_id != owner and level_satisfies(grant.level, LEVEL_COMMENT)
+                for grant in grants
+            ):
                 raise refusal
             if next_cursor is None:
                 return
@@ -745,18 +757,58 @@ async def _artifact_list(call: _Call, arguments: BaseModel) -> _ToolText:
 
 async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     assert isinstance(arguments, _FileView)
-    stored = await to_thread_joined(
-        files.stored_file, call.factory, call.caller, arguments.file_id
-    )
-    content: bytes | None = None
-    if files.is_text(stored):
-        stored, content = await to_thread_joined(
-            files.read_file, call.factory, call.caller, stored
+    for _ in range(files.FILE_READ_ATTEMPTS):
+        stored = await to_thread_joined(
+            files.stored_file, call.factory, call.caller, arguments.file_id
         )
+        try:
+            if (
+                stored.content_type in _FILE_VIEW_IMAGE_TYPES
+                and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            ):
+                # Keep admission until the captured blob's worker has joined, even on cancel.
+                async with image_admission_gate():
+                    return await to_thread_joined(_file_view_output, call, arguments, stored)
+            return await to_thread_joined(_file_view_output, call, arguments, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
+
+
+def _file_view_output(call: _Call, arguments: _FileView, stored: StoredFile) -> _ToolText:
+    """Read and render file content in a worker, including every image encoding pass."""
+    content: bytes | None = None
+    is_image = stored.content_type in _FILE_VIEW_IMAGE_TYPES
+    if (not is_image and files.is_text(stored)) or (
+        is_image and stored.bytes <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    ):
+        content = files.file_bytes(call.factory, stored)
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
-    if not files.is_text(stored):
+    if stored.content_type in _FILE_VIEW_IMAGE_TYPES or not files.is_text(stored):
+        media_type = stored.content_type or ""
+        if (
+            media_type in _FILE_VIEW_IMAGE_TYPES
+            and content is not None
+            and len(content) <= IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+            and valid_native_image_bytes(content, media_type)
+        ):
+            return _ToolText(
+                encode_mcp_image_bytes_result(
+                    files.fenced(found),
+                    content,
+                    media_type,
+                    is_error=False,
+                )
+            )
         found["text"] = None
-        found["note"] = "This tool returns the text of text files only."
+        found["note"] = (
+            "This tool returns text files and valid PNG, JPEG, GIF or WebP images "
+            f"up to {IMAGE_UNCOMPRESSED_UPLOAD_BYTES // (1024 * 1024)} MB only. "
+            "Other binaries and oversized or invalid images come back without their content."
+        )
         return _ToolText(files.fenced(found))
     assert content is not None
     text = content.decode("utf-8", errors="replace")
@@ -914,6 +966,7 @@ TOOLS: tuple[_Tool, ...] = (
         TicketCreate,
         _receipted(tickets.create_ticket, TicketCreateRequest),
     ),
+    # Factory isn't deployed yet, so accepting and advertising ship together.
     _Tool(
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
@@ -922,6 +975,7 @@ TOOLS: tuple[_Tool, ...] = (
         "owner or a current project Reviewer using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
+        "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
         "The asker is recorded for audit. Returns a receipt: the ticket's id, number, "
         "title, stage_id, labels and last_position, plus ask (reason and responders, or null). "
         "ticket_get reads the whole ticket." + _SCOPE,
@@ -1027,8 +1081,11 @@ TOOLS: tuple[_Tool, ...] = (
     ),
     _Tool(
         "file_view",
-        "Read a project file by its id: its name, type and size, and for a text file up to "
-        f"{FILE_VIEW_MAX_CHARS:,} characters of its text from offset. Other files come back "
+        "Read a project file by its id (the file_id in an attachment link "
+        "/v1/projects/<project_id>/files/<file_id>/content): its name, type and size, "
+        f"and for a text file up to {FILE_VIEW_MAX_CHARS:,} characters from offset. "
+        "PNG, JPEG, GIF and WebP images come back as images the model can see, up to "
+        f"{IMAGE_UNCOMPRESSED_UPLOAD_BYTES // (1024 * 1024)} MB. Other files come back "
         "without their content." + _SCOPE,
         _FileView,
         _file_view,
@@ -1056,9 +1113,11 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "home_space_set",
         "Link a Space to the project's Home tab, or replace the one linked with another. "
-        "Only the Lead's own session may call, for a project its owner works in alone, and "
+        "Only the Lead's own session may call, including on a shared project, and "
         "the Space must be one of the owner's, published and not a template. It can't "
-        "unlink one." + _SCOPE,
+        "unlink one. On a shared project, keep the current Home or link a new candidate "
+        "created by this Lead session for this project. Other existing Spaces are the "
+        "owner's to choose." + _SCOPE,
         _HomeSpaceSet,
         _set_home_space,
     ),
