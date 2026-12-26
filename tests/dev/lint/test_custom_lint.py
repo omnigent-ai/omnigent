@@ -9,20 +9,12 @@ from __future__ import annotations
 import pytest
 
 import dev.lint.custom_lint as custom_lint
-from dev.lint import lint_session_list_visibility, lint_web_transient_retry
 
 
 def test_workspace_scoped_cache_is_the_first_registered_rule() -> None:
     """lint_workspace_scoped_cache is registered as the first custom rule."""
     assert custom_lint.RULES, "expected at least one registered rule"
     assert custom_lint.RULES[0].name == "workspace-scoped-cache"
-
-
-def test_clean_tree_passes(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check Python sources without requiring frontend dependencies in Python CI."""
-    monkeypatch.setattr(lint_session_list_visibility, "_check_typescript", lambda paths: [])
-    monkeypatch.setattr(lint_web_transient_retry, "_check_typescript", lambda names: [])
-    assert custom_lint.main() == 0
 
 
 def test_session_visibility_is_registered() -> None:

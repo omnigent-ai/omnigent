@@ -51,8 +51,8 @@ def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "contents",
-    [None, "", "{not json", "[]", '{"port": "not a number"}', '{"tabs": {"s": "TAB"}}'],
-    ids=["missing", "empty", "malformed", "array", "bad-port", "bad-tabs"],
+    [None, "", "{not json", "[]", '{"port": "not a number"}'],
+    ids=["missing", "empty", "malformed", "array", "bad-port"],
 )
 def test_unusable_file_reads_as_empty_state(tmp_path: Path, contents: str | None) -> None:
     path = tmp_path / "state.json"

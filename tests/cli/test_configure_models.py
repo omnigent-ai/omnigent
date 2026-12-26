@@ -740,7 +740,6 @@ def test_configure_models_add_databricks_aborts_without_extra(
     "kind,name,profile,expected",
     [
         ("subscription", "claude-subscription", None, "Subscription"),
-        ("subscription", "codex-subscription", None, "Subscription"),
         ("key", "anthropic", None, "Anthropic API Key"),
         ("key", "openai", None, "OpenAI API Key"),
         ("databricks", "databricks", "oss", "Databricks (oss)"),

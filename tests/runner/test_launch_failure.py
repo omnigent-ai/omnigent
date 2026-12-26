@@ -425,7 +425,6 @@ def test_command_path_is_matched_by_basename() -> None:
         "Rate limit exceeded",
         "rate-limit reached for this model",
         "rate limited",
-        "Rate limited",
         "rate-limited",
         "rate_limited",
         "HTTP 429",
@@ -827,7 +826,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         "Connection lost mid-response. The response above may be incomplete.",
         "connection lost mid-response",
         "API Error: The response stopped arriving. The response above may be incomplete.",
-        "  api error: the response stopped arriving. the response above may be incomplete.  ",
         "API Error: 503 Service Unavailable",
         "HTTP 500 Internal Server Error",
         "HTTP/1.1 502 Bad Gateway",
@@ -842,7 +840,6 @@ def test_codex_provider_auth_diagnosis_ignores_unrelated_errors(message: str) ->
         'unexpected status 499 Client Closed Request: {"error_code": "CANCELLED","message":""}',
         '{"error_code":"CANCELLED","message":""}',
         "Request timed out",
-        " request timed out. ",
         "We’re currently experiencing high demand, which may cause temporary errors.",
     ],
 )

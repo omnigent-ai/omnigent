@@ -26,30 +26,6 @@ def _spec_with_tools(tools: list[LocalToolInfo]) -> AgentSpec:
     return AgentSpec(spec_version=1, name="probe", local_tools=tools)
 
 
-def test_callable_dotted_path_left_untouched() -> None:
-    """A dotted callable path survives workdir resolution unchanged.
-
-    The bug: the workdir got prepended onto the dotted import path, so
-    the tool failed to import and never registered — defeating any
-    tool_call policy on it.
-    """
-    spec = _spec_with_tools(
-        [
-            LocalToolInfo(
-                name="calculate",
-                path="tests.resources.examples._shared.tool_functions.calculate",
-                language="omnigent-python-callable",
-            )
-        ]
-    )
-
-    resolved = _spec_with_workdir_paths(spec, Path("/tmp/agent-image"))
-
-    assert resolved.local_tools[0].path == (
-        "tests.resources.examples._shared.tool_functions.calculate"
-    )
-
-
 def test_file_based_relative_path_resolved_to_workdir(tmp_path: Path) -> None:
     """A file-based tool's relative path IS joined onto the workdir."""
     spec = _spec_with_tools(

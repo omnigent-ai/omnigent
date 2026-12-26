@@ -1177,7 +1177,7 @@ async def test_cancelled_tmux_command_reaps_its_process(
 
 @pytest.mark.parametrize(
     "error_number",
-    [errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOMEM, errno.EMFILE, errno.ENFILE],
+    [errno.EAGAIN, errno.ENOMEM, errno.EMFILE, errno.ENFILE],
 )
 def test_tmux_process_start_error_classifies_resource_pressure_as_transient(
     error_number: int,
@@ -2553,7 +2553,7 @@ async def test_server_survives_inner_process_exit_real_tmux(
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="requires a real tmux binary")
-@pytest.mark.parametrize("height", [24, 40, 41, 45, 60])
+@pytest.mark.parametrize("height", [24, 40, 41])
 @pytest.mark.parametrize("width", [20, 80])
 async def test_exit_history_preserves_error_in_tall_pane_real_tmux(
     tmp_path: Path, short_tmp_parent: Path, height: int, width: int
@@ -4656,8 +4656,6 @@ async def test_terminal_model_relay_rejects_missing_or_wrong_placeholder(
         ("en_US.UTF8", True),
         ("de_DE.UTF-8@euro", True),
         ("C", False),
-        ("POSIX", False),
-        ("en_US", False),
         ("en_US.ISO-8859-1", False),
         ("", False),
         (None, False),

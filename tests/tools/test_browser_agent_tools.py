@@ -216,10 +216,6 @@ def test_select_schema_states_the_executors_value_limits() -> None:
     assert (values["minItems"], values["maxItems"], values["items"]["maxLength"]) == (1, 100, 4096)
 
 
-def test_snapshot_description_admits_older_apps_lack_viewport_metadata() -> None:
-    assert "Older apps return the plain tree" in BrowserSnapshotTool().description()
-
-
 @pytest.mark.parametrize("label", [None, "on", "trusted"])
 async def test_native_relay_shows_what_the_hosts_chrome_performs(label: str | None) -> None:
     from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS

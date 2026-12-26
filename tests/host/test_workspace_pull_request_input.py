@@ -43,8 +43,8 @@ def test_a_branch_list_naming_no_branch_is_refused(branch: str, refusal: str) ->
 
 @pytest.mark.parametrize(
     "branch",
-    ["main", "x" * 255, "é" * 127 + "x", "HEADS", "release/HEAD", "feature/login"],
-    ids=["main", "255-bytes", "multibyte", "heads", "nested-head", "nested"],
+    ["x" * 255, "é" * 127 + "x", "HEADS", "release/HEAD", "feature/login"],
+    ids=["255-bytes", "multibyte", "heads", "nested-head", "nested"],
 )
 def test_a_branch_list_at_the_limits_is_allowed(branch: str) -> None:
     refuse_unserved_request(

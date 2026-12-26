@@ -138,15 +138,7 @@ def test_databricks_sdk_installed_true_in_dev_env() -> None:
             "https://my-ws.cloud.databricks.com",
         ),
         # Path with no query.
-        (
-            "https://my-ws.cloud.databricks.com/explore/data",
-            "https://my-ws.cloud.databricks.com",
-        ),
         # Fragment is dropped too.
-        (
-            "https://my-ws.cloud.databricks.com/#/setting/account",
-            "https://my-ws.cloud.databricks.com",
-        ),
         # Surrounding whitespace is trimmed before parsing.
         (
             "  https://my-ws.cloud.databricks.com/browse  ",

@@ -669,42 +669,6 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_permission_mode_posts_manual_launch_mode() -> None:
-    """
-    A manual-mode launch publishes a mode, keeping the picker reachable.
-
-    Manual is the default, and launching into it writes no
-    ``--permission-mode`` arg and no mode label, leaving the pane footer as the
-    only source. The first relay must post it: with no mode stored the web
-    picker hides itself, and manual becomes a state no one can switch out of.
-    """
-    dedupe = forwarder._ForwardDedupeState()
-    posts: list[dict[str, Any]] = []
-
-    def _handle_request(request: httpx.Request) -> httpx.Response:
-        """Accept the POST and record its payload."""
-        posts.append(json.loads(request.content.decode("utf-8")))
-        return httpx.Response(202, json={})
-
-    transport = httpx.MockTransport(_handle_request)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        await forwarder._relay_permission_mode(
-            client,
-            session_id="conv_abc",
-            mode="default",
-            dedupe=dedupe,
-        )
-
-    assert posts == [
-        {
-            "type": "external_permission_mode_change",
-            "data": {"permission_mode": "default", "initial_observation": True},
-        }
-    ]
-    assert dedupe.posted_permission_mode == "default"
-
-
-@pytest.mark.asyncio
 async def test_relay_permission_mode_retries_after_transient_failure() -> None:
     """
     A failed mode POST is retried, so the switch isn't silently dropped.

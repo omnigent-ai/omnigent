@@ -34,7 +34,6 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
-from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
 from tests.server.conftest import mock_llm as mock_llm
 from tests.server.conftest import runtime_init as runtime_init
 from tests.server.routes.test_factory_routes import AS_ALICE

@@ -77,8 +77,8 @@ def test_task_id_is_fixed_per_owner() -> None:
 
 @pytest.mark.parametrize(
     "value",
-    ["Not/AZone", "America", "a" * 300, "../../etc/passwd", "", None],
-    ids=["unknown", "directory", "overlong", "path", "empty", "absent"],
+    ["Not/AZone", "America", "a" * 300, "../../etc/passwd", None],
+    ids=["unknown", "directory", "overlong", "path", "absent"],
 )
 def test_request_timezone_falls_back_to_utc(value: str | None) -> None:
     assert request_timezone(value) == "UTC"

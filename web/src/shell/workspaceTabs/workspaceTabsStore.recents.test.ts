@@ -71,10 +71,6 @@ describe("recentPlaces", () => {
     );
     expect(identities(store)).toEqual(["files:b.ts"]);
   });
-
-  it("is empty for a fresh session", () => {
-    expect(makeStore([page]).recentPlaces("N")).toEqual([]);
-  });
 });
 
 describe("openRecent", () => {

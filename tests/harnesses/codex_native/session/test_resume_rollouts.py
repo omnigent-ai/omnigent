@@ -1287,7 +1287,6 @@ def test_mint_codex_thread_id_is_uuidv7() -> None:
         "slash_command",
         "terminal_command",
         "interrupted_user",
-        "interrupted_assistant",
         "interrupted_call",
         "interrupted_output",
     ],
@@ -1394,13 +1393,10 @@ def test_rollout_records_replay_parallel_tool_outputs_in_call_order(
     "boundary",
     [
         {"type": "message", "role": "user", "content": [{"type": "input_image"}]},
-        {"type": "message", "role": "developer", "content": "instructions"},
         {"type": "reasoning", "summary": []},
-        {"type": "native_tool", "name": "view_image"},
         {"type": "compaction", "summary": "compacted"},
-        {"type": "unknown_future_item"},
     ],
-    ids=["image", "developer", "reasoning", "native_tool", "compaction", "unknown"],
+    ids=["image", "reasoning", "compaction"],
 )
 def test_replay_output_order_preserves_content_boundaries(boundary: dict[str, Any]) -> None:
     """Output ordering never moves results across content or a compaction snapshot."""

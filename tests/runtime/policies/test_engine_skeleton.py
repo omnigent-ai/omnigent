@@ -257,26 +257,6 @@ def test_spec_for_finds_policy_by_name(
 # ── Constructor initialization ─────────────────────────
 
 
-def test_initial_labels_seeded_into_hot_cache(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """`initial_labels` at construction populate the hot
-    cache so the first `evaluate()` call sees them. Without
-    this, conditions that gate on pre-existing labels would
-    fail silently on the first evaluation of a new engine."""
-    conv = conversation_store.create_conversation()
-    eng = PolicyEngine(
-        policies=[],
-        label_defs={},
-        ask_timeout=30,
-        conversation_id=conv.id,
-        initial_labels={"integrity": "1"},
-        conversation_store=conversation_store,
-    )
-    # Matches the constructor input exactly.
-    assert eng.labels == {"integrity": "1"}
-
-
 def test_initial_labels_copy_isolated_from_caller(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

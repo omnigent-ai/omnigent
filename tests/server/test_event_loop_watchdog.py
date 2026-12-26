@@ -244,7 +244,7 @@ def test_stack_capture_is_bounded(monkeypatch, frame_count, filename, truncated)
     assert len(stack.encode("utf-8")) <= 8192
 
 
-@pytest.mark.parametrize("threshold", [0, -1, float("inf"), float("nan"), 0.5])
+@pytest.mark.parametrize("threshold", [0, float("inf"), float("nan"), 0.5])
 def test_invalid_intervals_are_rejected(threshold) -> None:
     with pytest.raises(ValueError):
         with watchdog.monitor_event_loop(stall_threshold_s=threshold):

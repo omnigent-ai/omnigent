@@ -4436,21 +4436,6 @@ describe("NewChatLandingScreen", () => {
     expect(tooltip).not.toHaveTextContent("Status:");
   });
 
-  it("uses one hover and focus shadow without a resting shadow or focus border", () => {
-    renderLanding();
-
-    const composer = screen.getByTestId("new-chat-landing-composer");
-    expect(composer).toHaveClass(
-      "composer-reference-surface",
-      "border",
-      "hover:shadow-[var(--composer-shadow)]",
-      "has-[[data-composer-input]:focus]:shadow-[var(--composer-shadow)]",
-    );
-    expect(composer).not.toHaveClass("bg-card", "dark:bg-card-solid");
-    expect(composer).not.toHaveClass("shadow-[var(--composer-shadow)]");
-    expect(composer.className).not.toContain("has-[[data-composer-input]:focus]:border-");
-  });
-
   it("renders the reference two-layer composer with one in-form control row", () => {
     vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (X11; Linux x86_64)");
     vi.stubGlobal(

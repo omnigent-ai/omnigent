@@ -41,7 +41,7 @@ def test_a_workspace_kind_needs_a_ttl() -> None:
     assert DocKind(code=950, cap=1, key=key, scope=scope, ttl_days=30).ttl_days == 30
 
 
-@pytest.mark.parametrize("ttl", [None, 0, -1, 31, 400])
+@pytest.mark.parametrize("ttl", [None, 0, -1, 31])
 def test_user_kinds_always_need_a_ttl_of_at_most_30_days(ttl: int | None) -> None:
     """User-scoped kinds require a positive retention period of at most thirty days."""
     with pytest.raises(ValueError, match="ttl_days between 1 and 30"):

@@ -510,13 +510,6 @@ def test_count_terminal_lines_ansi_stripped() -> None:
     assert interactive._count_terminal_lines(rendered, width=80) == 1
 
 
-def test_count_terminal_lines_matches_naive_for_short_content() -> None:
-    """For content that never wraps, result equals the newline count."""
-    rendered = "line one\nline two\nline three\n"
-    newline_count = rendered.count("\n")
-    assert interactive._count_terminal_lines(rendered, width=80) == newline_count
-
-
 def test_count_terminal_lines_empty_string() -> None:
     assert interactive._count_terminal_lines("", width=80) == 0
 

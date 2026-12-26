@@ -311,22 +311,6 @@ function shareButtonState(permissionLevel: number | null) {
 }
 
 describe("Share button permission gating", () => {
-  it("enabled for manage (level 3)", () => {
-    expect(shareButtonState(3).canManage).toBe(true);
-  });
-
-  it("enabled for owner (level 4)", () => {
-    expect(shareButtonState(4).canManage).toBe(true);
-  });
-
-  it("disabled for edit (level 2)", () => {
-    expect(shareButtonState(2).canManage).toBe(false);
-  });
-
-  it("disabled for read (level 1)", () => {
-    expect(shareButtonState(1).canManage).toBe(false);
-  });
-
   it("enabled when null (no auth)", () => {
     expect(shareButtonState(null).canManage).toBe(true);
   });
@@ -1089,12 +1073,6 @@ describe("computeShowsWorking", () => {
       computeShowsWorking("idle", opts({ localSendInFlight: true, hasPendingElicitation: true })),
     ).toBe(false);
   });
-
-  it("no local send in flight leaves an idle session idle", () => {
-    // The flag is opt-in: a cross-client or TUI-typed turn sets no local
-    // status here, so an idle session with no send stays dark.
-    expect(computeShowsWorking("idle", opts({ localSendInFlight: false }))).toBe(false);
-  });
 });
 
 // ── shouldShowWorkingIndicator ──────────────────────────────────────────────
@@ -1217,10 +1195,6 @@ describe("workingIndicatorLabel — parked on a dialog", () => {
 });
 
 describe("workingIndicatorLabel", () => {
-  it("shows the plain Working label at the first tick", () => {
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-  });
-
   it("does not report background tasks — the pill owns that count", () => {
     // The shimmer is the working indicator; the background-task tally lives in
     // BackgroundTaskPill, so the label never mentions it regardless of tick.

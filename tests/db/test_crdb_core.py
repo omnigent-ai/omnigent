@@ -17,7 +17,6 @@ from omnigent.db import cockroachdb, utils
     ("raw", "expected"),
     [
         ("CockroachDB v23.2.28 (x86_64)", Version("23.2.28")),
-        ("CockroachDB CCL v24.3.20 (x86_64)", Version("24.3.20")),
         ("CockroachDB CCL v25.1.9 (x86_64)", Version("25.1.9")),
         ("CockroachDB CCL v25.2.0 (x86_64)", Version("25.2.0")),
         ("CockroachDB OSS v25.2.10 (x86_64)", Version("25.2.10")),

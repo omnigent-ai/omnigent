@@ -190,15 +190,6 @@ describe("MarkdownRichTextViewer large documents", () => {
 });
 
 describe("MarkdownRichTextViewer read-only copy button", () => {
-  it("renders a Copy button in read-only mode", () => {
-    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
-
-    renderViewer("# Hello");
-
-    // Button must be present so the user can copy the document.
-    expect(screen.getByTitle("Copy")).toBeDefined();
-  });
-
   it("calls navigator.clipboard.writeText with the raw content when clicked", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });

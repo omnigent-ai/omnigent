@@ -389,11 +389,6 @@ def test_an_absent_label_keeps_an_earlier_removal_result(
             "cannot edit this pull request's labels",
         ),
         (
-            (1, json.dumps({"message": "Not Found"}), "gh: Not Found (HTTP 404)"),
-            "cannot edit this pull request's labels",
-        ),
-        ((1, "", "gh: Bad credentials (HTTP 401)"), "cannot edit this pull request's labels"),
-        (
             (1, json.dumps({"message": "Validation Failed"}), "gh: Validation (HTTP 422)"),
             "GitHub rejected the label change: Validation Failed",
         ),

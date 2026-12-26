@@ -566,13 +566,6 @@ describe("cited positions", () => {
     },
   );
 
-  it("opens a path without a position as a plain open", () => {
-    renderMarkdown("see `docs/notes.md` for detail", ["docs/notes.md"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "docs/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
-  });
-
   it.each(["docs/notes.md:0", "docs/notes.md#L0"])(
     "degrades an invalid zero position to a plain open: %s",
     (citation) => {

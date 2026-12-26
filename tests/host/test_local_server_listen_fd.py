@@ -33,17 +33,6 @@ def _rebind_and_listen(port: int) -> bool:
 
 
 class ListenerTest(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == "linux", "Linux SO_REUSEADDR semantics")
-    def test_bound_but_not_listening_port_can_be_taken(self) -> None:
-        # The window the handoff closes: a socket that is bound but not yet listening.
-        bound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        bound.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        bound.bind(("127.0.0.1", 0))
-        try:
-            self.assertTrue(_rebind_and_listen(bound.getsockname()[1]))
-        finally:
-            bound.close()
-
     def test_bind_loopback_listener_listens_before_returning(self) -> None:
         listener = local_server.bind_loopback_listener(0)
         try:

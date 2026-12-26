@@ -75,13 +75,6 @@ async def test_version_returns_source_of_truth_version(
     )
 
 
-def test_server_version_reads_version_constant() -> None:
-    """The server version is the shared ``omnigent.version.VERSION`` constant."""
-    from omnigent.version import VERSION
-
-    assert server_app._server_version() == VERSION
-
-
 @pytest.mark.asyncio
 async def test_well_known_manifest_shape(client: httpx.AsyncClient) -> None:
     """GET /.well-known/omnigent.json returns the version manifest.

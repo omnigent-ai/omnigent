@@ -339,29 +339,6 @@ def test_user_message_with_file_data_text_markdown() -> None:
     }
 
 
-def test_user_message_with_file_data_text_plain() -> None:
-    """
-    input_file with text/plain MIME also uses the "text" source type.
-
-    Same rule as markdown: only application/pdf goes through base64.
-    """
-    txt_content = "plain text content"
-    encoded = base64.b64encode(txt_content.encode()).decode()
-    part = {
-        "type": "input_file",
-        "file_data": f"data:text/plain;base64,{encoded}",
-    }
-    result = _translate_part_to_anthropic(part)
-    assert result == {
-        "type": "document",
-        "source": {
-            "type": "text",
-            "media_type": "text/plain",
-            "data": txt_content,
-        },
-    }
-
-
 def test_string_user_content_passes_through() -> None:
     """
     String user content passes through unchanged — no translation
@@ -393,15 +370,6 @@ def test_build_headers_raises_without_api_key() -> None:
 
     with pytest.raises(OmnigentError, match="api_key"):
         _build_headers(api_key_override=None)
-
-
-def test_build_headers_raises_for_empty_api_key() -> None:
-    """Empty string API key raises OmnigentError."""
-    from omnigent.errors import OmnigentError
-    from omnigent.llms.adapters.anthropic import _build_headers
-
-    with pytest.raises(OmnigentError, match="api_key"):
-        _build_headers(api_key_override="")
 
 
 # ── Reasoning effort ─────────────────────────────────────

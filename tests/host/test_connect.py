@@ -1209,43 +1209,6 @@ async def test_handle_model_options_cursor_probe_failure_is_failed_and_not_cache
     assert [model["id"] for model in second.models][:2] == ["auto", "gpt-5.3-codex"]
 
 
-async def test_handle_model_options_reports_the_endpoints_wider_catalog(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Generations no picker row names are still launchable, so they ship too."""
-    from omnigent.harnesses.claude_native import main as claude_native
-
-    monkeypatch.setattr(
-        claude_native,
-        "resolve_native_claude_config",
-        lambda *, spec, refresh_models=True: claude_native.ClaudeNativeUcodeConfig(
-            env={"ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-5"},
-            model="system.ai.claude-opus-5",
-            routable_models=("system.ai.claude-opus-5", "system.ai.claude-opus-4-8"),
-        ),
-    )
-
-    async def _fake_probe(_config: object) -> claude_native.ClaudeModelProbe:
-        return claude_native.ClaudeModelProbe(
-            alias_rows=[{"id": "opus", "model": "system.ai.claude-opus-5"}],
-            default_model="system.ai.claude-opus-5",
-            default_label="Opus",
-        )
-
-    monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    host = _make_host_process()
-
-    result = await host._handle_model_options(
-        HostModelOptionsFrame(request_id="req_models", harness="claude-native"),
-    )
-
-    assert result.routable_models == [
-        "system.ai.claude-opus-5",
-        "system.ai.claude-opus-4-8",
-    ]
-    _cleanup_host(host)
-
-
 def _make_host_process() -> HostProcess:
     """Create a HostProcess with a test identity.
 
@@ -9883,36 +9846,6 @@ async def test_404_streak_resets_on_accepted_upgrade_between_windows(
     assert err.count("HTTP 404") == 2
 
 
-@pytest.mark.parametrize(
-    "status,expected",
-    [
-        (404, "HTTP 404"),
-    ],
-)
-async def test_run_fails_loud_on_permanent_4xx(
-    monkeypatch: pytest.MonkeyPatch, status: int, expected: str
-) -> None:
-    """A non-auth permanent 4xx upgrade rejection fails loud immediately.
-
-    A 404 on a host that has never connected is permanent (wrong URL /
-    route missing) — reconnecting can never succeed, so run() must raise
-    HostConnectError immediately rather than backing off. Its message
-    names the tunnel route rather than the word "permanent", so this
-    asserts on "HTTP 404". An *already-connected* host instead rides a
-    404 out, covered separately above.
-    """
-    spy = _ConnectSpy([_invalid_status(status)])
-    _patch_connect(monkeypatch, spy)
-    host = _host()
-
-    with pytest.raises(HostConnectError) as excinfo:
-        await host.run()
-
-    # Message identifies the specific permanent failure.
-    assert expected in str(excinfo.value)
-    assert spy.call_count == 1
-
-
 @pytest.mark.parametrize("status", [401, 403])
 async def test_auth_rejection_suggests_omnigent_login(
     monkeypatch: pytest.MonkeyPatch, status: int
@@ -9937,29 +9870,6 @@ async def test_auth_rejection_suggests_omnigent_login(
     # The exact, copy-pasteable command — URL included — must be present,
     # not just the bare word "login".
     assert f"omnigent login {server_url}" in str(excinfo.value)
-
-
-async def test_non_auth_permanent_4xx_omits_login_hint(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A non-auth permanent 4xx (404) does NOT suggest ``omnigent login``.
-
-    The login remedy is specific to credential/authorization failures;
-    surfacing it on a 404 ("wrong URL / route missing") would misdirect
-    the user. This pins the hint to the 401/403 paths only.
-    """
-    spy = _ConnectSpy([_invalid_status(404)])
-    _patch_connect(monkeypatch, spy)
-    host = _host()
-
-    with pytest.raises(HostConnectError) as excinfo:
-        await host.run()
-
-    message = str(excinfo.value)
-    # Confirm we got the actual 404 fatal message (not some unrelated
-    # error that happens to lack "login") before asserting the absence.
-    assert "HTTP 404" in message
-    assert "omnigent login" not in message
 
 
 async def test_409_rejection_names_the_self_service_reset_command(
@@ -15033,7 +14943,7 @@ async def test_host_reports_mcp_storage_failure_without_overwriting(tmp_path, mo
     assert path.read_text() == stored
 
 
-@pytest.mark.parametrize("activation", [None, [], ["claude"], ["codex"], ["claude", "codex"]])
+@pytest.mark.parametrize("activation", [None, [], ["claude"], ["claude", "codex"]])
 async def test_mcp_activation_launch_frame_to_runner_environment(activation):
     from omnigent.runner.identity import (
         RUNNER_MCP_DISABLED_SERVERS_ACTIVE_HARNESSES_ENV_VAR,

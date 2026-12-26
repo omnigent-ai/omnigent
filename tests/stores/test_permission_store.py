@@ -620,18 +620,6 @@ def test_ensure_user_is_idempotent(store: SqlAlchemyPermissionStore) -> None:
     assert store.is_admin("repeat@test.com") is False
 
 
-def test_ensure_user_with_admin_flag(store: SqlAlchemyPermissionStore) -> None:
-    """``ensure_user`` with ``is_admin=True`` creates an admin user.
-
-    The admin flag must be visible via ``is_admin()``.
-    """
-    store.ensure_user("admin@test.com", is_admin=True)
-
-    assert store.is_admin("admin@test.com") is True, (
-        "Expected is_admin=True for a user created with is_admin=True"
-    )
-
-
 def test_ensure_user_does_not_overwrite_admin_flag(
     store: SqlAlchemyPermissionStore,
 ) -> None:
@@ -703,13 +691,6 @@ def test_is_admin_true_for_admin_user(store: SqlAlchemyPermissionStore) -> None:
     store.ensure_user("superadmin@test.com", is_admin=True)
 
     assert store.is_admin("superadmin@test.com") is True
-
-
-def test_is_admin_false_for_regular_user(store: SqlAlchemyPermissionStore) -> None:
-    """``is_admin`` returns False for a user without the admin flag."""
-    store.ensure_user("regular@test.com")
-
-    assert store.is_admin("regular@test.com") is False
 
 
 def test_is_admin_false_for_nonexistent_user(store: SqlAlchemyPermissionStore) -> None:

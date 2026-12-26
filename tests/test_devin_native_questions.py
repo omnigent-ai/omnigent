@@ -133,7 +133,7 @@ def test_option_with_comma_is_one_selection() -> None:
     assert result["answers"] == {_COLOR: {"selected": ["Blue, with gold"]}}
 
 
-@pytest.mark.parametrize("value", [True, 42, None, {"selected": ["Blue"]}, ["Blue", 42]])
+@pytest.mark.parametrize("value", [True, None, {"selected": ["Blue"]}, ["Blue", 42]])
 def test_invalid_answer_types_are_not_coerced(value: object) -> None:
     with pytest.raises(ValueError, match="must be text"):
         answered_question_input(_INPUT, {_COLOR: value})

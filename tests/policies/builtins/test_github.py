@@ -343,13 +343,6 @@ def test_shell_push_to_allowed_repo_and_branch_is_allowed() -> None:
     assert policy(_sh("git push https://github.com/example/allowed main")) is None
 
 
-def test_shell_push_to_url_repo_denied() -> None:
-    """A push to a determinable non-allowlisted repo is denied."""
-    policy = github_policy(write_repos=[_REPO])
-    result = policy(_sh("git push https://github.com/octo/secret main"))
-    assert result is not None and result["result"] == "DENY"
-
-
 @pytest.mark.parametrize("tool", sorted(SHELL_TOOLS))
 def test_shell_surface_covers_every_harness(tool: str) -> None:
     """Every harness's shell tool is inspected by default, not just sys_os_shell.

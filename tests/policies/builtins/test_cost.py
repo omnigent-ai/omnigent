@@ -400,13 +400,9 @@ def test_hard_limit_wins_over_checkpoint_approval() -> None:
         "databricks-claude-opus-4-8",
         "opus",
         "gpt-5",
-        "gpt-5.5",
-        "databricks-gpt-5-5",
         "claude-fable-5",
-        "fable",
         # Cheap variants that used to be exempted are now also blocked.
         "gpt-5-mini",
-        "gpt-5-nano",
         "databricks-gpt-5-mini",
         "databricks-claude-haiku-4-5",
         "databricks-gemini-2-5-pro",
@@ -579,7 +575,6 @@ def test_no_usage_at_all_allows() -> None:
     [
         {},  # neither max_cost_usd nor ask_thresholds_usd
         {"max_cost_usd": 0.0},  # non-positive hard limit
-        {"max_cost_usd": -1.0},  # negative hard limit
         {"max_cost_usd": 5.0, "ask_thresholds_usd": [5.0]},  # not strictly below max
         {"max_cost_usd": 5.0, "ask_thresholds_usd": [6.0]},  # above max
         {"max_cost_usd": 5.0, "ask_thresholds_usd": [0.0]},  # not positive

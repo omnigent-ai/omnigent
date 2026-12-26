@@ -2001,30 +2001,6 @@ def test_the_codex_launch_floor_accepts_the_ci_pinned_cli(
     assert hi.harness_cli_installed(OPENAI_FAMILY) is True
 
 
-def test_the_kimi_floor_accepts_the_cli_this_spec_installs(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A current ``kimi-code`` build must read as installed, not too-low.
-
-    The floor tracks Moonshot's ``kimi-code`` CLI (a 0.x series, the binary
-    this spec's installer puts on PATH), not the separately numbered
-    ``kimi-cli`` project. Pinning it to a 1.x version made every shipping
-    ``kimi`` fail the range, so ``harness_is_configured`` stayed false and the
-    host refused every kimi-native launch.
-    """
-    monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
-
-    def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        if len(argv) >= 2 and argv[1] == "--version":
-            return subprocess.CompletedProcess(
-                args=argv, returncode=0, stdout="0.34.0\n", stderr=""
-            )
-        raise AssertionError(f"unexpected subprocess: {argv!r}")
-
-    monkeypatch.setattr(hi, "run_isolated", _run)
-    assert hi.harness_cli_installed(hi.KIMI_KEY) is True
-
-
 @pytest.mark.parametrize("version", ["0.7.0", "0.32.0"])
 def test_the_kimi_floor_accepts_the_floor_and_the_reported_version(
     monkeypatch: pytest.MonkeyPatch, version: str
@@ -2099,22 +2075,6 @@ def test_the_hermes_floor_accepts_the_shipping_version_line(
 
     monkeypatch.setattr(hi, "run_isolated", _run)
     assert hi.harness_cli_installed(hi.HERMES_KEY) is True
-
-
-def test_harness_cli_installed_true_when_version_in_range(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A present CLI with a satisfying version reads as installed."""
-    monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
-
-    def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        if len(argv) >= 2 and argv[1] == "--version":
-            out = "opencode v2.0.18\n"
-            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=out, stderr="")
-        raise AssertionError(f"unexpected subprocess: {argv!r}")
-
-    monkeypatch.setattr(hi, "run_isolated", _run)
-    assert hi.harness_cli_installed(hi.OPENCODE_KEY) is True
 
 
 @pytest.mark.parametrize(

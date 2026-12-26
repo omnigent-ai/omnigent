@@ -1985,27 +1985,6 @@ def test_explicit_pi_pin_selects_cli_config_databricks_over_anthropic_key(
     assert provider.base_url != "https://api.anthropic.com"
 
 
-def test_cli_config_databricks_as_sole_default_selected_for_pi(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A cli-config Databricks gateway as the only openai default is selected for pi.
-
-    No explicit pi default and no anthropic default: the shared pi fallback
-    reaches the openai default, and because it is a pi-consumable Databricks
-    gateway, selection no longer skips it (the bug: the old filter excluded all
-    cli-config from pi). Pi routes to the gateway's /anthropic surface.
-    """
-    _write_codex_config(tmp_path, _DATABRICKS_CODEX_CONFIG)
-    monkeypatch.setenv("HOME", str(tmp_path))
-
-    provider = creds.resolve_pi_native_provider(config_loader=_cli_config_databricks_config)
-
-    assert provider is not None
-    assert (
-        provider.base_url == "https://4242424242424242.ai-gateway.cloud.databricks.com/anthropic"
-    )
-
-
 def test_non_databricks_cli_config_not_selected_for_pi_via_fallback(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

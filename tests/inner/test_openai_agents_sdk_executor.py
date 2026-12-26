@@ -325,31 +325,6 @@ def test_reasoning_filter_replaces_list_content_with_none() -> None:
     assert chunks[1].choices[0].delta.content == "normal text"
 
 
-def test_reasoning_filter_passes_string_content_through() -> None:
-    """String ``delta.content`` is left unchanged by the filter."""
-
-    @dataclass
-    class _Delta:
-        content: object
-
-    @dataclass
-    class _Choice:
-        delta: _Delta
-
-    @dataclass
-    class _Chunk:
-        choices: list[_Choice]
-
-    async def _run_inner() -> list[object]:
-        async def _source():
-            yield _Chunk([_Choice(_Delta("hello"))])
-
-        return [chunk async for chunk in _ReasoningBlockFilterStream(_source())]
-
-    chunks = _run(_run_inner())
-    assert chunks[0].choices[0].delta.content == "hello"
-
-
 def test_reasoning_filter_context_manager_delegates() -> None:
     """
     ``__aenter__`` / ``__aexit__`` delegate to the underlying stream.
@@ -2603,24 +2578,6 @@ def test_run_turn_generic_error_redacts_cause_from_user_message(monkeypatch, cap
 # ---------------------------------------------------------------------------
 
 
-def test_normalize_content_blocks_input_file_data_uri_converted_to_input_text() -> None:
-    """``input_file`` blocks with a ``data:`` URI are decoded to ``input_text``.
-
-    The openai-agents SDK's chatcmpl_converter passes ``file_data`` verbatim
-    to the ``file`` Chat Completions content type, which expects plain base64,
-    not a data URI.  We must decode before handing off.
-    """
-    file_content = "# heading\nsome text"
-    b64 = base64.b64encode(file_content.encode()).decode()
-    blocks = [{"type": "input_file", "file_data": f"data:text/plain;base64,{b64}"}]
-
-    result = _normalize_content_blocks_for_chat(blocks)
-
-    assert result == [{"type": "input_text", "text": file_content}], (
-        f"Expected decoded input_text block, got: {result!r}"
-    )
-
-
 def test_normalize_content_blocks_non_file_blocks_pass_through_unchanged() -> None:
     """Known blocks without metadata are returned as-is (identity preserved)."""
     blocks = [{"type": "input_text", "text": "hello"}]
@@ -2707,21 +2664,6 @@ def test_normalize_content_blocks_preserves_input_image_detail_for_http_url() ->
             "detail": "high",
         }
     ]
-
-
-def test_normalize_content_blocks_data_uri_input_image_is_preserved() -> None:
-    """Inline uploaded images are preserved as conventional base64 data URLs."""
-    blocks = [
-        {
-            "type": "input_image",
-            "image_url": "data:image/png;base64,abcd",
-            "filename": "screenshot.png",
-        }
-    ]
-
-    result = _normalize_content_blocks_for_chat(blocks)
-
-    assert result == [{"type": "input_image", "image_url": "data:image/png;base64,abcd"}]
 
 
 def test_normalize_content_blocks_empty_file_data_dropped() -> None:

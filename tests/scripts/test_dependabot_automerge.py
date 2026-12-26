@@ -207,7 +207,7 @@ def run_cli(
     (tmp_path / "api.json").write_text(json.dumps(api))
     gh = tmp_path / "gh"
     gh.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{sys.executable} -IS\n"
         + """
 import base64, io, json, os, sys, zipfile
 from pathlib import Path

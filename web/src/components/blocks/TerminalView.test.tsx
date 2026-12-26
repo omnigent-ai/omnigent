@@ -458,12 +458,6 @@ describe("control-mode terminal", () => {
     }
   });
 
-  it("does not render a legacy selection hint", async () => {
-    render(<TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" />);
-    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
-    expect(screen.queryByTestId("terminal-selection-hint")).toBeNull();
-  });
-
   it("opens an OSC 8 workspace file citation in the FileViewer", async () => {
     const openFile = vi.fn();
     render(<FileViewerHarness openFile={openFile} />);

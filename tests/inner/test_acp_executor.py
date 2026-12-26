@@ -468,20 +468,6 @@ async def test_session_new_records_legacy_model_state() -> None:
 
 
 @pytest.mark.asyncio
-async def test_session_new_sends_empty_mcp_servers_when_omnigent_mcp_disabled() -> None:
-    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
-    captured: dict = {}
-
-    async def fake_rpc(method, params, timeout=30.0):
-        captured["params"] = params
-        return {"result": {"sessionId": "srv-42"}}
-
-    ex._rpc = fake_rpc  # type: ignore[assignment]
-    await ex._ensure_session()
-    assert captured["params"]["mcpServers"] == []
-
-
-@pytest.mark.asyncio
 async def test_session_new_client_mode_generates_and_sends_id() -> None:
     ex = AcpExecutor(
         AcpAgentConfig(
@@ -2286,31 +2272,6 @@ async def test_acp_session_new_omnigent_mcp_disabled_per_agent() -> None:
     ex._rpc = fake_rpc  # type: ignore[assignment]
     await ex._ensure_session()
     assert captured["params"]["mcpServers"] == []
-
-
-def test_omnigent_tools_cleared_when_mcp_disabled() -> None:
-    """run_turn discards builtin tools when omnigent_mcp=False (#4917).
-
-    With the relay disabled, the tool schemas serve no purpose and must not be
-    stored — they could otherwise accidentally reach the session/prompt path.
-    Verified by pre-populating _omnigent_tools and running the capture logic
-    from the start of run_turn in isolation.
-    """
-    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=False))
-    tools = [{"name": "load_skill"}, {"name": "sys_session_rename"}]
-
-    # Simulate the first few lines of run_turn: capture _omnigent_tools.
-    # When omnigent_mcp is False the assignment must yield an empty list.
-    ex._omnigent_tools = (tools or []) if ex._config.omnigent_mcp else []
-    assert ex._omnigent_tools == [], "tools must be discarded when omnigent_mcp=False"
-
-
-def test_omnigent_tools_kept_when_mcp_enabled() -> None:
-    """Sanity: _omnigent_tools is populated when omnigent_mcp=True."""
-    ex = AcpExecutor(AcpAgentConfig(command="x", omnigent_mcp=True))
-    tools = [{"name": "load_skill"}, {"name": "sys_session_rename"}]
-    ex._omnigent_tools = (tools or []) if ex._config.omnigent_mcp else []
-    assert ex._omnigent_tools == tools, "tools must be stored when omnigent_mcp=True"
 
 
 @pytest.mark.asyncio

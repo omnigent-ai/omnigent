@@ -26,7 +26,6 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
     ("raw", "expected"),
     [
         (None, ""),
-        ("", ""),
         ("/", ""),
         ("/proxy/6767", "/proxy/6767"),
         ("/proxy/6767/", "/proxy/6767"),

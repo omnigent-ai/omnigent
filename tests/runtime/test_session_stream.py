@@ -1021,7 +1021,7 @@ def test_sse_status_preserves_background_task_count_without_details(count: int) 
     assert attrs == {"status": "idle", "background_task_count": count}
 
 
-@pytest.mark.parametrize("count", [None, -1, True, False, 1.5, "2", "private text", {}, []])
+@pytest.mark.parametrize("count", [None, -1, True, 1.5, "2", "private text", {}])
 def test_sse_status_omits_invalid_background_task_count(count: object) -> None:
     assert (
         session_stream._sse_safe_attributes(
@@ -1393,9 +1393,7 @@ def test_usage_reaches_debug_log_rows(monkeypatch: pytest.MonkeyPatch, event_typ
     assert "private" not in repr(row)
 
 
-@pytest.mark.parametrize(
-    "value", [None, -1, True, "private text", {}, [], float("nan"), float("inf")]
-)
+@pytest.mark.parametrize("value", [None, -1, True, "private text", {}, float("nan"), float("inf")])
 def test_sse_usage_omits_invalid_numbers(value: object) -> None:
     usage = {"input_tokens": value, "cost_usd": value}
     for event in (

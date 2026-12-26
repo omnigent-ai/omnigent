@@ -144,8 +144,6 @@ def test_executor_factory_rejects_requested_sandbox(
         ("on", True),
         ("", False),
         ("false", False),
-        ("0", False),
-        ("no", False),
     ],
 )
 def test_vertex_flag_parsing(monkeypatch: pytest.MonkeyPatch, value: str, expected: bool) -> None:

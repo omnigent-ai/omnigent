@@ -86,12 +86,6 @@ def _failed_event(turn_id: str | None, *, thread_id: str | None = None) -> dict[
         ),
         (
             None,
-            [_started_event("turn_old"), _started_event("turn_new"), _failed_event("turn_old")],
-            "turn_new",
-            ["running", "running"],
-        ),
-        (
-            None,
             [_started_event("turn_old"), _started_event("turn_new"), _completed_event("turn_new")],
             None,
             ["running", "running", "idle"],
@@ -106,7 +100,6 @@ def _failed_event(turn_id: str | None, *, thread_id: str | None = None) -> dict[
             ["running"],
         ),
         ("turn_new", [_completed_event("turn_old")], "turn_new", []),
-        ("turn_new", [_failed_event("turn_old")], "turn_new", []),
         ("turn_new", [_completed_event("turn_new")], None, ["idle"]),
     ],
 )

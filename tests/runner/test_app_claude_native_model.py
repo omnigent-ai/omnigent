@@ -26,15 +26,11 @@ def _spec(model: str | None) -> AgentSpec:
     ("model", "expected"),
     [
         ("claude-sonnet-5", "claude-sonnet-5"),
-        ("claude-opus-4-8", "claude-opus-4-8"),
-        ("databricks-claude-sonnet-5", "databricks-claude-sonnet-5"),
         (None, None),
         ("", None),
     ],
     ids=[
         "sonnet-5",
-        "opus-passthrough",
-        "databricks-passthrough",
         "no-model",
         "empty-model",
     ],

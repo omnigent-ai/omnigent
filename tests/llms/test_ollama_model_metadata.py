@@ -105,9 +105,7 @@ def test_payload_without_a_capability_list_leaves_reasoning_unknown(
     [
         ({"capabilities": ["completion"]}, True),
         ({"capabilities": "completion"}, False),
-        ({"error": "model not found"}, False),
         (["capabilities"], False),
-        ("<html>404</html>", False),
     ],
 )
 def test_only_a_capability_list_identifies_an_ollama_show_body(

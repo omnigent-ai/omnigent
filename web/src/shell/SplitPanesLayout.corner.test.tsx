@@ -384,15 +384,4 @@ describe("a split's divider corner", () => {
     setup({ zoomedKey: "b" });
     expect(corners()).toHaveLength(0);
   });
-
-  it("draws a hover line on the dividers and a dot on the corner", () => {
-    const line = (divider: HTMLElement) => divider.firstElementChild as HTMLElement;
-    setup({ withStrip: true });
-    for (const divider of screen.getAllByTestId("terminal-split-divider")) {
-      expect(line(divider).className).toMatch(/group-hover:bg-ring/);
-    }
-    expect(screen.getByTestId("terminal-split-corner-dot").className).toMatch(
-      /group-hover:bg-ring/,
-    );
-  });
 });

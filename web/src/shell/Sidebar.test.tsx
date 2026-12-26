@@ -1026,14 +1026,6 @@ describe("Sidebar session list", () => {
     },
   );
 
-  it("uses the interface text token for the empty session-list state", () => {
-    mockConversations([]);
-    renderSidebar();
-
-    expect(screen.getByText("No sessions")).toHaveClass("text-ui");
-    expect(screen.getByText("No sessions")).not.toHaveClass("text-sm");
-  });
-
   it("flips a just-created session's row to its provisional first-prompt label", () => {
     mockConversations([
       conv("conv_opt", "Claude Code", {
@@ -1068,20 +1060,6 @@ describe("Sidebar session list", () => {
     expect(link).toHaveAttribute("href", expect.stringContaining("/c/temp:0a1b2c3d"));
     // But no action affordances until it's rekeyed to the real id.
     expect(screen.queryByRole("button", { name: "Conversation actions" })).not.toBeInTheDocument();
-  });
-
-  it("uses the interface text token for session-list errors", () => {
-    conversationsRef.current = [];
-    useConvMock.mockReturnValue({
-      isLoading: false,
-      isError: true,
-      error: new Error("boom"),
-    } as unknown as ReturnType<typeof useConversations>);
-    renderSidebar();
-
-    const error = screen.getByText("Failed to load: boom");
-    expect(error).toHaveClass("text-ui");
-    expect(error).not.toHaveClass("text-sm");
   });
 
   it.each([

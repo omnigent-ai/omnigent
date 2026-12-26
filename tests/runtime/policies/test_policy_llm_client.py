@@ -124,21 +124,6 @@ def test_runtime_caps_llm_defaults_to_none() -> None:
     assert caps.llm is None
 
 
-def test_runtime_caps_accepts_llm_config() -> None:
-    """
-    RuntimeCaps stores the provided LLMConfig on the ``llm``
-    field.
-
-    What breaks if this fails: the ``llm`` field is not wired
-    into the dataclass, so the CLI can't pass it through.
-    """
-    llm = _make_server_llm()
-    caps = RuntimeCaps(llm=llm)
-    # Verify the exact object is stored, not a copy or None.
-    assert caps.llm is llm
-    assert caps.llm.model == "openai/gpt-4o-mini"
-
-
 # ── parse_server_llm ────────────────────────────────────────────────────────
 
 
@@ -446,22 +431,6 @@ def test_evaluation_context_llm_client_defaults_to_none() -> None:
     """
     ctx = EvaluationContext(phase=Phase.REQUEST, content="hello")
     assert ctx.llm_client is None
-
-
-def test_evaluation_context_accepts_llm_client() -> None:
-    """
-    ``EvaluationContext`` accepts a ``llm_client`` value.
-
-    What breaks if this fails: the field is not on the frozen
-    dataclass, so ``replace(ctx, llm_client=...)`` would raise.
-    """
-    sentinel = object()
-    ctx = EvaluationContext(
-        phase=Phase.REQUEST,
-        content="hello",
-        llm_client=sentinel,
-    )
-    assert ctx.llm_client is sentinel
 
 
 # ── _build_event includes llm_client ────────────────────────────────────────

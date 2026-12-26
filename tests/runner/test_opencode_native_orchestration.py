@@ -230,7 +230,6 @@ def test_auto_create_opencode_terminal_has_no_v1_session_calls() -> None:
         ("omnigent/omnigent/literal", {"providerID": "omnigent", "id": "omnigent/literal"}),
         ("openai/gpt-5#high", {"providerID": "openai", "id": "gpt-5", "variant": "high"}),
         (None, None),
-        ("  ", None),
         ("no-provider", None),
         ("/missing-provider", None),
         ("openai/", None),

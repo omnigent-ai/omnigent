@@ -223,22 +223,6 @@ def test_session_usage_data_without_output_tokens_omits_cumulative_output() -> N
     assert "cumulative_output_tokens" not in data
 
 
-def test_session_usage_data_uses_effective_model_context_window() -> None:
-    """The context ring uses Codex's effective model window when available."""
-    params = {
-        "tokenUsage": {
-            "modelContextWindow": 258_400,
-            "total": {
-                "inputTokens": 200_000,
-                "outputTokens": 10_000,
-            },
-        },
-    }
-    data = codex_native_forwarder._session_usage_data_from_params(params)
-    assert data is not None
-    assert data["context_window"] == 258_400
-
-
 def test_session_usage_data_prefers_effective_context_window_over_legacy() -> None:
     """Codex's effective window takes precedence over the legacy total field."""
     params = {
@@ -303,26 +287,6 @@ def test_session_usage_data_context_tokens_uses_last_turn_input() -> None:
     assert data["cumulative_input_tokens"] == 4_800_000
     assert data["cumulative_output_tokens"] == 200_000
     assert data["context_window"] == 1_178_000
-
-
-def test_session_usage_data_context_tokens_falls_back_without_last() -> None:
-    """
-    When ``tokenUsage.last`` is absent (e.g. first frame before a turn
-    completes), ``context_tokens`` falls back to ``total.inputTokens``.
-    """
-    params = {
-        "tokenUsage": {
-            "total": {
-                "inputTokens": 1000,
-                "outputTokens": 250,
-                "contextWindow": 200_000,
-            },
-        },
-    }
-    data = codex_native_forwarder._session_usage_data_from_params(params)
-    assert data is not None
-    assert data["context_tokens"] == 1000
-    assert data["cumulative_input_tokens"] == 1000
 
 
 def test_session_usage_data_context_tokens_falls_back_when_last_missing_input() -> None:

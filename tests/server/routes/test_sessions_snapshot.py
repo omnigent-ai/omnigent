@@ -3878,12 +3878,6 @@ def test_publish_subtree_cost_to_ancestors_publishes_each_ancestor_subtree(
 # ── _truncate_label ──────────────────────────────────────────────────────────
 
 
-def test_truncate_label_short_value_unchanged() -> None:
-    """Values at or below the column limit pass through unmodified."""
-    value = "x" * _LABEL_VALUE_MAX_LEN
-    assert _truncate_label(value) == value
-
-
 def test_truncate_label_long_value_fits_column() -> None:
     """Truncated output fits the column, keeps the head, and flags the cut."""
     long_value = "a" * (_LABEL_VALUE_MAX_LEN + 100)

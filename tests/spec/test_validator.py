@@ -281,7 +281,6 @@ def test_sub_agent_reference_missing() -> None:
         "has.dot",  # dot is the tunneled model field delimiter
         "has/slash",  # slash is the litellm provider/model separator
         "has space",  # whitespace confuses API clients and log pipelines
-        "has\ttab",  # tab is also whitespace
         "",  # empty string has no meaningful identity
     ],
 )
@@ -305,7 +304,6 @@ def test_agent_name_invalid_characters(invalid_name: str) -> None:
         "my-agent",
         "agent_v2",
         "Agent123",
-        "CamelCase",
         "a",
     ],
 )

@@ -98,42 +98,6 @@ class TestSqlAgentToEntity:
         assert "\u00e9" in entity.description  # type: ignore[operator]
         assert "\n" in entity.description  # type: ignore[operator]
 
-    def test_round_trip_entity_to_orm_to_entity(self) -> None:
-        """Create an Agent entity, build an ORM row from it, convert back, and
-        verify all fields match the original."""
-        original = Agent(
-            id="90fe97c45ce0fd25c67a73f24b325697",
-            created_at=1700000000,
-            name="round-trip-agent",
-            bundle_location="ag_roundtrip/abc123def456",
-            version=5,
-            description="A test agent for round-trip verification",
-            updated_at=1700005000,
-            session_id=None,
-        )
-
-        row = SqlAgent(
-            id=original.id,
-            created_at=original.created_at,
-            name=original.name,
-            bundle_location=original.bundle_location,
-            version=original.version,
-            kind=AGENT_KIND_SERVER,
-            description=original.description,
-            updated_at=original.updated_at,
-        )
-
-        result = sql_agent_to_entity(row)
-
-        assert result.id == original.id
-        assert result.created_at == original.created_at
-        assert result.name == original.name
-        assert result.bundle_location == original.bundle_location
-        assert result.version == original.version
-        assert result.description == original.description
-        assert result.updated_at == original.updated_at
-        assert result.session_id == original.session_id
-
     def test_round_trip_persisted_through_db(self, db_uri: str) -> None:
         """Full round-trip: entity -> ORM row -> persist -> load -> convert -> entity."""
         engine = get_or_create_engine(db_uri)

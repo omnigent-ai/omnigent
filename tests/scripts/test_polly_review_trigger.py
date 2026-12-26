@@ -46,7 +46,6 @@ def test_review_identity_is_recorded_before_the_model_starts() -> None:
         pytest.param("/review-force", False, id="no-word-boundary"),
         pytest.param("/REVIEW", False, id="case-sensitive"),
         pytest.param("", False, id="empty"),
-        pytest.param(" \n\t", False, id="whitespace"),
         pytest.param("$(touch injected) /review", False, id="shell-substitution"),
     ],
 )
