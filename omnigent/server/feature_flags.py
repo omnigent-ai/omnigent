@@ -94,6 +94,7 @@ class Feature(StrEnum):
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
     CHROME_BROWSER = "chrome_browser"
     CHROME_BROWSER_AGENT_TOOLS = "chrome_browser_agent_tools"
+    DESKTOP_VIEWER = "desktop_viewer"
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
@@ -732,6 +733,15 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "With chrome_browser on, agents' browser tools drive the session host's own "
             "Chrome instead of the desktop app's embedded browser"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.DESKTOP_VIEWER,
+        description=(
+            "Let a host's owner watch and drive the host's VNC desktop from a session's "
+            "Desktop view"
         ),
         owner="server",
         review_by_release="0.30.0",

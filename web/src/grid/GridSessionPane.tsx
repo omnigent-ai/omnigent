@@ -190,6 +190,8 @@ export function GridSessionPane({
   });
   const setView = useCallback(
     (next: TerminalFirstView) => {
+      // The grid offers no Desktop view.
+      if (next === "desktop") return;
       if (terminalFirst && isClaudeNative && next !== view) {
         handOffClaudeDraft(sessionId, next);
       }

@@ -95,6 +95,8 @@ export type FeatureKey =
   | "factory_home_ideas"
   | "workspace_sidebar_v2"
   | "chrome_browser"
+  /** A session's Desktop view of its host's VNC desktop, for the host's owner. */
+  | "desktop_viewer"
   | "spaces"
   | "pull_requests_v2"
   | "pull_request_metadata_sdk"

@@ -124,6 +124,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
+        "desktop_viewer": False,
         "shared_session_updates_socket": False,
         "reduced_ui_polling": True,
         "pull_requests_v2": False,

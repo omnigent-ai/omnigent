@@ -127,7 +127,7 @@ from omnigent.server.host_registry import (
 )
 from omnigent.server.routes._host_launch import resolve_host_liveness_window_s
 from omnigent.server.tunnel_handshake import receive_tunnel_hello
-from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, HostNameConflictError, HostStore
+from omnigent.stores.host_store import HOST_LIVENESS_TTL_S, Host, HostNameConflictError, HostStore
 
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
@@ -255,6 +255,45 @@ def log_runner_exited(
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class HostPeer:
+    """Who a host-side WebSocket authenticated as.
+
+    :param owner: The host's owning user, e.g. ``"alice@example.com"``.
+    :param managed: The managed host row when a launch token authenticated it.
+    """
+
+    owner: str
+    managed: Host | None = None
+
+
+async def authenticate_host_peer(
+    ws: WebSocket,
+    host_id: str,
+    host_store: HostStore,
+    auth_provider: AuthProvider | None,
+) -> HostPeer | None:
+    """Authenticate a host's WebSocket handshake, before accepting it.
+
+    :param host_id: Canonical host id from the path; a launch token only
+        resolves for this host.
+    :returns: The peer, or ``None`` when it must be refused.
+    """
+    managed_token = ws.headers.get(MANAGED_HOST_TOKEN_HEADER)
+    if managed_token is not None:
+        # A presented launch token must resolve; falling through to user auth
+        # would let a junk token downgrade into header or anonymous auth.
+        managed = await asyncio.to_thread(host_store.resolve_launch_token, host_id, managed_token)
+        return None if managed is None else HostPeer(owner=managed.user_id, managed=managed)
+    if auth_provider is not None:
+        # Never fall back to RESERVED_USER_LOCAL: it is admin-equivalent
+        # under the multi-user header scheme.
+        owner = auth_provider.get_user_id(ws)
+        return None if owner is None else HostPeer(owner=owner)
+    # No auth provider: the single-user local deployment's reserved owner.
+    return HostPeer(owner=RESERVED_USER_LOCAL)
+
+
 def create_host_tunnel_router(
     host_registry: HostRegistry,
     host_store: HostStore,
@@ -379,21 +418,13 @@ def create_host_tunnel_router(
         # ``accept()``.
         managed_token = ws.headers.get(MANAGED_HOST_TOKEN_HEADER)
         managed_token_ttl_s = None
-        if managed_token is not None:
-            # A managed-host launch token is an explicit credential: when
-            # presented, it must resolve — never fall through to user auth
-            # (a peer that chose this header has no user identity to fall
-            # back on, and falling back would let a junk token downgrade
-            # into header/anonymous auth). The token is resolved against
-            # THIS path's host_id, so presenting it for any other path
-            # fails closed — a leaked token cannot register arbitrary hosts.
-            managed = await asyncio.to_thread(
-                host_store.resolve_launch_token, host_id, managed_token
-            )
-            if managed is None:
-                await ws.close(code=4004, reason="unauthenticated")
-                return
-            tunnel_owner = managed.user_id
+        peer = await authenticate_host_peer(ws, host_id, host_store, auth_provider)
+        if peer is None:
+            await ws.close(code=4004, reason="unauthenticated")
+            return
+        tunnel_owner = peer.owner
+        managed = peer.managed
+        if managed is not None:
             if sandbox_config is not None:
                 provider_config = sandbox_config.for_provider(managed.sandbox_provider)
                 if (
@@ -414,21 +445,6 @@ def create_host_tunnel_router(
                             provider_config = sandbox_config.default
                 if provider_config is not None:
                     managed_token_ttl_s = provider_config.token_ttl_s
-        elif auth_provider is not None:
-            authenticated_owner = auth_provider.get_user_id(ws)
-            if authenticated_owner is None:
-                # Auth is enabled but this peer didn't authenticate. Fail
-                # closed — never fall back to RESERVED_USER_LOCAL, which is
-                # admin-equivalent under the multi-user header scheme
-                # Closing before accept() refuses the handshake.
-                await ws.close(code=4004, reason="unauthenticated")
-                return
-            tunnel_owner = authenticated_owner
-        else:
-            # No auth provider configured = explicit single-user / local
-            # deployment; RESERVED_USER_LOCAL is the accepted local owner
-            # (consistent with get_user_id returning None on the HTTP side).
-            tunnel_owner = RESERVED_USER_LOCAL
 
         # Attribute debug-log records emitted while servicing this host's tunnel
         # to its owner. This WebSocket handler runs in its own task, so the set

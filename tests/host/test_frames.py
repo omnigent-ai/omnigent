@@ -3513,3 +3513,13 @@ def test_only_macos_hosts_offer_copying_from_chrome() -> None:
     assert (frames.CAP_CHROME_COPY_SIGN_INS in frames.HOST_CAPABILITIES) == (
         sys.platform == "darwin"
     )
+
+
+def test_desktop_open_frame_round_trips_without_showing_its_ticket() -> None:
+    from omnigent.host.frames import HostDesktopOpenFrame
+
+    ticket = "t" * 43
+    frame = HostDesktopOpenFrame(attach_id="attach-1", ticket=ticket)
+
+    assert decode_host_frame(encode_host_frame(frame)) == frame
+    assert ticket not in repr(frame)

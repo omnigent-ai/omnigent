@@ -224,7 +224,11 @@ import { useSessionActionRestrictions } from "@/hooks/useSessionActionRestrictio
 import {
   TerminalFirstContextProvider,
   type TerminalFirstContextValue,
+  type TerminalFirstView,
+  availableViewModes,
+  resolveMainView,
 } from "./TerminalFirstContext";
+import { useDesktopViewerAvailable } from "@/hooks/useDesktopViewerAvailable";
 import { AppShellWorkspacePanels } from "./AppShellWorkspacePanels";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import { AppShellOverlays } from "./AppShellOverlays";
@@ -300,6 +304,11 @@ import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSes
 // means "use the configured default." Keep an explicit marker so choosing Chat
 // can override a Terminal default when the user returns to that conversation.
 const CHAT_VIEW_STORAGE_VALUE = "__chat__";
+
+// The Desktop view choice, kept apart from the panel key so it never reads as a terminal key.
+function desktopViewStorageKey(conversationId: string): string {
+  return `omnigent.web.desktop-view:${conversationId}`;
+}
 
 /**
  * Resolve the terminal-view target for `?view=terminal`.
@@ -945,6 +954,7 @@ function AppShellImpl() {
     () => readFilesPanelPreferences().sort,
   );
   const [panelInitialKey, setPanelInitialKeyState] = useState<string | null>(null);
+  const [desktopChosen, setDesktopChosen] = useState(false);
   const [executionLogsKey, setExecutionLogsKey] = useState<string | null>(null);
   const [filesPanelOpen, setFilesPanelOpen] = useState(false);
   // Mobile-only full-screen drawers for the rail tabs that have no desktop
@@ -3400,8 +3410,44 @@ function AppShellImpl() {
   // this to render the inline Chat/Terminal segmented pill. `setView`
   // routes through the same `setPanelInitialKey` setter as the rail,
   // so all surfaces share one source of truth.
+  const desktopHostId = activeSession?.hostId ?? null;
+  const desktopAvailable = useDesktopViewerAvailable(conversationId ? desktopHostId : null);
+  // A saved or linked Desktop choice; it shows only while the desktop is available.
+  useEffect(() => {
+    const requestedView = searchParams.get("view");
+    setDesktopChosen(
+      !!conversationId &&
+        (requestedView === "desktop" ||
+          (requestedView === null &&
+            sessionStorage.getItem(desktopViewStorageKey(conversationId)) === "1")),
+    );
+  }, [conversationId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const chooseDesktop = useCallback(
+    (chosen: boolean) => {
+      setDesktopChosen(chosen);
+      if (!conversationId) return;
+      if (chosen) sessionStorage.setItem(desktopViewStorageKey(conversationId), "1");
+      else sessionStorage.removeItem(desktopViewStorageKey(conversationId));
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (chosen) next.set("view", "desktop");
+          else if (next.get("view") === "desktop") next.delete("view");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [conversationId, setSearchParams],
+  );
+
   const setView = useCallback(
-    (view: "chat" | "terminal") => {
+    (view: TerminalFirstView) => {
+      if (view === "desktop") {
+        chooseDesktop(true);
+        return;
+      }
+      if (desktopChosen) chooseDesktop(false);
       // A user shell in the main view hides the agent's input box, so the chat draft is current.
       const agentTerminalShown =
         panelInitialKey === PANEL_NO_TERMINAL_KEY ||
@@ -3424,6 +3470,8 @@ function AppShellImpl() {
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
     [
+      chooseDesktop,
+      desktopChosen,
       isClaudeNative,
       serverConversationId,
       panelInitialKey,
@@ -3549,7 +3597,9 @@ function AppShellImpl() {
       isNativeWrapper,
       isTerminalFirst: terminalFirst,
       isShellView,
-      view: panelOpen ? "terminal" : "chat",
+      view: resolveMainView({ desktopChosen, desktopAvailable, panelOpen, isShellView }),
+      availableViews: availableViewModes({ isTerminalFirst: terminalFirst, desktopAvailable }),
+      desktopHostId: desktopAvailable ? desktopHostId : null,
       terminalViewKey: panelInitialKey,
       setView,
       terminalsAvailable,
@@ -3561,6 +3611,9 @@ function AppShellImpl() {
       terminalFirst,
       isShellView,
       panelOpen,
+      desktopChosen,
+      desktopAvailable,
+      desktopHostId,
       panelInitialKey,
       setView,
       terminalsAvailable,

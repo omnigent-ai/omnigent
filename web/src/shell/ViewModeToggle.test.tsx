@@ -276,3 +276,46 @@ describe("ViewModeMenuItems", () => {
     expect(terminal.querySelector(".animate-spin")).not.toBeNull();
   });
 });
+
+describe("ViewModeToggle with a desktop", () => {
+  afterEach(cleanup);
+
+  function desktopSegment() {
+    return screen.getByRole("button", { name: /^desktop view$/i });
+  }
+
+  it("adds a Desktop segment only when the session offers it", () => {
+    renderToggle(makeCtx({ availableViews: ["chat", "terminal", "desktop"] }));
+    expect(desktopSegment()).toBeTruthy();
+    cleanup();
+    renderToggle(makeCtx());
+    expect(screen.queryByRole("button", { name: /^desktop view$/i })).toBeNull();
+  });
+
+  it("shows Chat and Desktop for a session without a terminal view", () => {
+    renderToggle(makeCtx({ isTerminalFirst: false, availableViews: ["chat", "desktop"] }));
+    expect(chatSegment()).toBeTruthy();
+    expect(desktopSegment()).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /^terminal view$/i })).toBeNull();
+  });
+
+  it("presses Desktop while it's shown and switches to it in one click", () => {
+    const setView = vi.fn();
+    renderToggle(
+      makeCtx({ view: "desktop", availableViews: ["chat", "terminal", "desktop"], setView }),
+    );
+    expect(desktopSegment().getAttribute("aria-pressed")).toBe("true");
+    expect(chatSegment().getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(chatSegment());
+    expect(setView).toHaveBeenCalledWith("chat");
+  });
+
+  it("lists Desktop in the mobile menu", () => {
+    const setView = vi.fn();
+    renderMenuItems(
+      makeCtx({ availableViews: ["chat", "desktop"], isTerminalFirst: false, setView }),
+    );
+    fireEvent.click(screen.getByTestId("view-mode-menu-desktop"));
+    expect(setView).toHaveBeenCalledWith("desktop");
+  });
+});
