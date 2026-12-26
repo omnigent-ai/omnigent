@@ -3508,6 +3508,7 @@ async def _resolve_elicitation(
                 return outcome
             # Delivery is committed before any projection or notification can suspend.
             committed()
+            # Defensive: built-in runner waiters and hooks use independently assigned prompt IDs.
             retry = _harness_parked_elicitations.get(elicitation_id)
             retry_future = _harness_elicitation_registry.get(elicitation_id)
             if (
@@ -3521,7 +3522,7 @@ async def _resolve_elicitation(
                     fingerprint = (
                         _harness_elicitation_request_fingerprint(
                             ElicitationRequestParams.model_validate(
-                                pending_before_send[1]["params"]
+                                pending_before_send[1].get("params")
                             )
                         )
                         if pending_before_send is not None

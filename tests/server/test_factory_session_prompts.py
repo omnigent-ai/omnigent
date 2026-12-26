@@ -1569,14 +1569,17 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
 
     board = await _board(client_for, db_uri)
     eid = "elicit_claude_" + uuid.uuid4().hex
-    reaping, finish_reaping = asyncio.Event(), asyncio.Event()
+    reaping = asyncio.get_running_loop().create_future()
+    finish_reaping = asyncio.Event()
 
     async def held_receive():
         # The ASGI peer delays cancellation acknowledgement while the hook reaps it.
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
-            reaping.set()
+            reaping.set_result(
+                (eid in _harness_elicitation_registry, eid in _harness_elicitation_owners)
+            )
             await finish_reaping.wait()
             raise
 
@@ -1622,10 +1625,9 @@ async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):
         ):
             answer = asyncio.create_task(_answer(board, args, "accept", citation=citation))
             assert await asyncio.to_thread(entered.wait, 5)
-            await asyncio.wait_for(reaping.wait(), 5)
+            assert await asyncio.wait_for(reaping, 5) == (False, False)
             release.set()
             error, result = await answer
-            assert not hook.done()
             assert error is not delivered
             assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
             events = board.app.state.factory.tickets.list_events(board.project, board.ticket).items
