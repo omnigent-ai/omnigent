@@ -152,8 +152,8 @@ TOOLS: dict[str, BetaTool] = {
         "Read work_rules_get first and pass its revision as base_revision. "
         "Kinds without an id are new; kinds left out are removed. Adding kinds, custom approvals "
         "without chosen approvers, or conditions applies directly. Other approval changes, "
-        "new built-in approvals or chosen approvers, and renaming or reusing a kind name "
-        "referenced by an approval become owner proposals and aren't applied. "
+        "new built-in approvals or chosen approvers, and renaming, removing or reusing the "
+        "name of a kind an approval references become owner proposals and aren't applied. "
         "Needs Manager access.",
         SetWorkRules.model_json_schema(),
         set_work_rules_tool,
