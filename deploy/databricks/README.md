@@ -147,8 +147,10 @@ therefore shipped outside the main wheel, as one archive split into numbered
 `src/web-ui.tar.gz.part-NNN` files of at most 9 MiB each; `src/app.py` joins
 and extracts them at startup and points the server at the extracted directory
 via `OMNIGENT_WEB_UI_DIST`. Every source file is checked against the 10 MB
-limit before upload. If a Python wheel still exceeds it, reduce
-the Python payload or use `--skip-web-ui`; uv lockfiles cannot point at UC
+limit before upload. If a Python wheel still exceeds it, reduce the Python
+payload; `--skip-web-ui` does not help, since the SPA is already outside the
+wheel. The UI preview ships its package as a compressed archive instead
+(`.github/ui-preview/preview_bundle.py`). uv lockfiles cannot point at UC
 Volume wheel paths because `uv lock` validates path sources locally.
 
 Re-running is safe — every step is idempotent.
@@ -482,7 +484,7 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
 | `schema "dbos" already exists` | Same for the DBOS schema | `DROP SCHEMA dbos CASCADE` and redeploy |
 | `permission denied for schema public` | App SP missing schema grants | Run `grant_sp_perms.py` (one-time) |
 | `Field 'spec.role' cannot be empty` | Lakebase requires explicit role for extra databases | Use the project's default database; don't create extras |
-| Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Rebuild with `--skip-web-ui` or reduce wheel size |
+| Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Reduce the wheel's Python payload; `--skip-web-ui` doesn't shrink it |
 | App serves the API-only landing page | The `src/web-ui.tar.gz.part-*` files were not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
 | App starts cleanly but the first agent request 403s on the artifact volume | App SP has `WRITE_VOLUME` on the leaf but no `USE_CATALOG` / `USE_SCHEMA` on the parents | `deploy.py` grants both automatically — for a fresh catalog, redeploy or grant manually via `databricks grants update` |
 
