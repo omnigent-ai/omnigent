@@ -80,6 +80,14 @@ ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE = "antigravity-native-ui-subagent"
 # ``conversations.labels[WRAPPER_LABEL_KEY]``.
 QWEN_NATIVE_WRAPPER_VALUE = "qwen-native-ui"
 
+# Value the ``omnigent run --harness copilot-native`` wrapper writes into
+# ``conversations.labels[WRAPPER_LABEL_KEY]``.
+COPILOT_NATIVE_WRAPPER_VALUE = "copilot-native-ui"
+
+# Value the ``omnigent run --harness genie-native`` wrapper writes into
+# ``conversations.labels[WRAPPER_LABEL_KEY]``.
+GENIE_NATIVE_WRAPPER_VALUE = "genie-native-ui"
+
 # Value the ``omnigent kimi`` wrapper writes into
 # ``conversations.labels[WRAPPER_LABEL_KEY]``.
 KIMI_NATIVE_WRAPPER_VALUE = "kimi-native-ui"

@@ -162,7 +162,7 @@ def wait_server_ready(base: str, sb: Sandbox | None, timeout_s: float = 120.0) -
 
 
 def pick_agent(base: str, agent_id: str | None = None) -> str:
-    resp = httpx.get(f"{base}/v1/agents", timeout=10.0)
+    resp = httpx.get(f"{base}/v1/agents", params={"limit": 100}, timeout=10.0)
     resp.raise_for_status()
     agents = resp.json()["data"]
     if not agents:

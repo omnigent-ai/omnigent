@@ -424,7 +424,17 @@ FROM host-base AS host
 # below re-owns what pip and compileall add as root.
 COPY --from=builder --chown=sandbox:sandbox /opt/venv /opt/venv
 COPY --from=builder /build /build
-RUN pip install --no-cache-dir /build /build/sdks/python-client /build/sdks/ui \
+# HOST_OMNIGENT_EXTRAS (comma-separated pip-extra names, off by default) adds
+# the SDK-harness extras to the host venv — `harness: copilot` and the other
+# extra-gated SDK harnesses (cursor, antigravity) import lazily on first turn
+# and fail closed in a managed session when the venv lacks the SDK. The
+# server-side sibling is OMNIGENT_EXTRAS (managed-sandbox provider SDKs).
+ARG PYPI_INDEX_URL=https://pypi.org/simple
+ARG HOST_OMNIGENT_EXTRAS=
+RUN omnigent_extras=""; \
+    [ -z "${HOST_OMNIGENT_EXTRAS}" ] || omnigent_extras="[${HOST_OMNIGENT_EXTRAS}]"; \
+    pip install --no-cache-dir --index-url ${PYPI_INDEX_URL} \
+      "/build${omnigent_extras}" /build/sdks/python-client /build/sdks/ui \
  && ! grep -R --include='*.pth' --include='*.egg-link' -nE '/build(/|$)' /opt/venv/lib/python*/site-packages
 
 # Sandbox launchers run `bash -lc`, whose /etc/profile resets PATH to the system

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import sys
 from collections.abc import Callable, Iterator
@@ -144,21 +145,225 @@ def test_community_harness_rejects_community_collision(
     assert hp.harness_modules()["foo"] == "omnigent.community.harness.foo.inner.foo_harness"
 
 
-def test_community_harness_rejects_native_terminal_metadata(
+def _foo_native_agent() -> hp.NativeCodingAgent:
+    return hp.NativeCodingAgent(
+        key="foo",
+        display_name="Foo",
+        agent_name="foo-native-ui",
+        harness="foo-native",
+        wrapper_label="foo-native-ui",
+        terminal_name="foo",
+    )
+
+
+def _foo_native_provider() -> hp.NativeHarnessProvider:
+    module = "omnigent.community.harness.foo"
+    return hp.NativeHarnessProvider(
+        key="foo",
+        run_native=f"{module}.main:run_foo_native",
+        auto_create_terminal=f"{module}.runner:auto_create_foo_terminal",
+        input_ready_probe=f"{module}.bridge:native_input_ready",
+    )
+
+
+def _foo_native_contribution(
+    *,
+    agent: hp.NativeCodingAgent | None = None,
+    provider: hp.NativeHarnessProvider | None = None,
+) -> hp.HarnessContribution:
+    agent = agent or _foo_native_agent()
+    return hp.HarnessContribution(
+        name="omnigent-foo",
+        valid_harnesses=frozenset({"foo-native"}),
+        harness_modules={"foo-native": "omnigent.community.harness.foo.inner.foo_harness"},
+        native_harnesses=frozenset({"foo-native"}),
+        native_agents=(agent,),
+        native_providers=() if provider is None else (provider,),
+    )
+
+
+def test_community_native_harness_contribution_is_merged(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        return _foo_native_contribution(provider=_foo_native_provider())
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert state.load_errors == {}
+    assert "foo-native" in hp.valid_harnesses()
+    assert "foo-native" in hp.native_harnesses()
+    assert any(agent.key == "foo" for agent in hp.native_agents())
+    provider = hp.native_provider_for_key("foo")
+    assert provider is not None
+    assert provider.run_native == "omnigent.community.harness.foo.main:run_foo_native"
+
+
+def test_community_native_harness_rejects_agent_without_provider(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def _contribution() -> hp.HarnessContribution:
-        return hp.HarnessContribution(
-            name="omnigent-foo",
-            valid_harnesses=frozenset({"foo-native"}),
-            harness_modules={"foo-native": "omnigent.community.harness.foo.inner.foo_harness"},
-            native_harnesses=frozenset({"foo-native"}),
+        return _foo_native_contribution()
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert "lack matching providers" in state.load_errors["foo"]
+    assert "foo-native" not in hp.valid_harnesses()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected_error"),
+    (
+        ("orphan-provider", "providers lack matching agents"),
+        ("duplicate-agent", "duplicate native-agent keys"),
+        ("duplicate-provider", "duplicate native-provider keys"),
+    ),
+)
+def test_community_native_harness_rejects_invalid_agent_provider_keys(
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    expected_error: str,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        agent = _foo_native_agent()
+        provider = _foo_native_provider()
+        contribution = _foo_native_contribution(agent=agent, provider=provider)
+        if mutation == "orphan-provider":
+            return dataclasses.replace(contribution, native_agents=())
+        if mutation == "duplicate-agent":
+            return dataclasses.replace(contribution, native_agents=(agent, agent))
+        return dataclasses.replace(contribution, native_providers=(provider, provider))
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert expected_error in state.load_errors["foo"]
+    assert "foo-native" not in hp.valid_harnesses()
+
+
+def test_community_native_harness_rejects_duplicate_identity_values_within_contribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        first = _foo_native_agent()
+        second = dataclasses.replace(
+            first,
+            key="bar",
+            agent_name="bar-native-ui",
+            harness="bar-native",
+            wrapper_label="bar-native-ui",
+        )
+        first_provider = _foo_native_provider()
+        second_provider = dataclasses.replace(first_provider, key="bar")
+        contribution = _foo_native_contribution(agent=first, provider=first_provider)
+        return dataclasses.replace(
+            contribution,
+            valid_harnesses=frozenset({"foo-native", "bar-native"}),
+            harness_modules={
+                "foo-native": "omnigent.community.harness.foo.inner.foo_harness",
+                "bar-native": "omnigent.community.harness.foo.inner.bar_harness",
+            },
+            native_harnesses=frozenset({"foo-native", "bar-native"}),
+            native_agents=(first, second),
+            native_providers=(first_provider, second_provider),
         )
 
     _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
 
     state = hp.plugin_state()
     assert "foo" in state.load_errors
+    assert "duplicate native-agent identity values" in state.load_errors["foo"]
+    assert "foo-native" not in hp.valid_harnesses()
+
+
+@pytest.mark.parametrize("registry_field", ("valid_harnesses", "native_harnesses"))
+def test_community_native_harness_rejects_undeclared_agent_harness(
+    monkeypatch: pytest.MonkeyPatch,
+    registry_field: str,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        contribution = _foo_native_contribution(provider=_foo_native_provider())
+        return dataclasses.replace(contribution, **{registry_field: frozenset()})
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert f"is missing from: ['{registry_field}']" in state.load_errors["foo"]
+    assert hp.native_provider_for_key("foo") is None
+
+
+@pytest.mark.parametrize(
+    "hook",
+    (
+        "run_native",
+        "auto_create_terminal",
+        "input_ready_probe",
+    ),
+)
+def test_community_native_harness_rejects_missing_required_provider_hook(
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        provider = dataclasses.replace(_foo_native_provider(), **{hook: ""})
+        return _foo_native_contribution(provider=provider)
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert "missing required hooks" in state.load_errors["foo"]
+    assert "foo-native" not in hp.valid_harnesses()
+
+
+@pytest.mark.parametrize(
+    "hook",
+    (
+        "run_native",
+        "auto_create_terminal",
+        "input_ready_probe",
+        "spawn_env_builder",
+        "interrupt_handler",
+        "stop_handler",
+        "materialize_agent_spec",
+        "bridge_dir",
+    ),
+)
+def test_community_native_harness_rejects_non_community_provider_import_path(
+    monkeypatch: pytest.MonkeyPatch,
+    hook: str,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        provider = dataclasses.replace(
+            _foo_native_provider(),
+            **{hook: "omnigent_foo.native:not_community"},
+        )
+        return _foo_native_contribution(provider=provider)
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert hp.COMMUNITY_MODULE_PREFIX in state.load_errors["foo"]
+    assert "foo-native" not in hp.valid_harnesses()
+
+
+def test_community_native_harness_rejects_native_identity_collision(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _contribution() -> hp.HarnessContribution:
+        agent = dataclasses.replace(_foo_native_agent(), key="claude")
+        provider = dataclasses.replace(_foo_native_provider(), key="claude")
+        return _foo_native_contribution(agent=agent, provider=provider)
+
+    _install_entry_points(monkeypatch, _EntryPoint("foo", _contribution))
+
+    state = hp.plugin_state()
+    assert "foo" in state.load_errors
+    assert "native-agent keys" in state.load_errors["foo"]
     assert "foo-native" not in hp.valid_harnesses()
 
 

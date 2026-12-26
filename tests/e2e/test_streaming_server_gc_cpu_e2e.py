@@ -530,9 +530,8 @@ def measured(
         pid = server_pid(tmp_path / "server" / "chat.db")
         probe = GcProbe(probe_dir)
         host.wait_online(client, timeout=180)
-        agent_id = next(
-            a["id"] for a in client.get("/v1/agents").json()["data"] if a["name"] == model
-        )
+        listed = client.get("/v1/agents", params={"limit": 100, "order": "asc"}).json()["data"]
+        agent_id = next(a["id"] for a in listed if a["name"] == model)
         session_ids = []
         for index in range(SESSIONS):
             workspace = tmp_path / "workspaces" / f"s{index:02d}"

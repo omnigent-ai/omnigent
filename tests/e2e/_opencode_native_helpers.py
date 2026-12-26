@@ -85,7 +85,7 @@ def poll_for_terminal(
 
 def opencode_agent_id(client: httpx.Client) -> str:
     """Return the id of the seeded ``opencode-native-ui`` agent."""
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     agent_id = next(
         (a["id"] for a in resp.json()["data"] if a["name"] == OPENCODE_NATIVE_AGENT_NAME), None

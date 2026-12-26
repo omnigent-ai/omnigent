@@ -75,7 +75,8 @@ Canonical `executor.harness` ids:
 | Goose | `goose` | `goose-native` |
 | Kiro | — | `kiro-native` |
 | Antigravity | `antigravity` | `antigravity-native` |
-| GitHub Copilot | `copilot` | — |
+| GitHub Copilot | `copilot` | `copilot-native` |
+| Databricks Genie Code | — | `genie-native` |
 | Devin | — | `devin-native` |
 | Qwen Code | `qwen` | `qwen-native` |
 | Kimi Code | `kimi` | `kimi-native` |
@@ -83,11 +84,14 @@ Canonical `executor.harness` ids:
 | Pi | `pi` | `pi-native` |
 | Grok Build | `grok` | — |
 | Jcode | `jcode` | — |
+| Qoder | `qoder` | — |
 | OpenAI | `openai-agents`, `open-responses` | — |
 | Custom ACP agent | `acp:<slug>` | — |
 
 Aliases such as `claude`, `opencode`, `devin`, `agy`, `github-copilot`,
-`kimi-code`, `qwen-code`, `grok-build` and `native-goose` resolve to these ids.
+`kimi-code`, `qwen-code`, `grok-build`, `qodercli`, `native-goose`,
+`native-copilot`, `github-copilot-native`, `native-genie` and `genie-code`
+resolve to these ids.
 
 Set the Databricks profile under `executor.auth`. The older top-level
 `executor.profile` shorthand is legacy and should not be used in new specs.
@@ -293,7 +297,11 @@ apply on the next terminal launch; explicit native CLI arguments remain availabl
 `harness: copilot` runs the agent through the
 [GitHub Copilot SDK](https://pypi.org/project/github-copilot-sdk/)
 (`pip install "omnigent[copilot]"`). The SDK bundles the Copilot CLI it drives
-as a backing server, so no separate CLI install is needed. By default it talks
+as a backing server, so no separate CLI install is needed. On a managed Docker
+host image, bake the extra in at build time with
+`--build-arg HOST_OMNIGENT_EXTRAS=copilot` (see `deploy/docker/README.md`);
+`EXTRA_HARNESS_CLIS=copilot` instead installs the standalone `copilot`
+terminal CLI for interactive sessions and `acp:` agents. By default it talks
 to GitHub's Copilot backend. Authenticate with a **GitHub token** that
 carries Copilot access: a fine-grained PAT with the "Copilot Requests"
 permission, or an OAuth token from the GitHub CLI (`gh auth token`) / Copilot
@@ -311,6 +319,13 @@ executor:
     type: api_key
     api_key: ${GH_TOKEN}       # a GitHub token with Copilot access
 ```
+
+`harness: copilot-native` instead embeds the live interactive `copilot` TUI
+(`npm i -g @github/copilot`, or `EXTRA_HARNESS_CLIS=copilot` on Docker hosts) in
+a runner-owned tmux terminal — the Copilot analog of `qwen-native`. Web-UI turns
+are injected via tmux paste and the transcript mirrors off copilot's
+`session-state/<id>/events.jsonl`; tool approval stays in the embedded pane.
+See `docs/COPILOT_NATIVE_DESIGN.md`.
 
 To route through a LiteLLM proxy, OpenRouter or another Anthropic- or
 OpenAI-compatible endpoint, declare a `key`, `gateway` or `local` provider in
@@ -425,21 +440,21 @@ executor:
   model: <provider>/<model-id> # optional; omit for Hermes' configured default
 ```
 
-### Grok Build and Jcode
+### Grok Build, Jcode, and Qoder
 
-`harness: grok` (alias `grok-build`) and `harness: jcode` are builtin ACP CLI
-harnesses: Omnigent drives `grok agent stdio` or `jcode acp` through the same
-generic ACP wrap as `acp:<slug>`. By default each CLI owns its auth and model
-selection (`grok login --device-auth`, or a provider in `~/.jcode/config.toml`),
-so a `model` override is refused. When Omnigent's inference config binds
-`jcode` to an OpenAI-compatible Chat Completions provider, Omnigent writes a
-session-private Jcode config instead and forwards `model`. Jcode is not offered
-Omnigent's MCP tools. See the README's *Grok Build and Jcode* section for install
-steps.
+`harness: grok` (alias `grok-build`), `harness: jcode`, and `harness: qoder`
+(alias `qodercli`) are builtin ACP CLI harnesses: Omnigent drives
+`grok agent stdio`, `jcode acp`, or `qoder --acp` through the same generic ACP
+wrap as `acp:<slug>`. By default each CLI owns its auth and model selection
+(`grok login --device-auth`, a provider in `~/.jcode/config.toml`, or
+`qoder login` / `QODER_PERSONAL_ACCESS_TOKEN`), so a `model` override is
+refused. When Omnigent's inference config binds `jcode` to an OpenAI-compatible
+Chat Completions provider, Omnigent writes a session-private Jcode config
+instead and forwards `model`. Jcode is not offered Omnigent's MCP tools.
 
 ```yaml
 executor:
-  harness: grok                # or: jcode
+  harness: grok                # or: jcode, qoder
 ```
 
 ## Qwen Code

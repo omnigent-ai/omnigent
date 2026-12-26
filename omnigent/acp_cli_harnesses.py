@@ -127,4 +127,25 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("acp",),
         omnigent_mcp=False,
     ),
+    # Qoder (Alibaba's Qoder CLI) drives ``qoder --acp``. Ships via a curl
+    # installer (recommended) or npm and authenticates through its own
+    # ``qoder login`` flow or ``QODER_PERSONAL_ACCESS_TOKEN``; Omnigent stores
+    # no credential.
+    "qoder": AcpCliHarness(
+        install=HarnessInstallSpec(
+            "Qoder",
+            "qoder",
+            None,
+            login_args=("login",),
+            install_hint="curl -fsSL https://qoder.com/install | bash",
+            install_command=("bash", "-c", "curl -fsSL https://qoder.com/install | bash"),
+            auth_hint=(
+                "run `qoder login` or forward QODER_PERSONAL_ACCESS_TOKEN "
+                "with `OMNIGENT_RUNNER_ENV_PASSTHROUGH=QODER_PERSONAL_ACCESS_TOKEN`"
+            ),
+        ),
+        args=("--acp",),
+        aliases=("qodercli",),
+        env_passthrough=("QODER_PERSONAL_ACCESS_TOKEN",),
+    ),
 }

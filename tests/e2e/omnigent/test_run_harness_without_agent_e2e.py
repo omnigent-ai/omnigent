@@ -266,6 +266,22 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     reads its workspace and model from its own onboarding, which CI cannot run.
     Its coverage is ``tests/inner/test_genie_executor.py`` plus the genie
     spawn-env, readiness, and background-title unit tests.
+
+    ``copilot-native`` is excluded for the union of both reasons, like
+    ``devin-native``: it is a terminal-first TUI launched via ``omnigent
+    copilot`` (tmux pane + bridge dir), not ``omnigent run --harness
+    copilot-native``, AND it wraps the own-auth ``copilot`` CLI, so its spawn
+    env carries no gateway/profile probe vars for this matrix to drive. Its
+    coverage is the dedicated copilot-native bridge/executor/forwarder unit
+    tests.
+
+    ``genie-native`` is excluded for the same reason: it is a terminal-first
+    TUI launched via ``omnigent genie`` (tmux pane + bridge dir), not
+    ``omnigent run --harness genie-native``, and it authenticates through a
+    Databricks profile selected inside the ``genie`` CLI, not the shared
+    gateway/profile probe wiring. Its coverage is the dedicated genie-native
+    bridge/executor/forwarder unit tests.
+
     Builtin ACP CLI harnesses (every row of ``ACP_CLI_HARNESSES``) are excluded
     for the same reason as ``goose``: each wraps an own-auth vendor CLI, so its
     spawn env carries no gateway/profile probe vars for this matrix to drive.
@@ -294,6 +310,8 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "hermes-native",
         "devin-native",
         "genie",
+        "copilot-native",
+        "genie-native",
         *ACP_CLI_HARNESSES,
     }
     assert {probe.harness for probe in HARNESS_PROBES} == expected_live_harnesses
