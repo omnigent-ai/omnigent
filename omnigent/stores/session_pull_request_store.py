@@ -218,6 +218,12 @@ def _decode(text: str | None) -> _Document:
     """
     if text is None:
         return _Document()
+    # Most reads are of our own output. Only build a Python JSON tree when
+    # a document may need the mixed-version relationship fallback.
+    try:
+        return _DOCUMENT.validate_json(text)
+    except ValidationError:
+        pass
     try:
         raw = json.loads(text)
         for entry in raw.get("prs", []):
