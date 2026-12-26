@@ -19,6 +19,7 @@ import pytest
 import sqlalchemy as sa
 import uvicorn
 from asgiref.testing import ApplicationCommunicator
+from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
@@ -480,7 +481,13 @@ async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state
 
 @asynccontextmanager
 async def _tunnel(
-    client, headers, *, lose_receipt=False, network_fault=None, network_restored=None
+    client,
+    headers,
+    *,
+    lose_receipt=False,
+    network_fault=None,
+    network_restored=None,
+    request_gate=None,
 ):
     app = client._transport.app
     runner_id = app.state.factory.conversation_store.get_conversation(
@@ -514,6 +521,9 @@ async def _tunnel(
         app.state.runner_router._clients[runner_id] = boundary_client
 
     async def runner_network(scope, receive, send):
+        if request_gate is not None and scope["path"].endswith(request_gate[0]):
+            request_gate[1].set()
+            await request_gate[2].wait()
         if network_fault == "runner-old" and scope["path"].endswith("/resolve"):
             await JSONResponse({"error": "old runner"}, status_code=404)(scope, receive, send)
             return
@@ -1228,6 +1238,67 @@ async def test_duplicate_ui_answers_keep_main_status(client_for, db_uri):  # noq
     assert (await future).content == {"value": "first"}
 
 
+@pytest.mark.parametrize("entry", ["url", "event"])
+async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_uri, entry):  # noqa: F811
+    """Concurrent UI answers apply deferred policy writes only through their winning claim."""
+    from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
+    from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
+
+    client = client_for("")
+    client.headers.update(HEADERS)
+    agent = await create_test_agent(
+        client, user=HEADERS["X-Forwarded-Email"], guardrails=_COST_GUARD_SOFT_GUARDRAILS
+    )
+    headers = _agent_in(db_uri, None, agent_id=agent["id"])
+    sid = headers[ORCHESTRATION_SOURCE_HEADER]
+    store = client._transport.app.state.factory.conversation_store
+    store.set_session_usage(sid, {"total_cost_usd": 0.1})
+    verdict = await _evaluate_tool(client, sid)
+    assert verdict["verdict"] == "pending", verdict
+    eid = verdict["elicitation_id"]
+    wait = asyncio.create_task(
+        pending_approvals.wait_for_user_verdict(
+            elicitation_id=eid, conversation_id=sid, publish_event=session_stream.publish
+        )
+    )
+    await poll_until_async(lambda: pending_approvals.has_pending(sid))
+    started, release = asyncio.Event(), asyncio.Event()
+    path = (
+        f"/v1/sessions/{sid}/elicitations/{eid}/resolve"
+        if entry == "url"
+        else f"/v1/sessions/{sid}/events"
+    )
+    verdict_data = {"action": "accept"}
+    body = (
+        verdict_data
+        if entry == "url"
+        else {"type": "approval", "data": {"elicitation_id": eid, **verdict_data}}
+    )
+    winner = None
+    try:
+        async with _tunnel(client, headers, request_gate=("/events", started, release)):
+            winner = asyncio.create_task(client.post(path, json=body))
+            await asyncio.wait_for(started.wait(), 5)
+            loser = await client.post(path, json=body)
+            assert loser.status_code == 202 and loser.json() == {"queued": False}, loser.text
+            assert eid in _pending_policy_ask_writes
+            assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
+            assert not wait.done()
+            release.set()
+            response = await winner
+            assert response.status_code == 202, response.text
+            assert (await wait).approved
+        assert eid not in _pending_policy_ask_writes
+        assert (store.get_conversation(sid).session_state or {})[_ASK_APPROVED_KEY] == 0.05
+        assert (await _evaluate_tool(client, sid))["verdict"] == "allow"
+    finally:
+        release.set()
+        if winner is not None:
+            await winner
+        wait.cancel()
+        await asyncio.gather(wait, return_exceptions=True)
+
+
 @pytest.mark.parametrize("fault", ["auth", "invalid", "database"])
 async def test_plane_admission_errors_are_definite(client_for, db_uri, fault):  # noqa: F811
     """Pre-delivery 401, 422 and 503 responses leave the opening available to its owner."""
@@ -1489,7 +1560,101 @@ async def test_audit_commit_past_deadline_releases_citation(client_for, db_uri):
 
 
 @pytest.mark.parametrize("delivered", [True, False], ids=["runner-accepts", "connect-error"])
-async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, delivered):  # noqa: F811
+async def test_hook_is_unreachable_while_reaping(client_for, db_uri, delivered):  # noqa: F811
+    """A timed-out long-poll cannot accept a router verdict during its awaited cleanup."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _publish_and_wait_for_harness_elicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    board = await _board(client_for, db_uri)
+    eid = "elicit_claude_" + uuid.uuid4().hex
+    reaping, finish_reaping = asyncio.Event(), asyncio.Event()
+
+    async def held_receive():
+        # The ASGI peer delays cancellation acknowledgement while the hook reaps it.
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            reaping.set()
+            await finish_reaping.wait()
+            raise
+
+    hook = asyncio.create_task(
+        _publish_and_wait_for_harness_elicitation(
+            Request({"type": "http"}, receive=held_receive),
+            session_id=board.target,
+            params=ElicitationRequestParams.model_validate(PERMISSION),
+            timeout_s=3,
+            conversation_store=board.app.state.factory.conversation_store,
+            elicitation_id=eid,
+        )
+    )
+    await poll_until_async(lambda: eid in _harness_elicitation_registry)
+    args = {
+        "session_id": board.target,
+        "elicitation_id": eid,
+        "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[0][
+            "generation"
+        ],
+        "ticket_ids": [board.ticket],
+    }
+    citation = await _citation(board)
+    entered, release = threading.Event(), threading.Event()
+
+    def audit_barrier(_conn):
+        if current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer":
+            entered.set()
+            assert release.wait(5), "audit commit was not released"
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "commit", audit_barrier)
+    wait = asyncio.create_task(
+        pending_approvals.wait_for_user_verdict(
+            elicitation_id=eid, conversation_id=board.target, publish_event=session_stream.publish
+        )
+    )
+    await poll_until_async(lambda: pending_approvals.has_pending(board.target))
+    answer = None
+    try:
+        async with _tunnel(
+            board.client, board.worker, network_fault=None if delivered else "connect-error"
+        ):
+            answer = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+            assert await asyncio.to_thread(entered.wait, 5)
+            await asyncio.wait_for(reaping.wait(), 5)
+            release.set()
+            error, result = await answer
+            assert not hook.done()
+            assert error is not delivered
+            assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
+            events = board.app.state.factory.tickets.list_events(board.project, board.ticket).items
+            assert [
+                e.payload["outcome"] for e in events if e.payload.get("type") == "prompt_answer"
+            ] == [result["outcome"]]
+            records = board.app.state.factory.conversation_store.list_items(board.target).data
+            assert sum(item.type == "resource_event" for item in records) == int(delivered)
+            if delivered:
+                assert (await wait).approved
+            else:
+                assert not wait.done()
+    finally:
+        release.set()
+        finish_reaping.set()
+        if answer is not None:
+            await answer
+        assert await hook is None
+        sa.event.remove(engine, "commit", audit_barrier)
+        wait.cancel()
+        await asyncio.gather(wait, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "delivered,repark",
+    [(True, False), (False, False), (True, True)],
+    ids=["runner-accepts", "connect-error", "repark-during-post"],
+)
+async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, delivered, repark):  # noqa: F811
     """A vanished hook needs a real runner receipt before consent or attribution is consumed."""
     board = await _board(client_for, db_uri)
     eid = "elicit_claude_" + uuid.uuid4().hex
@@ -1543,6 +1708,7 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "commit", audit_barrier)
     restored = asyncio.Event()
+    post_started, post_release = asyncio.Event(), asyncio.Event()
     wait = asyncio.create_task(
         pending_approvals.wait_for_user_verdict(
             elicitation_id=eid,
@@ -1552,12 +1718,14 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
     )
     await poll_until_async(lambda: pending_approvals.has_pending(board.target))
     task = None
+    retry = None
     try:
         async with _tunnel(
             board.client,
             board.worker,
             network_fault=None if delivered else "connect-error",
             network_restored=restored,
+            request_gate=("/resolve", post_started, post_release) if repark else None,
         ):
             task = asyncio.create_task(_answer(board, args, "accept", citation=citation))
             assert await asyncio.to_thread(entered.wait, 5)
@@ -1572,6 +1740,17 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
                 board.target, eid, args["generation"]
             )
             release.set()
+            if repark:
+                await asyncio.wait_for(post_started.wait(), 5)
+                retry = asyncio.create_task(
+                    board.client.post(
+                        path,
+                        headers=HEADERS,
+                        json={"tool_name": "Bash", "_omnigent_elicitation_id": eid},
+                    )
+                )
+                await poll_until_async(lambda: eid in _harness_elicitation_registry)
+                post_release.set()
             error, result = await task
             assert error is not delivered
             assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
@@ -1591,6 +1770,15 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
                 if item.type == "resource_event" and item.data.resource_id == eid
             ]
             assert len(records) == int(delivered)
+            if repark:
+                retried = await asyncio.wait_for(retry, 5)
+                assert retried.status_code == 200 and retried.content == b""
+                replay = await board.client.post(
+                    path,
+                    headers=HEADERS,
+                    json={"tool_name": "Bash", "_omnigent_elicitation_id": eid},
+                )
+                assert replay.status_code == 200 and replay.content == b""
             if not delivered:
                 assert not wait.done()
                 assert _harness_pre_resolved_elicitations.get(eid) is None
@@ -1601,6 +1789,7 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
             assert (await asyncio.wait_for(wait, 5)).approved
     finally:
         release.set()
+        post_release.set()
         if task is not None:
             await task
         sa.event.remove(engine, "commit", audit_barrier)
@@ -1608,6 +1797,9 @@ async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, deli
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await wait
+        if retry is not None:
+            retry.cancel()
+            await asyncio.gather(retry, return_exceptions=True)
 
 
 async def test_prior_hook_tombstone_is_not_a_new_router_acceptance(client_for, db_uri):  # noqa: F811
