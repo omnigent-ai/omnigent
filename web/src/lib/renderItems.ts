@@ -95,6 +95,7 @@ export type RenderItem =
       execution: ToolExecution;
       output: string | null;
       state: ToolState;
+      explicitlyCancelled?: boolean;
       startedAt: number | null;
       duration: number | undefined;
     }
@@ -2056,12 +2057,17 @@ function toolItem(
   const output = result?.output ?? execution.output ?? null;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
-    result !== undefined && startedAt !== null && result.ctx.timestamp >= startedAt
+    result !== undefined &&
+    !result.cancelled &&
+    startedAt !== null &&
+    result.ctx.timestamp >= startedAt
       ? result.ctx.timestamp - startedAt
       : undefined;
 
   let state: ToolState;
-  if (output !== null) {
+  if (result?.cancelled === true) {
+    state = "cancelled";
+  } else if (output !== null) {
     state = "output-available";
   } else if (lifecycle === "failed") {
     state = "output-error";
@@ -2077,7 +2083,16 @@ function toolItem(
     state = "no-output";
   }
 
-  return { kind: "tool", itemId, execution, output, state, startedAt, duration };
+  return {
+    kind: "tool",
+    itemId,
+    execution,
+    output,
+    state,
+    startedAt,
+    duration,
+    ...(result?.cancelled === true ? { explicitlyCancelled: true } : {}),
+  };
 }
 
 /** Same keys, each value strictly equal. */

@@ -353,6 +353,66 @@ async def test_three_failed_first_starts_end_in_needs_repair_with_no_live_sandbo
     assert link["manager_reason"].endswith("Use Repair to try again.")
 
 
+# A first start can stall before or after its session exists; Repair must reset its clock.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start", ["sessionless", "unbound", "failed"])
+async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
+    make: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    start: str,
+    record_property: Any,
+) -> None:
+    from omnigent.server.routes import sessions
+    from omnigent.server.startup_inputs import ManagedStartupInputs, session_inputs
+
+    app, client, project, binding, task, fake = await _first_start(make)
+    startup = session_inputs(app) if start == "failed" else FakeStartupInputs()
+    assert startup is not None
+    if start != "sessionless":
+        monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
+        await _fire_on_sandbox(app, task, fake=fake, startup=startup)
+    if start != "failed":
+        now = task.created_at + 20 * 60 - 1
+        monkeypatch.setattr(time, "time", lambda: now)
+        await _shown(client, project, binding["id"])
+        with recorded_statements(engines=[sa.Engine]) as starting_statements:
+            shown = await _shown(client, project, binding["id"])
+        assert shown["manager_state"] == "starting"
+        now += 2
+        # A poll's task write must not extend the current watcher's deadline.
+        app.state.scheduled_task_store.update(task.id, last_run_at=now)
+        with recorded_statements(engines=[sa.Engine]) as expired_statements:
+            shown = await _shown(client, project, binding["id"])
+        counts = [
+            len([sql for sql in statements if not sql.startswith("PRAGMA")])
+            for statements in (starting_statements, expired_statements)
+        ]
+        record_property("connections_get_statements", json.dumps(counts))
+        assert counts[0] == counts[1]
+        assert shown["manager_state"] == "needs_repair"
+        assert shown["manager_reason"] == "The watcher didn't finish starting."
+    else:
+        shown = await _shown(client, project, binding["id"])
+        assert shown["manager_state"] == "needs_repair"
+        assert shown["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
+        assert "the sandbox image failed to start" in shown["manager_reason"]
+        assert shown["manager_reason"].endswith("Use Repair to try again.")
+        now = task.created_at + 20 * 60 + 1
+        monkeypatch.setattr(time, "time", lambda: now)
+    repaired = await _repair(client, project, binding)
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["manager_state"] == "starting"
+    replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+    assert replacement.id != task.id
+    assert replacement.created_at == now
+    now += 20 * 60 - 1
+    assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
+    now += 2
+    assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
+    if isinstance(startup, ManagedStartupInputs):
+        await startup.shutdown()
+
+
 # Guards when the poll after a failed first start starts fresh: a start recovery left open
 # holds it until the stale cutoff, and only a failed launch's own notices mean it never ran; a
 # reviewer would miss it because seven fixes went into these two checks.
@@ -377,7 +437,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
 ) -> None:
     from omnigent.entities import ErrorData, NewConversationItem
     from omnigent.server.routes import sessions
-    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.server.startup_inputs import ManagedStartupInputs, session_inputs
 
     app, client, project, binding, task, fake = await _first_start(make)
     startup = session_inputs(app) if left == "unmarked" else FakeStartupInputs()
@@ -389,7 +449,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     if left == "unmarked":
         from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
 
-        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
         assert app.state.factory.beta.update_claim_metadata(
             project,
             slack_link.BINDING_KIND,
@@ -446,7 +506,8 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
             json.dumps({"failed": len(failed_queries), "healthy": len(healthy_queries)}),
         )
         assert len(failed_queries) <= len(healthy_queries)
-        await startup.shutdown()
+        if isinstance(startup, ManagedStartupInputs):
+            await startup.shutdown()
 
 
 # Guards the fence on a failed attempt's late cleanup; a reviewer would miss it because the
