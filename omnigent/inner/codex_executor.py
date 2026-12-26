@@ -201,7 +201,7 @@ _TURN_COMPLETED_DRAIN_SECONDS = 1.0
 _TURN_INTERRUPT_TIMEOUT_S = 1.5
 # Wall-clock budget for the ``codex --version`` probe. A broken codex
 # build that blocks (e.g. on stdin) must not stall session startup — on
-# timeout the probe kills the process and reports the version as unknown.
+# timeout the probe kills its process tree and reports the version as unknown.
 _CODEX_VERSION_PROBE_TIMEOUT_SECONDS = 5.0
 _WORKER_SHUTDOWN_TIMEOUT_SECONDS = 2.0
 _SIGNER_CLOSE_TIMEOUT_SECONDS = 10.0
@@ -643,22 +643,23 @@ async def _codex_cli_version_text(codex_path: str, *leading_args: str) -> str | 
     """Return the exact version token reported by ``codex --version``."""
     try:
         proc = await _create_subprocess_exec(
-            codex_path,
-            *leading_args,
-            "--version",
+            *_proc.pipe_supervised_command(
+                codex_path, *leading_args, "--version", discard_stderr=True
+            ),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
+            **_proc.spawn_kwargs(),
         )
     except OSError:
         return None
+    _proc.remember_process_group(proc)
     try:
         stdout, _ = await asyncio.wait_for(
             proc.communicate(), timeout=_CODEX_VERSION_PROBE_TIMEOUT_SECONDS
         )
     except (TimeoutError, asyncio.CancelledError) as error:
         try:
-            with suppress(ProcessLookupError):
-                proc.kill()
+            _kill_process_tree(proc)
             with suppress(Exception):
                 await asyncio.wait_for(proc.wait(), timeout=1)
         finally:
