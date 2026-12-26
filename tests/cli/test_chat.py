@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import socket
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,7 +48,6 @@ from omnigent.chat import (
 )
 from omnigent.cli import _build_resume_parts
 from omnigent.cli_diagnostics import suppresses_recovery_hint
-from omnigent.inner.databricks_executor import DatabricksCredentials
 from omnigent.models.model_resolver import ModelResolutionError
 from omnigent.server_rejection import (
     BAN_DETAIL,
@@ -3459,9 +3460,7 @@ def test_remote_headers_prefers_explicit_remote_token_env(monkeypatch: pytest.Mo
     """Explicit remote bearer env var wins over ambient Databricks credentials."""
     monkeypatch.setenv("OMNIGENT_REMOTE_AUTH_TOKEN", "env-token")
     monkeypatch.setattr(
-        chat_module,
-        "_read_databrickscfg",
-        lambda _profile: DatabricksCredentials(host="https://x", token="ambient-token"),
+        chat_module._ReusedDatabricksTokenSource, "current_token", lambda _self: "ambient-token"
     )
 
     assert _remote_headers(server_url="https://srv.example.com", host_id=None) == {
@@ -3492,22 +3491,45 @@ def test_remote_headers_prefers_paired_databricks_creds_before_ambient(
         "omnigent.cli_auth.load_databricks_workspace_host", lambda _url: workspace_host
     )
     monkeypatch.setattr(chat_module, "_stored_databricks_record_token", lambda _url: record_token)
-    read_calls: list[object] = []
+    resolve_calls: list[object] = []
 
-    def _fake_read(profile: object) -> DatabricksCredentials:
-        """Record the profile argument and return ambient creds."""
-        read_calls.append(profile)
-        return DatabricksCredentials(host="https://workspace", token="ambient-token")
+    def _fake_resolve(*args: object, **kwargs: object) -> tuple[SimpleNamespace, str]:
+        """Record the resolution and return ambient auth."""
+        resolve_calls.append((args, kwargs))
+        auth = SimpleNamespace(profile_name=None, current_token=lambda: "ambient-token")
+        return auth, "https://workspace"
 
-    monkeypatch.setattr(chat_module, "_read_databrickscfg", _fake_read)
+    monkeypatch.setattr(
+        "omnigent.inner.databricks_executor._resolve_databricks_auth", _fake_resolve
+    )
+    monkeypatch.setattr(chat_module, "_ambient_databricks_config_present", lambda: True)
 
     headers = _remote_headers(server_url="https://srv.example.com", host_id=None)
+    _remote_headers(server_url="https://srv.example.com", host_id=None)
 
     expected_headers = {"User-Agent": client_user_agent()}
     if expected_token is not None:
         expected_headers["Authorization"] = f"Bearer {expected_token}"
     assert headers == expected_headers
-    assert read_calls == ([None] if workspace_host is None else [])
+    assert chat_module._server_auth("https://srv.example.com") is not None
+    assert resolve_calls == ([((), {})] if workspace_host is None else [])
+
+
+def test_remote_headers_reads_a_databrickscfg_token_without_the_sdk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An install without the ``databricks`` extra still sends the config file's token."""
+    monkeypatch.setitem(sys.modules, "databricks.sdk.config", None)
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    config_file = tmp_path / "databrickscfg"
+    config_file.write_text("[dev]\nhost = https://workspace.example.com\ntoken = pat-token\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
+
+    headers = _remote_headers(server_url="https://srv.example.com", host_id=None)
+
+    assert headers["Authorization"] == "Bearer pat-token"
+    assert chat_module._server_auth("https://srv.example.com") is not None
 
 
 def test_remote_headers_adds_org_id_header(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -5866,7 +5888,9 @@ async def test_one_shot_host_launch_routes_actual_http_requests(
     _local_host(monkeypatch, "host_local")
     monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "1" if sharded else "0")
     monkeypatch.setenv("OMNIGENT_RUNNER_SLICE_KEY", "host_unrelated")
-    monkeypatch.setattr(chat_module, "_read_databrickscfg", lambda *_args: None)
+    monkeypatch.setattr(
+        chat_module._ReusedDatabricksTokenSource, "current_token", lambda _self: None
+    )
     monkeypatch.setattr("omnigent.cli_auth.load_token", lambda *_args: None)
     monkeypatch.setattr("omnigent.cli_auth.load_databricks_workspace_host", lambda *_args: None)
     monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda *_args: None)
