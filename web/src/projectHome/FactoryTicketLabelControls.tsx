@@ -158,7 +158,7 @@ export function TicketLabelChips({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
   compact?: boolean;
-  /** Only the ticket panel's chips take focus and show their full text, never a card's. */
+  /** The ticket panel's chips take focus and show their full text; board cards use hover-only chips. */
   fullTextTooltips?: boolean;
   children?: ReactNode;
 }) {
