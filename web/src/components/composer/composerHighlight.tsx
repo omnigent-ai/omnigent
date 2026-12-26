@@ -187,8 +187,8 @@ export interface UseComposerHighlightOptions {
  */
 export const COMPOSER_ACCENT_RING_CLASS = "ring-1 ring-inset ring-brand-accent";
 
-/** The composer's text, muted, while it's a suggested answer the owner hasn't edited. */
-export const COMPOSER_SUGGESTION_TEXT_CLASS = "[&_.composer-input-text]:text-muted-foreground";
+/** Editable suggested answers use the same foreground color as typed text. */
+export const COMPOSER_SUGGESTION_TEXT_CLASS = "[&_.composer-input-text]:text-foreground";
 
 export interface ComposerHighlight {
   kind: ComposerHighlightSplit["kind"] | null;

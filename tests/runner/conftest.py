@@ -232,14 +232,24 @@ class _ScriptedHarnessClient:
         # Bodies alias the live history list, so snapshot each POST's exact
         # JSON at post time for assertions about individual turns.
         self.posted_snapshots: list[str] = []
+        self.posted_headers: list[dict[str, str]] = []
         self._sse_frames = sse_frames
         self._stream_finished = stream_finished
         self.patched_events: list[dict[str, Any]] = []
 
-    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+    def stream(
+        self,
+        method: str,
+        url: str,
+        *,
+        json: dict[str, Any],
+        timeout: Any,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
         """Capture body + return a context manager streaming scripted frames."""
         del method, url, timeout
         self.posted_bodies.append(json)
+        self.posted_headers.append(dict(headers or {}))
         self.posted_snapshots.append(_snapshot_json_dumps(json))
         scripted = self._sse_frames
         stream_finished = self._stream_finished

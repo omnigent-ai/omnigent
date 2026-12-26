@@ -83,12 +83,23 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
+export interface ScheduledTaskManagedBy {
+  kind: "slack_binding" | "connection_rule";
+  project_id: string;
+  connection_id: string;
+  provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
+  watcher: "current" | "retiring";
+  slack_channel_id: string | null;
+  run_blocked_reason: string | null;
+}
+
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
  * server preserves the JSON key `owner_user_id` for the owning user even though
  * the DB column is `user_id`; it's surfaced here as `ownerUserId`.
  */
 export interface ScheduledTask {
+  readonly managedBy?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -358,6 +369,7 @@ export interface UpdateScheduledTaskInput {
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
 interface ScheduledTaskWire {
+  managed_by?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -474,6 +486,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     rrule: wire.rrule,
     triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
+    managedBy: wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
