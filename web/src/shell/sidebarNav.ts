@@ -239,6 +239,43 @@ export function sessionInSidebarFolder(
   );
 }
 
+/** Group sessions into folders in one pass, keeping folder and session order. */
+export function groupSidebarFolderConversations<Folder extends { id: string | null; name: string }>(
+  folders: readonly Folder[],
+  conversations: readonly Conversation[],
+  viewerId: string | null,
+  includeSharedRuns: boolean,
+): { folder: Folder; conversations: Conversation[] }[] {
+  const groups = folders.map((folder) => ({
+    folder,
+    conversations: [] as Conversation[],
+  }));
+  if (groups.length === 0) return groups;
+  const byId = new Map<string, typeof groups>();
+  const automationGroups: typeof groups = [];
+  for (const group of groups) {
+    const { id, name } = group.folder;
+    if (id !== null) {
+      const matches = byId.get(id) ?? [];
+      matches.push(group);
+      byId.set(id, matches);
+    }
+    if (name === DEFAULT_AUTOMATION_PROJECT) automationGroups.push(group);
+  }
+  for (const conversation of conversations) {
+    const projectId = conversation.project_id;
+    const candidates = new Set(projectId == null ? [] : (byId.get(projectId) ?? []));
+    if (includeSharedRuns && isSharedAutomationRun(conversation, viewerId)) {
+      for (const group of automationGroups) candidates.add(group);
+    }
+    for (const group of candidates) {
+      if (sessionInSidebarFolder(conversation, group.folder, viewerId, includeSharedRuns))
+        group.conversations.push(conversation);
+    }
+  }
+  return groups;
+}
+
 /** A folder the sidebar shows for shared automation runs before the viewer has that project. */
 export interface PlaceholderProjectFolder {
   id: null;
