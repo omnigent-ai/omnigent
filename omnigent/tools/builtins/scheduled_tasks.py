@@ -291,7 +291,8 @@ class SysScheduledTaskCreateTool(Tool):
                                 "if you have none. Do not set project_id with it. With "
                                 "neither project field and no session_id, new sessions go "
                                 f"into the '{DEFAULT_AUTOMATION_PROJECT_NAME}' project, "
-                                "created if missing; pick another only if the user names one."
+                                "created if missing, or a Factory role's own project; pick "
+                                "another only if the user names one."
                             ),
                         },
                         "workflow_id": {"type": "string", "description": _WORKFLOW_ID_DESC},

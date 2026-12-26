@@ -891,6 +891,7 @@ def build_policy_engine(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """
@@ -1303,6 +1304,7 @@ def build_policy_engine(
                     conversations=conversation_store,
                     owner=automation_owner,
                     stored_task=automation_task,
+                    active_project=automation_project,
                     fallback=fallback,
                     automation_delete_review=automation_delete_review,
                 ),

@@ -29,7 +29,7 @@ and :class:`PolicyResult` from here (or from the
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -270,6 +270,8 @@ class EvaluationContext:
     claude_sdk_preapproved: bool = False
     # Server-owned snapshot for this evaluation; never forwarded to policy events.
     automation_task: ScheduledTask | None = None
+    # Request-scoped memo of the caller's active Factory project; same exclusion.
+    automation_project: Callable[[], object] | None = None
 
 
 @dataclass(frozen=True)
