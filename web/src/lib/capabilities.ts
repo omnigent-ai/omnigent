@@ -128,6 +128,8 @@ export interface ServerInfo {
   memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  /** The server serves project ticket cleanup; absent when the probe didn't say. */
+  factory_ticket_cleanup?: boolean;
   ticket_activity_push?: boolean;
   factory_project_updates?: boolean;
   /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
@@ -931,6 +933,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         memory: data.memory === true,
         memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
+        factory_ticket_cleanup:
+          typeof data.factory_ticket_cleanup === "boolean"
+            ? data.factory_ticket_cleanup
+            : undefined,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
         sibling_session_destinations: parseSiblingSessionDestinations(
