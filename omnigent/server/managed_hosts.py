@@ -214,6 +214,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -495,6 +496,32 @@ def host_slice_key_enabled(labels: Mapping[str, str], host_id: str) -> bool:
     :returns: ``True`` when the create requested *host_id*.
     """
     return labels.get(REQUESTED_HOST_ID_LABEL_KEY) == host_id
+
+
+def sandbox_route_host_id(
+    labels: Mapping[str, str], host_id: str, host: Host | None, *, sharded: bool
+) -> str | None:
+    """
+    The host id a scheduled run for a session on *host_id* is claimed under.
+
+    On a host-sharded deployment, a managed sandbox that doesn't route by its own id
+    connects to the workspace's default route, so its runs are claimed there: ``None``.
+    Otherwise the host id.
+
+    :param labels: The session's labels.
+    :param host_id: The session's host.
+    :param host: That host's row, or ``None`` when it is gone.
+    :param sharded: Whether the deployment shards host traffic by host id.
+    :returns: The route's host id, or ``None`` for the workspace's default route.
+    """
+    if (
+        sharded
+        and host is not None
+        and host.sandbox_provider is not None
+        and not host_slice_key_enabled(labels, host_id)
+    ):
+        return None
+    return host_id
 
 
 def _with_host_slice_key(
@@ -794,6 +821,55 @@ def unattended_relaunch_backoff_s(failures: int) -> float:
     return float(
         min(UNATTENDED_RELAUNCH_BACKOFF_BASE_S * 2**exponent, UNATTENDED_RELAUNCH_BACKOFF_CAP_S)
     )
+
+
+@dataclass
+class FiringHostRow:
+    """The host row a timer firing read to choose its route, reusable until a wake starts."""
+
+    host_id: str | None
+    host: Any
+    valid: bool = True
+
+
+_FIRING_HOST_ROW: ContextVar[FiringHostRow | None] = ContextVar("firing_host_row", default=None)
+
+
+@contextmanager
+def firing_host_row_scope(host_id: str | None, host: Any) -> Iterator[None]:
+    """Let the firing's wake decisions reuse *host*, the row its route read, until a wake starts.
+
+    A ``None`` *host* sets nothing, so those reads stay fresh.
+    """
+    if host is None:
+        yield
+        return
+    routed = FiringHostRow(host_id, host)
+    token = _FIRING_HOST_ROW.set(routed)
+    try:
+        yield
+    finally:
+        # Tasks created in the scope copied the context and still hold *routed*.
+        routed.valid = False
+        _FIRING_HOST_ROW.reset(token)
+
+
+def end_firing_host_row_reuse() -> None:
+    """Stop reusing the firing's routed host row; call before a wake or relaunch starts."""
+    routed = _FIRING_HOST_ROW.get()
+    if routed is not None:
+        routed.valid = False
+
+
+async def read_host_row(host_store: Any, host_id: str) -> Any:
+    """Read a host row, or reuse the row this firing's route read for *host_id*.
+
+    Outside a timer firing, and once its wake has started, this reads the store.
+    """
+    routed = _FIRING_HOST_ROW.get()
+    if routed is not None and routed.valid and routed.host_id == host_id:
+        return routed.host
+    return await asyncio.to_thread(host_store.get_host, host_id)
 
 
 class ManagedLaunchTracker:

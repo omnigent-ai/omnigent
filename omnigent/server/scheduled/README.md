@@ -936,11 +936,17 @@ whether new loops are enabled. Cancellation remains available when creation is o
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
   retried.
-- **Hosts.** The replica that owns a timer's saved host claims its firings. When the
-  session has since moved to another host, or got one after the timer was saved, that
-  replica records the firing `skipped` (`timer_host_moved`) without sending it, saves
-  the session's host on the timer and makes it due a second later, so the replica
-  that owns the new host claims it at its next poll. A one-shot reopens for that.
+- **Hosts.** The replica that owns a timer's saved route claims its firings. The route
+  is the session's host, or `None` (the workspace's default route) when the session's
+  host is a managed sandbox that doesn't route by its own ID on a host-sharded
+  deployment; its tunnel connects there. When the route has since changed, that replica
+  records the firing `skipped` (`timer_host_moved`) without sending it, saves the new
+  route on the timer, and makes it due a second later (30 seconds for the workspace
+  route, so an older replica's bounce back to the host is slow). The replica that owns
+  the new route claims it at its next poll. A one-shot reopens for that. A wake routed
+  by the sandbox's own ID moves its tunnel to the sandbox's route, so while the sandbox
+  is live a firing runs on whichever of the two routes holds its tunnel; once it is
+  offline the firing wakes it from the workspace route.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
@@ -980,6 +986,9 @@ same mode.
 - A key is the occurrence's host ID, or, for a task with no host, the workspace ID
   as a decimal string. Host IDs are bare lowercase 32-character hex, the same
   string a host or sandbox sends as its routing key.
+- An agent timer's route is its session's host, except that on a host-sharded
+  deployment a managed sandbox which doesn't route by its own ID has the workspace
+  route (`sandbox_route_host_id`), since that sandbox's tunnel connects there.
 - A task that continues a session keys every run, its first included, by one
   host: its pinned connected host, or for a sandbox task a host ID derived from
   the task alone, so the replica holding that sandbox's connection runs it. A

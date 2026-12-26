@@ -4885,6 +4885,7 @@ def _timer(
     repeat: bool = False,
     interval: int = 60,
     first_run_at: int = _TIMER_FIRST_RUN,
+    host_id: str | None = None,
 ):
     """Save a ``sys_timer_set`` timer whose first firing is *first_run_at*, as its route does."""
     store.configure_dispatch(True)
@@ -4898,6 +4899,7 @@ def _timer(
         timezone="UTC",
         session_mode="continue",
         session_id=_uid("conv"),
+        host_id=host_id,
         first_run_at=first_run_at,
         kind="timer",
         schedule_anchor=first_run_at - interval,
@@ -4985,6 +4987,31 @@ def test_a_timer_firing_is_handed_back_only_under_its_live_lease(
         "active",
         new_host,
         _TIMER_FIRST_RUN + 1,
+    )
+
+
+@pytest.mark.parametrize(
+    ("due_at", "expected_next_run_at"),
+    [(_TIMER_FIRST_RUN + 30, _TIMER_FIRST_RUN + 30), (None, _TIMER_FIRST_RUN + 1)],
+    ids=["given_due_time", "default_due_time"],
+)
+def test_a_timer_firing_can_be_handed_back_to_the_workspace_route(
+    store: SqlAlchemyScheduledTaskStore, due_at: int | None, expected_next_run_at: int
+) -> None:
+    """A firing goes back to the workspace's default route (no host), due at *due_at*."""
+    task = _timer(store, "workspace-route", host_id=_uid("sandbox-host"))
+    run = _claim_timer(store, task)
+    assert run is not None
+    handed = store.hand_back_timer_firing(
+        run, now=lambda: _TIMER_FIRST_RUN, host_id=None, due_at=due_at
+    )
+    assert handed is not None
+    assert (handed.status, handed.error_code) == ("skipped", "timer_host_moved")
+    reopened = store.get(task.id)
+    assert (reopened.state, reopened.host_id, reopened.next_run_at) == (
+        "active",
+        None,
+        expected_next_run_at,
     )
 
 

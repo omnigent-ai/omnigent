@@ -62,12 +62,15 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
     build_owner_launcher,
+    end_firing_host_row_reuse,
+    firing_host_row_scope,
     host_resume_supported,
     launch_managed_host,
     managed_repo_labels,
     parse_project_repository,
     parse_repo_workspace,
     parse_sandbox_config,
+    read_host_row,
     read_managed_repo_workspaces,
     relaunch_managed_host,
     resolve_managed_agent_label,
@@ -8619,3 +8622,37 @@ def test_failed_launch_stage_logs_a_bounded_single_line_reason(
     assert len(logged_reason) == 200
     assert logged_reason.endswith("…")
     assert vars(stage)["attributes"]["error"] is None
+
+
+class _CountingHostStore:
+    """A host store whose row reads are counted."""
+
+    def __init__(self, host: Any) -> None:
+        self.host = host
+        self.reads = 0
+
+    def get_host(self, host_id: str) -> Any:
+        self.reads += 1
+        return self.host
+
+
+async def test_a_firing_host_row_read_reuses_the_routed_row_until_the_reuse_ends() -> None:
+    """Inside a firing the routed row is reused; once its reuse ends, reads go to the store."""
+    store = _CountingHostStore(SimpleNamespace(host_id="host_routed", fresh=True))
+    routed = SimpleNamespace(host_id="host_routed", fresh=False)
+
+    assert await read_host_row(store, "host_routed") is store.host
+    assert store.reads == 1
+
+    with firing_host_row_scope("host_routed", routed):
+        assert await read_host_row(store, "host_routed") is routed
+        assert store.reads == 1
+        # A task created in the scope copies the context; it must not keep reusing the row.
+        task = asyncio.create_task(read_host_row(store, "host_routed"))
+    assert await task is store.host
+    assert store.reads == 2
+
+    with firing_host_row_scope("host_routed", routed):
+        end_firing_host_row_reuse()
+        assert await read_host_row(store, "host_routed") is store.host
+        assert store.reads == 3

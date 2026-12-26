@@ -327,18 +327,24 @@ class StartupLease:
             ),
         )
 
-    async def hand_back_timer_firing(self, host_id: str) -> None:
+    async def hand_back_timer_firing(
+        self, host_id: str | None, *, due_at: int | None = None
+    ) -> None:
         """Return this timer firing unsent, for the replica that owns *host_id* to claim.
 
         The run records ``skipped``: ``timer_host_moved``, or ``timer_cancelled`` when the
         timer was cancelled first, which leaves nothing to claim.
 
-        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``.
+        :param host_id: The host the timer's session moved to, e.g. ``"host_2"``, or
+            ``None`` for the workspace's default route.
+        :param due_at: The earliest time the timer is due again, as a Unix time, or ``None``.
         :raises StartupLeaseLost: If the run's lease no longer matches.
         """
         finished_at = self._now()
         await self._write(
-            lambda: self._store.hand_back_timer_firing(self.run, now=self._now, host_id=host_id),
+            lambda: self._store.hand_back_timer_firing(
+                self.run, now=self._now, host_id=host_id, due_at=due_at
+            ),
             committed=lambda _previous: self._log_startup_ended(
                 "skipped",
                 error_code=self.run.error_code,

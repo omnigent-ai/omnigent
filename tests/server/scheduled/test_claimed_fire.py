@@ -42,7 +42,12 @@ from omnigent.server.scheduled.dispatch_scheduler import (
     StartupLease,
     StartupLeaseLost,
 )
-from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps, RunnerConnectRateLimited
+from omnigent.server.scheduled.fire import (
+    ClaimedRunExecutor,
+    FireDeps,
+    RunnerConnectRateLimited,
+    timer_route_host_id,
+)
 from omnigent.server.scheduled.schedule import (
     DEFERRED_START_DEADLINE_S,
     continued_sandbox_host_id,
@@ -69,6 +74,7 @@ from tests.server.scheduled.test_dispatch_scheduler import _drain
 from tests.server.scheduled.test_fire import (
     _WORKFLOW_STEPS,
     FakeAgentStore,
+    FakeHostRegistry,
     FakeHostStore,
     FakePermissionStore,
     FakeProjectStore,
@@ -178,7 +184,7 @@ def _deps(store: SqlAlchemyScheduledTaskStore, **overrides: Any) -> FireDeps:
         conversation_store=overrides.get("conversation_store", _ConversationStore()),
         permission_store=overrides.get("permission_store", FakePermissionStore()),
         host_store=overrides.get("host_store", FakeHostStore()),
-        host_registry=None,
+        host_registry=overrides.get("host_registry"),
         sandbox_config=overrides.get("sandbox_config"),
         managed_launches=overrides.get("managed_launches"),
         startup_inputs=overrides.get("startup_inputs"),
@@ -3364,10 +3370,14 @@ def _set_timer(
 
 
 def _claim_timer(
-    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, loop_prompt: str | None = None
+    store: SqlAlchemyScheduledTaskStore,
+    *,
+    repeat: bool,
+    loop_prompt: str | None = None,
+    host_id: str | None = _HOST_ID,
 ) -> _Claimed:
     """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
+    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt, host_id=host_id)
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -3375,7 +3385,7 @@ def _claim_timer(
         task,
         now=now,
         next_run_at=next_scheduled_time(task, now),
-        host_id=_HOST_ID,
+        host_id=task.host_id,
         lease_seconds=_LEASE_SECONDS,
     )
     assert run is not None
@@ -3481,6 +3491,7 @@ async def test_a_cancel_during_a_firing_stops_later_ticks_but_not_this_one(store
 
 
 _MOVED_HOST_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "moved-host").hex
+_SANDBOX_HOST_ID = uuid.uuid5(uuid.NAMESPACE_DNS, "sandbox-host").hex
 
 
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
@@ -3541,6 +3552,213 @@ async def test_a_timer_follows_its_session_to_another_replicas_host(
         _CONV_ID,
     )
     assert store.get(timer.id).next_run_at == timer.next_run_at + 30
+
+
+@pytest.mark.parametrize(
+    ("saved_host", "sharded"),
+    [(_SANDBOX_HOST_ID, True), (None, True), (_SANDBOX_HOST_ID, False)],
+    ids=["saved_to_sandbox", "saved_to_workspace", "unsharded"],
+)
+async def test_a_timer_on_an_unkeyed_sandbox_is_claimed_by_the_workspace_route(
+    store, monkeypatch, saved_host, sharded
+) -> None:
+    """On a sharded deployment an unkeyed sandbox's timer belongs to the workspace route."""
+    import omnigent.server.routes._host_launch as host_launch
+
+    monkeypatch.setattr(host_launch, "_host_sharded", sharded)
+    claimed = _claim_timer(store, repeat=False, host_id=saved_host)
+    session = _timer_session(host_id=_SANDBOX_HOST_ID, labels={})
+    sessions = _ExistingConversationStore(session)
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+    # Creating the timer reads the host row only on a sharded deployment.
+    created_route = timer_route_host_id(hosts, session)
+    assert (created_route, hosts.reads) == ((None, 1) if sharded else (_SANDBOX_HOST_ID, 0))
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts), launch_dispatch=dispatch
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    # So does choosing the firing's route.
+    assert hosts.reads == (2 if sharded else 0)
+    if saved_host == created_route:
+        # The route that created the timer claims it, so the wake goes out with no hand-back.
+        dispatch.assert_awaited_once()
+        assert store.get(claimed.task.id) is None
+        return
+    # The sandbox's replica hands the firing back, due after the workspace route's delay.
+    dispatch.assert_not_awaited()
+    handed_back = store.get(claimed.task.id)
+    assert (handed_back.state, handed_back.host_id) == ("active", None)
+    assert (
+        claimed.task.next_run_at + 30 <= handed_back.next_run_at <= claimed.task.next_run_at + 32
+    )
+
+
+@pytest.mark.parametrize(
+    ("saved_host", "tunnel", "expected_route"),
+    [
+        (None, "elsewhere", _SANDBOX_HOST_ID),
+        (_SANDBOX_HOST_ID, "here", "fired"),
+        (None, "here", "fired"),
+        (_SANDBOX_HOST_ID, "elsewhere", None),
+    ],
+    ids=[
+        "keyed_wake_moves_it_to_the_sandbox",
+        "sandbox_route_holds_the_tunnel",
+        "workspace_route_holds_the_tunnel",
+        "back_from_the_sandbox_route",
+    ],
+)
+async def test_a_live_unkeyed_sandboxs_timer_fires_where_its_tunnel_is(
+    store, monkeypatch, saved_host, tunnel, expected_route
+) -> None:
+    """A wake routed by the sandbox's id moves its tunnel, so a live sandbox's timer follows it."""
+    import omnigent.server.routes._host_launch as host_launch
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=False, host_id=saved_host)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
+    hosts = FakeHostStore(
+        {
+            _SANDBOX_HOST_ID: _FakeHost(
+                _SANDBOX_HOST_ID,
+                "local",
+                sandbox_provider="agent_sandbox",
+                status="online",
+                updated_at=int(time.time()),
+            )
+        }
+    )
+    registry = FakeHostRegistry(sandbox_hosts={_SANDBOX_HOST_ID} if tunnel == "here" else set())
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts, host_registry=registry),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+    # The route and the liveness check share one host-row read.
+    assert hosts.reads == 1
+    if expected_route == "fired":
+        dispatch.assert_awaited_once()
+        assert store.get(claimed.task.id) is None
+        return
+    dispatch.assert_not_awaited()
+    handed_back = store.get(claimed.task.id)
+    assert (handed_back.state, handed_back.host_id) == ("active", expected_route)
+    delay = 1 if expected_route is not None else 30
+    assert handed_back.next_run_at - claimed.task.next_run_at in range(delay, delay + 3)
+
+
+async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_the_wake(
+    store, monkeypatch
+) -> None:
+    """The route and the first wake decision share one host-row read, through the real dispatch."""
+    import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server import managed_hosts
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    session = _timer_session(host_id=_SANDBOX_HOST_ID, labels={})
+    session.inference_snapshot = None
+    sessions = _ExistingConversationStore(session)
+    from tests.server.helpers import FakeSandboxLauncher
+
+    launcher = FakeSandboxLauncher(can_resume=True)
+    sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://test.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="modal",
+        )
+    )
+    hosts = FakeHostStore(
+        {
+            _SANDBOX_HOST_ID: _FakeHost(
+                _SANDBOX_HOST_ID, "local", sandbox_provider="modal", sandbox_id="sandbox-1"
+            )
+        }
+    )
+    # No tunnel: the sandbox is offline, so there is none to register.
+    registry = None
+    tracker = ManagedLaunchTracker()
+    resumed: list[str] = []
+
+    async def refuse_resume(host_id: str, *_: Any, **__: Any) -> None:
+        # The provider boundary: the wake starts, and the provider refuses it.
+        resumed.append(host_id)
+        raise RuntimeError("provider refused the resume")
+
+    monkeypatch.setattr(managed_hosts, "resume_managed_host", refuse_resume)
+    from omnigent.server.routes import sessions as session_routes
+
+    # The input policies need a running runtime; none applies to this wake.
+    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    app_state = SimpleNamespace(
+        host_store=hosts,
+        host_registry=registry,
+        tunnel_registry=None,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+        agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
+        sandbox_profiles=None,
+    )
+    deps = _timer_deps(
+        store,
+        conversation_store=sessions,
+        host_store=hosts,
+        host_registry=registry,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+        app_state=app_state,
+    )
+    # No launch_dispatch: the real reuse dispatch runs the wake ladder.
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+    assert resumed == [_SANDBOX_HOST_ID]
+    assert hosts.reads == 1
+
+
+async def test_a_managed_sandbox_timer_reads_its_online_host_row_once_per_firing(
+    store, monkeypatch
+) -> None:
+    """The route read and the sandbox ownership check share one host-row read."""
+    import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server.routes import sessions as session_routes
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    # No input policy applies to this wake.
+    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    task = replace(claimed.task, execution_target="managed_sandbox")
+    sandbox_host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    sessions = _ExistingConversationStore(_timer_session(host_id=sandbox_host_id, labels={}))
+    hosts = FakeHostStore(
+        {
+            sandbox_host_id: _FakeHost(
+                sandbox_host_id,
+                "local",
+                sandbox_provider="modal",
+                sandbox_id="sandbox-1",
+                status="online",
+                updated_at=int(time.time()),
+            )
+        }
+    )
+    registry = FakeHostRegistry(sandbox_hosts={sandbox_host_id})
+    executor = ClaimedRunExecutor(
+        _timer_deps(
+            store,
+            conversation_store=sessions,
+            host_store=hosts,
+            host_registry=registry,
+        )
+    )
+    await executor.fire(task, claimed.lease)
+    # The route read chooses the firing's route; the ownership check reuses that row.
+    assert hosts.reads == 1
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
