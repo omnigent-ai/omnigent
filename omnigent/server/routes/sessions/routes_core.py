@@ -176,6 +176,7 @@ from omnigent.server.project_session_cleanup import (
     factory_project_resolver,
     project_cleanup_available,
     project_fence_options,
+    project_uses_factory,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -5289,7 +5290,7 @@ def register_core_routes(
         session_id: str,
         body: UpdateSessionRequest,
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """
         Update a session's mutable fields. When ``runner_id`` is
         provided, this is the mutable affinity primitive for the Alpha
@@ -5650,7 +5651,7 @@ def register_core_routes(
         suppress_recovery_turn: bool = False,
         acting_user_id: str | None = None,
         activity: ActivityLog | None = None,
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
         user_id = acting_user_id or _get_user_id(request, auth_provider)
@@ -5715,14 +5716,75 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        pre_write_conv = await _require_access(
-            user_id,
-            session_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            read_conversation=True,
-        )
+        try:
+            pre_write_conv = await _require_access(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+            if pre_write_conv is None and permission_store is not None:
+                factory = getattr(request.app.state, "factory", None)
+                if (
+                    body.model_fields_set == {"archived", "project_id"}
+                    and body.archived is True
+                    and body.project_id == ""
+                    and factory is not None
+                    and factory.may_be_enabled()
+                    and factory.enabled_for(user_id)
+                ):
+                    # Admin access may succeed even when the history row is absent.
+                    raise _session_not_found()
+        except OmnigentError as error:
+            factory = getattr(request.app.state, "factory", None)
+            if (
+                error.code != ErrorCode.NOT_FOUND
+                or body.model_fields_set != {"archived", "project_id"}
+                or body.archived is not True
+                or body.project_id != ""
+                or agent_scope_enabled(request)
+                or factory is None
+                or not factory.may_be_enabled()
+                or not factory.enabled_for(user_id)
+                or permission_store is None
+                or project_store is None
+            ):
+                raise
+            # Only this owner repair can act without surviving history.
+            level = await asyncio.to_thread(
+                permission_store.get_permission_level, user_id, session_id
+            )
+            if not level_satisfies(level, LEVEL_OWNER):
+                raise error
+            if (
+                await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                is not None
+            ):
+                raise error
+            placements = await asyncio.to_thread(
+                conversation_store.get_session_family_placements, session_id
+            )
+            project_id = placements.get(normalize_uuid(session_id) or session_id)
+            project = await asyncio.to_thread(factory.project, project_id) if project_id else None
+            if project is None or not project_uses_factory(project, factory):
+                raise error
+            for member_id in placements:
+                member_level = await asyncio.to_thread(
+                    permission_store.get_permission_level, user_id, member_id
+                )
+                if not level_satisfies(member_level, LEVEL_OWNER):
+                    raise error
+            if not await asyncio.to_thread(
+                conversation_store.set_conversation_project,
+                session_id,
+                None,
+                expected_project_id=project_id,
+                require_archived=True,
+            ):
+                raise error
+            return JSONResponse({"id": session_id, "archived": True, "project_id": None})
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id

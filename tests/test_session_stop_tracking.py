@@ -457,6 +457,10 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 await asyncio.wait_for(watcher, timeout=5)
                 assert handle.stop_in_progress
                 assert (
+                    await host._session_stop_status("another-session", "runner")
+                    == "teardown_in_progress"
+                )
+                assert (
                     await host._session_stop_status("session", "runner") == "teardown_in_progress"
                 )
                 assert not host._session_stops.has_confirmed_exit("session", "runner")

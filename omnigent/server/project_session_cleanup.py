@@ -567,7 +567,8 @@ class MissingHistoryStopUnavailable(OmnigentError):
     def __init__(self, session_id: str, *, retryable: bool = False) -> None:
         super().__init__(
             f"Session '{session_id}' has missing history and its host can't confirm "
-            "that its runner exited; project cleanup can't proceed for it."
+            "that its runner exited; its owner can PATCH this session with "
+            'archived=true and project_id="" to unfile it, then retry project cleanup.'
             + (" Retry project cleanup once teardown can be confirmed." if retryable else ""),
             code=ErrorCode.CONFLICT,
             fields={

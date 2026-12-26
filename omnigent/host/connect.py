@@ -3013,10 +3013,10 @@ class HostProcess:
             )
             return result
         finally:
+            completion.set_result(None)
             if handle.exit_observed_during_stop and frame.runner_id not in self._runners:
                 self._complete_runner_stop(frame.runner_id, handle)
             handle.stop_in_progress = False
-            completion.set_result(None)
 
     async def _finish_claimed_stop(
         self, frame: HostStopRunnerFrame, handle: _RunnerHandle

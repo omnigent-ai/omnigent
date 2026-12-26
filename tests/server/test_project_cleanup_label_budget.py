@@ -151,8 +151,32 @@ async def test_cleanup_label_reads_remain_projected(
                     reads.append(sql)
 
             sa.event.listen(engine, "before_cursor_execute", record)
+            import json
+
+            json_dumps = json.dumps
+
+            def small_json(value, *args, **kwargs):
+                def contains_workspace(value):
+                    return workspace_case in {"multibyte", "old_certificate"} and (
+                        value == workspace
+                        if isinstance(value, str)
+                        else isinstance(value, (list, tuple))
+                        and any(map(contains_workspace, value))
+                    )
+
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    assert not contains_workspace(value), "Binding workspace JSON encoded on loop"
+                return json_dumps(value, *args, **kwargs)
+
             try:
-                with patch.object(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0):
+                with (
+                    patch.object(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0),
+                    patch("json.dumps", small_json),
+                ):
                     response = await client.post(
                         f"/v1/projects/{project}/sessions:cleanup", headers=AS_ALICE
                     )
@@ -1907,6 +1931,9 @@ async def test_cleanup_recovers_exact_session_stop_status(
                 )
                 busy_task = next(iter(host._runner_stop_tasks))
                 assert await asyncio.to_thread(busy_entered.wait, 5)
+                assert (
+                    await host._session_stop_status("d" * 32, "c" * 32) == "teardown_in_progress"
+                )
             elif state == "pending_generation":
                 spawn = asyncio.get_running_loop().create_future()
                 busy_task = asyncio.create_task(

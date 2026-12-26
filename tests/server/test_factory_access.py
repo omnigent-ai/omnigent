@@ -1263,12 +1263,49 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert error["session_id"] == root.id
                     assert error["message"] == (
                         f"Session '{root.id}' has missing history and its host can't confirm "
-                        "that its runner exited; project cleanup can't proceed for it."
+                        "that its runner exited; its owner can PATCH this session with "
+                        'archived=true and project_id="" to unfile it, then retry project cleanup.'
                     )
                 if history == "unknown":
                     assert error["session_id"] == root.id and root.id in error["message"]
                     assert "Retry project cleanup" in error["message"]
                     assert "administrator" not in error["message"]
+                if history in {"unknown", "host_gone"}:
+                    repair_url = f"/v1/sessions/{root.id}"
+                    repair = {"archived": True, "project_id": ""}
+                    permissions.grant(BOB, root.id, LEVEL_EDIT)
+                    refused = await client.patch(repair_url, headers=AS_BOB, json=repair)
+                    assert refused.status_code == 404, refused.text
+                    enabled_users.clear()
+                    refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                    assert refused.status_code == 404, refused.text
+                    enabled_users.add(ALICE)
+                    _set_opt_in(db_uri, project_id, enabled=False)
+                    refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                    assert refused.status_code == 404, refused.text
+                    _set_opt_in(db_uri, project_id, enabled=True)
+                    refused = await client.patch(
+                        repair_url, headers=AS_ALICE, json={**repair, "title": "Example"}
+                    )
+                    assert refused.status_code == 404, refused.text
+                    assert sessions.get_session_family_placements(root.id) == expected_placements
+                    if history == "unknown":
+                        app.state.permission_store.set_admin(ALICE, True)
+                    archived = await client.patch(
+                        f"/v1/sessions/{sibling.id}", headers=AS_ALICE, json={"archived": True}
+                    )
+                    assert archived.status_code == 200, archived.text
+                    repaired = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                    assert repaired.status_code == 200, repaired.text
+                    assert repaired.json() == {"id": root.id, "archived": True, "project_id": None}
+                    assert sessions.get_conversation(root.id) is None
+                    assert sessions.get_session_family_placements(root.id) == {
+                        root.id: None,
+                        sibling.id: None,
+                    }
+                    completed = await client.post(cleanup_url, headers=AS_ALICE)
+                    assert completed.status_code == 200 and completed.json()["remaining"] is False
+                    return
                 if history == "inheriting_child":
                     tracking.completed(root.id, runner_id)
                     assert tracking.status(root.id, runner_id) == "stopped"
