@@ -338,6 +338,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
     SessionLiveness,
+    SessionLivenessLookup,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
     _attention_for_runner,
@@ -15328,7 +15329,7 @@ async def _create_session_from_existing_agent(
     agent_cache: AgentCache | None = None,
     user_id: str | None = None,
     permission_store: PermissionStore | None = None,
-    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    liveness_lookup: SessionLivenessLookup | None = None,
     file_store: FileStore | None = None,
     artifact_store: ArtifactStore | None = None,
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
@@ -18773,7 +18774,7 @@ async def _get_session_snapshot(
     agent_store: AgentStore | None = None,
     agent_cache: AgentCache | None = None,
     conversation: Conversation | None = None,
-    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    liveness_lookup: SessionLivenessLookup | None = None,
     include_items: bool = True,
     include_live_status: bool = True,
     runner_exit_reports: RunnerExitReports | None = None,
@@ -18784,6 +18785,7 @@ async def _get_session_snapshot(
     request: Request | None = None,
     include_usage: bool = True,
     agent: Agent | None = None,
+    store_reads: SnapshotStoreReads | None = None,
 ) -> SessionResponse:
     """
     Read a full session snapshot from the store.
@@ -18832,6 +18834,9 @@ async def _get_session_snapshot(
     :param agent: The already-fetched bound agent row to reuse, skipping the
         ``agent_store.get`` read here and in the harness resolutions below.
         ``None`` reads it here as before.
+    :param store_reads: The snapshot's store reads, already made by the caller
+        with :func:`read_snapshot_store_state` for the same options. ``None``
+        reads them here.
     :returns: The fully populated :class:`SessionResponse`.
     :raises OmnigentError: 404 if no session exists, 500 if the
         underlying conversation has no agent binding
@@ -18853,46 +18858,113 @@ async def _get_session_snapshot(
 
     runner_router = get_runner_router()
 
-    def _read_items_and_runner(
-        conv: Conversation,
-    ) -> tuple[list[ConversationItem], httpx.AsyncClient | None]:
-        # The reads before the live-status probe share one worker-thread hop.
-        # Return the most recent committed items while preserving the
-        # SessionResponse contract that ``items`` is chronological. The
-        # store's default page is the oldest 100 (``order="asc"``), which
-        # makes long-session reconnects appear stale in clients that use the
-        # snapshot directly.
-        read_items: list[ConversationItem] = []
-        if include_items:
-            items_page = conv_store.list_items(
-                conversation_id=session_id,
-                limit=100,
-                order="desc",
-            )
-            read_items = list(reversed(items_page.data))
-        routed_client: httpx.AsyncClient | None = None
-        if runner_router is not None:
-            try:
-                # Snapshots fall back on any miss. Older routers only expose
-                # the resource lookup, which also finds a host to retry on.
-                resolve = getattr(
-                    runner_router,
-                    "client_for_session_snapshot",
-                    runner_router.client_for_session_resources,
-                )
-                routed_client = resolve(session_id, conversation=conv).client
-            except (LookupError, httpx.HTTPError, OmnigentError):
-                _logger.debug(
-                    "No runner bound for session=%s on snapshot build",
-                    session_id,
-                    extra={"session_id": session_id},
-                )
-        return read_items, routed_client
+    permission_store = (
+        getattr(request.app.state, "permission_store", None) if request is not None else None
+    )
+    if store_reads is None:
+        store_reads = await asyncio.to_thread(
+            read_snapshot_store_state,
+            conv_store,
+            conv,
+            include_items=include_items,
+            liveness_lookup=liveness_lookup,
+            include_usage=include_usage,
+            host_store=host_store,
+            sandbox_config=sandbox_config,
+            permission_store=permission_store,
+            viewer_id=viewer_id,
+            include_families=request is not None,
+        )
+    items = store_reads.items
 
-    items: list[ConversationItem] = []
-    runner_client: httpx.AsyncClient | None = None
-    if include_items or runner_router is not None:
-        items, runner_client = await asyncio.to_thread(_read_items_and_runner, conv)
+    def _resolve_runner(conv: Conversation) -> httpx.AsyncClient | None:
+        if runner_router is None:
+            return None
+        try:
+            # Snapshots fall back on any miss. Older routers only expose
+            # the resource lookup, which also finds a host to retry on.
+            resolve = getattr(
+                runner_router,
+                "client_for_session_snapshot",
+                runner_router.client_for_session_resources,
+            )
+            return resolve(session_id, conversation=conv).client
+        except (LookupError, httpx.HTTPError, OmnigentError):
+            _logger.debug(
+                "No runner bound for session=%s on snapshot build",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return None
+
+    def _read_spec_and_harness(
+        conv: Conversation, agent: Agent | None
+    ) -> tuple[Agent | None, str | None, str | None, int | None, str | None]:
+        # The bound agent's spec reads share one worker-thread hop: on a cold
+        # cache they fetch the bundle from the artifact store and parse it, and
+        # even a warm load checks the extracted bundle's path on disk.
+        agent_name: str | None = None
+        resolved_spec: AgentSpec | None = None
+        if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
+            try:
+                if agent is None or agent.id != conv.agent_id:
+                    agent = agent_store.get(conv.agent_id)
+                if agent is not None:
+                    agent_name = agent.name
+                    if agent.bundle_location is not None:
+                        loaded = agent_cache.load(
+                            agent.id,
+                            agent.bundle_location,
+                            expand_env=agent.operator_authored,
+                        )
+                        resolved_spec = loaded.spec
+                        if conv.sub_agent_name:
+                            _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
+                            if _sub_spec is None:
+                                # Unresolvable sub_agent_name — fall back to parent spec. A
+                                # native sub-agent (e.g. Claude Code's general-purpose) is named
+                                # by the CLI and never appears in the spec, so only warn for
+                                # spec names.
+                                wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
+                                if not wrapper.endswith("-subagent"):
+                                    _logger.warning(
+                                        "Sub-agent %r for session %s did not resolve in the "
+                                        "parent spec; snapshot reports the parent's identity. "
+                                        "Likely a renamed/removed sub-agent or stale session "
+                                        "metadata.",
+                                        conv.sub_agent_name,
+                                        session_id,
+                                        extra={"session_id": session_id},
+                                    )
+                            else:
+                                resolved_spec = _sub_spec
+                        if resolved_spec is not None and resolved_spec.name:
+                            agent_name = resolved_spec.name
+            except Exception:  # noqa: BLE001
+                pass
+        model, window = _session_model_and_context_window(conv, resolved_spec)
+        # Resolved once: the model picker and the response both need it, and
+        # resolving reads the agent row and its bundle.
+        resolved_harness = _resolve_harness(
+            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
+        )
+        return agent, agent_name, model, window, resolved_harness
+
+    def _read_runner_spec_and_harness(
+        conv: Conversation, agent: Agent | None
+    ) -> tuple[
+        httpx.AsyncClient | None, Agent | None, str | None, str | None, int | None, str | None
+    ]:
+        return _resolve_runner(conv), *_read_spec_and_harness(conv, agent)
+
+    (
+        runner_client,
+        agent,
+        agent_name,
+        llm_model,
+        context_window,
+        harness,
+    ) = await asyncio.to_thread(_read_runner_spec_and_harness, conv, agent)
     if runner_client is None:
         runner_client = get_runner_client()
 
@@ -18965,62 +19037,6 @@ async def _get_session_snapshot(
             }
             status = "failed"
 
-    def _read_spec_and_harness(
-        conv: Conversation, agent: Agent | None
-    ) -> tuple[Agent | None, str | None, str | None, int | None, str | None]:
-        # The bound agent's spec reads share one worker-thread hop: on a cold
-        # cache they fetch the bundle from the artifact store and parse it, and
-        # even a warm load checks the extracted bundle's path on disk.
-        agent_name: str | None = None
-        resolved_spec: AgentSpec | None = None
-        if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
-            try:
-                if agent is None or agent.id != conv.agent_id:
-                    agent = agent_store.get(conv.agent_id)
-                if agent is not None:
-                    agent_name = agent.name
-                    if agent.bundle_location is not None:
-                        loaded = agent_cache.load(
-                            agent.id,
-                            agent.bundle_location,
-                            expand_env=agent.operator_authored,
-                        )
-                        resolved_spec = loaded.spec
-                        if conv.sub_agent_name:
-                            _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
-                            if _sub_spec is None:
-                                # Unresolvable sub_agent_name — fall back to parent spec. A
-                                # native sub-agent (e.g. Claude Code's general-purpose) is named
-                                # by the CLI and never appears in the spec, so only warn for
-                                # spec names.
-                                wrapper = conv.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY, "")
-                                if not wrapper.endswith("-subagent"):
-                                    _logger.warning(
-                                        "Sub-agent %r for session %s did not resolve in the "
-                                        "parent spec; snapshot reports the parent's identity. "
-                                        "Likely a renamed/removed sub-agent or stale session "
-                                        "metadata.",
-                                        conv.sub_agent_name,
-                                        session_id,
-                                        extra={"session_id": session_id},
-                                    )
-                            else:
-                                resolved_spec = _sub_spec
-                        if resolved_spec is not None and resolved_spec.name:
-                            agent_name = resolved_spec.name
-            except Exception:  # noqa: BLE001
-                pass
-        model, window = _session_model_and_context_window(conv, resolved_spec)
-        # Resolved once: the model picker and the response both need it, and
-        # resolving reads the agent row and its bundle.
-        resolved_harness = _resolve_harness(
-            conv, agent_store=agent_store, agent_cache=agent_cache, agent=agent
-        )
-        return agent, agent_name, model, window, resolved_harness
-
-    agent, agent_name, llm_model, context_window, harness = await asyncio.to_thread(
-        _read_spec_and_harness, conv, agent
-    )
     # The harness's own report is the display authority: when a session has
     # a verbatim ``reported_model``, it supersedes the spec-derived value on
     # the wire's ``llm_model`` field (the web renders and highlights only
@@ -19056,51 +19072,11 @@ async def _get_session_snapshot(
             harness=harness,
             agent_cache=agent_cache,
         )
-    permission_store = (
-        getattr(request.app.state, "permission_store", None) if request is not None else None
-    )
-
-    def _read_overlays() -> tuple[
-        dict[str, SessionLiveness] | None,
-        dict[str, Any],
-        Host | None,
-        list[dict[str, Any]],
-        dict[str, SessionFamily] | None,
-    ]:
-        # Independent reads share one worker-thread hop: each hop waits in the
-        # default executor's queue, which dominates latency on a busy replica.
-        # Liveness hits the conversations + hosts tables; left None when no
-        # lookup is wired (focused tests).
-        liveness = liveness_lookup([session_id]) if liveness_lookup is not None else None
-        # Display costs include descendants. Empty usage marks a skipped aggregate;
-        # None would fall back to the parent's own spend and under-report it.
-        usage = (
-            load_session_usage(conv.id, conv_store, root_conversation_id=conv.root_conversation_id)
-            if include_usage
-            else {}
-        )
-        # Static signal telling the open view a host-bound, host-down session is a
-        # resumable managed host it can wake by sending a message, vs a terminal
-        # host_offline dead-end. Computed independently of liveness_lookup (the web
-        # chat passes include_liveness=False, so host_online is None here and
-        # liveness arrives via the poll/stream). One indexed host read, gated to
-        # host-bound sessions.
-        host = (
-            host_store.get_host(conv.host_id)
-            if host_store is not None and sandbox_config is not None and conv.host_id is not None
-            else None
-        )
-        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
-        families = None
-        if request is not None:
-            from omnigent.server.session_families import project_families
-
-            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
-        return liveness, usage, host, pending, families
-
-    liveness, subtree_usage, host_for_resume, pending_events, families = await asyncio.to_thread(
-        _read_overlays
-    )
+    liveness = store_reads.liveness
+    subtree_usage = store_reads.usage
+    host_for_resume = store_reads.host
+    pending_events = store_reads.pending
+    families = store_reads.families
     runner_online: bool | None = None
     host_online: bool | None = None
     if liveness is not None:
@@ -19191,6 +19167,87 @@ async def _get_session_snapshot(
     return response
 
 
+@dataclass(frozen=True)
+class SnapshotStoreReads:
+    """The store reads behind one session snapshot, made over one checkout."""
+
+    items: list[ConversationItem]
+    liveness: dict[str, SessionLiveness] | None
+    usage: dict[str, Any]
+    host: Host | None
+    pending: list[dict[str, Any]]
+    families: dict[str, SessionFamily] | None
+
+
+def read_snapshot_store_state(
+    conv_store: ConversationStore,
+    conv: Conversation,
+    *,
+    include_items: bool,
+    liveness_lookup: SessionLivenessLookup | None,
+    include_usage: bool,
+    host_store: HostStore | None,
+    sandbox_config: ManagedSandboxDeployment | None,
+    permission_store: PermissionStore | None,
+    viewer_id: str | None,
+    include_families: bool,
+) -> SnapshotStoreReads:
+    """Read a snapshot's overlays in one shared read scope, then its items and usage.
+
+    :param conv_store: The conversation store to read from.
+    :param conv: The session's conversation row, read with all labels.
+    :param include_items: Whether to read the latest 100 committed items.
+    :param liveness_lookup: Bulk liveness lookup, or ``None`` to skip liveness.
+    :param include_usage: Whether to aggregate the subtree's usage.
+    :param host_store: Host store for the managed-host resume read.
+    :param sandbox_config: Managed sandbox deployment; ``None`` skips the host read.
+    :param permission_store: Permission store for family ownership.
+    :param viewer_id: The requesting user, e.g. ``"alice@example.com"``.
+    :param include_families: Whether to project the session's family.
+    :returns: The snapshot's store reads.
+    """
+    with shared_read_scope():
+        liveness = (
+            liveness_lookup([conv.id], conversations={conv.id: conv})
+            if liveness_lookup is not None
+            else None
+        )
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and sandbox_config is not None and conv.host_id is not None
+            else None
+        )
+        pending = _pending_elicitation_snapshot_for_session(conv_store, conv)
+        families = None
+        if include_families:
+            from omnigent.server.session_families import project_families
+
+            _, families = project_families(conv_store, permission_store, [conv], viewer_id)
+    items: list[ConversationItem] = []
+    if include_items:
+        items_page = conv_store.list_items(
+            conversation_id=conv.id,
+            limit=100,
+            order="desc",
+        )
+        items = list(reversed(items_page.data))
+    # Display costs include descendants. Empty usage marks a skipped aggregate;
+    # None would fall back to the parent's own spend and under-report it.
+    usage = (
+        load_session_usage(conv.id, conv_store, root_conversation_id=conv.root_conversation_id)
+        if include_usage
+        else {}
+    )
+    return SnapshotStoreReads(
+        items=items,
+        liveness=liveness,
+        usage=usage,
+        host=host,
+        pending=pending,
+        families=families,
+    )
+
+
 def _read_session_snapshot_inputs(
     user_id: str | None,
     session_id: str,
@@ -19238,6 +19295,7 @@ def _read_session_snapshot_inputs(
 
 
 __all__ = [
+    "SnapshotStoreReads",
     "_accumulate_session_usage",
     "_archive_stop",
     "_best_effort_stop",
@@ -19313,4 +19371,5 @@ __all__ = [
     "_wake_parent_for_blocked_child",
     "configure_subagent_block_notifier",
     "ensure_runner_connected",
+    "read_snapshot_store_state",
 ]

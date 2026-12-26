@@ -219,7 +219,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _TUI_INJECT_FORWARD_TIMEOUT_S,
-    SessionLiveness,
+    SessionLivenessLookup,
     _agent_carries_cursor_fork_history,
     _agent_carries_native_fork_history,
     _agent_forks_opencode_native_session,
@@ -287,6 +287,7 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     HOST_OFFLINE_HOLD_S,
+    SnapshotStoreReads,
     _best_effort_stop,
     _build_session_list_item,
     _build_session_response,
@@ -315,6 +316,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _validate_session_model_selection,
     agent_home_factory_active,
     ensure_runner_connected,
+    read_snapshot_store_state,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
@@ -1082,7 +1084,7 @@ def register_core_routes(
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
     agent_cache: AgentCache | None = None,
-    liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    liveness_lookup: SessionLivenessLookup | None = None,
     comment_store: CommentStore | None = None,
     runner_tunnel_tokens: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
@@ -3710,7 +3712,12 @@ def register_core_routes(
         # One read burst over a single pool checkout: authorization, the
         # conversation row, the bound agent row and the side-chat owner
         # grant, each reused by the snapshot instead of re-read.
-        def _read_inputs() -> tuple[SessionAccess, Conversation, Agent | None, bool]:
+        host_store = getattr(request.app.state, "host_store", None)
+        sandbox_config = getattr(request.app.state, "sandbox_config", None)
+
+        def _read_inputs() -> tuple[
+            SessionAccess, Conversation, Agent | None, bool, SnapshotStoreReads
+        ]:
             with shared_read_scope():
                 access, conv, agent = _read_session_snapshot_inputs(
                     user_id,
@@ -3719,9 +3726,30 @@ def register_core_routes(
                     conversation_store,
                     agent_store,
                 )
-                return access, conv, agent, _side_chat_allowed_sync(user_id, conv)
+                if (
+                    auth_provider is not None
+                    and permission_store is not None
+                    and user_id is not None
+                    and conv.root_conversation_id == conv.id
+                ):
+                    side_chat = (access.user_grant_level or 0) >= LEVEL_OWNER
+                else:
+                    side_chat = _side_chat_allowed_sync(user_id, conv)
+            store_reads = read_snapshot_store_state(
+                conversation_store,
+                conv,
+                include_items=include_items,
+                liveness_lookup=liveness_lookup if include_liveness else None,
+                include_usage=include_usage,
+                host_store=host_store,
+                sandbox_config=sandbox_config,
+                permission_store=getattr(request.app.state, "permission_store", None),
+                viewer_id=user_id,
+                include_families=True,
+            )
+            return access, conv, agent, side_chat, store_reads
 
-        access, conv, agent, side_chat_ok = await asyncio.to_thread(_read_inputs)
+        access, conv, agent, side_chat_ok, store_reads = await asyncio.to_thread(_read_inputs)
         snapshot = await _get_session_snapshot(
             conversation_store,
             session_id,
@@ -3736,10 +3764,11 @@ def register_core_routes(
             include_usage=include_usage,
             runner_exit_reports=runner_exit_reports,
             refresh_state=refresh_state,
-            host_store=getattr(request.app.state, "host_store", None),
-            sandbox_config=getattr(request.app.state, "sandbox_config", None),
+            host_store=host_store,
+            sandbox_config=sandbox_config,
             viewer_id=user_id,
             request=request,
+            store_reads=store_reads,
         )
         snapshot.side_chat_allowed = side_chat_ok
         from omnigent.factory.role_launch import (

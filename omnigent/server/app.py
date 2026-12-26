@@ -5163,7 +5163,12 @@ def create_app(
         )
 
     @shared_read_scope()
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str],
+        /,
+        *,
+        conversations: "Mapping[str, Conversation] | None" = None,
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -5202,13 +5207,19 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param conversations: Rows this request already read, by id; their
+            connectivity is taken from them instead of re-read.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        known = conversations or {}
+        connectivity = {sid: SessionConnectivity.of(known[sid]) for sid in ids if sid in known}
+        unknown = [sid for sid in ids if sid not in known]
+        if unknown:
+            connectivity.update(conversation_store.get_session_connectivity(unknown))
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 

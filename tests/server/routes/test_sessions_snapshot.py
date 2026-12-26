@@ -636,7 +636,9 @@ async def test_session_snapshot_populates_runner_online_from_session_lookup() ->
     conv_store = _ConversationStore([_message_item("item_1", "hi")])
     lookup_calls: list[list[str]] = []
 
-    def _liveness_lookup(session_ids: list[str]) -> dict[str, SessionLiveness]:
+    def _liveness_lookup(
+        session_ids: list[str], *, conversations: object = None
+    ) -> dict[str, SessionLiveness]:
         """
         Return scripted liveness for the requested session ids.
 
@@ -699,7 +701,9 @@ async def test_session_snapshot_reads_overlays_in_one_executor_job(
     executor = _JobTaggingExecutor()
     jobs: dict[str, int] = {}
 
-    def _liveness_lookup(session_ids: list[str]) -> dict[str, SessionLiveness]:
+    def _liveness_lookup(
+        session_ids: list[str], *, conversations: object = None
+    ) -> dict[str, SessionLiveness]:
         jobs["liveness"] = executor.current.job
         return {session_id: SessionLiveness(runner_online=True, host_online=False)}
 
@@ -743,11 +747,11 @@ async def test_session_snapshot_reads_overlays_in_one_executor_job(
 async def test_session_snapshot_makes_one_hop_per_read_phase(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The snapshot's reads take three executor hops, one per phase.
+    """The snapshot's reads take two executor hops, one per phase.
 
-    The items page and the runner routing share the hop before the live-status
-    probe; the agent row, its spec, the model and context window and the harness
-    share the hop after it; the overlays take the last one.
+    The items page and the overlays share the store-read hop; the runner routing,
+    the agent row, its spec, the model and context window and the harness share
+    the hop before the live-status probe.
     """
     from omnigent.server.routes._sessions import orchestration
 
@@ -808,7 +812,9 @@ async def test_session_snapshot_makes_one_hop_per_read_phase(
         jobs["harness"] = executor.current.job
         return real_resolve_harness(*args, **kwargs)
 
-    def _liveness_lookup(session_ids: list[str]) -> dict[str, SessionLiveness]:
+    def _liveness_lookup(
+        session_ids: list[str], *, conversations: object = None
+    ) -> dict[str, SessionLiveness]:
         jobs["overlays"] = executor.current.job
         return {}
 
@@ -832,10 +838,10 @@ async def test_session_snapshot_makes_one_hop_per_read_phase(
         loop.set_default_executor(concurrent.futures.ThreadPoolExecutor())
         executor.shutdown(wait=True)
 
-    assert jobs["items"] == jobs["routing"]
-    assert jobs["agent"] == jobs["spec"] == jobs["model"] == jobs["harness"]
-    assert jobs["items"] < jobs["agent"] < jobs["overlays"]
-    assert hops == 3
+    assert jobs["items"] == jobs["overlays"]
+    assert jobs["routing"] == jobs["agent"] == jobs["spec"] == jobs["model"] == jobs["harness"]
+    assert jobs["items"] < jobs["agent"]
+    assert hops == 2
     assert [item.id for item in snapshot.items] == ["item_1"]
     assert snapshot.agent_name == "assistant"
     assert snapshot.llm_model == "gpt-4o"

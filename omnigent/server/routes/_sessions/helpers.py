@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from functools import partial
 from pathlib import PurePath
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import click
 import httpx
@@ -2088,6 +2088,18 @@ class SessionLiveness:
     runner_online: bool
     host_online: bool | None
     host_version: str | None = None
+
+
+class SessionLivenessLookup(Protocol):
+    """Bulk liveness lookup; *conversations* are rows already read for some of the ids."""
+
+    def __call__(
+        self,
+        session_ids: list[str],
+        /,
+        *,
+        conversations: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, SessionLiveness]: ...
 
 
 def runner_tunnel_is_up(
@@ -14605,6 +14617,7 @@ __all__ = [
     "FILE_CONTENT_CACHE_CONTROL",
     "ManagedLaunchWaitTimeoutError",
     "SessionLiveness",
+    "SessionLivenessLookup",
     "_HostLaunchAttempt",
     "_NativeTerminalEnsureOutcome",
     "_RunnerForwardResult",
