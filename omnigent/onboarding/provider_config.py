@@ -48,6 +48,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -125,6 +126,10 @@ LOCAL_KIND = "local"
 DATABRICKS_KIND: Literal["databricks"] = "databricks"
 CLI_CONFIG_KIND = "cli-config"
 BEDROCK_KIND = "bedrock"
+# ``foundry``: a Microsoft Foundry resource. Native ``omnigent claude`` only
+# today; it runs Claude Code in its own Foundry mode (see
+# :func:`_parse_foundry_provider`).
+FOUNDRY_KIND = "foundry"
 
 # The CLIs whose own config file this build knows how to drive for a
 # ``cli-config`` provider. A ``cli-config`` entry naming any other CLI is a
@@ -141,6 +146,7 @@ _VALID_KINDS = (
     DATABRICKS_KIND,
     CLI_CONFIG_KIND,
     BEDROCK_KIND,
+    FOUNDRY_KIND,
 )
 
 # Provider kinds that resolve their model/credentials from inline families
@@ -150,7 +156,7 @@ _VALID_KINDS = (
 # treats every remaining kind as a family kind.
 
 ProviderKind = Literal[
-    "key", "subscription", "gateway", "local", "databricks", "cli-config", "bedrock"
+    "key", "subscription", "gateway", "local", "databricks", "cli-config", "bedrock", "foundry"
 ]
 
 # Maps a canonical harness name to the provider family it consumes. The
@@ -947,6 +953,179 @@ def _default_raw_value(default_families: frozenset[str], served: set[str]) -> ob
     return sorted(default_families)
 
 
+# A Foundry resource name: what Claude Code accepts as ANTHROPIC_FOUNDRY_RESOURCE.
+# A URL or host name is refused, matching Claude Code's own check.
+_FOUNDRY_RESOURCE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?\Z")
+# Values of a Foundry provider's ``auth:``. ``entra`` (the default when no key is
+# set) leaves credentials to the Azure default credential chain on the host.
+FOUNDRY_AUTH_ENTRA = "entra"
+FOUNDRY_AUTH_API_KEY = "api_key"
+_FOUNDRY_AUTH_MODES = (FOUNDRY_AUTH_ENTRA, FOUNDRY_AUTH_API_KEY)
+# Family keys that belong at the provider level on a ``foundry`` entry.
+_FOUNDRY_PROVIDER_LEVEL_KEYS = ("base_url", "api_key", "api_key_ref", "auth_command")
+
+
+def foundry_anthropic_base_url(resource: str) -> str:
+    """Return the Claude endpoint of a Foundry resource.
+
+    :param resource: The Foundry resource name, e.g. ``"my-foundry"``.
+    :returns: The Anthropic Messages base URL, e.g.
+        ``"https://my-foundry.services.ai.azure.com/anthropic"``.
+    """
+    return f"https://{resource}.services.ai.azure.com/anthropic"
+
+
+def _foundry_endpoint_base_url(name: str, base_url: str) -> str:
+    """Normalize a Foundry ``base_url`` to its Claude (``/anthropic``) endpoint.
+
+    :param name: The provider name, for error messages.
+    :param base_url: The configured endpoint, e.g.
+        ``"https://my-foundry.services.ai.azure.com"`` or the same URL ending in
+        ``/anthropic``. A ``$VAR`` reference is kept as written and expanded later.
+    :returns: The Claude endpoint, e.g.
+        ``"https://my-foundry.services.ai.azure.com/anthropic"``.
+    :raises OmnigentError: If a literal URL is not HTTPS.
+    """
+    trimmed = base_url.rstrip("/")
+    if "$" not in trimmed and not trimmed.lower().startswith("https://"):
+        raise OmnigentError(
+            f"provider {name!r}: a foundry base_url must be an https:// URL, got {base_url!r}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if trimmed.lower().endswith("/anthropic"):
+        return trimmed
+    return f"{trimmed}/anthropic"
+
+
+def _parse_foundry_provider(
+    name: str, raw: dict[str, object], default_raw: object
+) -> ProviderEntry:
+    """Parse a ``kind: foundry`` entry (a Microsoft Foundry resource).
+
+    The endpoint and credential live at the provider level, and each family
+    block carries only its deployment names under ``models``::
+
+        foundry:
+          kind: foundry
+          resource: my-foundry          # or base_url: https://<resource>.services.ai.azure.com
+          auth: entra                   # default; or api_key_ref: env:AZURE_FOUNDRY_API_KEY
+          default: [anthropic]
+          anthropic:
+            models: {default: claude-sonnet-5-5, opus: claude-opus-5-5}
+
+    With ``auth: entra`` the entry carries no secret: Claude Code obtains and
+    refreshes Microsoft Entra ID tokens itself through the Azure default
+    credential chain (Azure CLI login, managed identity, workload identity).
+    Only the ``anthropic`` family is supported today.
+
+    :param name: The provider name keyed under ``providers:``, e.g. ``"foundry"``.
+    :param raw: The raw provider mapping.
+    :param default_raw: The entry's raw ``default:`` value.
+    :returns: A ``kind="foundry"`` :class:`ProviderEntry` with one ``anthropic``
+        family whose ``base_url`` is the resource's Claude endpoint.
+    :raises OmnigentError: If the endpoint, credential, or family shape is invalid.
+    """
+    resource_raw = raw.get("resource")
+    base_url_raw = raw.get("base_url")
+    has_resource = isinstance(resource_raw, str) and bool(resource_raw)
+    has_base_url = isinstance(base_url_raw, str) and bool(base_url_raw)
+    if has_resource == has_base_url:
+        raise OmnigentError(
+            f"provider {name!r} (kind 'foundry') must set exactly one of 'resource' "
+            "(the Foundry resource name) or 'base_url'.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if has_resource:
+        resource = str(resource_raw)
+        if not _FOUNDRY_RESOURCE_RE.match(resource):
+            raise OmnigentError(
+                f"provider {name!r}: 'resource' must be a Foundry resource name such as "
+                f"'my-foundry', not a URL or host name; got {resource!r}. "
+                "Use 'base_url' for a full endpoint.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        base_url = foundry_anthropic_base_url(resource)
+    else:
+        base_url = _foundry_endpoint_base_url(name, str(base_url_raw))
+
+    if raw.get("auth_command"):
+        raise OmnigentError(
+            f"provider {name!r}: kind 'foundry' does not take an 'auth_command'. Omit "
+            "the credential to use Microsoft Entra ID through the Azure default "
+            "credential chain, or set 'api_key_ref'.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    api_key_raw = raw.get("api_key")
+    api_key_ref_raw = raw.get("api_key_ref")
+    api_key = api_key_raw if isinstance(api_key_raw, str) and api_key_raw else None
+    api_key_ref = api_key_ref_raw if isinstance(api_key_ref_raw, str) and api_key_ref_raw else None
+    if api_key is not None and api_key_ref is not None:
+        raise OmnigentError(
+            f"provider {name!r} must set at most one of 'api_key' or 'api_key_ref'.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    has_key = api_key is not None or api_key_ref is not None
+    auth_raw = raw.get("auth")
+    if auth_raw is not None and auth_raw not in _FOUNDRY_AUTH_MODES:
+        raise OmnigentError(
+            f"provider {name!r}: 'auth' must be one of {_FOUNDRY_AUTH_MODES}, got {auth_raw!r}.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if auth_raw == FOUNDRY_AUTH_ENTRA and has_key:
+        raise OmnigentError(
+            f"provider {name!r}: 'auth: entra' cannot be combined with an API key. "
+            "Remove the key, or set 'auth: api_key'.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if auth_raw == FOUNDRY_AUTH_API_KEY and not has_key:
+        raise OmnigentError(
+            f"provider {name!r}: 'auth: api_key' requires 'api_key_ref' (or 'api_key').",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+    for family_name in (OPENAI_FAMILY, GEMINI_FAMILY):
+        if raw.get(family_name) is not None:
+            raise OmnigentError(
+                f"provider {name!r}: kind 'foundry' supports only the 'anthropic' family "
+                f"today; remove the {family_name!r} block.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    family_raw = raw.get(ANTHROPIC_FAMILY, {})
+    if family_raw is None:
+        family_raw = {}
+    if not isinstance(family_raw, dict):
+        raise OmnigentError(
+            f"providers.{name}.{ANTHROPIC_FAMILY} must be a mapping.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    misplaced = [key for key in _FOUNDRY_PROVIDER_LEVEL_KEYS if key in family_raw]
+    if misplaced:
+        raise OmnigentError(
+            f"providers.{name}.{ANTHROPIC_FAMILY} must not set {', '.join(misplaced)}: on a "
+            "foundry provider the endpoint and credential are set once, at the provider level.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    models_raw = family_raw.get("models")
+    if models_raw is not None and not isinstance(models_raw, dict):
+        raise OmnigentError(
+            f"providers.{name}.{ANTHROPIC_FAMILY}.models must map a tier to a deployment name.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    models = {str(k): str(v) for k, v in (models_raw or {}).items() if v not in (None, "")}
+    family = FamilyConfig(
+        base_url=base_url,
+        api_key=api_key,
+        api_key_ref=api_key_ref,
+        models=models,
+    )
+    return ProviderEntry(
+        name=name,
+        kind=FOUNDRY_KIND,
+        families={ANTHROPIC_FAMILY: family},
+        default_families=_parse_default_families(name, default_raw, {ANTHROPIC_FAMILY}),
+    )
+
+
 def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
     """Parse one entry under ``providers:`` into a :class:`ProviderEntry`.
 
@@ -1088,6 +1267,9 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
                 name, default_raw, served, pi_capable=not native_gemini
             ),
         )
+
+    if kind == FOUNDRY_KIND:
+        return _parse_foundry_provider(name, raw, default_raw)
 
     # Inline-family kinds: key / gateway / local.
     families: dict[str, FamilyConfig] = {}
@@ -1304,10 +1486,10 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
         ``frozenset({"anthropic", "openai", "pi"})`` for a Databricks
         profile.
     """
-    if entry.kind == BEDROCK_KIND:
-        # Bedrock mode is native-``omnigent claude`` only — the in-process /
-        # gateway harnesses (incl. pi) reject it (see
-        # configure_agent_harness_with_provider). Surface only its real
+    if entry.kind in (BEDROCK_KIND, FOUNDRY_KIND):
+        # Bedrock and Foundry modes are native-``omnigent claude`` only — the
+        # in-process / gateway harnesses (incl. pi) reject them (see
+        # configure_agent_harness_with_provider). Surface only their real
         # family (anthropic), never the pi scope.
         return frozenset(entry.families)
     if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND):
@@ -1453,7 +1635,7 @@ def default_provider_for_harness(config: dict[str, object], harness: str) -> Pro
         # raises for it). Neither can serve pi, so skip them and fall through —
         # otherwise a bedrock Claude default would turn a working pi run (own
         # login) into a hard error.
-        if provider.kind in (SUBSCRIPTION_KIND, BEDROCK_KIND):
+        if provider.kind in (SUBSCRIPTION_KIND, BEDROCK_KIND, FOUNDRY_KIND):
             continue
         # A cli-config provider pins a model_provider in the codex CLI's own
         # config.toml. Most such pins are unusable outside codex, BUT a
@@ -1668,7 +1850,7 @@ def describe_active_credential(
             base_url=None,
         )
 
-    # Inline-family kinds: key / gateway / local.
+    # Inline-family kinds: key / gateway / local (plus bedrock / foundry).
     family_name = _family_for_harness(provider, harness)
     if family_name is None:
         return None
@@ -1679,7 +1861,13 @@ def describe_active_credential(
         kind=provider.kind,
         family=family_name,
         model=model,
-        source=_source_descriptor(raw_family),
+        source=(
+            "Microsoft Entra ID (Azure credential chain)"
+            if provider.kind == FOUNDRY_KIND
+            and raw_family.api_key is None
+            and raw_family.api_key_ref is None
+            else _source_descriptor(raw_family)
+        ),
         # base_url may contain a raw $VAR; expand it for display only.
         base_url=_expand(f"providers.{provider.name}.{family_name}.base_url", raw_family.base_url),
     )

@@ -37,6 +37,7 @@ from omnigent.onboarding.provider_config import (
     CHAT_WIRE_API,
     CLI_CONFIG_KIND,
     DATABRICKS_KIND,
+    FOUNDRY_KIND,
     GATEWAY_KIND,
     GEMINI_FAMILY,
     KEY_KIND,
@@ -68,6 +69,8 @@ _KIND_GLYPH: dict[str, str] = {
     CLI_CONFIG_KIND: "\N{GEAR}\N{VARIATION SELECTOR-16}",
     # CLOUD for Bedrock-style gateways (AWS Bedrock, enterprise AI gateways)
     BEDROCK_KIND: "\N{CLOUD}",
+    # Also a cloud provider transport for the native Claude terminal.
+    FOUNDRY_KIND: "\N{CLOUD}",
 }
 
 
@@ -83,6 +86,7 @@ _KIND_ASCII_GLYPH: dict[str, str] = {
     DATABRICKS_KIND: "Db",
     CLI_CONFIG_KIND: "Cf",
     BEDROCK_KIND: "Cl",
+    FOUNDRY_KIND: "Fy",
 }
 
 
@@ -383,6 +387,11 @@ def credential_label(
         if provider_name == BEDROCK_KIND:
             return "AWS Bedrock"
         return f"AWS Bedrock ({provider_name})"
+    if kind == FOUNDRY_KIND:
+        # Same naming rule as Bedrock: the entry name is user-chosen.
+        if provider_name == FOUNDRY_KIND:
+            return "Microsoft Foundry"
+        return f"Microsoft Foundry ({provider_name})"
     return provider_display_name(provider_name)
 
 

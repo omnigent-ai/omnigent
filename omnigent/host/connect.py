@@ -929,6 +929,26 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "GOOGLE_CLOUD_QUOTA_PROJECT",
         "CLOUDSDK_CONFIG",
         "CLOUDSDK_ACTIVE_CONFIG_NAME",
+        # Azure identity selectors for the Azure default credential chain, which
+        # Claude Code uses for a Microsoft Foundry provider without an API key.
+        # AKS workload identity reads AZURE_CLIENT_ID / AZURE_TENANT_ID /
+        # AZURE_FEDERATED_TOKEN_FILE (a path to a projected token) /
+        # AZURE_AUTHORITY_HOST; Container Apps and App Service managed identity
+        # reach a local token endpoint through IDENTITY_ENDPOINT + IDENTITY_HEADER
+        # (MSI_* on older platforms), which only works from inside that container;
+        # AZURE_CONFIG_DIR selects the Azure CLI login dir. Without them the
+        # CLI->daemon->runner strips drop the host's identity and Entra sign-in
+        # fails. Deliberately exact names, NOT an AZURE_ prefix: AZURE_CLIENT_SECRET
+        # and AZURE_CLIENT_CERTIFICATE_PASSWORD are live credentials.
+        "AZURE_CLIENT_ID",
+        "AZURE_TENANT_ID",
+        "AZURE_FEDERATED_TOKEN_FILE",
+        "AZURE_AUTHORITY_HOST",
+        "AZURE_CONFIG_DIR",
+        "IDENTITY_ENDPOINT",
+        "IDENTITY_HEADER",
+        "MSI_ENDPOINT",
+        "MSI_SECRET",
         # Telemetry master opt-in. MUST propagate, or the daemon-spawned runner
         # (and the harness it spawns) never see OMNIGENT_TELEMETRY_ENABLED, so
         # telemetry.init() no-ops there and omni-runner / omni-harness export

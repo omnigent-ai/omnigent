@@ -3559,7 +3559,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     :param tmp_path: Pytest-provided temporary directory.
     :param monkeypatch: Pytest monkeypatch fixture.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
@@ -3581,7 +3581,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         _no_op_forwarder,
     )
 
-    ucode = ClaudeNativeUcodeConfig(
+    launch_config = ClaudeNativeLaunchConfig(
         env=dict(provider_env),
         api_key_helper="printf %s sk-sentinel-do-not-use",
         model=model,
@@ -3601,7 +3601,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
     # ``omnigent.harnesses.claude_native.main`` per call, so patch it at the source.
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main._ucode_config_for_profile",
-        lambda profile, *, refresh_models=True: ucode,
+        lambda profile, *, refresh_models=True: launch_config,
     )
 
     captured: dict[str, Any] = {}
@@ -3612,7 +3612,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
             lambda req: httpx.Response(200, json={"labels": {}}),
         ),
     )
-    recorded_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
+    recorded_configs: dict[str, ClaudeNativeLaunchConfig | None] = {}
 
     await _auto_create_claude_terminal(
         "13efa494411f3ae60211e6be5635062a",
@@ -3653,7 +3653,7 @@ async def test_auto_create_claude_terminal_injects_ucode_gateway_config(
         "claude-opus-4-8": "databricks-claude-opus-4-8",
         "claude-sonnet-5": "databricks-claude-sonnet-5",
     }
-    assert recorded_configs == {"13efa494411f3ae60211e6be5635062a": ucode}
+    assert recorded_configs == {"13efa494411f3ae60211e6be5635062a": launch_config}
 
     await fake_client.aclose()
 
@@ -3672,7 +3672,7 @@ async def test_auto_create_claude_terminal_does_not_cache_transient_resolver_fai
     lifetime. A resolver exception leaves the cache UNSET,
     so a later successful resolution still gets recorded.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     class _FakeResourceRegistry(SessionResourceRegistry):
         """Records the launched terminal spec; returns a stub view."""
@@ -3706,9 +3706,9 @@ async def test_auto_create_claude_terminal_does_not_cache_transient_resolver_fai
         ),
     )
     session_id = "conv_launch_config_retry"
-    recorded_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
+    recorded_configs: dict[str, ClaudeNativeLaunchConfig | None] = {}
 
-    async def _failing_resolve_launch_config() -> ClaudeNativeUcodeConfig | None:
+    async def _failing_resolve_launch_config() -> ClaudeNativeLaunchConfig | None:
         raise RuntimeError("transient: secret temporarily unavailable")
 
     await _auto_create_claude_terminal(
@@ -3728,13 +3728,13 @@ async def test_auto_create_claude_terminal_does_not_cache_transient_resolver_fai
         f"terminal."
     )
 
-    real_config = ClaudeNativeUcodeConfig(
+    real_config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gw.example/anthropic"},
         api_key_helper="databricks auth token --fake-helper",
         model="databricks-claude-opus-4-7",
     )
 
-    async def _succeeding_resolve_launch_config() -> ClaudeNativeUcodeConfig | None:
+    async def _succeeding_resolve_launch_config() -> ClaudeNativeLaunchConfig | None:
         return real_config
 
     await _auto_create_claude_terminal(
@@ -7740,7 +7740,7 @@ async def _run_auto_create_claude_terminal_for_routing_class(
         cost-control field, which is the shape a sub-agent child of a routed
         parent is created with.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
@@ -7760,7 +7760,7 @@ async def _run_auto_create_claude_terminal_for_routing_class(
     # ``opus`` resolves to the newer generation, so the launch model
     # (opus-4-7) has no spelling of its own — exactly the case the pin was
     # added for, and the case that overwrites the workspace's picker row.
-    ucode = ClaudeNativeUcodeConfig(
+    launch_config = ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5",
@@ -7772,7 +7772,7 @@ async def _run_auto_create_claude_terminal_for_routing_class(
     )
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main._ucode_config_for_profile",
-        lambda profile, *, refresh_models=True: ucode,
+        lambda profile, *, refresh_models=True: launch_config,
     )
 
     captured: dict[str, Any] = {}
@@ -7970,7 +7970,7 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
     rather than refuse the resume; a gateway, which routes only its own
     spellings, launches on its own default instead and resets the pick to Default.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
     from omnigent.inference_config import inference_config_scope
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
@@ -8015,14 +8015,14 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_canonical_overrid
     config = (
         None
         if endpoint == "subscription"
-        else ClaudeNativeUcodeConfig(
+        else ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
             api_key_helper="printf %s sk-gateway",
             model="system.ai.claude-opus-5",
         )
     )
 
-    async def _resolve() -> ClaudeNativeUcodeConfig | None:
+    async def _resolve() -> ClaudeNativeLaunchConfig | None:
         return config
 
     session_id = "0f2d3d5c9a6b4e1f8c7d6e5f4a3b2c1d"
@@ -8345,7 +8345,7 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
     through its resolved provider option, so the fold must consult the
     resolved spelling too, and the pick must survive the launch un-reset.
     """
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
     monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
@@ -8382,13 +8382,13 @@ async def test_auto_create_claude_terminal_launch_gate_folds_a_gateway_namespace
     env = {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}
     if custom_option is not None:
         env["ANTHROPIC_CUSTOM_MODEL_OPTION"] = custom_option
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env=env,
         api_key_helper="printf %s sk-gateway",
         model="claude-sonnet-5",
     )
 
-    async def _resolve() -> ClaudeNativeUcodeConfig | None:
+    async def _resolve() -> ClaudeNativeLaunchConfig | None:
         return config
 
     await _auto_create_claude_terminal(

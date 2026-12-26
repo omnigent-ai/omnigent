@@ -19,7 +19,7 @@ from omnigent.gateway_inference import (
     not_gateway_backed,
 )
 from omnigent.harnesses.claude_native import main as claude_native
-from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 from omnigent.harnesses.codex_native.app_server import (
     NativeCodexLaunch,
@@ -33,11 +33,11 @@ _GATEWAY_ANTHROPIC_URL = "https://example.cloud.databricks.com/ai-gateway/anthro
 
 def _stub_claude(
     monkeypatch: pytest.MonkeyPatch,
-    config: ClaudeNativeUcodeConfig | None,
+    config: ClaudeNativeLaunchConfig | None,
 ) -> list[dict[str, Any]]:
     calls: list[dict[str, Any]] = []
 
-    def _resolve(**kwargs: Any) -> ClaudeNativeUcodeConfig | None:
+    def _resolve(**kwargs: Any) -> ClaudeNativeLaunchConfig | None:
         calls.append(kwargs)
         return config
 
@@ -72,7 +72,7 @@ def test_claude_gateway_backed_for_gateway_env_with_helper(
 ) -> None:
     calls = _stub_claude(
         monkeypatch,
-        ClaudeNativeUcodeConfig(
+        ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_BASE_URL": _GATEWAY_ANTHROPIC_URL},
             api_key_helper="databricks auth token --profile dev",
         ),
@@ -88,7 +88,7 @@ def test_claude_not_gateway_backed_for_resolved_non_databricks_url(
 ) -> None:
     _stub_claude(
         monkeypatch,
-        ClaudeNativeUcodeConfig(
+        ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_BASE_URL": "https://api.anthropic.com"},
             api_key_helper="databricks auth token --profile dev",
         ),
@@ -104,7 +104,7 @@ def test_claude_not_gateway_backed_without_api_key_helper(
 ) -> None:
     _stub_claude(
         monkeypatch,
-        ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": _GATEWAY_ANTHROPIC_URL}),
+        ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": _GATEWAY_ANTHROPIC_URL}),
     )
     _stub_managed_settings(monkeypatch, tmp_path, None)
 
@@ -117,7 +117,7 @@ def test_claude_not_gateway_backed_for_bedrock(
 ) -> None:
     _stub_claude(
         monkeypatch,
-        ClaudeNativeUcodeConfig(
+        ClaudeNativeLaunchConfig(
             env={
                 "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
                 "CLAUDE_CODE_USE_BEDROCK": "1",

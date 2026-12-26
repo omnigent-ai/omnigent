@@ -29,7 +29,7 @@ from omnigent.harnesses.claude_native.bridge import (
     claude_launch_permission_mode,
 )
 from omnigent.harnesses.claude_native.main import (
-    ClaudeNativeUcodeConfig,
+    ClaudeNativeLaunchConfig,
     build_native_claude_terminal_env,
 )
 from omnigent.runner.app import _build_claude_native_base_args, _claude_terminal_env_unset
@@ -660,7 +660,7 @@ def test_build_claude_native_base_args_carries_pinned_permission_mode_into_resum
 
 def test_claude_terminal_env_unset_masks_credentials_with_api_key_helper() -> None:
     """Ambient keys and tokens must not override the selected helper."""
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf %s sk-gateway",
         model="gateway-served-claude",
@@ -680,7 +680,7 @@ def test_claude_terminal_env_unset_without_helper_keeps_credentials() -> None:
     assert own_login_env_unset == expected
     assert "ANTHROPIC_API_KEY" not in own_login_env_unset
     assert "ANTHROPIC_AUTH_TOKEN" not in own_login_env_unset
-    bedrock_like = ClaudeNativeUcodeConfig(
+    bedrock_like = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock.example"},
         api_key_helper=None,
         model="us.anthropic.claude-opus-4-5-20251101-v1:0",
@@ -689,7 +689,7 @@ def test_claude_terminal_env_unset_without_helper_keeps_credentials() -> None:
     assert bedrock_env_unset == expected
     assert "ANTHROPIC_API_KEY" not in bedrock_env_unset
     assert "ANTHROPIC_AUTH_TOKEN" not in bedrock_env_unset
-    token_only = ClaudeNativeUcodeConfig(
+    token_only = ClaudeNativeLaunchConfig(
         env={"CLAUDE_CODE_USE_GATEWAY": "1", "ANTHROPIC_AUTH_TOKEN": "test-token"},
     )
     assert _claude_terminal_env_unset(token_only) == expected
@@ -705,7 +705,7 @@ def test_native_launch_passes_synthesized_model_as_flag() -> None:
     model resolves to ``--model <id>`` so Claude Code doesn't launch with its
     own default that the gateway rejects.
     """
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
         api_key_helper="printf %s sk-gateway",
         model="gateway-served-claude",
@@ -731,7 +731,7 @@ def test_routed_launch_model_reaches_the_terminal_env_as_the_custom_slot() -> No
     from omnigent.harnesses.claude_native.main import claude_config_with_launch_model_pinned
     from omnigent.models.claude_model_vocabulary import claude_model_command_arg
 
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gateway.example/anthropic",
             "ANTHROPIC_DEFAULT_OPUS_MODEL": "databricks-claude-opus-5",
@@ -763,7 +763,7 @@ def test_build_native_claude_terminal_env_rejects_credentials_on_helper_path(
     credential: str,
 ) -> None:
     """Config overrides must not reintroduce credentials that bypass the helper."""
-    leaking = ClaudeNativeUcodeConfig(
+    leaking = ClaudeNativeLaunchConfig(
         env={
             "ANTHROPIC_BASE_URL": "https://gateway.example/anthropic",
             credential: "sk-leaked",
@@ -811,7 +811,7 @@ def test_claude_terminal_env_disables_refusal_fallback_for_effective_gateway(
     else:
         monkeypatch.setenv("ANTHROPIC_BASE_URL", ambient)
     config = (
-        ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": configured} if configured else {})
+        ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": configured} if configured else {})
         if configured is not None
         else None
     )
@@ -834,7 +834,7 @@ def test_claude_terminal_env_refusal_fallback_provider_override(
 ) -> None:
     """Gateway launches force the guard; direct Anthropic keeps explicit preferences."""
     flag = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK"
-    config = ClaudeNativeUcodeConfig(env={"ANTHROPIC_BASE_URL": base_url, flag: configured_flag})
+    config = ClaudeNativeLaunchConfig(env={"ANTHROPIC_BASE_URL": base_url, flag: configured_flag})
 
     assert build_native_claude_terminal_env(config)[flag] == expected_flag
 
@@ -851,7 +851,7 @@ def test_claude_terminal_env_databricks_gateway_helper_path() -> None:
     ``ANTHROPIC_BASE_URL`` + the model override survive so Claude Code still
     authenticates against Databricks via the helper.
     """
-    config = ClaudeNativeUcodeConfig(
+    config = ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://dbc-example.cloud.databricks.com/anthropic"},
         api_key_helper="databricks auth token --host https://dbc-example.cloud.databricks.com",
         model="databricks-claude-opus-4-8",
@@ -2414,7 +2414,7 @@ def test_claude_terminal_env_keeps_a_user_claude_env_file(
         monkeypatch.setenv("CLAUDE_ENV_FILE", user_file)
     else:
         monkeypatch.delenv("CLAUDE_ENV_FILE", raising=False)
-        config = ClaudeNativeUcodeConfig(env={"CLAUDE_ENV_FILE": user_file})
+        config = ClaudeNativeLaunchConfig(env={"CLAUDE_ENV_FILE": user_file})
 
     terminal_env = build_native_claude_terminal_env(config)
 
@@ -2431,7 +2431,7 @@ def test_claude_terminal_env_keeps_a_user_api_timeout(
         monkeypatch.setenv("API_TIMEOUT_MS", "600000")
     else:
         monkeypatch.delenv("API_TIMEOUT_MS", raising=False)
-        config = ClaudeNativeUcodeConfig(env={"API_TIMEOUT_MS": "600000"})
+        config = ClaudeNativeLaunchConfig(env={"API_TIMEOUT_MS": "600000"})
 
     terminal_env = build_native_claude_terminal_env(config)
 

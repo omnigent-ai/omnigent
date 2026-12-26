@@ -30,7 +30,7 @@ if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
     # graph (they are imported lazily inside the codex-native helpers).
     from omnigent.harnesses.claude_native.bridge import ClaudeNativeToolRelay
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
     from omnigent.inner.claude_model_access import ClaudeModelAccess
     from omnigent.runner.mcp_manager import RunnerMcpManager
@@ -2055,9 +2055,9 @@ def create_runner_app(
     # that named one; turns that carry none (recovery, catch-up) run in it.
     _session_genie_modes: dict[str, str] = {}
     _session_cursor_model_names: dict[str, dict[str, str]] = {}
-    _session_claude_launch_configs: dict[str, ClaudeNativeUcodeConfig | None] = {}
+    _session_claude_launch_configs: dict[str, ClaudeNativeLaunchConfig | None] = {}
     _session_claude_launch_config_tasks: dict[
-        str, asyncio.Task[ClaudeNativeUcodeConfig | None]
+        str, asyncio.Task[ClaudeNativeLaunchConfig | None]
     ] = {}
     # Claude's session listing IS the shared launch catalog: the same
     # fingerprint-keyed store file the launch resolved against and the
@@ -2075,14 +2075,14 @@ def create_runner_app(
 
     async def _resolve_session_claude_launch_config(
         session_id: str,
-    ) -> ClaudeNativeUcodeConfig | None:
+    ) -> ClaudeNativeLaunchConfig | None:
         if session_id in _session_claude_launch_configs:
             return _session_claude_launch_configs[session_id]
         task = _session_claude_launch_config_tasks.get(session_id)
         if task is None:
             from omnigent.harnesses.claude_native.main import resolve_native_claude_config
 
-            async def _load() -> ClaudeNativeUcodeConfig | None:
+            async def _load() -> ClaudeNativeLaunchConfig | None:
                 spec = await _resolve_session_agent_spec(session_id)
                 config = await asyncio.to_thread(resolve_native_claude_config, spec=spec)
                 _record_session_claude_launch_config(session_id, config)
@@ -2092,7 +2092,7 @@ def create_runner_app(
             _session_claude_launch_config_tasks[session_id] = task
 
             def _forget_completed(
-                completed: asyncio.Task[ClaudeNativeUcodeConfig | None],
+                completed: asyncio.Task[ClaudeNativeLaunchConfig | None],
                 sid: str = session_id,
             ) -> None:
                 if _session_claude_launch_config_tasks.get(sid) is completed:
@@ -2109,7 +2109,7 @@ def create_runner_app(
             task.cancel()
 
     def _record_session_claude_launch_config(
-        session_id: str, config: ClaudeNativeUcodeConfig | None
+        session_id: str, config: ClaudeNativeLaunchConfig | None
     ) -> None:
         """
         Memoize healthy launch configs; rows listed under the old one retire.

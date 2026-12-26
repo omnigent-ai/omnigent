@@ -40,7 +40,7 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 if TYPE_CHECKING:
     # Type-only import: the runner keeps codex deps out of its runtime import
     # graph (they are imported lazily inside the codex-native helpers).
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
     from omnigent.harnesses.codex_native.app_server import (
         CodexAppServerClient,
         CodexNativeAppServer,
@@ -9443,7 +9443,7 @@ def _build_claude_native_base_args(
 
 
 def _claude_terminal_env_unset(
-    claude_config: ClaudeNativeUcodeConfig | None,
+    claude_config: ClaudeNativeLaunchConfig | None,
 ) -> list[str]:
     """
     Env vars to strip from a native Claude terminal child.
@@ -10520,8 +10520,8 @@ async def _auto_create_claude_terminal(
     skills_filter: str | list[str] = "all",
     session_init: RunnerSessionInitEnvelope | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
-    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None,
-    record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None,
+    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeLaunchConfig | None]] | None = None,
+    record_launch_config: Callable[[str, ClaudeNativeLaunchConfig | None], None] | None = None,
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None,
     auto_compact_window: int | None = None,
     auto_compact_disabled: bool = False,
@@ -10998,7 +10998,7 @@ async def _auto_create_claude_terminal(
     # provider selection just like the in-process claude-sdk harness and the
     # CLI path.
     timings.mark("resume_transcript")
-    claude_config: ClaudeNativeUcodeConfig | None = None
+    claude_config: ClaudeNativeLaunchConfig | None = None
     _launch_config_resolution_failed = False
     from omnigent.inference_config import (
         binding_for_harness,
@@ -12414,8 +12414,8 @@ class NativeLaunchContext:
     agent_name: str | None = None
     session_init: RunnerSessionInitEnvelope | None = None
     auth_token_factory: Callable[[], str | None] | None = None
-    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
-    record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
+    resolve_launch_config: Callable[[], Awaitable[ClaudeNativeLaunchConfig | None]] | None = None
+    record_launch_config: Callable[[str, ClaudeNativeLaunchConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
     # The window the server resolved for an ensure, when it sent one.
     auto_compact_window: int | None = None

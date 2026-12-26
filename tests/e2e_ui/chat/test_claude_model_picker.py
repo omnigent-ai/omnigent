@@ -22,7 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_path,
 )
 from omnigent.harnesses.claude_native.main import (
-    ClaudeNativeUcodeConfig,
+    ClaudeNativeLaunchConfig,
     claude_native_model_options,
 )
 from tests._helpers.host import isolated_host
@@ -575,7 +575,7 @@ def test_claude_native_unpinned_gateway_catalog_offers_only_the_routable_default
     base_url, session_id = seeded_session
     default_model = "databricks-claude-sonnet-4-5"
     catalog = claude_native_model_options(
-        ClaudeNativeUcodeConfig(
+        ClaudeNativeLaunchConfig(
             env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
             model=default_model,
         )

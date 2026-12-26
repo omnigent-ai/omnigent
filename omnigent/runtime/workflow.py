@@ -71,6 +71,7 @@ from omnigent.onboarding.provider_config import (
     CHAT_WIRE_API,
     CLI_CONFIG_KIND,
     DATABRICKS_KIND,
+    FOUNDRY_KIND,
     KEY_KIND,
     OPENAI_FAMILY,
     RESPONSES_WIRE_API,
@@ -682,6 +683,19 @@ def configure_agent_harness_with_provider(
                 "For agents / 'omnigent run', use a 'gateway' provider "
                 "(OpenAI/Anthropic-compatible endpoint), or a 'databricks' / 'key' "
                 "provider."
+            ),
+        )
+    if entry.kind == FOUNDRY_KIND:
+        # Foundry mode is wired only into the native ``omnigent claude`` launch
+        # (:func:`omnigent.harnesses.claude_native.main._foundry_config_for_native_claude`),
+        # which runs Claude Code in its own Foundry mode. Pointing a gateway
+        # harness at the Foundry endpoint would skip that mode, so fail loud.
+        raise HarnessConfigurationError(
+            "Microsoft Foundry providers currently require the native 'omnigent claude' "
+            "terminal. For agents, select a compatible gateway, databricks or key provider.",
+            diagnostic=(
+                f"provider {entry.name!r} (kind 'foundry') is only supported by the "
+                f"native 'omnigent claude' terminal, not the {harness_type!r} harness."
             ),
         )
     if entry.kind == SUBSCRIPTION_KIND:
