@@ -397,15 +397,22 @@ def test_role_new_approvals_preserve_signoff_authority(
     assert (saved.approvals[0].approvers is not None) == chosen
 
 
+_BY_KIND_LIST = {"kinds": ["critical"]}
+_BY_KIND_LABEL = {"labels": [{"key": "kind", "value": "critical"}]}
+_BY_OTHER_KIND = {"labels": [{"key": "kind", "value": "task", "exclude": True}]}
+
+
 @pytest.mark.parametrize(
-    ("names", "new_name", "reasons"),
+    ("condition", "names", "new_name", "reasons"),
     [
         (
+            _BY_KIND_LIST,
             ["sev-old", "Task"],
             None,
             ["Renames the kind “sev”, which an approval names, to “sev-old”."],
         ),
         (
+            _BY_KIND_LIST,
             ["Task", "sev"],
             None,
             [
@@ -414,6 +421,7 @@ def test_role_new_approvals_preserve_signoff_authority(
             ],
         ),
         (
+            _BY_KIND_LIST,
             ["sev-old", "Task"],
             " SEV ",
             [
@@ -421,12 +429,39 @@ def test_role_new_approvals_preserve_signoff_authority(
                 "Gives “sev”, the name of a kind an approval names, to a different kind.",
             ],
         ),
-        ([" sev ", "Routine"], None, []),
+        (_BY_KIND_LIST, [" sev ", "Routine"], None, []),
+        (
+            _BY_KIND_LABEL,
+            ["sev-old", "Task"],
+            "sev",
+            [
+                "Renames the kind “sev”, which an approval names, to “sev-old”.",
+                "Gives “sev”, the name of a kind an approval names, to a different kind.",
+            ],
+        ),
+        (
+            _BY_OTHER_KIND,
+            ["Task", "sev"],
+            None,
+            [
+                "Renames the kind “sev”, which an approval names, to “Task”.",
+                "Gives “sev”, the name of a kind an approval names, to a different kind.",
+            ],
+        ),
+        (_BY_KIND_LABEL, ["sev", "Routine"], None, []),
     ],
-    ids=["gated-rename", "swap", "new-kind-reuses-name", "ungated-rename"],
+    ids=[
+        "gated-rename",
+        "swap",
+        "new-kind-reuses-name",
+        "ungated-rename",
+        "label-gated-rename-and-reuse",
+        "excluded-label-swap",
+        "label-ungated-rename",
+    ],
 )
 def test_role_kind_edits_preserve_approval_names(
-    names: list[str], new_name: str | None, reasons: list[str]
+    condition: dict[str, object], names: list[str], new_name: str | None, reasons: list[str]
 ) -> None:
     from omnigent.factory.work_rules import (
         RoleWorkRules,
@@ -440,9 +475,7 @@ def test_role_kind_edits_preserve_approval_names(
         {
             "format": 3,
             "kinds": [{"id": "critical", "name": "sev"}, {"id": "task", "name": "Task"}],
-            "approvals": [
-                {"id": "risk-ok", "name": "Risk approval", "when": [{"kinds": ["critical"]}]}
-            ],
+            "approvals": [{"id": "risk-ok", "name": "Risk approval", "when": [condition]}],
         }
     )
     document = before.document()

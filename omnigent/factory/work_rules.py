@@ -318,14 +318,24 @@ def approval_loosenings(before: list[ApprovalRule], after: list[ApprovalRule]) -
     return reasons
 
 
+def _gated_kinds(rules: WorkRules) -> set[str]:
+    """Kinds a condition singles out, by its kind list or a ``kind`` label filter's value."""
+    from omnigent.factory.signoffs import KIND_LABEL
+
+    registered = {kind.id for kind in rules.kinds}
+    gated: set[str] = set()
+    for rule in rules.approvals:
+        for condition in rule.when:
+            gated.update(condition.kinds)
+            for item in condition.labels or ():
+                if item.key == KIND_LABEL and item.value is not None:
+                    gated.update(registered - {item.value} if item.exclude else {item.value})
+    return gated
+
+
 def kind_loosenings(before: WorkRules, kinds: Collection[KindRule | RoleKind]) -> list[str]:
     """Preserve names people use to file tickets subject to kind-specific approvals."""
-    gated = {
-        kind_id
-        for rule in before.approvals
-        for condition in rule.when
-        for kind_id in condition.kinds
-    }
+    gated = _gated_kinds(before)
     submitted = {kind.id: kind for kind in kinds if kind.id is not None}
     names = {kind.name.strip().casefold(): kind.id for kind in kinds}
     reasons = []
