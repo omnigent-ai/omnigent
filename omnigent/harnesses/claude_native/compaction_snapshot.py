@@ -2,8 +2,10 @@
 
 A compaction writes a ``compact_boundary`` system record and an ``isCompactSummary``
 user record. The boundary's ``compactMetadata`` can also name recent records Claude
-kept outside the summary. The live forwarder and the session importer both build
-the post-compaction context from these records.
+kept outside the summary, and an ``invoked_skills`` attachment after the summary
+carries the skills invoked before it. The live forwarder and the session importer
+both build the post-compaction context from these records; only the forwarder adds
+the skills.
 """
 
 from __future__ import annotations
@@ -15,6 +17,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 _logger = logging.getLogger(__name__)
+
+
+# Snapshot entry key holding a Claude attachment payload to write back on resume.
+CLAUDE_ATTACHMENT_KEY = "claude_attachment"
 
 
 class PreservedCompactionSnapshot(NamedTuple):
@@ -199,3 +205,72 @@ def preserved_compaction_snapshot(
             continue
         entries.append((uid, compaction_snapshot_message(role, message, content)))
     return PreservedCompactionSnapshot(entries, covered)
+
+
+def _invoked_skills_entry(record: Mapping[str, object]) -> dict[str, object] | None:
+    """Build a snapshot entry from an ``invoked_skills`` attachment record, if it is one."""
+    attachment = record.get("attachment")
+    if record.get("type") != "attachment" or not isinstance(attachment, dict):
+        return None
+    skills = attachment.get("skills")
+    if attachment.get("type") != "invoked_skills" or not isinstance(skills, list):
+        return None
+    # Other harnesses replay the entry as text; Claude renders the attachment itself.
+    rendered = record.get("rendered")
+    parts = rendered if isinstance(rendered, list) else []
+    texts = [part.get("content") for part in parts if isinstance(part, dict)]
+    if not any(isinstance(text, str) and text for text in texts):
+        texts = [skill.get("content") for skill in skills if isinstance(skill, dict)]
+    text = "\n\n".join(text for text in texts if isinstance(text, str) and text)
+    if not text:
+        return None
+    return {"type": "message", "role": "user", "content": text, CLAUDE_ATTACHMENT_KEY: attachment}
+
+
+def with_invoked_skills(
+    records: Mapping[str, dict[str, object]],
+    entries: list[tuple[str, dict[str, object]]],
+    *,
+    summary_uuid: str,
+    retained: set[str],
+) -> list[tuple[str, dict[str, object]]]:
+    """Add the skills Claude re-attached after the summary to a compaction snapshot.
+
+    Claude's ``--resume`` restores invoked skills only from these attachments, so
+    without them a resumed session loses its skills. An attachment descending from the
+    summary or a kept record goes after those records, where Claude places it.
+
+    :param records: The transcript's records by uuid, from :func:`read_transcript_records`.
+    :param entries: The snapshot's (record uuid, entry) pairs, summary first.
+    :param summary_uuid: The ``isCompactSummary`` record the snapshot is bound to.
+    :param retained: Uuids of the summary and the records its compaction kept.
+    :returns: The entries with each ``invoked_skills`` attachment of this compaction.
+    """
+    snapshot = list(entries)
+    compaction = retained | {summary_uuid}
+    for uid, record in records.items():
+        entry = _invoked_skills_entry(record)
+        if entry is None:
+            continue
+        ancestors: set[str] = set()
+        parent_uuid = record.get("parentUuid")
+        while isinstance(parent_uuid, str) and parent_uuid not in ancestors:
+            ancestors.add(parent_uuid)
+            if parent_uuid in compaction:
+                break
+            parent = records.get(parent_uuid) or {}
+            if parent.get("isCompactSummary") or parent.get("subtype") == "compact_boundary":
+                break
+            parent_uuid = parent.get("parentUuid")
+        if not ancestors & compaction:
+            continue
+        position = 1 + max(
+            (
+                index
+                for index, (entry_uid, _) in enumerate(snapshot)
+                if entry_uid in ancestors or entry_uid in retained
+            ),
+            default=len(snapshot) - 1,
+        )
+        snapshot.insert(position, (uid, entry))
+    return snapshot

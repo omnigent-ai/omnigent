@@ -64,10 +64,12 @@ from omnigent.harnesses.claude_native.bridge import (
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.compaction_snapshot import (
+    CLAUDE_ATTACHMENT_KEY,
     compaction_snapshot_message,
     compaction_summary_boundary,
     preserved_compaction_snapshot,
     read_transcript_records,
+    with_invoked_skills,
 )
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
 from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
@@ -8575,15 +8577,17 @@ def _restore_preserved_compaction_messages(
     The snapshot is bound to ``expected_summary_uuid``: its ``isCompactSummary``
     record and ``compact_boundary`` must already be in the transcript.
     Incomplete references raise so the caller retries instead of committing a
-    snapshot that permanently drops retained context.
+    snapshot that permanently drops retained context. The skills Claude
+    re-attached after the summary are added too.
 
     Visibility matches claude_agent_sdk._internal.sessions._is_visible_message.
     """
-    preserved = preserved_compaction_snapshot(
-        read_transcript_records(transcript_path), expected_summary_uuid
-    )
+    records = read_transcript_records(transcript_path)
+    preserved = preserved_compaction_snapshot(records, expected_summary_uuid)
     if preserved is None:
-        return messages
+        return with_invoked_skills(
+            records, messages, summary_uuid=expected_summary_uuid, retained=set()
+        )
     snapshot = list(preserved.entries)
     included = preserved.covered
 
@@ -8596,7 +8600,9 @@ def _restore_preserved_compaction_messages(
     snapshot.extend(
         (uid, message) for uid, message in messages[prefix_end + 1 :] if uid not in included
     )
-    return snapshot
+    return with_invoked_skills(
+        records, snapshot, summary_uuid=expected_summary_uuid, retained=included
+    )
 
 
 async def _persist_native_compaction_item(
@@ -8739,6 +8745,10 @@ async def _persist_native_compaction_item(
         compacted_messages = []
         for record_uuid, message in native_messages:
             snapshot_message = dict(message)
+            if CLAUDE_ATTACHMENT_KEY in message:
+                # No live item is forwarded from an attachment, so none overlaps it.
+                compacted_messages.append(snapshot_message)
+                continue
             try:
                 _, forwarded_items = _transcript_items_from_entry(
                     {"type": message["role"], "uuid": record_uuid, "message": message},

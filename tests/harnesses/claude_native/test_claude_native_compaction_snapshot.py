@@ -24,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.compaction_snapshot import (
     compaction_summary_boundary,
     read_transcript_records,
+    with_invoked_skills,
 )
 from omnigent.harnesses.claude_native.forwarder import (
     _CompactionSnapshotError,
@@ -280,6 +281,124 @@ def test_attachment_chain_preserves_compaction_snapshot(
         message["content"] for message in messages
     ]
     assert all(record["parentUuid"] == parent["uuid"] for parent, record in pairwise(resumed))
+
+
+def _invoked_skills(uid: str, parent: str, skill_body: str) -> dict[str, Any]:
+    """The attachment Claude writes after a summary for the skills invoked before it."""
+    return {
+        "type": "attachment",
+        "uuid": uid,
+        "parentUuid": parent,
+        "attachment": {
+            "type": "invoked_skills",
+            "skills": [
+                {"name": "role-skill", "path": "projectSettings:role-skill", "content": skill_body}
+            ],
+        },
+        "rendered": [{"content": f"<system-reminder>\n### Skill: role-skill\n{skill_body}"}],
+        "renderedRole": "system",
+    }
+
+
+@pytest.mark.parametrize("retained_metadata", [True, False])
+def test_skills_reattached_after_compaction_survive_save_and_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained_metadata: bool
+) -> None:
+    entries = _transcript()
+    if not retained_metadata:
+        next(entry for entry in entries if entry["uuid"] == "boundary")["compactMetadata"] = {
+            "trigger": "manual"
+        }
+    entries.append(_invoked_skills("skills", "summary", "role skill body"))
+    entries.append(
+        claude_record(
+            "user", "next", "skills", "post-compaction request", session_id=_EXTERNAL_SESSION_ID
+        )
+    )
+    bridge, _ = _write_transcript(tmp_path, monkeypatch, entries)
+    posted: list[dict[str, Any]] = []
+
+    _persist(bridge, posted)
+
+    messages = posted[0]["data"]["compacted_messages"]
+    CompactionData.model_validate(posted[0]["data"])
+    skill_entry = next(message for message in messages if "claude_attachment" in message)
+    assert skill_entry["role"] == "user"
+    assert "role skill body" in skill_entry["content"]
+    kept = ["request", "call", "result"] if retained_metadata else []
+    by_uuid = {entry["uuid"]: entry for entry in entries}
+    expected_order = [
+        by_uuid["summary"]["message"]["content"],
+        *(by_uuid[uid]["message"]["content"] for uid in kept),
+        skill_entry["content"],
+        "post-compaction request",
+    ]
+    assert [message["content"] for message in messages] == expected_order
+
+    resumed = _records(messages)
+    (attachment,) = [record for record in resumed if record["type"] == "attachment"]
+    assert attachment["attachment"] == by_uuid["skills"]["attachment"]
+    assert resumed[0]["compactMetadata"]["preTokens"] == 0
+    assert [record["uuid"] for record in resumed].index(attachment["uuid"]) == len(kept) + 2
+    assert all(record["parentUuid"] == parent["uuid"] for parent, record in pairwise(resumed))
+
+
+def test_skills_attachment_without_rendered_text_replays_the_skill_body() -> None:
+    record = _invoked_skills("skills", "summary", "role skill body")
+    del record["rendered"]
+    summary = ("summary", {"type": "message", "role": "user", "content": "summary"})
+
+    snapshot = with_invoked_skills(
+        {"skills": record}, [summary], summary_uuid="summary", retained=set()
+    )
+
+    assert snapshot == [
+        summary,
+        (
+            "skills",
+            {
+                "type": "message",
+                "role": "user",
+                "content": "role skill body",
+                "claude_attachment": record["attachment"],
+            },
+        ),
+    ]
+
+
+def test_skills_of_a_later_compaction_are_not_carried_into_an_earlier_one() -> None:
+    by_uuid = {entry["uuid"]: entry for entry in _transcript() + _second_compaction()}
+    by_uuid["boundary-2"]["parentUuid"] = "recent"
+    by_uuid["skills-2"] = _invoked_skills("skills-2", "summary-2", "later skill body")
+    snapshot = [("summary", {"type": "message", "role": "user", "content": "summary"})]
+
+    assert (
+        with_invoked_skills(by_uuid, snapshot, summary_uuid="summary", retained=set()) == snapshot
+    )
+
+
+def test_skills_of_an_earlier_compaction_are_not_carried_into_a_later_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entries = _transcript()
+    entries.append(_invoked_skills("skills-1", "summary", "earlier skill body"))
+    second = _second_compaction()
+    second[0]["parentUuid"] = "skills-1"
+    entries += second
+    entries.append(_invoked_skills("skills-2", "summary-2", "later skill body"))
+    bridge, _ = _write_transcript(tmp_path, monkeypatch, entries)
+    posted: list[dict[str, Any]] = []
+
+    _persist(bridge, posted)
+
+    messages = posted[0]["data"]["compacted_messages"]
+    assert [message["content"] for message in messages][:2] == [
+        "second summary",
+        "new retained request",
+    ]
+    assert [message["claude_attachment"]["skills"][0]["content"] for message in messages[2:]] == [
+        "later skill body"
+    ]
 
 
 def test_transcript_records_reject_a_line_that_is_not_utf8_unless_skipped(tmp_path: Path) -> None:

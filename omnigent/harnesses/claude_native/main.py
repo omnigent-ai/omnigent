@@ -120,6 +120,7 @@ from omnigent.harnesses.claude_native.bridge import (
     url_component,
     validate_claude_hook_interpreter_compatibility,
 )
+from omnigent.harnesses.claude_native.compaction_snapshot import CLAUDE_ATTACHMENT_KEY
 from omnigent.harnesses.claude_native.forwarder import (
     reset_transcript_forward_state,
     supervise_forwarder,
@@ -6792,12 +6793,11 @@ def _claude_transcript_records_from_session_items(
                         "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
                         "uuid": boundary_uuid,
                         "level": "info",
-                        # Claude scans every compact_boundary and destructures
-                        # compactMetadata; a missing object crashes /compact
-                        # (and auto-compact) on resume. token_count is the
-                        # post-compaction summary size.
+                        # Claude destructures compactMetadata on every boundary; a missing one
+                        # crashes /compact on resume. postTokens is the summary size.
                         "compactMetadata": {
                             "trigger": "auto",
+                            "preTokens": 0,
                             "postTokens": item.get("token_count"),
                         },
                     }
@@ -6815,14 +6815,25 @@ def _claude_transcript_records_from_session_items(
                         item=compacted_message,
                         index=compacted_index,
                     )
-                    cm_record = _claude_transcript_record_from_session_item(
-                        compacted_message,
-                        session_id=external_session_id,
-                        record_uuid=cm_uuid,
-                        parent_uuid=parent_uuid,
-                        cwd=cwd,
-                        bridge_dir=bridge_dir,
-                        allow_native_message_content=True,
+                    attachment = compacted_message.get(CLAUDE_ATTACHMENT_KEY)
+                    cm_record = (
+                        _claude_attachment_record(
+                            attachment,
+                            session_id=external_session_id,
+                            record_uuid=cm_uuid,
+                            parent_uuid=parent_uuid,
+                            cwd=cwd,
+                        )
+                        if isinstance(attachment, dict)
+                        else _claude_transcript_record_from_session_item(
+                            compacted_message,
+                            session_id=external_session_id,
+                            record_uuid=cm_uuid,
+                            parent_uuid=parent_uuid,
+                            cwd=cwd,
+                            bridge_dir=bridge_dir,
+                            allow_native_message_content=True,
+                        )
                     )
                     if cm_record is not None:
                         records.append(cm_record)
@@ -6884,6 +6895,28 @@ def _claude_transcript_records_from_session_items(
             bridge_dir=bridge_dir,
         )
     return records
+
+
+def _claude_attachment_record(
+    attachment: _JsonObject,
+    *,
+    session_id: str,
+    record_uuid: str,
+    parent_uuid: str | None,
+    cwd: Path,
+) -> _JsonObject:
+    """Write back a Claude attachment a compaction snapshot kept, such as its invoked skills."""
+    return {
+        "type": "attachment",
+        "uuid": record_uuid,
+        "parentUuid": parent_uuid,
+        "isSidechain": False,
+        "userType": "external",
+        "sessionId": session_id,
+        "cwd": str(cwd),
+        "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "attachment": attachment,
+    }
 
 
 def _claude_transcript_record_from_session_item(
