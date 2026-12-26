@@ -3490,18 +3490,25 @@ async def _resolve_elicitation(
                     pending_elicitations.answer_claim_release, session_id, elicitation_id
                 )
                 remaining = wait_deadline - asyncio.get_running_loop().time()
-                if release is None or release.done() or remaining <= 0:
+                if release is None:
                     break
-                try:
-                    # Shield the shared signal: a cancelled waiter must not cancel its peers.
-                    await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(release)), remaining)
-                except TimeoutError:
-                    break
+                already_released = release.done()
+                if not already_released:
+                    if remaining <= 0:
+                        break
+                    try:
+                        # Shield the shared signal: a cancelled waiter must not cancel its peers.
+                        await asyncio.wait_for(
+                            asyncio.shield(asyncio.wrap_future(release)), remaining
+                        )
+                    except TimeoutError:
+                        break
                 await to_thread_joined(claim.__exit__, None, None, None)
                 entered = False
                 claim = new_claim()
                 claimed = await to_thread_joined(enter)
-                if asyncio.get_running_loop().time() >= wait_deadline:
+                # A completed signal allows one final attempt, without another loop.
+                if already_released or asyncio.get_running_loop().time() >= wait_deadline:
                     break
             if (
                 claimed

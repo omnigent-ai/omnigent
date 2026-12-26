@@ -794,14 +794,14 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
         stack.close()
 
 
-@pytest.mark.parametrize("signal", ["missing", "completed"])
+@pytest.mark.parametrize("signal", ["missing", "completed", "completed-free"])
 async def test_human_claim_without_a_pending_release_fails_promptly(
     client_for,  # noqa: F811
     db_uri,
     signal,
     record_property,
 ):
-    """A handoff without a pending release signal must refuse instead of churning workers."""
+    """Claim handoffs either deliver once or refuse without churning workers."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     sid, eid = board.target, args["elicitation_id"]
@@ -831,10 +831,12 @@ async def test_human_claim_without_a_pending_release_fails_promptly(
                 try:
                     return fn(*args, **kwargs)
                 finally:
-                    if signal == "completed":
+                    if signal != "missing":
                         holder.__exit__(None, None, None)
-                    holder = pending_elicitations.claim_answer(sid, eid)
-                    assert holder.__enter__()
+                    holder = None
+                    if signal != "completed-free":
+                        holder = pending_elicitations.claim_answer(sid, eid)
+                        assert holder.__enter__()
 
             return super().submit(context.run, run)
 
@@ -852,9 +854,15 @@ async def test_human_claim_without_a_pending_release_fails_promptly(
     finally:
         loop.set_default_executor(previous_executor)
         executor.shutdown(wait=True)
-        holder.__exit__(None, None, None)
+        if holder is not None:
+            holder.__exit__(None, None, None)
     record_property("thread_hops", hops)
     record_property("response_seconds", elapsed)
+    if signal == "completed-free":
+        assert response.status_code == 202, response.text
+        assert (await future).action == "accept"
+        assert not pending_elicitations._answer_claims
+        return
     assert response.status_code == 409, response.text
     assert response.headers["Retry-After"] == "2"
     assert response.json()["error"]["code"] == "parent_answer_in_flight"

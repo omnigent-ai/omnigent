@@ -247,6 +247,10 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
     });
 
     expect(await screen.findByRole("button", { name: "Retry" })).toBeEnabled();
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Another answer to this prompt is being delivered. Reload if it's still pending.",
+    );
+    expect(screen.queryByText("Not sent. Couldn't send.")).not.toBeInTheDocument();
     expect(screen.getByRole("list", { name: "Pending inbox" })).toHaveTextContent("Pick a region");
     expect(screen.getByLabelText("Sidebar pending count")).toHaveTextContent("1");
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveValue("eu-west");

@@ -3398,8 +3398,13 @@ def test_describe_active_credential_declines_own_auth_acp_harnesses() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sessions_adapter_restores_a_contended_elicitation() -> None:
-    """A capped competing answer restores an actionable keyboard prompt before retrying."""
+@pytest.mark.parametrize(
+    "automatic,conflicts",
+    [(False, 1), (False, 3), (True, 3)],
+    ids=["human-retry", "human-cap", "automatic-stop"],
+)
+async def test_sessions_adapter_restores_a_contended_elicitation(automatic, conflicts) -> None:
+    """Human prompts reopen within the cap, while automatic answers stop without asking again."""
     import asyncio
     from types import SimpleNamespace
 
@@ -3415,13 +3420,15 @@ async def test_sessions_adapter_restores_a_contended_elicitation() -> None:
 
     def reply(request):
         payloads.append(json.loads(request.content))
-        if len(payloads) == 1:
+        if len(payloads) <= conflicts:
             return httpx.Response(
                 409, json={"error": {"code": "parent_answer_in_flight", "message": "Retry"}}
             )
         return httpx.Response(202, json={"queued": False})
 
     state, host = _ApprovalState(), CapturingHost()
+    if automatic:
+        state.remember_always("test-policy", "tool_call")
     rendered = []
     async with OmnigentClient(
         "http://server.test", transport=httpx.MockTransport(reply)
@@ -3447,15 +3454,33 @@ async def test_sessions_adapter_restores_a_contended_elicitation() -> None:
         )
         task = asyncio.create_task(adapter._handle_elicitation("conv_approval", event))
         try:
-            await poll_until_async(lambda: state.pending)
-            assert state.resolve_verdict(_ApprovalVerdict.APPROVE_ONCE)
-            await poll_until_async(lambda: bool(rendered) and state.pending)
-            assert not task.done()
-            assert rendered[0].error.code == "parent_answer_in_flight"
-            assert "Please answer again" in rendered[0].error.message
-            assert state.resolve_verdict(_ApprovalVerdict.REFUSE)
-            await task
-            assert [p["action"] for p in payloads] == ["accept", "decline"]
+            if automatic:
+                await asyncio.wait_for(task, 2)
+                assert [p["action"] for p in payloads] == ["accept"]
+                assert len(rendered) == 1
+                assert "Please answer again" not in rendered[0].error.message
+            else:
+                attempts = min(conflicts + 1, 3)
+                for attempt in range(attempts):
+                    await poll_until_async(lambda: state.pending)
+                    assert state.resolve_verdict(
+                        _ApprovalVerdict.APPROVE_ONCE if attempt == 0 else _ApprovalVerdict.REFUSE
+                    )
+                    if attempt + 1 < attempts:
+                        await poll_until_async(
+                            lambda expected=attempt + 1: (
+                                len(rendered) == expected and state.pending
+                            )
+                        )
+                        assert not task.done()
+                        assert "Please answer again" in rendered[-1].error.message
+                await task
+                assert [p["action"] for p in payloads] == ["accept"] + ["decline"] * (attempts - 1)
+                if conflicts == 3:
+                    assert len(rendered) == 3
+                    assert "Please answer again" not in rendered[-1].error.message
+            assert all(e.error.code == "parent_answer_in_flight" for e in rendered)
+            assert "Another answer is being delivered" in rendered[-1].error.message
             assert not state.pending
         finally:
             task.cancel()

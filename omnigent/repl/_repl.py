@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import TYPE_CHECKING, Any, Protocol, TextIO, TypeAlias
@@ -814,6 +815,10 @@ def _resolved_elsewhere_label(action: str | None, reason: str | None) -> str:
     return "resolved elsewhere · no verdict recorded · refused"
 
 
+# Each concurrently handled prompt records whether it actually asked the user.
+_elicitation_prompted: ContextVar[bool] = ContextVar("elicitation_prompted", default=False)
+
+
 class _ApprovalState:
     """
     Per-REPL holder for pending approvals and the session
@@ -1209,6 +1214,7 @@ def _make_elicitation_prompt(
                     f"n = refuse[/{fmt.accent}]",
                 ),
             )
+        _elicitation_prompted.set(True)
         future = state.begin(
             ctx.policy_name,
             ctx.phase,
@@ -2763,16 +2769,18 @@ class _SessionsChatReplAdapter:
         task.add_done_callback(_discard_task)
 
     async def _handle_elicitation(self, session_id: str, event: object) -> None:
-        """Restore the keyboard prompt if a competing answer outlasts the server's wait."""
+        """Reopen human prompts after contention without repeatedly posting automatic answers."""
         from omnigent.server.schemas import ErrorEvent, RetryErrorDetail
 
-        while True:
+        for attempt in range(3):
+            token = _elicitation_prompted.set(False)
             try:
                 await self._submit_elicitation(session_id, event)
                 return
             except OmnigentError as exc:
                 if exc.code != "parent_answer_in_flight":
                     raise
+                retry = _elicitation_prompted.get() and attempt < 2
                 if self._on_event is not None:
                     self._on_event(
                         ErrorEvent(
@@ -2780,10 +2788,22 @@ class _SessionsChatReplAdapter:
                             source="execution",
                             error=RetryErrorDetail(
                                 code=exc.code,
-                                message="Another answer is being delivered. Please answer again.",
+                                message=(
+                                    "Another answer is being delivered. Please answer again."
+                                    if retry
+                                    else "Another answer is being delivered. "
+                                    "Check the web UI if the request is still pending."
+                                ),
                             ),
                         )
                     )
+                else:
+                    _log.warning("Another answer is being delivered; leaving the prompt pending")
+                if not retry:
+                    return
+            finally:
+                _elicitation_prompted.reset(token)
+            await asyncio.sleep(0.1)
 
     async def _submit_elicitation(
         self,
@@ -2956,6 +2976,7 @@ class _SessionsChatReplAdapter:
             # everything: a single typo on field N shouldn't decline the
             # whole form. The user aborts the turn with Esc (→ ``aborted``).
             while True:
+                _elicitation_prompted.set(True)
                 raw = await fis.begin(key)
                 if fis.aborted:
                     return None

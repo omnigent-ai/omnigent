@@ -227,7 +227,7 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
           if (reply.alreadyAnswered) {
             // The competing answer can still fail, so keep this answer ready to retry.
-            restorePending("failed");
+            restorePending("in_flight");
             refetchPendingSnapshot(queryClient, item.row.id);
             return;
           }
