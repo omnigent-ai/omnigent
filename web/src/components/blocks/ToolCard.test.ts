@@ -1280,6 +1280,30 @@ describe("ToolGroupSummary", () => {
     expect(screen.getByText("Beta tool")).toBeInTheDocument();
   });
 
+  it("labels cancelled commands without counting them as executed", () => {
+    const cancelled = {
+      ...toolItem("t1", "Bash"),
+      state: "cancelled",
+      explicitlyCancelled: true,
+    } as RenderItem;
+    const { container, rerender } = render(
+      createElement(TooltipProvider, null, createElement(ToolGroupSummary, { tools: [cancelled] })),
+    );
+    expect(screen.getByText("Cancelled 1 tool")).toBeInTheDocument();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByText("cancelled")).toBeInTheDocument();
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolGroupSummary, {
+          tools: [cancelled, toolItem("t2", "Bash")],
+        }),
+      ),
+    );
+    expect(screen.getByText("Ran 1 shell command, cancelled 1 tool")).toBeInTheDocument();
+  });
+
   it("uses the singular 'tool' for one hidden unrecognized tool", () => {
     render(
       createElement(

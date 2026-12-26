@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
-import { fetchHarnessCatalog } from "./agentLabels";
+import { fetchHarnessCatalog, harnessDisplayName } from "./agentLabels";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 
@@ -62,5 +62,24 @@ describe("fetchHarnessCatalog", () => {
     const catalog = await fetchHarnessCatalog();
 
     expect(catalog.workspaceTrustPreAnsweredHarnesses).toEqual(new Set(["claude-native"]));
+  });
+});
+
+describe("harnessDisplayName", () => {
+  it.each([
+    ["claude-native", "role-agent", "Claude Code"],
+    [null, "claude-native-ui", "Claude Code"],
+    ["claude-sdk", "role-agent", "Claude SDK"],
+    ["codex-native", null, "Codex"],
+    ["future-harness", null, "Future Harness"],
+    ["acp:my-agent", null, "My Agent"],
+    ["openai-agents", null, "OpenAI Agents"],
+    ["  ", "The project's agent", "The project's agent"],
+    [null, "custom_agent", "Custom Agent"],
+    [null, "The project's agent", "The project's agent"],
+    ["constructor", null, "Constructor"],
+    [null, null, null],
+  ])("labels %s / %s as %s", (harness, name, expected) => {
+    expect(harnessDisplayName(harness, name)).toBe(expected);
   });
 });

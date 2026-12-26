@@ -999,13 +999,15 @@ describe("launchManagedHost", () => {
     expect(session.id).toBe("conv_1");
   });
 
-  it("sends the provider, repository and new host id", async () => {
+  it("sends the provider, repository, new host id and sandbox profile", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse(moved));
 
-    await launchManagedHost("conv_1", {
+    const session = await launchManagedHost("conv_1", {
       provider: "modal",
       workspace: "https://github.com/org/repo#main",
       hostId: "0123456789abcdef0123456789abcdef",
+      profileId: "long-running",
+      profileRevision: "r7",
     });
 
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
@@ -1013,7 +1015,10 @@ describe("launchManagedHost", () => {
       sandbox_provider: "modal",
       workspace: "https://github.com/org/repo#main",
       host_id: "0123456789abcdef0123456789abcdef",
+      sandbox_profile_id: "long-running",
+      sandbox_profile_revision: "r7",
     });
+    expect(session.id).toBe("conv_1");
   });
 
   it("rejects with the server's reason", async () => {
