@@ -136,8 +136,10 @@ function stubServer({
   missingSpaceIds = new Set<string>(),
   identitiesGate = null,
   proposalsGate = null,
+  identities = [],
 }: {
   homeSpaceId: string | null;
+  identities?: Record<string, unknown>[];
   identitiesGate?: Promise<void> | null;
   proposalsGate?: Promise<void> | null;
   mandate?: string;
@@ -238,7 +240,7 @@ function stubServer({
       }
       if (url.pathname === `${PROJECT}/identities` && method === "GET") {
         if (identitiesGate) await identitiesGate;
-        return Response.json({ data: [], next_cursor: null });
+        return Response.json({ data: identities, next_cursor: null });
       }
       // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
       if (url.pathname === `${PROJECT}/factory/mandate-proposals` && method === "GET") {
@@ -526,6 +528,36 @@ describe("Factory Home Space", () => {
         expect(server.requests.filter((r) => r.path === "/v1/spaces")).toHaveLength(0);
       },
     );
+
+    it("keeps the team setup prompt ahead of a Home space suggestion", async () => {
+      // With only the Lead on the team and no mandate, the board shows team setup.
+      const lead = {
+        object: "project.identity",
+        id: "orchestrator",
+        project_id: PROJECT_ID,
+        name: "Lead",
+        is_lead: true,
+        retired: null,
+        router: true,
+        reviewer: false,
+        instructions: "",
+        session_overrides: {},
+        agent_id: null,
+        active_session_id: null,
+        created_by_session_id: null,
+        created_at: 1_700_000_000,
+        updated_at: null,
+      };
+      const server = stubServer({ homeSpaceId: null, identities: [lead] });
+      const { client } = renderWithProviders(
+        <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />,
+      );
+      expect(await screen.findByRole("button", { name: "Set up my project" })).toBeInTheDocument();
+      await settleQueries(client);
+      expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("note", { name: "Project mandate" })).not.toBeInTheDocument();
+      expect(server.requests.filter((r) => r.path === "/v1/spaces")).toHaveLength(0);
+    });
 
     it("keeps dismissal for this project after a remount", async () => {
       stubServer({ homeSpaceId: null, mandate: "Ship the board." });
