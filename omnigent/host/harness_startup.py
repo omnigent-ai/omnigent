@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, NamedTuple
 
+import yaml
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent._platform import resolve_cli_binary
@@ -18,6 +19,7 @@ from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_startup_config import resolve_harness_config
 
 SUPPORTED_HARNESSES = {"claude-native", "codex-native"}
+_NATIVE_CLAUDE_HARNESSES = frozenset({"claude-native", "native-claude"})
 
 
 # ``env -S`` expands only the braced form.
@@ -109,6 +111,40 @@ def describe_harness_startup(harness: str) -> HarnessStartup:
         configured_args=entry.get("args", []),
         environment=environment,
     )
+
+
+def configured_claude_launcher(harness: str) -> HarnessStartup | None:
+    """
+    Describe the configured command a native Claude launch runs instead of ``claude``.
+
+    The runner spawns ``harness.claude-native.command``, unwrapping an ``env``
+    wrapper to the command it runs. A launcher such as ``claude-wrapper`` installs and
+    pins the Claude Code it starts, so that command must resolve, not ``claude``.
+
+    :param harness: A harness id, e.g. ``"claude-native"``.
+    :returns: The launch whose ``command`` is the configured executable, e.g.
+        ``"claude-wrapper"`` for ``env WRAPPER_MODE=omni claude-wrapper --``, with
+        ``resolved_path`` ``None`` when it or its outer ``env`` does not
+        resolve. ``None`` for other harnesses, the default ``claude``, an
+        ``OMNIGENT_CLAUDE_PATH`` override, a configured ``claude`` path, an
+        ``env`` wrapper that cannot be unwrapped, or an unreadable config.
+    """
+    if harness not in _NATIVE_CLAUDE_HARNESSES:
+        return None
+    try:
+        _, overrides = resolve_harness_config(load_global_config())
+        if "command" not in overrides.get("claude-native", {}):
+            return None
+        startup = describe_harness_startup("claude-native")
+    except (OSError, ValueError, yaml.YAMLError):
+        return None
+    # An ``env`` left here is a wrapper (nested, ``-S``, ``-C``) that may still run Claude Code.
+    if startup.command_source != "config" or Path(startup.command).name in {"claude", "env"}:
+        return None
+    wrapper = startup.configured_command
+    if wrapper is not None and wrapper != startup.command and resolve_cli_binary(wrapper) is None:
+        return startup.model_copy(update={"command": wrapper, "resolved_path": None})
+    return startup
 
 
 def env_wrapper_environment(
