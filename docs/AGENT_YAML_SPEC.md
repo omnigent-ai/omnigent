@@ -1474,6 +1474,21 @@ session, or restarting the runner, drops it.
 It uses the existing compaction support in Claude SDK and native Claude, Codex,
 OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 
+These runner tools read the server with the session owner's credential:
+`sys_session_list`, `sys_session_get_history`, `sys_session_get_info`,
+`sys_session_share`, `sys_agent_get`, `sys_agent_list` and `sys_project_list`.
+On a shared session, an editor's turn can call them too. Set
+`OMNIGENT_MCP_PROXY_OWNER_TOOLS_OWNER_ONLY=1` on the server to scope such calls
+when the turn's user doesn't own the session. With it set:
+`sys_session_get_info` and `sys_session_get_history` run only on a session that
+user can read, `sys_session_list` keeps only the sessions and sub-agents they can
+read, and the share, agent and project tools are refused with an error, as is
+`sys_call_async` naming any of these tools. Calls are checked again on the
+arguments they run with, after a policy replaces them, and an approved call is
+scoped as the user whose call was approved. Owners and servers with
+auth off are unchanged. Unset, or any value other than `1`,
+keeps the earlier behavior.
+
 ## Complete example
 
 ```yaml
