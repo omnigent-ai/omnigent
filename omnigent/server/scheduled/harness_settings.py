@@ -333,17 +333,24 @@ def _launch_options(session: Conversation) -> list[str]:
 
 
 def codex_confirmed_permission_mode(session: Conversation) -> str | None:
-    """The Codex preset *session* runs in, when its launch settings don't contradict it.
+    """The confirmed live Codex preset, allowing a role's prepared next-start args.
 
     The reported preset keeps its last value when Codex switches to settings that match
     none, such as a custom profile, while the launch args follow the switch. So it counts
     only when every setting the args name agrees with it, and a mode that skips approval
     comes only from the launch settings, as :func:`session_permission_mode` reads it.
+    A role's agreeing live labels win while its stored args pass role validation;
+    those args may have been prepared for its next start.
 
     :param session: A Codex session, e.g. a sub-agent's parent.
     :returns: A mode of :data:`PERMISSION_LAUNCH_ARGS` for Codex, e.g. ``"approve-for-me"``,
         or ``None`` when it cannot be confirmed.
     """
+    from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_MODE_LABEL_KEY,
+        is_top_level_role_session,
+        role_session_permission_args,
+    )
     from omnigent.harnesses.codex_native.launch_args import codex_config_profile
 
     presets = PERMISSION_LAUNCH_ARGS["codex-native"]
@@ -351,6 +358,19 @@ def codex_confirmed_permission_mode(session: Conversation) -> str | None:
     launched = _launch_permission_mode(session, "codex-native")
     if reported is None or not presets.get(reported):
         return launched
+    if (
+        is_top_level_role_session(session)
+        and reported == session.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY)
+        and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
+    ):
+        try:
+            role_session_permission_args(
+                "codex-native", session.labels, session.terminal_launch_args
+            )
+        except OmnigentError:
+            pass
+        else:
+            return reported
     if launched is not None or reported in APPROVAL_SKIPPING_PERMISSION_MODES:
         return reported if launched == reported else None
     options = _launch_options(session)

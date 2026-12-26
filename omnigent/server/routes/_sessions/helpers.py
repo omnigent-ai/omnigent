@@ -12453,21 +12453,16 @@ def _session_live_permission_mode(
     """
     The harness and permission mode a Claude Code, Codex or Genie session reports.
 
-    Claude's reported mode and a role's agreeing Codex reports win over launch flags.
-    Other Codex presets must agree with launch settings. Genie uses its launch flags.
+    Claude uses its report, Codex uses the shared confirmed-preset resolver, and Genie
+    uses its launch flags.
 
     :param conv: The session row, e.g. a sub-agent's parent.
     :param agent: The session's already-loaded agent, when available.
     :returns: ``(harness, mode)``, e.g. ``("claude-native", "auto")``, or ``None``
         when the session has no supported, known mode.
     """
-    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
     from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
-    from omnigent.native.permission_modes import (
-        APPROVAL_SKIPPING_PERMISSION_MODES,
-        PERMISSION_LAUNCH_ARGS,
-        genie_permission_mode_from_launch_args,
-    )
+    from omnigent.native.permission_modes import genie_permission_mode_from_launch_args
     from omnigent.server.scheduled.harness_settings import codex_confirmed_permission_mode
 
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
@@ -12477,16 +12472,6 @@ def _session_live_permission_mode(
         list(conv.terminal_launch_args or [])
     )
     codex_mode = codex_confirmed_permission_mode(conv)
-    reported = conv.labels.get(_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY)
-    if (
-        PROJECT_IDENTITY_LABEL_KEY in conv.labels
-        and conv.parent_conversation_id is None
-        and reported == conv.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY)
-        and reported in PERMISSION_LAUNCH_ARGS["codex-native"]
-        and reported not in APPROVAL_SKIPPING_PERMISSION_MODES
-    ):
-        # Role init prepares next-start args while these labels keep the live mode.
-        codex_mode = reported
     genie_mode = genie_permission_mode_from_launch_args(conv.terminal_launch_args)
     if not claude_mode and not codex_mode and genie_mode is None:
         return None

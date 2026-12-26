@@ -9542,6 +9542,7 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
         pytest.param("role", "clone", False, "unsafe", id="factory-off-unsafe-copy"),
         pytest.param("lead", "other", True, "unknown", id="destination-mode"),
         pytest.param("lead", "own", True, "stale_codex", id="stale-source"),
+        pytest.param("lead", "own", True, "role_codex", id="role-live-codex"),
         pytest.param("lead", "own", True, "forwarded", id="forwarded-cap"),
         pytest.param("lead", "own", True, "forwarded_read", id="forwarded-read-only"),
     ],
@@ -9549,7 +9550,9 @@ async def test_role_deletes_clone_automation_through_mcp_dispatch(
 async def test_role_automation_authority_grid(
     auth_app, auth_client, db_uri, caller, target, factory_on, mode_case
 ):
+    from omnigent.automation_permissions import effective_automation_mode
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY, role_permission_args
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     project = await _make_project(auth_client, "Automation project")
@@ -9584,7 +9587,7 @@ async def test_role_automation_authority_grid(
         assert snapshot.json()["permission_mode"] is None
     if mode_case.startswith("unknown"):
         conversations.set_labels(picked, {"omnigent.claude_native.permission_mode": "unknown"})
-    if mode_case == "stale_codex":
+    if mode_case in {"stale_codex", "role_codex"}:
         conversations.update_conversation(
             picked,
             harness_override="codex-native",
@@ -9593,9 +9596,26 @@ async def test_role_automation_authority_grid(
                 'default_permissions="custom"',
                 "-c",
                 'approval_policy="never"',
-            ],
+            ]
+            if mode_case == "stale_codex"
+            else role_permission_args("codex-native", "read-only"),
         )
-        conversations.set_labels(picked, {"omnigent.codex_native.approval_mode": "approve-for-me"})
+        reported = "approve-for-me" if mode_case == "stale_codex" else "ask-for-approval"
+        conversations.set_labels(
+            picked,
+            {
+                "omnigent.codex_native.approval_mode": reported,
+                ROLE_PERMISSION_MODE_LABEL_KEY: reported,
+            },
+        )
+        continued = conversations.get_conversation(picked)
+        assert continued is not None
+        assert effective_automation_mode(
+            {"session_mode": "continue"},
+            session=continued,
+            harness="codex-native",
+            default_mode=None,
+        ) == ("custom" if mode_case == "stale_codex" else "ask-for-approval")
     body = _create_body(
         project_id=project,
         rrule="FREQ=HOURLY",

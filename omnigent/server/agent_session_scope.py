@@ -25,6 +25,7 @@ from omnigent.automation_permissions import (
 )
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABEL_KEY
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
@@ -60,6 +61,7 @@ AUTOMATION_SOURCE_LABEL_KEYS = (
     *SESSION_SCOPE_LABEL_KEYS,
     PROJECT_IDENTITY_LABEL_KEY,
     *SCHEDULED_PERMISSION_LABEL_KEYS,
+    ROLE_PERMISSION_MODE_LABEL_KEY,
     WRAPPER_LABEL_KEY,
 )
 SessionOperation = Literal["read", "peer_message", "change", "fork", "own"]
