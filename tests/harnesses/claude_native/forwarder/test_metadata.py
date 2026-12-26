@@ -525,8 +525,9 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
     ``observed_model`` is sticky across polls, so even a poll whose
     incremental window carries no fresh ``message.model`` (e.g. a plain
     user turn) reconciles the observed alias against the last POSTed one
-    and re-attempts the drop. Guards the self-healing contract of the
-    model mirror against a single transient Omnigent error.
+    and re-attempts the drop once its retry backoff is over. Guards the
+    self-healing contract of the model mirror against a single transient
+    Omnigent error.
     """
     bridge_dir = tmp_path / "bridge"
     transcript_path = tmp_path / "session.jsonl"
@@ -593,7 +594,13 @@ async def test_forwarder_retries_model_post_after_transient_failure(tmp_path: Pa
         assert dedupe.posted_model is None  # NOT advanced — POST failed
         assert dedupe.observed_model == "claude-opus-4-8"  # but remembered
 
-        # Poll 2: a plain user turn (no message.model) still retries the drop.
+        # A poll inside the retry backoff doesn't post again.
+        await _poll()
+        assert model_posts == [{"model": "claude-opus-4-8"}]
+
+        # Poll 2, once the backoff is over: a plain user turn (no message.model)
+        # still retries the drop.
+        dedupe.model_retry_at = 0.0
         with transcript_path.open("a", encoding="utf-8") as fh:
             fh.write(_user("u1") + "\n")
         await _poll()
