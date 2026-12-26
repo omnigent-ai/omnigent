@@ -188,9 +188,9 @@ async def _citation(board, *, headers=None, ticket=None, project=None):
     return {"kind": "ticket_comment", "ticket_id": ticket or board.ticket, "event_id": event["id"]}
 
 
-def _park(board, kind="permission", *, target=None):
+def _park(board, kind="permission", *, target=None, elicitation_id=None):
     target = target or board.target
-    eid = "elicit_" + uuid.uuid4().hex
+    eid = elicitation_id or "elicit_" + uuid.uuid4().hex
     future = asyncio.get_running_loop().create_future()
     _harness_elicitation_registry[eid] = future
     _harness_elicitation_owners[eid] = target
@@ -1160,8 +1160,15 @@ async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_ur
         sa.event.remove(engine, "before_cursor_execute", slow_read)
 
 
+@pytest.mark.parametrize("point", ["before_cursor_execute", "after_cursor_execute"])
 @pytest.mark.parametrize("fault", ["once", "always"])
-async def test_receipt_failure_does_not_change_acceptance(client_for, db_uri, caplog, fault):  # noqa: F811
+async def test_receipt_failure_does_not_change_acceptance(
+    client_for,  # noqa: F811
+    db_uri,
+    caplog,
+    fault,
+    point,
+):
     """A failed receipt update cannot disguise a confirmed approval as failed delivery."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, "mcp")
@@ -1172,18 +1179,18 @@ async def test_receipt_failure_does_not_change_acceptance(client_for, db_uri, ca
         nonlocal failed
         if (
             current_query_name() == "omnigent.factory.ticket_store.finish_prompt_answer"
-            and is_write_statement(sql)
+            and (point == "before_cursor_execute" or is_write_statement(sql))
             and (fault == "always" or not failed)
         ):
             failed = True
             raise sqlite3.OperationalError("external database receipt write failed")
 
     engine = get_or_create_engine(db_uri)
-    sa.event.listen(engine, "after_cursor_execute", fail_receipt)
+    sa.event.listen(engine, point, fail_receipt)
     try:
         error, result = await _answer(board, args, "accept", content={"value": "chosen"})
     finally:
-        sa.event.remove(engine, "after_cursor_execute", fail_receipt)
+        sa.event.remove(engine, point, fail_receipt)
     assert not error and result["outcome"] == "accepted", result
     assert (await future).content == {"value": "chosen"}
     audits = [
@@ -1479,6 +1486,162 @@ async def test_audit_commit_past_deadline_releases_citation(client_for, db_uri):
     finally:
         release.set()
         sa.event.remove(engine, "commit", slow_commit)
+
+
+@pytest.mark.parametrize("delivered", [True, False], ids=["runner-accepts", "connect-error"])
+async def test_hook_disconnect_during_audit_uses_runner(client_for, db_uri, delivered):  # noqa: F811
+    """A vanished hook needs a real runner receipt before consent or attribution is consumed."""
+    board = await _board(client_for, db_uri)
+    eid = "elicit_claude_" + uuid.uuid4().hex
+    path = f"/v1/sessions/{board.target}/hooks/permission-request"
+    hook = ApplicationCommunicator(
+        board.app,
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode(),
+            "query_string": b"",
+            "headers": [(key.lower().encode(), value.encode()) for key, value in HEADERS.items()]
+            + [(b"content-type", b"application/json")],
+            "client": ("127.0.0.1", 50000),
+            "server": ("test", 80),
+        },
+    )
+    await hook.send_input(
+        {
+            "type": "http.request",
+            "body": json.dumps({"tool_name": "Bash", "_omnigent_elicitation_id": eid}).encode(),
+            "more_body": False,
+        }
+    )
+    await poll_until_async(
+        lambda: pending_elicitations.lookup(eid, conversation_id=board.target) is not None
+    )
+    args = {
+        "session_id": board.target,
+        "elicitation_id": eid,
+        "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[0][
+            "generation"
+        ],
+        "ticket_ids": [board.ticket],
+    }
+    citation = await _citation(board)
+    entered, release = threading.Event(), threading.Event()
+
+    def audit_barrier(_conn):
+        if (
+            current_query_name() == "omnigent.factory.ticket_store.record_prompt_answer"
+            and not entered.is_set()
+        ):
+            entered.set()
+            assert release.wait(5), "audit commit was not released"
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "commit", audit_barrier)
+    restored = asyncio.Event()
+    wait = asyncio.create_task(
+        pending_approvals.wait_for_user_verdict(
+            elicitation_id=eid,
+            conversation_id=board.target,
+            publish_event=session_stream.publish,
+        )
+    )
+    await poll_until_async(lambda: pending_approvals.has_pending(board.target))
+    task = None
+    try:
+        async with _tunnel(
+            board.client,
+            board.worker,
+            network_fault=None if delivered else "connect-error",
+            network_restored=restored,
+        ):
+            task = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+            assert await asyncio.to_thread(entered.wait, 5)
+            await hook.send_input({"type": "http.disconnect"})
+            start = await hook.receive_output(timeout=5)
+            assert start["type"] == "http.response.start" and start["status"] == 200
+            end = await hook.receive_output(timeout=5)
+            assert end["type"] == "http.response.body" and end["body"] == b""
+            await hook.wait(timeout=5)
+            assert eid not in _harness_elicitation_registry
+            assert pending_elicitations.generation_is_current(
+                board.target, eid, args["generation"]
+            )
+            release.set()
+            error, result = await task
+            assert error is not delivered
+            assert result == {"outcome": "accepted" if delivered else "not_delivered"}, result
+            audits = [
+                event
+                for event in board.app.state.factory.tickets.list_events(
+                    board.project, board.ticket
+                ).items
+                if event.payload.get("type") == "prompt_answer"
+            ]
+            assert [event.payload["outcome"] for event in audits] == [result["outcome"]]
+            records = [
+                item
+                for item in board.app.state.factory.conversation_store.list_items(
+                    board.target
+                ).data
+                if item.type == "resource_event" and item.data.resource_id == eid
+            ]
+            assert len(records) == int(delivered)
+            if not delivered:
+                assert not wait.done()
+                assert _harness_pre_resolved_elicitations.get(eid) is None
+                # A definite unsent answer leaves this owner's consent available to retry.
+                restored.set()
+                error, result = await _answer(board, args, "accept", citation=citation)
+                assert not error and result == {"outcome": "accepted"}, result
+            assert (await asyncio.wait_for(wait, 5)).approved
+    finally:
+        release.set()
+        if task is not None:
+            await task
+        sa.event.remove(engine, "commit", audit_barrier)
+        await hook.wait(timeout=5)
+        wait.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await wait
+
+
+async def test_prior_hook_tombstone_is_not_a_new_router_acceptance(client_for, db_uri):  # noqa: F811
+    """A prior UI verdict cannot acknowledge a later undelivered router approval."""
+    board = await _board(client_for, db_uri)
+    eid = "elicit_claude_" + uuid.uuid4().hex
+    args, first = _park(board, elicitation_id=eid)
+    response = await board.client.post(
+        f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
+        headers=HEADERS,
+        json={"action": "decline"},
+    )
+    assert response.status_code == 202 and (await first).action == "decline"
+    # A stale local waiter must not inherit acceptance from an older verdict receipt.
+    args, future = _park(board, elicitation_id=eid)
+    retry, other = _park(board)
+    citation = await _citation(board)
+    error, result = await _answer(board, args, "accept", citation=citation)
+    assert error and result == {"outcome": "stale"}, result
+    assert not future.done()
+    audits = [
+        event
+        for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
+        if event.payload.get("type") == "prompt_answer"
+    ]
+    assert [event.payload["outcome"] for event in audits] == ["stale"]
+    assert not [
+        item
+        for item in board.app.state.factory.conversation_store.list_items(board.target).data
+        if item.type == "resource_event"
+    ]
+    error, result = await _answer(board, retry, "accept", citation=citation)
+    assert not error and result == {"outcome": "accepted"}, result
+    assert (await other).action == "accept"
 
 
 async def test_two_router_requests_reserve_one_citation(client_for, db_uri):  # noqa: F811

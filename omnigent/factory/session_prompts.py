@@ -688,8 +688,13 @@ async def _receive_prompt_answer(
             resolved_by=caller.user_id,
             on_accepted=accepted,
         )
-        state.accepted = state.accepted or outcome == "accepted"
-        outcome = "accepted" if state.accepted else outcome or "delivery_unknown"
+        outcome = (
+            "accepted"
+            if state.accepted
+            else "delivery_unknown"
+            if outcome in (None, "accepted")
+            else outcome
+        )
     except BaseException as exc:
         outcome = (
             "accepted"
