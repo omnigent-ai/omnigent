@@ -82,6 +82,7 @@ import {
   createLruCache,
   hasRawHtmlNode,
   isBinaryPath,
+  isDrawioPath,
   isImageFile,
   isModelFile,
   isNotebookPath,
@@ -90,6 +91,7 @@ import {
   rehypeChunkBlocks,
 } from "./codeViewerHelpers";
 import { NotebookPreview } from "./NotebookPreview";
+import { DrawioPreview } from "./DrawioPreview";
 import { DataTablePreview } from "./DataTablePreview";
 import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 import { SpreadsheetPreview } from "./SpreadsheetPreview";
@@ -881,8 +883,10 @@ function CodeViewerBody({
   const isSpreadsheetPreview = viewMode !== "diff" && isSpreadsheetPath(path);
   // FileViewer offers preview for chart files only while the chart feature is on.
   const isChartPreview = viewMode === "preview" && isVegaLitePath(path);
+  const isDrawioPreview = viewMode === "preview" && isDrawioPath(path);
   const isRenderedPreview =
     isHtmlPreview ||
+    isDrawioPreview ||
     isMarkdownOrNotebookPreview ||
     isDataTablePreview ||
     isSpreadsheetPreview ||
@@ -1004,8 +1008,8 @@ function CodeViewerBody({
   // Open search on Cmd+F / Ctrl+F in the Shiki source view.
   useEffect(() => {
     // Skip in Monaco mode (Monaco owns Cmd+F) and markdown editor mode (handled
-    // above with its own find bar). A chart has no text to find.
-    if (!panelOpen || isMarkdownEditor || showMonaco || isChartPreview) return;
+    // above with its own find bar). A chart or a drawn diagram has no text to find.
+    if (!panelOpen || isMarkdownEditor || showMonaco || isChartPreview || isDrawioPreview) return;
     const handler = (e: KeyboardEvent) => {
       if (hasCommandModifier(e) && e.key === "f") {
         // Beside the chat, Cmd+F belongs to whichever surface the user is in.
@@ -1040,6 +1044,7 @@ function CodeViewerBody({
     isMarkdownEditor,
     showMonaco,
     isChartPreview,
+    isDrawioPreview,
     searchOpen,
     setSearchOpen,
     searchInputRef,
@@ -1370,6 +1375,17 @@ function CodeViewerBody({
           <VegaLiteChart spec={content} filename={chartDownloadName(path)} />
         )}
       </div>
+    );
+  }
+
+  if (isDrawioPreview) {
+    return truncated ? (
+      <p className="px-6 py-4 text-muted-foreground text-ui">
+        This file is too large to draw as a diagram. View its source instead.
+      </p>
+    ) : (
+      // A different file starts from its own first page rather than the last file's drawing.
+      <DrawioPreview key={`${conversationId}:${path}`} content={content} path={path} />
     );
   }
 
