@@ -964,6 +964,7 @@ def build_policy_engine(
     automation_owner: str | None = None,
     automation_task: Any = None,
     automation_delete_review: bool = False,
+    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> PolicyEngine:
     """
     Construct the :class:`PolicyEngine` for one workflow.
@@ -1050,6 +1051,9 @@ def build_policy_engine(
         calls, as ``POST /policies/evaluate`` does; a Pi session in ``ask`` mode then
         asks before every Pi tool but a read, and otherwise before Pi's guarded bridged
         tools (:data:`PI_NATIVE_ASK_BRIDGED_TOOLS`).
+    :param ancestry: Rows the request's access check already read, with every label, by
+        id. A watcher check reuses the ancestors among them; the fresh root row replaces
+        the reused copy of the root.
     :returns: A :class:`PolicyEngine` ready for evaluation.
     """
     guardrails = spec.guardrails
@@ -1223,8 +1227,15 @@ def build_policy_engine(
         # is genuinely gone (deleted mid-request). Read once to confirm before
         # deciding — never silently proceed on an absent root.
         root_conv = conversation_store.get_conversation(root_conversation_id)
-    # The root row carries every label, so a watcher check reuses it instead of re-reading it.
-    loaded_root = {root_conv.id: root_conv} if root_conv is not None else None
+    # Reused ancestors carry every label, so a watcher check need not re-read them. A root
+    # missing from the tree is never reused: the check then reads it, and fails closed.
+    loaded_rows: dict[str, Conversation] = {
+        member_id: row
+        for member_id, row in (ancestry or {}).items()
+        if isinstance(row, Conversation) and member_id != root_conversation_id
+    }
+    if root_conv is not None:
+        loaded_rows[root_conv.id] = root_conv
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,
@@ -1367,7 +1378,7 @@ def build_policy_engine(
             conversation=conv,
             harness=_session_harness(conv, child_spec or spec),
             conversation_store=conversation_store,
-            loaded_rows=loaded_root,
+            loaded_rows=loaded_rows,
         )
         if worker_review is not None:
             fallback = worker_review

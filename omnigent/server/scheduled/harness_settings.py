@@ -595,7 +595,8 @@ def watcher_approval_skip_allowed(
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
     :param conversation_store: The store the other ancestors are read from.
     :param loaded_rows: Ancestors the caller already read with every
-        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id, e.g. the spawn tree's root.
+        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id, e.g. the spawn tree's root and
+        the request's authorized middle sessions.
     :returns: Whether the watcher skips the card.
     """
     try:

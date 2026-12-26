@@ -109,7 +109,7 @@ def _engine_factory_expecting_preload(engine: object):
     observed by all seven tests rather than described by none.
     """
 
-    def _factory(spec, session_id, conversation_store, conversation=None):
+    def _factory(spec, session_id, conversation_store, conversation=None, **_kwargs):
         assert conversation is not None, (
             "the handler must pass the conversation row it already read; "
             "without it the builder re-reads and loses the agent-binding check"
@@ -893,7 +893,7 @@ async def test_retry_dispatches_policy_owned_arguments(
         ]
     )
 
-    async def evaluate(session_id, spec, store, conv, ctx):
+    async def evaluate(session_id, spec, store, conv, ctx, **_kwargs):
         evaluations.append(ctx)
         result = (
             next(call_results)
