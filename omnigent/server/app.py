@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import gc
+import gzip
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import StatementError
 from starlette._utils import get_route_path
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -985,6 +987,20 @@ class _RejectInternalPathsMiddleware:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
                 return
+        await self.app(scope, receive, send)
+
+
+class _WebUIAssetsMiddleware:
+    """Send hashed web UI asset requests to the static app before routing and API middleware."""
+
+    def __init__(self, app: ASGIApp, assets_app: ASGIApp) -> None:
+        self.app = app
+        self.assets_app = assets_app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and get_route_path(scope).startswith("/assets/"):
+            await self.assets_app(scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 
@@ -7901,15 +7917,13 @@ def create_app(
 
     web_ui_dist = _WEB_UI_DIST
     web_ui_present = web_ui_dist.is_dir() and (web_ui_dist / "index.html").is_file()
+    web_ui_app: ASGIApp | None = None
     if web_ui_present:
-        app.mount(
-            "/",
-            _RangeAwareGZipMiddleware(
-                _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
-                minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
-            ),
-            name="web-ui",
+        web_ui_app = _RangeAwareGZipMiddleware(
+            _SPAStaticFiles(directory=web_ui_dist, html=True, base_path=resolved_base_path),
+            minimum_size=_WEB_UI_GZIP_MINIMUM_SIZE,
         )
+        app.mount("/", web_ui_app, name="web-ui")
     else:
         # No SPA bundle (API-only build, or an install that skipped the web
         # UI). The "/" route isn't used for anything else, so just always serve
@@ -7926,6 +7940,8 @@ def create_app(
     app.add_middleware(PublicSharingPolicyMiddleware, max_level=app.state.public_sharing_max_level)
     if app.state.factory is not None:
         app.add_middleware(ProjectSessionAccessMiddleware, access=app.state.factory)
+    if web_ui_app is not None and plane != "project":
+        app.add_middleware(_WebUIAssetsMiddleware, assets_app=web_ui_app)
     if resolved_base_path:
         # Added last → outermost ASGI layer, so the prefix is stripped before
         # routing and every other middleware sees canonical `/v1/...` paths.
@@ -8026,6 +8042,7 @@ class _SPAStaticFiles(StaticFiles):
 
     def __init__(self, *args: Any, base_path: str = "", **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        self._gzipped_assets: dict[tuple[str, str], asyncio.Task[bytes]] = {}
         self._index_html: bytes | None = None
         self._index_etag: str | None = None
         index_file = Path(self.directory) / "index.html"  # type: ignore[arg-type]
@@ -8096,7 +8113,44 @@ class _SPAStaticFiles(StaticFiles):
                 )
             else:
                 raise
+        if served_path.startswith("assets/"):
+            response = await self._gzipped_asset_response(response, scope)
         return _apply_web_ui_cache_headers(response, served_path)
+
+    async def _gzipped_asset_response(self, response: Response, scope: Scope) -> Response:
+        """Swap a full asset response for gzip bytes compressed once per file version."""
+        headers = Headers(scope=scope)
+        if (
+            not isinstance(response, FileResponse)
+            or response.status_code != 200
+            or "range" in headers
+            or "gzip" not in headers.get("accept-encoding", "")
+            or int(response.headers["content-length"]) < _WEB_UI_GZIP_MINIMUM_SIZE
+        ):
+            return response
+        key = (str(response.path), response.headers.get("etag", ""))
+        task = self._gzipped_assets.get(key)
+        if task is None:
+            task = asyncio.ensure_future(asyncio.to_thread(_gzip_file, response.path))
+            self._gzipped_assets[key] = task
+        try:
+            body = await asyncio.shield(task)
+        except OSError:
+            self._gzipped_assets.pop(key, None)
+            return response
+        gzipped = Response(body, status_code=200)
+        gzipped.raw_headers = [
+            (name, value) for name, value in response.raw_headers if name != b"content-length"
+        ]
+        gzipped.headers["content-length"] = str(len(body))
+        gzipped.headers["content-encoding"] = "gzip"
+        gzipped.headers["vary"] = "Accept-Encoding"
+        return gzipped
+
+
+def _gzip_file(path: str | os.PathLike[str]) -> bytes:
+    """Read a file and gzip it at level 9, the level the web UI gzip middleware uses."""
+    return gzip.compress(Path(path).read_bytes(), compresslevel=9, mtime=0)
 
 
 def _is_web_ui_api_fallback_path(path: str) -> bool:
