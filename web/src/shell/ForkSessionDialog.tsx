@@ -67,6 +67,7 @@ import {
 import { markSandboxLaunch } from "@/hooks/useSandboxLaunchSelectionCheck";
 import { getCurrentUserId } from "@/lib/identity";
 import {
+  hostCatalogModelHarness,
   nativeAgentHasCapability,
   nativeCodingAgentForAvailableAgent,
   nativeCodingAgentForSession,
@@ -274,6 +275,8 @@ export interface ForkRunConfigValue {
 export interface ForkRunConfigProps {
   targetHarness: string | null;
   targetAgent: Pick<AvailableAgent, "name" | "harness">;
+  /** The harness whose host catalog lists the target's models, as New Chat reads it. */
+  hostCatalogHarness?: string | null;
   sourceSession: Session | null;
   sameFamilyAsSource: boolean;
   sameAgentAsSource: boolean;
@@ -304,6 +307,7 @@ export interface ForkRunConfigProps {
 export function useForkRunConfig({
   targetHarness,
   targetAgent,
+  hostCatalogHarness = null,
   sourceSession,
   sameFamilyAsSource,
   sameAgentAsSource,
@@ -324,7 +328,7 @@ export function useForkRunConfig({
   // Codex resolves its own catalog, so it gets a model row even though it lacks
   // the modelPicker capability (mirrors the new-session dialog).
   const isCodex = targetHarness === "codex-native";
-  const showModel = hasModelPicker || isCodex;
+  const showModel = hasModelPicker || isCodex || hostCatalogHarness !== null;
 
   // Live model catalog for the target harness on the picked host. Only the
   // native harnesses that expose a picker resolve a catalog; others pass a
@@ -538,15 +542,17 @@ export function useForkRunConfig({
   // pick from the last host, or the source's own model, isn't offered at the destination.
   // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
   const hostCatalogShown = modelCatalog === undefined;
-  // Only Cursor's host catalog is checked here; other harnesses keep the server's carry.
+  // Cursor's and the generic host catalogs (agy, ACP rows) list the ids a launch accepts,
+  // so only they are checked here; other harnesses keep the server's carry.
   const cursorTarget = targetHarness === "cursor-native";
+  const hostCatalogTarget = cursorTarget || hostCatalogHarness !== null;
   // Cursor lists base ids, so a variant the source launched is offered when its base is.
   const catalogOffers = (id: string) =>
-    modelOptions.some((m) => m.id === id || m.id === cursorBaseModelId(id));
+    modelOptions.some((m) => m.id === id || (cursorTarget && m.id === cursorBaseModelId(id)));
   const catalogLacks = (id: string | null | undefined) =>
     catalogSettled && !!id && !catalogOffers(id);
   const carriesSourceModelAcross =
-    cursorTarget &&
+    hostCatalogTarget &&
     !modelCatalog?.keepsSourceModel &&
     !remembered &&
     sameFamilyAsSource &&
@@ -556,13 +562,13 @@ export function useForkRunConfig({
   const sourceModelOffHost = carriesSourceModelAcross && catalogLacks(sourceSession?.modelOverride);
   const reseededToDefault =
     model === MODEL_SELECT_DEFAULT &&
-    ((cursorTarget && hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
+    ((hostCatalogTarget && hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
   // Until the catalog settles, a submit can't tell Default from the model it would copy.
   const modelPending =
     showModel &&
     !touched.model &&
     !catalogSettled &&
-    ((cursorTarget && hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
+    ((hostCatalogTarget && hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
   useEffect(() => {
     onModelPendingChange?.(modelPending);
   }, [modelPending, onModelPendingChange]);
@@ -587,9 +593,10 @@ export function useForkRunConfig({
   // (e.g. after switching hosts). Once that catalog has resolved, fall back to
   // the explicit Default rather than letting the source model be inherited.
   useEffect(() => {
-    if (!cursorTarget || !touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT) return;
+    if (!hostCatalogTarget || !touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT)
+      return;
     if (!modelOptions.some((m) => m.id === model)) setModel(MODEL_SELECT_DEFAULT);
-  }, [cursorTarget, touched.model, modelsLoading, model, modelOptions]);
+  }, [hostCatalogTarget, touched.model, modelsLoading, model, modelOptions]);
 
   // Report the ready-to-send value on every change. Each field is included
   // ONLY when its control was touched (see `touched` above); an untouched
@@ -1226,11 +1233,11 @@ function SupportedForkSessionForm({
   // this so the user sees the actual agent they're keeping. The source's YAML
   // name (e.g. "claude-native-ui") maps to a display name (e.g. "Claude Code")
   // via the built-in catalog; fall back to the raw name while it loads.
+  const sourceAgentEntry = (agents ?? []).find(
+    (a) => a.id === sourceAgent?.id || a.name === sourceAgentName || a.name === sourceAgentBaseName,
+  );
   const sourceAgentDisplay =
-    (agents ?? []).find(
-      (a) =>
-        a.id === sourceAgent?.id || a.name === sourceAgentName || a.name === sourceAgentBaseName,
-    )?.display_name ??
+    sourceAgentEntry?.display_name ??
     sourceAgentBaseName ??
     sourceAgentName ??
     "the original agent";
@@ -1282,20 +1289,32 @@ function SupportedForkSessionForm({
   // The agent the fork will bind: the switched-to target, else the source's
   // own agent. Its harness drives the run-config section (shown only for a
   // native target) and whether the pickers seed from the source.
-  const targetAgent = useMemo<Pick<AvailableAgent, "name" | "harness"> | null>(() => {
+  const targetAgent = useMemo<Pick<
+    AvailableAgent,
+    "name" | "harness" | "acpModelPicker"
+  > | null>(() => {
     if (switching) return switchableAgents.find((a) => a.id === agentChoice) ?? null;
-    if (sourceAgent) return { name: sourceAgent.name, harness: sourceAgent.harness ?? null };
+    if (sourceAgent) {
+      return {
+        name: sourceAgent.name,
+        harness: sourceAgent.harness ?? null,
+        acpModelPicker: sourceAgentEntry?.acpModelPicker,
+      };
+    }
     return null;
-  }, [switching, switchableAgents, agentChoice, sourceAgent]);
+  }, [switching, switchableAgents, agentChoice, sourceAgent, sourceAgentEntry]);
+  // Native agy and model-capable ACP rows list the host's catalog, as in New Chat.
+  const hostCatalogHarness = hostCatalogModelHarness(targetAgent);
   // Effective target harness key, resolved from the target agent (or the
   // source session's wrapper label when keeping the source's agent — a UI
   // session's bound agent may report a null harness).
   const targetHarness = useMemo(() => {
-    const fromAgent = nativeCodingAgentForAvailableAgent(targetAgent)?.harness;
+    const fromAgent =
+      nativeCodingAgentForAvailableAgent(targetAgent)?.harness ?? hostCatalogHarness;
     if (fromAgent) return fromAgent;
     if (!switching) return nativeCodingAgentForSession(sourceSession)?.harness ?? null;
     return null;
-  }, [targetAgent, switching, sourceSession]);
+  }, [targetAgent, hostCatalogHarness, switching, sourceSession]);
   // The two backend carry rules the pickers must mirror so the displayed value
   // matches what the fork actually does:
   //
@@ -2264,6 +2283,7 @@ function SupportedForkSessionForm({
             key={agentChoice}
             targetHarness={targetHarness}
             targetAgent={targetAgent}
+            hostCatalogHarness={hostCatalogHarness}
             sourceSession={sourceSession}
             sameFamilyAsSource={sameFamilyAsSource}
             sameAgentAsSource={sameAgentAsSource}

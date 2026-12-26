@@ -82,4 +82,19 @@ describe("harnessDisplayName", () => {
   ])("labels %s / %s as %s", (harness, name, expected) => {
     expect(harnessDisplayName(harness, name)).toBe(expected);
   });
+
+  it("collects the ACP rows marked model_picker", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      Response.json({
+        data: [
+          { id: "grok", label: "Grok Build", model_picker: true },
+          { id: "jcode", label: "Jcode" },
+        ],
+      }),
+    );
+
+    const catalog = await fetchHarnessCatalog();
+
+    expect(catalog.modelPickerHarnesses).toEqual(new Set(["grok"]));
+  });
 });

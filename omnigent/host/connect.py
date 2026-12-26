@@ -5481,6 +5481,45 @@ class HostProcess:
         if harness == "cursor-native":
             return await self._cursor_model_options_result(frame.request_id, with_source)
 
+        if harness in ("antigravity-native", "antigravity-acp"):
+            # agy accepts only its own catalog ids, so agy itself is asked (see models.py).
+            # Its ACP row resolves the same credentials, so it shares the catalog.
+            try:
+                from omnigent.harnesses.antigravity_native.models import agy_model_options
+
+                agy_models = await asyncio.to_thread(agy_model_options)
+            except Exception:  # no catalog, never a crash
+                _logger.warning("Antigravity model catalog unavailable", exc_info=True)
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="failed to resolve Antigravity model options",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(agy_models),
+            )
+
+        if harness == "grok":
+            # Grok Build owns its login; ``grok models`` lists what the account can run.
+            try:
+                from omnigent.acp_cli_models import grok_model_options
+
+                grok_models = await asyncio.to_thread(grok_model_options)
+            except Exception:  # no catalog, never a crash
+                _logger.warning("Grok Build model catalog unavailable", exc_info=True)
+                return HostModelOptionsResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error="failed to resolve Grok Build model options",
+                )
+            return HostModelOptionsResultFrame(
+                request_id=frame.request_id,
+                status="ok",
+                models=with_source(grok_models),
+            )
+
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog
             # of its own, so the endpoint listing IS the harness truth — the

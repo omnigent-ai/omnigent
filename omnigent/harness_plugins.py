@@ -971,6 +971,12 @@ _BUILTIN_CONTRIBUTION = HarnessContribution(
     },
     model_env_keys={
         "acp": "HARNESS_ACP_MODEL",
+        # Catalog rows that forward a model share the generic ACP wrap's variable.
+        **{
+            name: "HARNESS_ACP_MODEL"
+            for name, row in ACP_CLI_HARNESSES.items()
+            if row.forwards_model
+        },
         "antigravity": "HARNESS_ANTIGRAVITY_MODEL",
         "claude-sdk": "HARNESS_CLAUDE_SDK_MODEL",
         "codex": "HARNESS_CODEX_MODEL",
@@ -1349,6 +1355,8 @@ def harness_catalog() -> list[dict[str, object]]:
     requirements to get the harness ready on a host (install + auth), so the
     web UI can render a "set up this agent" checklist that mirrors
     ``omnigent setup``; the host reports each step's status in its readiness map.
+    ``model_picker: True`` marks builtin ACP CLI rows that take a session model
+    pick (``forwards_model``), so the picker offers the host's model list for them.
     """
     labels = harness_labels()
     capabilities = harness_capabilities()
@@ -1369,6 +1377,9 @@ def harness_catalog() -> list[dict[str, object]]:
             row["capabilities"] = capability.as_dict()
         if ui_setup_steps is not None:
             row["setup_steps"] = [step.as_dict() for step in ui_setup_steps(harness)]
+        acp_cli_row = ACP_CLI_HARNESSES.get(harness)
+        if acp_cli_row is not None and acp_cli_row.forwards_model:
+            row["model_picker"] = True
         rows.append(row)
 
     # Dynamic rows: one per user-configured generic-ACP agent, id ``acp:<slug>``.

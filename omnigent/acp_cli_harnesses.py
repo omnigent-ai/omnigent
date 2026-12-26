@@ -20,9 +20,9 @@ Every row runs through the shared generic wrap
 AcpExecutor` — the same code path a user-configured ``acp:<slug>`` agent uses.
 To promote a new ACP-speaking vendor CLI to a builtin harness, add one row and
 its docs; do not add a new inner module, registry entries, or a per-harness
-spawn-env builder. Rows own their auth and model selection (``OWN_AUTH``): no
-Omnigent credential or model override is wired, so a ``/model`` pick is
-rejected up front rather than silently dropped.
+spawn-env builder. Rows own their auth (``OWN_AUTH``): no Omnigent credential
+is wired. A row that sets ``forwards_model`` receives the session's model pick;
+the others run the vendor's own default model.
 
 The generic ACP spawn env is deny-by-default. Each row declares the variable
 names its CLI needs in ``env_passthrough``. Spec declarations and the host owner's
@@ -61,6 +61,9 @@ class AcpCliHarness:
         for its own auth, e.g. ``("XAI_API_KEY",)``. The ACP spawn env is
         deny-by-default, so a key the row's ``auth_hint`` advertises is
         dropped before the CLI starts unless it is named here.
+    :param forwards_model: Whether the spec's model reaches the CLI. Set it for a
+        CLI that selects models over ACP (``session/set_model``); rows without it
+        run the vendor's own default model.
     """
 
     install: HarnessInstallSpec
@@ -68,6 +71,7 @@ class AcpCliHarness:
     aliases: tuple[str, ...] = ()
     omnigent_mcp: bool = True
     env_passthrough: tuple[str, ...] = ()
+    forwards_model: bool = False
 
     @property
     def label(self) -> str:
@@ -109,6 +113,7 @@ ACP_CLI_HARNESSES: dict[str, AcpCliHarness] = {
         args=("agent", "stdio"),
         aliases=("grok-build",),
         env_passthrough=("XAI_API_KEY",),
+        forwards_model=True,
     ),
     # jcode (https://jcode.sh) drives ``jcode acp``. Ships via a curl
     # installer (not npm) and owns its provider/model config in

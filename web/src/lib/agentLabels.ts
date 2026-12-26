@@ -41,6 +41,8 @@ export interface SetupStepWire {
 interface HarnessCatalogRow {
   id?: string;
   label?: string;
+  // ACP rows whose host lists models and whose session forwards the pick.
+  model_picker?: boolean;
   // Declared capability profile: ``integration_mode`` recognizes the
   // generic-ACP family, ``effort`` names the reasoning-effort ladder, and
   // ``workspace_file_mentions`` marks agents that open "@"-mentioned paths, and
@@ -82,6 +84,8 @@ export interface HarnessCatalog {
   workspaceTrustPreAnsweredHarnesses: ReadonlySet<string>;
   /** native harness → its default Factory role mode, e.g. ``pi-native`` → ``ask``. */
   factoryRoleModes: Readonly<Record<string, string>>;
+  /** ACP ids the server marks ``model_picker`` — see {@link useAcpModelPickerHarnessIds}. */
+  modelPickerHarnesses: ReadonlySet<string>;
 }
 
 /** Pull each row's declared effort family; rows without one are skipped. */
@@ -104,6 +108,7 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
   const acpHarnesses = new Set<string>();
   const fileMentionHarnesses = new Set<string>();
   const workspaceTrustPreAnsweredHarnesses = new Set<string>();
+  const modelPickerHarnesses = new Set<string>();
   for (const row of body.data ?? []) {
     if (typeof row.id !== "string") continue;
     if (typeof row.label === "string") labels[row.id] = row.label;
@@ -111,6 +116,7 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
     if (row.capabilities?.workspace_file_mentions === true) fileMentionHarnesses.add(row.id);
     if (row.capabilities?.workspace_trust_preanswered === true)
       workspaceTrustPreAnsweredHarnesses.add(row.id);
+    if (row.model_picker === true) modelPickerHarnesses.add(row.id);
   }
   // The server keys setup_steps by every spelling (codex-native, opencode, …)
   // so the dialog resolves whatever harness the session declares.
@@ -131,6 +137,7 @@ export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
     fileMentionHarnesses,
     workspaceTrustPreAnsweredHarnesses,
     factoryRoleModes,
+    modelPickerHarnesses,
   };
 }
 
@@ -226,6 +233,16 @@ const NO_ACP_HARNESSES: ReadonlySet<string> = new Set<string>();
  */
 export function useAcpHarnessIds(enabled = true): ReadonlySet<string> {
   return useHarnessCatalog((c) => c.acpHarnesses, NO_ACP_HARNESSES, enabled);
+}
+
+const NO_MODEL_PICKER_HARNESSES: ReadonlySet<string> = new Set<string>();
+
+/**
+ * ACP harness ids whose Models list the host serves and whose session forwards
+ * the pick (catalog ``model_picker``). Empty on servers that predate the key.
+ */
+export function useAcpModelPickerHarnessIds(enabled = true): ReadonlySet<string> {
+  return useHarnessCatalog((c) => c.modelPickerHarnesses, NO_MODEL_PICKER_HARNESSES, enabled);
 }
 
 const NO_FILE_MENTION_HARNESSES: ReadonlySet<string> = new Set<string>();
