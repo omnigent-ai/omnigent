@@ -2981,6 +2981,59 @@ async def test_handle_launch_native_cursor_message_points_at_cursor_installer(
     assert host._runners == {}
 
 
+@pytest.mark.parametrize(
+    ("unusable_reason", "expected"),
+    [
+        (
+            "claude was not found",
+            "harness 'claude-native' is not configured on host 'test-laptop' "
+            "(claude was not found) — run omni setup",
+        ),
+        (None, "harness 'claude-native' is not configured on host 'test-laptop' — run omni setup"),
+    ],
+)
+async def test_handle_launch_refusal_names_why_the_cli_is_unusable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    unusable_reason: str | None,
+    expected: str,
+) -> None:
+    """The refusal says whether the CLI is missing or outdated, so the user knows the fix.
+
+    With no CLI reason (e.g. the CLI is fine but credentials are missing), the
+    message is unchanged.
+    """
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda harness: False)
+    monkeypatch.setattr(
+        "omnigent.host.connect.harness_setup_hint", lambda harness: "run omni setup"
+    )
+    asked: list[str] = []
+
+    def _reason(harness: str) -> str | None:
+        asked.append(harness)
+        return unusable_reason
+
+    monkeypatch.setattr("omnigent.host.connect.harness_cli_unusable_reason", _reason)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_unusable_cli",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="claude-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert result.error == expected
+    assert asked == ["claude-native"]
+    assert host._runners == {}
+
+
 @pytest.mark.parametrize("discovery_pending", [False, True])
 @pytest.mark.parametrize(
     ("harness", "pi_version"),

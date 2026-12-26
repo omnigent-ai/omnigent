@@ -2240,3 +2240,120 @@ def test_missing_harness_cli_lets_a_slow_kimi_through_sub_agent_dispatch(
     assert probe_timeouts == [hi._DEFAULT_CLI_PROBE_TIMEOUT_S]
     # The probe stays inconclusive for callers that need a verified CLI.
     assert hi.harness_cli_installed(hi.KIMI_KEY) is False
+
+
+def _version_probe(output: str, probes: list[list[str]]) -> Callable[..., object]:
+    """Fake ``run_isolated`` whose ``--version`` prints *output*, recording each probe."""
+
+    def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["--version"]:
+            probes.append(argv)
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout=output, stderr="")
+        raise AssertionError(f"unexpected subprocess: {argv!r}")
+
+    return _run
+
+
+def _claude_on_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> hi.HarnessInstallSpec:
+    """Resolve ``claude`` to a real file, so successful probes are cached as in production."""
+    binary = tmp_path / "claude"
+    binary.write_text("")
+    monkeypatch.setattr(hi.shutil, "which", lambda name: str(binary) if name == "claude" else None)
+    spec = hi.required_cli_for_harness("claude-native")
+    assert spec is not None and spec.min_version is not None
+    return spec
+
+
+def test_harness_cli_unusable_reason_names_a_missing_cli(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A launch refusal for an absent CLI says so, instead of only "not configured"."""
+    monkeypatch.setattr(hi.shutil, "which", lambda name: None)
+
+    assert hi.harness_cli_unusable_reason("claude-native") == "claude was not found"
+
+
+def test_harness_cli_unusable_reason_names_an_outdated_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An outdated CLI is named with its version and the supported range, from one probe."""
+    spec = _claude_on_path(tmp_path, monkeypatch)
+    probes: list[list[str]] = []
+    monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
+
+    reason = hi.harness_cli_unusable_reason("claude-native")
+
+    assert reason == f"claude 0.0.1 is outside the supported range >={spec.min_version}"
+    assert len(probes) == 1
+    # The same CLI fails the launch preflight, so the reason matches the refusal.
+    assert hi.missing_harness_cli("claude-native") is spec
+
+
+def test_harness_cli_unusable_reason_names_both_range_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A CLI past its upper bound is named with the full range."""
+    monkeypatch.delenv(hi.OPENCODE_SKIP_VERSION_CHECK_ENV, raising=False)
+    monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        hi, "run_isolated", _version_probe(f"{hi.OPENCODE_MAX_VERSION_EXCLUSIVE}\n", [])
+    )
+
+    assert hi.harness_cli_unusable_reason("opencode-native") == (
+        f"opencode {hi.OPENCODE_MAX_VERSION_EXCLUSIVE} is outside the supported range "
+        f">={hi.OPENCODE_MIN_VERSION}, <{hi.OPENCODE_MAX_VERSION_EXCLUSIVE}"
+    )
+
+
+def test_harness_cli_unusable_reason_names_unparseable_version_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI whose ``--version`` prints no version is named as such."""
+    _claude_on_path(tmp_path, monkeypatch)
+    monkeypatch.setattr(hi, "run_isolated", _version_probe("not a version\n", []))
+
+    assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
+
+
+def test_harness_cli_unusable_reason_waits_for_a_hung_cli_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung ``--version`` costs one probe timeout on the refusal path, not two."""
+    _claude_on_path(tmp_path, monkeypatch)
+    probe_timeouts: list[object] = []
+
+    def _hang(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] == ["--version"]:
+            probe_timeouts.append(k.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, k.get("timeout"))
+        raise AssertionError(f"unexpected subprocess: {argv!r}")
+
+    monkeypatch.setattr(hi, "run_isolated", _hang)
+
+    assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
+    assert probe_timeouts == [hi._DEFAULT_CLI_PROBE_TIMEOUT_S]
+
+
+def test_harness_cli_unusable_reason_none_for_a_usable_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A refusal with another cause, such as missing credentials, doesn't blame the CLI."""
+    spec = _claude_on_path(tmp_path, monkeypatch)
+    probes: list[list[str]] = []
+    monkeypatch.setattr(hi, "run_isolated", _version_probe(f"{spec.min_version}\n", probes))
+
+    assert hi.harness_cli_unusable_reason("claude-native") is None
+    assert len(probes) == 1
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "not-a-harness"])
+def test_harness_cli_unusable_reason_none_without_a_required_cli(
+    harness: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A harness that needs no CLI never gets a CLI reason, and nothing is probed."""
+    monkeypatch.setattr(hi.shutil, "which", lambda name: None)
+
+    def _explode(*a: object, **k: object) -> None:
+        raise AssertionError("version probe spawned for a harness without a CLI")
+
+    monkeypatch.setattr(hi, "run_isolated", _explode)
+
+    assert hi.harness_cli_unusable_reason(harness) is None
