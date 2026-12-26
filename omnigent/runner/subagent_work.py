@@ -232,6 +232,11 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param completed_turn_ids: Ids of the confirmed turn ends delivered for this
+        ``completed`` result, newest last, e.g. ``("hook:12:3456",)``. Empty when the
+        report carried none or a prompted turn ended the dispatch.
+    :param resumed_turn: Whether this result came from a turn the child started
+        on its own after an earlier result of the dispatch was delivered.
     """
 
     parent_session_id: str
@@ -253,6 +258,8 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    completed_turn_ids: tuple[str, ...] = ()
+    resumed_turn: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -310,6 +317,11 @@ _drained_delivered_subagent_children: set[str] = set()
 # surviving child's confirmed completion can still correct the parent under the
 # same dispatch. Confirmed aborts are not kept; a new send or teardown clears it.
 _provisional_cancelled_subagent_work: dict[str, _SubagentWorkEntry] = {}
+# Drained completions with a known turn id, kept without their output so a later
+# turn the child starts on its own still reaches the parent under the same dispatch.
+_drained_completed_subagent_work: dict[str, _SubagentWorkEntry] = {}
+# Enough recent turn ids per dispatch to recognize a delayed replay of one.
+_MAX_COMPLETED_TURN_IDS = 16
 # Parents whose restart-recovery scan completed in this process, plus a
 # per-parent lock so an init racing a sys_read_inbox drain cannot run two
 # scans that both pass the registry check and queue one result twice.
@@ -431,6 +443,7 @@ def register_subagent_work(
     )
     _drained_delivered_subagent_children.discard(child_session_id)
     _provisional_cancelled_subagent_work.pop(child_session_id, None)
+    _drained_completed_subagent_work.pop(child_session_id, None)
     _subagent_work_by_child[child_session_id] = entry
     _subagent_work_by_parent.setdefault(parent_session_id, set()).add(child_session_id)
     return entry
@@ -697,6 +710,12 @@ def unregister_subagent_work(
             _provisional_cancelled_subagent_work[child_session_id] = entry
         else:
             _provisional_cancelled_subagent_work.pop(child_session_id, None)
+        if entry.status == "completed" and entry.completed_turn_ids:
+            _drained_completed_subagent_work[child_session_id] = dataclasses.replace(
+                entry, output=None
+            )
+        else:
+            _drained_completed_subagent_work.pop(child_session_id, None)
     _subagent_work_by_child.pop(child_session_id, None)
     _in_flight_send_locks.pop(child_session_id, None)
     children = _subagent_work_by_parent.get(entry.parent_session_id)
@@ -737,18 +756,20 @@ def unregister_subagent_work_for_session(session_id: str) -> None:
         note_subagent_child_turn_settled(child_id)
     _drained_delivered_subagent_children.discard(session_id)
     _provisional_cancelled_subagent_work.pop(session_id, None)
+    _drained_completed_subagent_work.pop(session_id, None)
     _in_flight_send_locks.pop(session_id, None)
     for child_id in list(_subagent_work_by_parent.get(session_id, set())):
         _subagent_work_by_child.pop(child_id, None)
         _drained_delivered_subagent_children.discard(child_id)
         _provisional_cancelled_subagent_work.pop(child_id, None)
         _in_flight_send_locks.pop(child_id, None)
-    # Drained optimistic cancellations are retained keyed by child id, outside the
-    # parent-child index, so clear this parent's retained records too: a late
-    # completion then acknowledges as delivered instead of re-registering work.
-    for child_id, provisional in list(_provisional_cancelled_subagent_work.items()):
-        if provisional.parent_session_id == session_id:
-            _provisional_cancelled_subagent_work.pop(child_id, None)
+    # Drained records are retained keyed by child id, outside the parent-child
+    # index, so clear this parent's retained records too: a late completion then
+    # acknowledges as delivered instead of re-registering work.
+    for retained in (_provisional_cancelled_subagent_work, _drained_completed_subagent_work):
+        for child_id, drained in list(retained.items()):
+            if drained.parent_session_id == session_id:
+                retained.pop(child_id, None)
     _subagent_work_by_parent.pop(session_id, None)
 
 
@@ -1017,6 +1038,8 @@ def mark_subagent_work_terminal(
     only_if_work_id: str | None = None,
     confirmed_completion: bool = False,
     confirmed_cancellation: bool = False,
+    turn_id: str | None = None,
+    unprompted_turn: bool = False,
 ) -> _SubagentDeliveryAck:
     """
     Mark a sub-agent dispatch terminal and notify the parent inbox.
@@ -1048,6 +1071,13 @@ def mark_subagent_work_terminal(
         confirmed kill. It marks the dispatch's cancellation final (including
         a delivered or drained provisional entry) so a late survivor
         completion can no longer correct it.
+    :param turn_id: Stable id of the turn end a confirmed completion reports,
+        e.g. ``"hook:12:3456"``. Recorded so a replay of that turn is not redelivered.
+    :param unprompted_turn: Whether the confirmed completion ended a turn the
+        child started on its own, without a new prompt. Such a turn after an
+        already-delivered completion is the dispatch's newer result and is
+        delivered under the same ``work_id``. A later prompted turn ends that,
+        since the turns it resumes belong to whoever prompted it.
     :returns: Delivery acknowledgement for this terminal report.
     :raises ValueError: If ``status`` is not terminal.
     """
@@ -1056,6 +1086,7 @@ def mark_subagent_work_terminal(
     # outcome, and a confirmed kill makes the abort final.
     corrects_cancellation = confirmed_completion and status == "completed"
     confirms_cancellation = confirmed_cancellation and status == "cancelled"
+    confirmed_turn_id = turn_id if corrects_cancellation else None
     if status not in _SUBAGENT_TERMINAL_STATUSES:
         raise ValueError(
             f"sub-agent terminal status must be one of "
@@ -1074,7 +1105,18 @@ def mark_subagent_work_terminal(
                 # alone blocks a late survivor correction, so drop the retained entry.
                 _provisional_cancelled_subagent_work.pop(child_session_id, None)
             elif corrects_cancellation:
-                return _deliver_corrected_completion(provisional, output)
+                return _deliver_corrected_completion(provisional, output, confirmed_turn_id)
+        drained = _drained_completed_subagent_work.get(child_session_id)
+        if (
+            drained is not None
+            and (only_if_work_id is None or drained.work_id == only_if_work_id)
+            and corrects_cancellation
+            and _ends_later_turn(drained, turn_id)
+        ):
+            if unprompted_turn and turn_id is not None:
+                return _redeliver_completion(drained, output, turn_id, resumed_turn=True)
+            # Turns another prompt started, and the turns they resume, are not this dispatch's.
+            _drained_completed_subagent_work.pop(child_session_id, None)
         if child_session_id in _drained_delivered_subagent_children:
             return _SubagentDeliveryAck(
                 entry=None,
@@ -1111,7 +1153,7 @@ def mark_subagent_work_terminal(
         ):
             # The child survived an optimistic cancellation and finished; its
             # confirmed completion corrects the already-delivered record.
-            return _deliver_corrected_completion(entry, output)
+            return _deliver_corrected_completion(entry, output, confirmed_turn_id)
         # ``failed`` outranks ``completed``: a quiescence-derived ``completed``
         # (the watcher's ``idle`` edge) can be recorded — and delivered — before
         # the turn's real ``failed`` edge lands. The failure must replace it and
@@ -1123,6 +1165,7 @@ def mark_subagent_work_terminal(
             entry.status = status
             entry.output = output
             entry.completed_at = time.time()
+            entry.completed_turn_ids = ()
             entry.delivered = False
             return _deliver_subagent_completion(entry)
         # A child-reported terminal state supersedes the reaper's provisional failure.
@@ -1130,10 +1173,22 @@ def mark_subagent_work_terminal(
             entry.status = status
             entry.output = output
             entry.completed_at = time.time()
+            entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
             entry.delivered = False
             entry.launch_timed_out = False
             return _deliver_subagent_completion(entry)
         if entry.delivered:
+            if corrects_cancellation and _ends_later_turn(entry, turn_id):
+                if not unprompted_turn or turn_id is None:
+                    entry.completed_turn_ids = ()
+                else:
+                    entry.output = output
+                    entry.completed_at = time.time()
+                    entry.corrected_status = None
+                    entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, turn_id)
+                    entry.resumed_turn = True
+                    entry.delivered = False
+                    return _deliver_subagent_completion(entry)
             return _SubagentDeliveryAck(
                 entry=entry,
                 delivered=True,
@@ -1156,43 +1211,95 @@ def mark_subagent_work_terminal(
             entry.status = status
             entry.output = output
             entry.completed_at = time.time()
+            entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
         return _deliver_subagent_completion(entry)
     entry.status = status
     entry.output = output
     entry.completed_at = time.time()
+    entry.completed_turn_ids = _with_turn_id(entry.completed_turn_ids, confirmed_turn_id)
     if confirms_cancellation:
         entry.cancellation_confirmed = True
     return _deliver_subagent_completion(entry)
 
 
+def _ends_later_turn(entry: _SubagentWorkEntry, turn_id: str | None) -> bool:
+    """Whether a confirmed completion ended a turn other than those already delivered."""
+    return (
+        entry.status == "completed"
+        and bool(entry.completed_turn_ids)
+        and turn_id not in entry.completed_turn_ids
+    )
+
+
+def _latest_turn_id(entry: _SubagentWorkEntry) -> str | None:
+    """Id of the turn end whose result this entry last delivered, if known."""
+    return entry.completed_turn_ids[-1] if entry.completed_turn_ids else None
+
+
+def _with_turn_id(turn_ids: tuple[str, ...], turn_id: str | None) -> tuple[str, ...]:
+    """Append a delivered turn id, keeping the newest few; ``None`` clears the history."""
+    if turn_id is None:
+        return ()
+    return (*turn_ids, turn_id)[-_MAX_COMPLETED_TURN_IDS:]
+
+
 def _deliver_corrected_completion(
-    cancelled_entry: _SubagentWorkEntry, output: str | None
+    cancelled_entry: _SubagentWorkEntry, output: str | None, turn_id: str | None
 ) -> _SubagentDeliveryAck:
     """
     Overturn an optimistic cancellation with the child's confirmed completion.
 
-    Re-registers the dispatch under its original ``work_id`` (clearing the
-    drained-delivery and provisional-cancel tombstones) and delivers the real
-    result, noting the cancellation it superseded so the parent-readable line
-    can explain the correction.
+    Delivers the real result under the original ``work_id``, noting the
+    cancellation it superseded so the parent-readable line can explain the
+    correction.
 
     :param cancelled_entry: The provisional-cancelled entry being corrected.
     :param output: The surviving child's confirmed completion output.
+    :param turn_id: Stable id of the turn end the completion reports.
     :returns: Delivery acknowledgement for the corrected completion.
     """
+    return _redeliver_completion(
+        cancelled_entry, output, turn_id, corrected_status=cancelled_entry.status
+    )
+
+
+def _redeliver_completion(
+    previous: _SubagentWorkEntry,
+    output: str | None,
+    turn_id: str | None,
+    *,
+    corrected_status: str | None = None,
+    resumed_turn: bool = False,
+) -> _SubagentDeliveryAck:
+    """
+    Deliver a newer completion for an already-delivered dispatch.
+
+    Re-registers the dispatch under its original ``work_id``, clearing the
+    drained-delivery and provisional-cancel tombstones, so the server's
+    delivery receipt still matches it.
+
+    :param previous: The delivered entry, live or retained after a drain.
+    :param output: The child's confirmed completion output.
+    :param turn_id: Stable id of the turn end the completion reports.
+    :param corrected_status: Superseded status to report, e.g. ``"cancelled"``.
+    :param resumed_turn: Whether the completion ended a turn the child resumed on its own.
+    :returns: Delivery acknowledgement for the newer completion.
+    """
     entry = register_subagent_work(
-        parent_session_id=cancelled_entry.parent_session_id,
-        child_session_id=cancelled_entry.child_session_id,
-        agent=cancelled_entry.agent,
-        title=cancelled_entry.title,
-        wrapper_label=cancelled_entry.wrapper_label,
-        created_by=cancelled_entry.created_by,
-        work_id=cancelled_entry.work_id,
+        parent_session_id=previous.parent_session_id,
+        child_session_id=previous.child_session_id,
+        agent=previous.agent,
+        title=previous.title,
+        wrapper_label=previous.wrapper_label,
+        created_by=previous.created_by,
+        work_id=previous.work_id,
     )
     entry.status = "completed"
     entry.output = output
     entry.completed_at = time.time()
-    entry.corrected_status = cancelled_entry.status
+    entry.corrected_status = corrected_status
+    entry.completed_turn_ids = _with_turn_id(previous.completed_turn_ids, turn_id)
+    entry.resumed_turn = resumed_turn
     return _deliver_subagent_completion(entry)
 
 
@@ -1216,10 +1323,13 @@ def release_evicted_subagent_completion(item: _JsonObject) -> None:
     entry = _subagent_work_by_child.get(child_session_id)
     if entry is None or entry.work_id != work_id or entry.launch_timed_out:
         return
-    # A correction clears ``delivered`` and re-queues its replacement; releasing
-    # then would detach that replacement. Only the delivery that queued the item
-    # may release it.
-    if not entry.delivered or item.get("status") != entry.status:
+    # A correction or resumed turn re-queues a newer result under this dispatch; releasing
+    # for an older item would detach it. Only the delivery that queued the item may release it.
+    if (
+        not entry.delivered
+        or item.get("status") != entry.status
+        or item.get("turn_id") != _latest_turn_id(entry)
+    ):
         return
     # The parent never read this item, so record no drained tombstone; a later report delivers.
     unregister_subagent_work(child_session_id, work_id=work_id, remember_drained_delivery=False)
@@ -1274,6 +1384,9 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
+    turn_id = _latest_turn_id(entry)
+    if turn_id is not None:
+        item["turn_id"] = turn_id
     bounded_put(
         inbox,
         item,

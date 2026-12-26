@@ -6960,7 +6960,12 @@ def create_runner_app(
                 pending=None,
             ),
             source_id=entry.child_session_id,
-            trigger_id=f"subagent:{entry.work_id}:{entry.status}",
+            trigger_id=f"subagent:{entry.work_id}:{entry.status}"
+            + (
+                f":{entry.completed_turn_ids[-1]}"
+                if entry.resumed_turn and entry.completed_turn_ids
+                else ""
+            ),
             created_by=entry.created_by,
             is_rewake=is_rewake,
         )
@@ -7183,6 +7188,8 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        turn_id: str | None = None,
+        unprompted_turn: bool = False,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
@@ -7191,8 +7198,21 @@ def create_runner_app(
             only_if_work_id=only_if_work_id,
             confirmed_completion=confirmed_completion,
             confirmed_cancellation=confirmed_cancellation,
+            turn_id=turn_id,
+            unprompted_turn=unprompted_turn,
         )
         if ack.entry is not None and ack.delivered_now:
+            parent_id = ack.entry.parent_session_id
+            inbox = _session_inboxes.get(parent_id)
+            if (
+                ack.entry.resumed_turn
+                and parent_id not in _active_turns
+                and inbox is not None
+                and inbox.qsize() == 1
+            ):
+                # The parent already read everything before this result, so an
+                # earlier wake still marked pending cannot cover it.
+                _subagent_wake_pending.discard(parent_id)
             _schedule_subagent_wake(ack.entry)
         return ack
 
@@ -10503,6 +10523,17 @@ def create_runner_app(
                     )
                 elif status == "idle":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
+                    completion_id = data.get("completion_id") if isinstance(data, dict) else None
+                    if not isinstance(completion_id, str):
+                        completion_id = None
+                    # Only Claude's forwarder reports ``turn_prompted``; a turn it saw
+                    # Claude resume on its own reports the dispatch's newer result.
+                    unprompted_turn = (
+                        turn_completed is True
+                        and isinstance(data, dict)
+                        and data.get("turn_prompted") is False
+                        and _session_harness_name(conversation_id) == "claude-native"
+                    )
                     # Only a confirmed turn-end (``turn_completed``) may correct an
                     # optimistic grace-timer cancellation; a legacy harness's bare
                     # idle is unconfirmed and must not overturn it.
@@ -10511,6 +10542,8 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
+                        turn_id=completion_id,
+                        unprompted_turn=unprompted_turn,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
