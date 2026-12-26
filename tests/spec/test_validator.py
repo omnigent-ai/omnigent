@@ -481,6 +481,33 @@ def test_omnigent_executor_rejects_missing_harness() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("harness", "value", "error"),
+    [
+        ("codex-native", True, None),
+        ("codex", False, None),
+        ("codex-native", None, None),
+        ("codex-native", "true", "must be a boolean"),
+        ("pi", True, "only supported with harness 'codex' or 'codex-native'"),
+    ],
+)
+def test_omnigent_executor_validates_codex_minimal_config(
+    harness: str, value: object, error: str | None
+) -> None:
+    spec = _minimal_spec(
+        executor=ExecutorSpec(
+            type="omnigent",
+            model="gpt-5-default",
+            config={"harness": harness, "minimal_config": value},
+        ),
+    )
+
+    result = validate(spec)
+
+    messages = [e.message for e in result.errors if e.path == "executor.config.minimal_config"]
+    assert messages == ([] if error is None else [error])
+
+
 def test_omnigent_executor_rejects_unknown_harness() -> None:
     """
     ``omnigent`` executor with a harness not in the allowed set

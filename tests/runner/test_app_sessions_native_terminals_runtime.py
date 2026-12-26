@@ -1746,7 +1746,8 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
     and the ResolvedSpec bundle dir. The launched Codex app-server's
     ``cwd`` must be the worktree. If reverted, ``cwd`` would be the bundle
     dir and the ``cwd == worktree`` assertion fails. A Plan-labelled launch
-    must hand the discovery forwarder the switch to Plan mode.
+    must hand the discovery forwarder the switch to Plan mode, and the spec's
+    ``minimal_config`` must reach the app-server builder.
 
     :param tmp_path: Temporary directory for isolated bridge/workspace state.
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -1963,7 +1964,11 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
             instructions="Be a concise, careful coding assistant.",
             executor=ExecutorSpec(
                 type="omnigent",
-                config={"harness": "codex-native", "model": "gpt-5-default"},
+                config={
+                    "harness": "codex-native",
+                    "model": "gpt-5-default",
+                    "minimal_config": True,
+                },
             ),
             os_env=codex_os_env,
         ),
@@ -2004,6 +2009,7 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
         "mean the session snapshot workspace was ignored."
     )
     assert build_calls[0]["cwd"] != bundle_dir.resolve()  # never the spec-bundle dir
+    assert build_calls[0]["minimal_config"] is True
     assert build_calls[0]["developer_instructions"] == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )

@@ -3593,6 +3593,9 @@ class _CodexAppServerSession:
                 exc,
             )
         brokered_gateway = self._env.get(BROKERED_CODEX_ENV) == "1"
+        minimal_config = (
+            self._signer is not None or brokered_gateway or codex_minimal_config_requested()
+        )
         # Subscription sessions bridge host auth and provider config into the
         # temp home. Brokered sessions use only generated provider config.
         config_source = _codex_home_config_source_from_env(self._home_env_var, self._home_dir_name)
@@ -3635,7 +3638,7 @@ class _CodexAppServerSession:
             _populate_codex_home_config,
             self._codex_home_dir,
             config_source,
-            minimal_config=True if self._signer is not None or brokered_gateway else None,
+            minimal_config=minimal_config,
             keep_model_selection=self._cli_owns_config,
             inject_hooks=router_bridge_dir is not None,
             extend_model_catalog=(
@@ -3676,7 +3679,9 @@ class _CodexAppServerSession:
                 self._codex_home_dir,
                 router_bridge_dir,
                 session_id=codex_router_session_id(self._env),
-                user_hooks_source=config_source / _CODEX_HOOKS_FILENAME,
+                user_hooks_source=(
+                    None if minimal_config else config_source / _CODEX_HOOKS_FILENAME
+                ),
             )
         # Override the CLI's home (CODEX_HOME, or GENIE_HOME for genie) so it
         # stores its data (including conversation history) in a private temp
