@@ -55,6 +55,9 @@ from omnigent.factory.beta.slack_threads import (
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.beta.work_rules_tools import SetWorkRules
+from omnigent.factory.beta.work_rules_tools import get_tool as get_work_rules_tool
+from omnigent.factory.beta.work_rules_tools import set_tool as set_work_rules_tool
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
 from omnigent.factory.memory_layout import (
@@ -89,6 +92,7 @@ class BetaToolCall:
     project: Project
     arguments: dict[str, Any]
     actor: dict[str, str] | None
+    level: int | None = None
 
 
 @dataclass(frozen=True)
@@ -136,6 +140,22 @@ TOOLS: dict[str, BetaTool] = {
         RecordLineStats.model_json_schema(),
         record_tool,
         min_level=LEVEL_EDIT,
+    ),
+    "work_rules_get": BetaTool(
+        "Read work rules and their revision before changing kinds or approvals. "
+        "Needs Viewer access.",
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        get_work_rules_tool,
+    ),
+    "work_rules_set": BetaTool(
+        "Replace kinds and approvals. Only the current Lead may call; the asker is recorded. "
+        "Read work_rules_get first and pass its revision as base_revision. "
+        "Kinds without an id are new; kinds left out are removed. Adding kinds, approvals "
+        "or conditions applies directly. Any other approval change becomes an owner proposal "
+        "and isn't applied. Needs Manager access.",
+        SetWorkRules.model_json_schema(),
+        set_work_rules_tool,
+        min_level=LEVEL_MANAGE,
     ),
     "kpis_get": BetaTool(
         "Read this project's KPI definitions, or a role's with identity_id.",
@@ -275,7 +295,9 @@ class BetaToolProvider:
         if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
-            output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+            output = tool.run(
+                BetaToolCall(runtime, conversation, project, arguments, actor, caller.level)
+            )
         except OmnigentError as exc:
             return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:

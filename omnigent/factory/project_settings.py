@@ -97,6 +97,7 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     KindEdit,
+    RoleWorkRulesEdit,
     WorkRules,
     project_work_rules,
     store_work_rules,
@@ -340,7 +341,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        if isinstance(value, KindEdit):
+        if isinstance(value, (KindEdit, RoleWorkRulesEdit)):
             return value
         return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
@@ -760,7 +761,7 @@ class SqlAlchemyFactorySettingsStore:
             for key, value in checked.items():
                 if key == WORK_RULES_SETTING:
                     if (
-                        isinstance(value, KindEdit)
+                        isinstance(value, (KindEdit, RoleWorkRulesEdit))
                         or (isinstance(value, dict) and value["format"] == 3)
                     ) and not isinstance(expected_config, str):
                         raise OmnigentError(

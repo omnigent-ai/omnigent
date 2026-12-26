@@ -218,3 +218,18 @@ describe("the setup-project skill's closing blocks", () => {
     }
   });
 });
+
+describe("a factory-work-rules-proposal block", () => {
+  it("loads a work rules proposal by id", () => {
+    expect(parseFactoryFence("factory-work-rules-proposal", JSON.stringify({ id: ID }))).toEqual({
+      kind: "work-rules-proposal",
+      proposalId: ID,
+    });
+  });
+  it.each(["{}", "[]", "not json", '{"id":"../other"}', '{"id":42}'])(
+    "keeps invalid input as code: %s",
+    (body) => {
+      expect(parseFactoryFence("factory-work-rules-proposal", body)).toBeNull();
+    },
+  );
+});

@@ -536,3 +536,18 @@ def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
     text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text
+
+
+def test_lead_changes_kinds_and_approvals_with_revision_and_owner_card() -> None:
+    section = _flat(
+        LEAD_SKILL.split("### Changing kinds and approvals\n", 1)[1].split("### The team", 1)[0]
+    )
+    for required in (
+        "omnigent_factory__work_rules_get",
+        "omnigent_factory__work_rules_set",
+        "base_revision",
+        "ask for their yes",
+        "owner's acceptance",
+        "another role or a ticket comment",
+    ):
+        assert required in section

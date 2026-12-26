@@ -255,6 +255,8 @@ DOC_KINDS: dict[str, DocKind] = {
         ),
         ttl_days=30,
     ),
+    "work_rules_proposal": DocKind(code=123, cap=50, key=key_format(ID)),
+    "work_rules_outcome": DocKind(code=124, cap=100, key=key_format(ID), ttl_days=30),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # How a person resolved a mandate proposal, and its text, keyed by its id, so its
     # chat card can still show them once the proposal is gone. Each holds up to a
@@ -366,6 +368,7 @@ EVENT_STREAMS: dict[str, EventStream] = {
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
     "ticket_intakes": EventStream(code=104, ttl_days=30),
+    "work_rules_audit": EventStream(code=105, ttl_days=90),
 }
 
 

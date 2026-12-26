@@ -293,6 +293,7 @@ class McpPolicyAdapter:
                 "slack_thread_reply_record",
                 "line_stats_record",
                 "kpis_set",
+                "work_rules_set",
                 "mandate_propose",
                 "memory_write",
                 "memory_delete",
