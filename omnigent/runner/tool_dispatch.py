@@ -10260,6 +10260,8 @@ async def _execute_os_env_tool(
                     "int | None",
                     lv if (lv := args.get("limit")) is not None else _DEFAULT_READ_LIMIT,
                 ),
+                documents=True,
+                sheet=cast("str | None", args.get("sheet")),
             )
         elif tool_name == SysOsWriteTool.name():
             _path = cast("str", args.get("path", ""))
