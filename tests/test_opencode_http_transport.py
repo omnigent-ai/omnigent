@@ -7,15 +7,24 @@ opencode-native HTTP/SSE wire surface stays covered without a live server.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from omnigent.harnesses.opencode_native.bridge import (
+    OpenCodeNativeBridgeState,
+    read_bridge_state,
+    write_bridge_state,
+)
 from omnigent.harnesses.opencode_native.http_transport import (
     OpenCodeHttpTransport,
     build_prompt_payload,
 )
+from omnigent.native import native_bridge_common
 from omnigent.native.native_server_transport import (
     NativeLaunchConfig,
     NativePrompt,
@@ -226,3 +235,51 @@ async def test_no_connection_coordinates_raises() -> None:
     # No factory / server / bridge_dir → the client builder fails loud.
     with pytest.raises(RuntimeError):
         await OpenCodeHttpTransport().abort("ses_1")
+
+
+async def test_cancelled_model_switch_finishes_its_cache_write_before_returning(
+    tmp_path: Path,
+) -> None:
+    """A cancelled turn waits for its model-cache write, so a later switch isn't overwritten."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_1"
+        ),
+    )
+    client = _FakeClient()
+    transport = OpenCodeHttpTransport(bridge_dir=bridge_dir, client_factory=lambda: client)
+    holding, release = threading.Event(), threading.Event()
+
+    def _hold_bridge_lock() -> None:
+        with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+            holding.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=_hold_bridge_lock)
+    holder.start()
+    assert holding.wait(5)
+    turn = asyncio.create_task(
+        transport.send_prompt("ses_1", NativePrompt(text="a", model="acme/model-a"))
+    )
+    while not any(call[0] == "set_model" for call in client.calls):
+        await asyncio.sleep(0.01)
+    turn.cancel()
+    await asyncio.sleep(0.2)
+    assert not turn.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await turn
+    holder.join(5)
+    state = read_bridge_state(bridge_dir)
+    assert state is not None and state.last_applied_model == "acme/model-a"
+
+    await transport.send_prompt("ses_1", NativePrompt(text="b", model="acme/model-b"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None and state.last_applied_model == "acme/model-b"
+    assert [call[1] for call in client.calls if call[0] == "set_model"] == [
+        ("ses_1", "acme", "model-a"),
+        ("ses_1", "acme", "model-b"),
+    ]

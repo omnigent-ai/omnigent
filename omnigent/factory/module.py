@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
@@ -49,6 +49,7 @@ from omnigent.factory.work_rules import (
     KindEdit,
     WorkRules,
     project_work_rules,
+    reject_legacy_work_rules_edit,
     software_template,
     work_rules_fingerprint,
 )
@@ -103,6 +104,13 @@ class FactorySettingsChange(BaseModel):
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
 
+    @field_validator("work_rules", mode="before")
+    @classmethod
+    def _current_rules_editor(cls, value: object) -> object:
+        # Deprecated format-2 editor reload response; remove in 0.30.0.
+        reject_legacy_work_rules_edit(value)
+        return value
+
 
 def settings_view(
     snapshot: FactorySettingsSnapshot,
@@ -129,7 +137,7 @@ def settings_view(
         "stages": stages.view(),
         "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "review_stage": reviewed.id if reviewed is not None else None,
-        "work_rules": rules.document(),
+        "work_rules": rules.api_document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
@@ -140,9 +148,11 @@ def settings_view(
     if caller.is_owner and isinstance(rules, WorkRules):
         view["approval_limits"] = {
             "ordinary": MAX_APPROVALS,
+            "confirmation_id": OWNER_CONFIRMATION_KEY,
+            # Deprecated response alias; remove in 0.30.0.
             "confirmation_key": OWNER_CONFIRMATION_KEY,
         }
-        view["software_template"] = software_template().document()
+        view["software_template"] = software_template(settings).api_document()
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner or caller.level >= LEVEL_MANAGE:
@@ -496,8 +506,11 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.session_defaults import create_session_defaults_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import create_updates_router
+    from omnigent.factory.ticket_updates import create_updates_router, install_settings_dispatch
 
+    if app.state.factory is not None:
+        # The process's one settings listener, registered once here rather than per socket.
+        install_settings_dispatch(app.state)
     if app.state.factory is not None and app.state.factory.may_be_enabled():
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])

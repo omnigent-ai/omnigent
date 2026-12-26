@@ -152,6 +152,10 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
     flat = _flat(text)
     for required in (
+        "Before raising, repeating or relaying a merge ask, check the pull request's live state",
+        "If it has merged and the ask only requests that merge, remove needs-human "
+        "and continue the ticket's own steps",
+        "if the ask holds anything else, leave needs-human for the person",
         "Ask right away whenever you can't go on without a person acting",
         "a write a permission check refused",
         "a sign-off or label only a person can set",
@@ -295,6 +299,15 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
         assert "The Lead files each shared entry under the suggested /project/ layout:" in found
         assert "Other roles name the folder when suggesting a memory to the Lead." in found
         assert "human_area_experts" in found and "decisions" in found
+        for evidence_instruction in (
+            "`sys_files_upload`",
+            "`factory_project_id` and `factory_ticket_id`",
+            "paste its returned markdown into the ticket",
+            'never use a local path or say it is "in my chat"',
+            "`omnigent_factory__file_view`",
+            "file id from the attachment link",
+        ):
+            assert evidence_instruction in _flat(found)
         return found
 
     # The guidance comes last, after the session's own identity block. Anything the
@@ -417,8 +430,7 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
-    assert "edit-shared session cannot create independent helper sessions" in text
-    assert "including with `same_host`" in text
+    assert "edit-shared" not in text
     assert "use supported native subagents within existing authority" in text
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
@@ -458,16 +470,19 @@ LINKED_TEXT = home_space_section("project-overview")
 LEAD = SimpleNamespace(id=LEAD_IDENTITY_UUID, is_lead=True)
 
 
-def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> None:
+def test_the_lead_gets_the_offer_only_with_spaces_on() -> None:
     base = for_session(LEAD, router_id=None)
     assert HOME_SPACE_HEADING not in base
-    assert for_session(LEAD, router_id=None, spaces_on=False, project_shared=False) == base
-    assert for_session(LEAD, router_id=None, spaces_on=True, project_shared=True) == base
-    offered = for_session(LEAD, router_id=None, spaces_on=True, project_shared=False)
+    assert for_session(LEAD, router_id=None, spaces_on=False) == base
+    offered = for_session(LEAD, router_id=None, spaces_on=True)
     assert offered == f"{LEAD_SKILL}\n\n{OFFERED_TEXT}\n\n{DEFAULT_HELPERS}"
     # What the Lead must do, checked apart from the helper that writes it.
     for rule in (
         "`sys_space_list` before creating one",
+        "On an unshared project",
+        "On a shared project, listing is owner-private",
+        "create a new Home candidate with `sys_space_create`",
+        "`sys_space_describe` on that candidate",
         "`tickets.read`",
         "don't copy ticket data",
         "link it yourself with `omnigent_factory__home_space_set`",
@@ -475,6 +490,10 @@ def test_the_lead_gets_the_offer_only_with_spaces_on_and_no_other_editors() -> N
         "**Home space**",
     ):
         assert rule in offered, rule
+    shared = home_space_section(None, shared=True)
+    assert "`sys_space_create` in this session" in shared
+    assert "Don't reuse or swap in other Spaces found with `sys_space_list`" in shared
+    assert "On an unshared project" not in shared
 
 
 def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
@@ -483,9 +502,12 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
         router_id=None,
         settings={"home_space_id": "project-overview"},
         spaces_on=True,
-        project_shared=False,
     )
     assert linked.startswith(f"{LEAD_SKILL}\n\n{LINKED_TEXT}")
+    shared = home_space_section("project-overview", shared=True)
+    assert "`sys_space_create` in this session" in shared
+    assert "Don't reuse or swap in other Spaces found with `sys_space_list`" in shared
+    assert "another of the owner's published Spaces" not in shared
     assert "`project-overview`" in linked and "Keep it current" in linked
     assert "only when the owner asks or you rebuild the page as a new Space" in linked
     assert "Never delete it" in linked
@@ -500,18 +522,17 @@ def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> Non
         router_id=None,
         settings={"home_space_id": invalid},
         spaces_on=True,
-        project_shared=False,
     )
     assert OFFERED_TEXT in text and "Keep it current" not in text
 
 
 @pytest.mark.parametrize("identity", [None, SimpleNamespace(id="reviewer-id", is_lead=False)])
 def test_only_the_lead_gets_home_space_guidance(identity: SimpleNamespace | None) -> None:
-    text = for_session(identity, router_id=None, spaces_on=True, project_shared=False)
+    text = for_session(identity, router_id=None, spaces_on=True)
     assert HOME_SPACE_HEADING not in text
 
 
 def test_the_router_gets_no_home_space_guidance() -> None:
     router = SimpleNamespace(id="router-id", is_lead=False)
-    text = for_session(router, router_id="router-id", spaces_on=True, project_shared=False)
+    text = for_session(router, router_id="router-id", spaces_on=True)
     assert HOME_SPACE_HEADING not in text
