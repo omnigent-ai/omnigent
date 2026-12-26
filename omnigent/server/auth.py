@@ -31,6 +31,7 @@ import asyncio
 import ipaddress
 import logging
 import os
+import re
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -121,6 +122,37 @@ def delegated_path_allowed(path: str) -> bool:
     """
     for prefix in _DELEGATED_ALLOWED_PREFIXES:
         if path == prefix or path.startswith(prefix + "/"):
+            return True
+    return False
+
+
+# Exact method/path matching prevents the machine-token exception from opening
+# other project routes; route handlers still enforce project-level access.
+_ID_SEGMENT = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,63}"
+_RESERVED_PROJECT_SEGMENTS = frozenset({"order"})
+_MACHINE_FACTORY_ROUTES = (
+    ("GET", re.compile(rf"/v1/projects/({_ID_SEGMENT})")),
+    ("POST", re.compile(rf"/v1/projects/({_ID_SEGMENT})/tickets")),
+    ("POST", re.compile(rf"/v1/projects/({_ID_SEGMENT})/tickets/{_ID_SEGMENT}/comments")),
+)
+
+
+def machine_factory_route_allowed(method: str | None, path: str) -> bool:
+    """Return True if *method* + *path* is an exact Factory intake route.
+
+    Only for machine client-credential tokens (``scope`` claim, no
+    ``grant_id``); the caller checks the token shape. Everything else —
+    other methods on these paths, neighbouring project routes, reserved
+    static project segments such as ``/v1/projects/order``, malformed
+    ids — returns False.
+    """
+    if not isinstance(method, str):
+        return False
+    for route_method, pattern in _MACHINE_FACTORY_ROUTES:
+        if method != route_method:
+            continue
+        match = pattern.fullmatch(path)
+        if match is not None and match.group(1) not in _RESERVED_PROJECT_SEGMENTS:
             return True
     return False
 
@@ -799,7 +831,13 @@ class UnifiedAuthProvider(AuthProvider):
             # user's own CLI/host and the token renews the session JWT it
             # replaced, so it keeps that authority (revocable via ``grant_id``).
             if scope is not None and not delegated_path_allowed(request.url.path):
-                return None
+                # Only machine tokens gain Factory intake access; device grants
+                # retain their existing allowlist.
+                request_scope = request.scope if isinstance(request.scope, dict) else {}
+                if grant_id is not None or not machine_factory_route_allowed(
+                    request_scope.get("method"), request.url.path
+                ):
+                    return None
             return user_id
 
         if self._account_check is None:

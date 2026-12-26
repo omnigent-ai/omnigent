@@ -913,7 +913,7 @@ def test_throttle_gates_ahead_of_the_credential_check(
 # ── _check_cookie: which claims confine a token ───────────────────
 
 
-def _req(path: str, *, bearer: str) -> MagicMock:
+def _req(path: str, *, bearer: str, method: str = "GET") -> MagicMock:
     """Build a minimal mock HTTPConnection carrying a bearer token.
 
     MagicMock is acceptable here: the claim gate reads only
@@ -928,6 +928,7 @@ def _req(path: str, *, bearer: str) -> MagicMock:
     mock.cookies = {}
     mock.headers = {"Authorization": f"Bearer {bearer}"}
     mock.url.path = path
+    mock.scope = {"type": "http", "method": method, "path": path}
     return mock
 
 
@@ -1055,6 +1056,44 @@ def test_scope_token_allowed_on_allowlisted_path() -> None:
     )
 
 
+def test_machine_token_reaches_only_exact_factory_intake_routes() -> None:
+    """Machine tokens (scope, no grant_id) get the 3 intake routes, no more.
+
+    Device-grant tokens (scope AND grant_id) get none of them: they act for
+    a human who never consented to Factory access.
+    """
+    provider = _make_oidc_provider()
+    project = "/v1/projects/0123456789abcdef0123456789abcdef"
+    ticket = project + "/tickets/0123456789abcdef0123456789abcdef"
+    allowed = [
+        ("GET", project),
+        ("POST", project + "/tickets"),
+        ("POST", ticket + "/comments"),
+    ]
+    denied = [
+        ("GET", "/v1/projects"),
+        ("POST", "/v1/projects"),
+        ("GET", "/v1/projects/order"),
+        ("PUT", "/v1/projects/order"),
+        ("POST", "/v1/projects/order/tickets"),
+        ("PATCH", project),
+        ("DELETE", project),
+        ("GET", project + "/tickets"),
+        ("GET", ticket),
+        ("PATCH", ticket),
+        ("POST", ticket + "/sign-offs"),
+        ("GET", project + "/factory"),
+    ]
+    for method, path in allowed:
+        req = _req(path, bearer=_machine_token(), method=method)
+        assert provider._check_cookie(req) == _MACHINE_SUB, (method, path)
+        req = _req(path, bearer=_device_grant_token(), method=method)
+        assert provider._check_cookie(req) is None, (method, path)
+    for method, path in denied:
+        req = _req(path, bearer=_machine_token(), method=method)
+        assert provider._check_cookie(req) is None, (method, path)
+
+
 def test_scope_token_rejected_on_non_allowlisted_path() -> None:
     """The same token is refused everywhere off the allowlist."""
     provider = _make_oidc_provider()
@@ -1133,3 +1172,49 @@ def test_expired_scope_token_rejected() -> None:
     }
     token = jwt.encode(payload, _COOKIE_SECRET, algorithm="HS256")
     assert provider._check_cookie(_req("/v1/sessions", bearer=token)) is None
+
+
+def test_machine_factory_route_census_matches_only_intended_routes(
+    tmp_path: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every mounted server route is checked against the machine Factory allowlist."""
+    import re
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from omnigent.server.app import create_app
+    from omnigent.server.auth import machine_factory_route_allowed
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    monkeypatch.setenv("OMNIGENT_FEATURE_FACTORY", "1")
+    root = Path(str(tmp_path))
+    db_uri = f"sqlite:///{root / 'census.db'}"
+    app = create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=LocalArtifactStore(str(root / "artifacts")),
+        agent_cache=SimpleNamespace(get=lambda *a, **k: None),
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+
+    from omnigent.planes.routes import iter_effective_routes
+
+    matched: set[tuple[str, str]] = set()
+    for route in iter_effective_routes(app.routes):
+        path = getattr(route, "path", None) or ""
+        methods = set(getattr(route, "methods", None) or ())
+        sample = re.sub(r"\{[^}]+\}", "abc123", path)
+        for method in methods:
+            if machine_factory_route_allowed(method, sample):
+                matched.add((method, path))
+
+    assert matched == {
+        ("GET", "/v1/projects/{project_id}"),
+        ("POST", "/v1/projects/{project_id}/tickets"),
+        ("POST", "/v1/projects/{project_id}/tickets/{ticket_id}/comments"),
+    }

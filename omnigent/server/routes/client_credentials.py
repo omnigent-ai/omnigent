@@ -65,15 +65,19 @@ machine client there is silently inert rather than a startup failure.
 The minted token reuses the delegated JWT shape
 (:func:`omnigent.server.routes.device_auth.mint_delegated_token`) with the
 ``scope`` claim set and no ``grant_id``: the auth layer confines it to the
-delegated path allowlist and, seeing no ``grant_id``, skips the
-revocation-denylist lookup.
+delegated path allowlist plus the exact Factory intake routes
+(:func:`omnigent.server.auth.machine_factory_route_allowed`, excluding
+reserved static project segments such as ``/v1/projects/order``) and, seeing
+no ``grant_id``, skips the revocation-denylist lookup.
 
 That allowlist is a PATH confinement only. It does NOT limit the token's
 privilege within an allowlisted path: the ``is_admin → LEVEL_OWNER`` override
 inside /v1/sessions keys off the token's identity, so an admin ``sub`` would
-own every tenant's session. The machine ``sub`` must therefore be a distinct,
-non-admin principal — vetted at mount and again on every mint, so promoting it
-to admin later stops new tokens instead of waiting for a restart.
+own every tenant's session, and Factory ticket/comment intake routes still
+require an Editor grant on the target project for the machine principal. The
+machine ``sub`` must therefore be a distinct, non-admin principal — vetted at
+mount and again on every mint, so promoting it to admin later stops new tokens
+instead of waiting for a restart.
 
 See ``designs/CLIENT_CREDENTIALS.md`` for the full design + threat model.
 """
