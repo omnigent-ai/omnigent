@@ -7470,9 +7470,9 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
 
     Islo idle pause is memory-preserving: the local host/runner WebSocket
     objects can remain registered until their ping loops time out, even though
-    the VM is already paused and cannot answer new requests. When the durable
-    host-store liveness row is stale, trust it over those in-memory objects,
-    drop the stale entries, and route through the normal managed wake path.
+    the VM is already paused and cannot answer new requests. A provider-confirmed
+    running sandbox with recent transport activity stays connected even when its
+    persisted heartbeat is stale; paused or unresponsive sandboxes can wake.
 
     A local tunnel silent for ``_MANAGED_RESUMABLE_TUNNEL_STALE_S`` counts as
     stale too. For the host tunnel the wait is at least its ping gap
@@ -7505,6 +7505,9 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     )
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
+    host_row_online = host_is_live(host)
+    sandbox_running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    # Backend lookups can yield while a transport recovers.
     host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
     # A healthy host is quiet between its answers to pings, so its tunnel counts as
     # stale only once silent past its ping gap. Runner tunnels ping every 30 s.
@@ -7522,14 +7525,32 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         else None
     )
     runner_tunnel_stale = False
+    runner_idle_s: float | None = None
     if runner_session is not None and tunnel_registry is not None:
         runner_idle_s = tunnel_registry.seconds_since_last_frame(runner_session)
         runner_tunnel_stale = (
             runner_idle_s is not None and runner_idle_s >= _MANAGED_RESUMABLE_TUNNEL_STALE_S
         )
 
-    host_row_online = host_is_live(host)
-    sandbox_running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    live_host_tunnel = host_conn is not None and not host_tunnel_stale
+    live_runner_tunnel = (
+        runner_session is not None
+        and runner_idle_s is not None
+        and runner_idle_s < _MANAGED_RESUMABLE_TUNNEL_STALE_S
+    )
+    if sandbox_running is True and (live_host_tunnel or live_runner_tunnel):
+        if not host_row_online:
+            _logger.info(
+                "Preserving live managed tunnels while persisted host liveness is stale",
+                extra=debug_event(
+                    "managed_wake_skipped_live_tunnel",
+                    session_id=session_id,
+                    live_host_tunnel=live_host_tunnel,
+                    live_runner_tunnel=live_runner_tunnel,
+                ),
+            )
+        return False
+
     if (
         sandbox_running is not False
         and host_row_online
