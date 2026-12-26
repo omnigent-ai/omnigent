@@ -40,6 +40,7 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
     launch_managed_host,
+    new_move_claim,
 )
 from omnigent.server.routes._sessions.orchestration import ensure_runner_connected
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -405,8 +406,8 @@ async def test_runner_only_resolves_a_session_without_a_host(
         assert len(env.provider.host_starts) == 1
 
 
-async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri: str) -> None:
-    """Another start's winning runner binding must not increase the failure streak."""
+async def test_same_host_binding_race_reports_runner_change_with_backoff(db_uri: str) -> None:
+    """A lost runner binding must retain retry backoff when no runner becomes reachable."""
     async with wake_environment(db_uri) as env:
         entered, release = threading.Event(), threading.Event()
         engine = get_or_create_engine(db_uri)
@@ -420,6 +421,7 @@ async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri
                 assert release.wait(10), "binding writer was not released"
 
         event.listen(engine, "before_cursor_execute", pause_binding_write)
+        began = session_wake.wake_clock()
         task = session_wake.start_session_wake(
             env.conv,
             env.state,
@@ -442,8 +444,55 @@ async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri
         assert (current.host_id, current.runner_id) == (env.host_id, "winner-runner")
         assert env.peer.started == []
         assert env.provider.resumed == []
-        assert session_wake.wake_start_failures.get(env.conv.id) is None
-        assert session_wake.wake_due(env.conv.id)
+        failed = session_wake.wake_start_failures.get(env.conv.id)
+        assert failed is not None
+        assert failed[0] == 1 and failed[1] > began
+
+
+async def test_host_move_during_status_query_leaves_previous_host_untouched(db_uri: str) -> None:
+    """A binding read before a status RPC must not authorize recovery on the previous host."""
+    async with wake_environment(db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "old-runner")
+        env.conv = env.session()
+        original = env.provider.host_starts[0].token
+        peer = env.peer
+        peer.status_release = asyncio.Event()
+        task = asyncio.create_task(_start(env, "background", expected_host_id=env.host_id))
+        try:
+            await asyncio.wait_for(peer.status_entered.wait(), 5)
+            env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+            env.hosts.set_offline(env.host_id)
+            peer.status_release.set()
+            assert await asyncio.wait_for(task, 10) == "host_changed"
+        finally:
+            peer.status_release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
+        assert len(env.provider.provisioned_names) == 1
+        assert env.provider.terminated == []
+        assert all(not host.started for host in env.peers)
+        assert env.hosts.resolve_launch_token(env.host_id, original) is not None
+        current = env.session()
+        assert (current.host_id, current.runner_id) == ("b" * 32, "old-runner")
+
+
+async def test_move_claim_reports_runner_change_with_failure_backoff(db_uri: str) -> None:
+    """A pending move must retain the binding and normal retry backoff without starting work."""
+    async with wake_environment(db_uri) as env:
+        claim = new_move_claim()
+        assert env.store.set_runner_id(env.conv.id, claim)
+        began = session_wake.wake_clock()
+        assert await _start(env, "background", expected_host_id=env.host_id) == "runner_changed"
+        failed = session_wake.wake_start_failures.get(env.conv.id)
+        assert failed is not None
+        assert failed[0] == 1 and failed[1] > began
+        current = env.session()
+        assert (current.host_id, current.runner_id) == (env.host_id, claim)
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
 
 
 @pytest.mark.parametrize("checked_host", [False, True], ids=["default", "expected-host"])

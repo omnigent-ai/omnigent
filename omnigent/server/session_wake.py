@@ -21,7 +21,7 @@ _logger = logging.getLogger(__name__)
 class SessionWakeOutcome(StrEnum):
     """The completed wake's action, including starts deliberately left alone.
 
-    RUNNER_CHANGED means another start bound a runner first.
+    RUNNER_CHANGED means another start claimed or bound a runner first.
     """
 
     DEFERRED = "deferred"
@@ -107,6 +107,7 @@ def start_session_wake(
             }
             labels.update(current.labels)
             current = dataclasses.replace(current, labels=labels)
+            checked_host_binding = current if expected_host_id is not None else None
             host_registry = getattr(app_state, "host_registry", None)
             host_conn = (
                 host_registry.get(current.host_id)
@@ -120,6 +121,7 @@ def start_session_wake(
             ):
                 # Relaunch only a runner its host says is gone. One that's alive, signing in,
                 # or not reported on may still be coming, and is never replaced.
+                checked_host_binding = None
                 status = await _query_host_runner_status(
                     host_conn, host_registry, current.runner_id
                 )
@@ -136,7 +138,11 @@ def start_session_wake(
                 runner_only=runner_only,
                 expected_host_id=expected_host_id,
                 on_outcome=report,
-                **({"_checked_host_binding": current} if expected_host_id is not None else {}),
+                **(
+                    {"_checked_host_binding": checked_host_binding}
+                    if checked_host_binding is not None
+                    else {}
+                ),
             )
             started = runner_client is not None
             if started and outcome == SessionWakeOutcome.FAILED:
@@ -146,7 +152,7 @@ def start_session_wake(
                 return SessionWakeOutcome.DEFERRED
             outcome = SessionWakeOutcome.FAILED
             _logger.info(failure_message, conv.id, exc_info=True)
-        if outcome in (SessionWakeOutcome.HOST_CHANGED, SessionWakeOutcome.RUNNER_CHANGED) or (
+        if outcome == SessionWakeOutcome.HOST_CHANGED or (
             runner_only and outcome == SessionWakeOutcome.HOST_NOT_READY
         ):
             return outcome

@@ -7644,7 +7644,7 @@ async def ensure_runner_connected(
     :param expected_host_id: Check the host binding up front and at runner bind.
         Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
-    :param _checked_host_binding: Just-checked row from a background start; direct
+    :param _checked_host_binding: Row checked without an intervening status query; direct
         callers leave this unset to read the current binding.
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
         runner is reachable and none is wakeable; ``conv`` is re-read after
