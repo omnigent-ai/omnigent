@@ -844,10 +844,13 @@ def firing_host_row_scope(host_id: str | None, host: Any) -> Iterator[None]:
     if host is None:
         yield
         return
-    token = _FIRING_HOST_ROW.set(FiringHostRow(host_id, host))
+    routed = FiringHostRow(host_id, host)
+    token = _FIRING_HOST_ROW.set(routed)
     try:
         yield
     finally:
+        # Tasks created in the scope copied the context and still hold *routed*.
+        routed.valid = False
         _FIRING_HOST_ROW.reset(token)
 
 

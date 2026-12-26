@@ -3721,6 +3721,46 @@ async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_
     assert hosts.reads == 1
 
 
+async def test_a_managed_sandbox_timer_reads_its_online_host_row_once_per_firing(
+    store, monkeypatch
+) -> None:
+    """The route read and the sandbox ownership check share one host-row read."""
+    import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server.routes import sessions as session_routes
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    # No input policy applies to this wake.
+    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    task = replace(claimed.task, execution_target="managed_sandbox")
+    sandbox_host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+    sessions = _ExistingConversationStore(_timer_session(host_id=sandbox_host_id, labels={}))
+    hosts = FakeHostStore(
+        {
+            sandbox_host_id: _FakeHost(
+                sandbox_host_id,
+                "local",
+                sandbox_provider="modal",
+                sandbox_id="sandbox-1",
+                status="online",
+                updated_at=int(time.time()),
+            )
+        }
+    )
+    registry = FakeHostRegistry(sandbox_hosts={sandbox_host_id})
+    executor = ClaimedRunExecutor(
+        _timer_deps(
+            store,
+            conversation_store=sessions,
+            host_store=hosts,
+            host_registry=registry,
+        )
+    )
+    await executor.fire(task, claimed.lease)
+    # The route read chooses the firing's route; the ownership check reuses that row.
+    assert hosts.reads == 1
+
+
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
 async def test_a_cancel_stops_a_timer_firing_handed_to_another_host(
     store, caplog, cancelled

@@ -7672,6 +7672,8 @@ async def ensure_runner_connected(
         request_driven=request_driven,
         unattended=unattended,
     ):
+        # The wake may have changed the host row a firing read; re-read it.
+        end_firing_host_row_reuse()
         conv = await _reread()
         runner_client = await _get_runner_client(
             session_id,
@@ -7775,6 +7777,8 @@ async def ensure_runner_connected(
             request_driven=request_driven,
             unattended=unattended,
         ):
+            # The relaunch may have changed the host row a firing read; re-read it.
+            end_firing_host_row_reuse()
             conv = await _reread()
             runner_client = await _get_runner_client(
                 session_id,

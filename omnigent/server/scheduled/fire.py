@@ -119,10 +119,12 @@ from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
+    end_firing_host_row_reuse,
     firing_host_row_scope,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
+    read_host_row,
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
     sandbox_route_host_id,
@@ -3569,7 +3571,7 @@ async def _read_host_row(deps: FireDeps, host_id: str) -> Any:
     """Read a host row or record a launch refusal on store failure."""
     assert deps.host_store is not None
     try:
-        return await asyncio.to_thread(deps.host_store.get_host, host_id)
+        return await read_host_row(deps.host_store, host_id)
     except Exception as exc:
         _logger.exception("scheduled fire: could not read sandbox host %s", host_id)
         raise _CannotLaunchScheduledFire(
@@ -3863,6 +3865,8 @@ def _make_reuse_dispatch(deps: FireDeps) -> LaunchDispatch:
                 # The first run's sandbox is still provisioning. Wait for it the way a
                 # user's message does, then read the host and workspace it bound.
                 await _await_settled_managed_launch(launch, conv, deps.conversation_store)
+                # A settled launch can change the host row the route read.
+                end_firing_host_row_reuse()
                 conv = (
                     await asyncio.to_thread(deps.conversation_store.get_conversation, conv.id)
                     or conv
