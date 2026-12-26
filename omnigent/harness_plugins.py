@@ -367,6 +367,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=True,
         interrupt=True,
         streaming=True,
+        # A mid-turn message is typed into the live terminal.
+        steering=True,
         fork_history=_FH.REBUILD,
         shell_tool_name="Bash",
         shell_tool_prompt=_BASH_PROMPT,
@@ -634,6 +636,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         subagents=False,
         interrupt=True,
         streaming=True,
+        # A mid-turn message is written to the CLI's stdin and joins the turn.
+        steering=True,
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,

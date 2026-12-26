@@ -8782,45 +8782,188 @@ def test_find_system_claude_delegates_to_shared_resolver(monkeypatch) -> None:
     assert captured == {"name": "claude", "env_var": "OMNIGENT_CLAUDE_PATH"}
 
 
-def test_claude_sdk_does_not_claim_live_message_queue() -> None:
-    """ClaudeSDKExecutor must not advertise live message queue support.
+_STEER = "steer"
+_ECHO = "echo"
 
-    query() queues a new turn on stdin rather than injecting into the active
-    turn, so returning True from enqueue_session_message caused a permanent
-    one-turn-behind desync (issue #3472). The executor must return False from
-    both methods so the adapter keeps the message buffered and delivers it as
-    a continuation turn after the active turn ends.
+
+def _steering_sdk(turn_scripts: list[list[object]], executor_ref: list, steer_text: str):
+    """Real SDK types; the client replays scripts and plays back mid-turn messages.
+
+    ``_STEER`` sends *steer_text* through the executor mid-stream, and ``_ECHO``
+    replays the CLI's echo of the last message it was sent.
     """
+    from claude_agent_sdk.types import UserMessage
+
+    sdk = _scripted_usage_sdk(turn_scripts)
+    written: list[dict] = []
+    accepted: list[bool] = []
+
+    class ClaudeSDKClient(sdk.ClaudeSDKClient):
+        async def query(self, prompt, session_id="default"):
+            if not isinstance(prompt, str):
+                written.extend([frame async for frame in prompt])
+
+        async def receive_response(self):
+            if not turn_scripts:
+                await asyncio.Event().wait()
+            for message in turn_scripts.pop(0):
+                if message == _STEER:
+                    accepted.append(
+                        await executor_ref[0].enqueue_session_message("default", steer_text)
+                    )
+                elif message == _ECHO:
+                    frame = written[-1]
+                    yield UserMessage(content=frame["message"]["content"], uuid=frame["uuid"])
+                else:
+                    yield message
+
+    sdk.ClaudeSDKClient = ClaudeSDKClient
+    return sdk, written, accepted
+
+
+def _assistant_text(text: str):
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
+
+    return AssistantMessage(content=[TextBlock(text=text)], model="claude-sonnet-4-5")
+
+
+async def _steered_turn(turn_scripts: list[list[object]], steer_text: str = "also say hi"):
+    """Run one turn whose script steers it; return the executor, events, frames and verdicts."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
 
     executor = ClaudeSDKExecutor()
-    assert executor.supports_live_message_queue() is False
+    sdk, written, accepted = _steering_sdk(turn_scripts, [executor], steer_text)
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=sdk):
+        events = [
+            event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+        ]
+    return executor, events, written, accepted
 
 
 @pytest.mark.asyncio
-async def test_enqueue_session_message_returns_false_without_queuing() -> None:
-    """enqueue_session_message must return False and never call query().
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_mid_turn_message_joins_the_running_turn() -> None:
+    """A message the CLI folds into the running turn is written once and the client is kept."""
+    usage = {"input_tokens": 10, "output_tokens": 5}
+    executor, events, written, accepted = await _steered_turn(
+        [[_assistant_text("a"), _STEER, _ECHO, _assistant_text("b"), _sdk_result(usage, 2)]]
+    )
 
-    Calling query() while a turn is active queues a new turn, not an
-    in-turn injection, which produces the desync from issue #3472.
-    """
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    assert accepted == [True]
+    assert len(written) == 1
+    frame = written[0]
+    assert frame["type"] == "user"
+    assert frame["session_id"] == "default"
+    assert frame["message"] == {"role": "user", "content": "also say hi"}
+    assert isinstance(frame["uuid"], str)
+    assert frame["uuid"]
+    turn = next(event for event in events if isinstance(event, TurnComplete))
+    assert turn.response == "ab"
+    state = executor._clients["default"]
+    assert state.unconsumed_injections == set()
+    assert state.turn_active is False
+    # Between turns a message is refused so the runner delivers it as the next turn.
+    assert await executor.enqueue_session_message("default", "later") is False
+    await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_mid_turn_message_run_as_its_own_cli_turn_stays_in_this_turn() -> None:
+    """A message that arrives after the last tool call keeps its reply and usage in this turn."""
+    executor, events, _written, accepted = await _steered_turn(
+        [
+            [
+                _assistant_text("a"),
+                _STEER,
+                _sdk_result({"input_tokens": 10, "output_tokens": 5}, 1),
+            ],
+            [_ECHO, _assistant_text("b"), _sdk_result({"input_tokens": 7, "output_tokens": 3}, 1)],
+        ]
+    )
+
+    assert accepted == [True]
+    turn = next(event for event in events if isinstance(event, TurnComplete))
+    assert turn.response == "ab"
+    assert turn.usage is not None
+    assert (turn.usage["input_tokens"], turn.usage["output_tokens"]) == (17, 8)
+    assert turn.usage["total_tokens"] == 25
+    # The follow-on turn was read here, so the client has nothing left for the next turn.
+    assert executor._clients["default"].unconsumed_injections == set()
+    await executor.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("scripted_sdk_cli")
+async def test_mid_turn_message_the_cli_never_runs_replaces_the_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no echo or follow-on turn, the client is dropped so no late reply leaks."""
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._INJECTED_TURN_START_SECONDS", 0.05)
+    executor, events, _written, accepted = await _steered_turn(
+        [[_assistant_text("a"), _STEER, _sdk_result({"input_tokens": 1, "output_tokens": 1}, 1)]]
+    )
+
+    assert accepted == [True]
+    turn = next(event for event in events if isinstance(event, TurnComplete))
+    assert turn.response == "a"
+    assert "default" not in executor._clients
+    await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_session_message_refuses_without_a_running_query() -> None:
+    """No client, no running query, an interrupted query or a failed write all refuse."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
 
     executor = ClaudeSDKExecutor()
-    query_called = False
+    assert executor.supports_live_message_queue() is True
+    assert await executor.enqueue_session_message("s1", "hello") is False
 
-    class _FakeClient:
-        async def query(self, *args, **kwargs):
-            nonlocal query_called
-            query_called = True
+    client = AsyncMock()
+    state = _ClaudeClientState(client=client, model=None)
+    executor._clients["s1"] = state
+    assert await executor.enqueue_session_message("s1", "hello") is False
 
-    # Inject a fake client state so the session key is known.
-    executor._clients["s1"] = SimpleNamespace(client=_FakeClient())
+    state.turn_active, state.interrupted = True, True
+    assert await executor.enqueue_session_message("s1", "hello") is False
 
-    result = await executor.enqueue_session_message("s1", "hello")
+    state.interrupted = False
+    client.query.side_effect = RuntimeError("stdin closed")
+    assert await executor.enqueue_session_message("s1", "hello") is False
+    assert state.unconsumed_injections == set()
+    client.query.assert_awaited_once()
 
-    assert result is False
-    assert not query_called, "query() must not be called during enqueue"
+
+@pytest.mark.asyncio
+async def test_enqueue_session_message_checks_the_llm_request_policy() -> None:
+    """A message an LLM_REQUEST policy denies is refused, so its next turn reports the denial."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
+
+    executor = ClaudeSDKExecutor()
+    client = AsyncMock()
+    state = _ClaudeClientState(client=client, model=None, turn_active=True)
+    state.llm_request_policy_data = {"model": "m", "messages_count": 1, "tools_count": 2}
+    executor._clients["s1"] = state
+    evaluator = AsyncMock(return_value=SimpleNamespace(action="POLICY_ACTION_DENY"))
+    executor._policy_evaluator = evaluator
+
+    assert await executor.enqueue_session_message("s1", "my SSN is 123-45-6789") is False
+
+    evaluator.assert_awaited_once_with(
+        "PHASE_LLM_REQUEST",
+        {
+            "model": "m",
+            "messages_count": 2,
+            "tools_count": 2,
+            "last_user_message": "my SSN is 123-45-6789",
+        },
+    )
+    client.query.assert_not_awaited()
+
+    evaluator.return_value = SimpleNamespace(action="POLICY_ACTION_ALLOW")
+    assert await executor.enqueue_session_message("s1", "carry on") is True
+    client.query.assert_awaited_once()
 
 
 @pytest.mark.asyncio

@@ -3036,21 +3036,6 @@ class _OneInjectionCtx:
                 {
                     "type": "message",
                     "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": "Status?"},
-                        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
-                    ],
-                }
-            ],
-            False,
-            "Status?",
-            id="message_item_text_and_image",
-        ),
-        pytest.param(
-            [
-                {
-                    "type": "message",
-                    "role": "user",
                     "content": [{"type": "input_text", "text": "older request"}],
                 },
                 {
@@ -3136,14 +3121,6 @@ class _OneInjectionCtx:
                 {"type": "input_file", "filename": "note.txt", "file_data": "aGVsbG8="},
             ],
         ),
-        (
-            [
-                {"type": "input_text", "text": "inspect this"},
-                {"type": "input_file", "filename": "note.txt", "file_data": "aGVsbG8="},
-            ],
-            False,
-            "inspect this",
-        ),
     ],
 )
 async def test_watch_injections_emits_consumed_marker_on_accept(
@@ -3222,6 +3199,26 @@ _OLDER_REQUEST = {
             id="image_only_newest_user",
         ),
         pytest.param(
+            [
+                {"type": "input_text", "text": "inspect this"},
+                {"type": "input_file", "filename": "note.txt", "file_data": "aGVsbG8="},
+            ],
+            id="text_with_file",
+        ),
+        pytest.param(
+            [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Status?"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AA=="},
+                    ],
+                }
+            ],
+            id="message_item_text_and_image",
+        ),
+        pytest.param(
             [_OLDER_REQUEST, {"type": "message", "role": "user"}],
             id="newest_user_without_content",
         ),
@@ -3242,10 +3239,10 @@ _OLDER_REQUEST = {
 async def test_watch_injections_skips_conversation_input_without_newest_user_text(
     injection_input: list[dict[str, Any]],
 ) -> None:
-    """Conversation-shaped input without steerable user text is skipped mid-turn.
+    """Input without steerable user text, or with an attachment, is skipped mid-turn.
 
-    Nothing older is steered in its place and no consumed marker is emitted, so the
-    runner keeps its buffered copy and re-delivers the message as the next turn.
+    Nothing older is steered in its place, no attachment is dropped, and no consumed
+    marker is emitted, so the runner re-delivers the message as the next turn.
     """
     import asyncio as _aio
 

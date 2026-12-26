@@ -9,6 +9,8 @@ drift.
 
 from __future__ import annotations
 
+import pytest
+
 from omnigent import harness_plugins as hp
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
 from omnigent.harness_capabilities import (
@@ -423,6 +425,12 @@ def test_native_startup_additive_instruction_delivery() -> None:
 def test_kiro_native_is_not_delivered() -> None:
     caps = harness_capabilities()
     assert caps["kiro-native"].instruction_delivery is InstructionDelivery.NOT_DELIVERED
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "claude-native"])
+def test_claude_harnesses_declare_steering(harness: str) -> None:
+    """Both Claude harnesses add a message sent mid-turn to the running turn."""
+    assert harness_capabilities()[harness].steering is True
 
 
 def test_opencode_native_declares_v2_session_capabilities() -> None:

@@ -908,9 +908,14 @@ class ExecutorAdapter(HarnessApp):
             if injection is None:
                 # None signals a sentinel or protocol change; bail to avoid spinning.
                 return
+            preserve_content_blocks = executor.preserves_message_content_blocks()
+            if not preserve_content_blocks and _has_non_text_blocks(injection.input):
+                # Steering would drop the attachment; the runner delivers it next turn.
+                _logger.info("leaving an injection with attachments for the next turn")
+                continue
             content = _extract_injection_content(
                 injection.input,
-                preserve_content_blocks=executor.preserves_message_content_blocks(),
+                preserve_content_blocks=preserve_content_blocks,
             )
             if not content:
                 _logger.warning(
@@ -1878,24 +1883,39 @@ def _extract_last_user_message(
     return ""
 
 
+def _newest_user_content(input_value: str | list[dict[str, Any]]) -> Any:
+    """Return the newest user message's content from conversation- or single-turn input."""
+    if not (
+        isinstance(input_value, list) and any(_is_role_keyed_message(item) for item in input_value)
+    ):
+        return input_value
+    newest_user = next(
+        (
+            item
+            for item in reversed(input_value)
+            if _is_role_keyed_message(item) and item.get("role") == "user"
+        ),
+        None,
+    )
+    # A textless newest message must never replay an older user request.
+    return newest_user.get("content") if newest_user is not None else None
+
+
+def _has_non_text_blocks(input_value: str | list[dict[str, Any]]) -> bool:
+    """Whether the newest user input carries a block, such as an image, that is not text."""
+    content = _newest_user_content(input_value)
+    return isinstance(content, list) and any(
+        isinstance(block, dict) and not isinstance(block.get("text"), str) for block in content
+    )
+
+
 def _extract_injection_content(
     input_value: str | list[dict[str, Any]],
     *,
     preserve_content_blocks: bool,
 ) -> str | list[dict[str, Any]]:
     """Extract only the newest user input, preserving blocks for capable executors."""
-    content: Any = input_value
-    if isinstance(input_value, list) and any(_is_role_keyed_message(item) for item in input_value):
-        newest_user = next(
-            (
-                item
-                for item in reversed(input_value)
-                if _is_role_keyed_message(item) and item.get("role") == "user"
-            ),
-            None,
-        )
-        # A textless newest message must never replay an older user request.
-        content = newest_user.get("content") if newest_user is not None else None
+    content = _newest_user_content(input_value)
     if preserve_content_blocks:
         return _normalize_message_content(content, preserve_content_blocks=True)
     if isinstance(content, str):

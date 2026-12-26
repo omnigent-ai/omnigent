@@ -110,6 +110,7 @@ from .executor import (
     ExecutorEvent,
     ExecutorRuntimeConnection,
     ExecutorUsage,
+    InjectionDeliveryAmbiguous,
     LiveMcpHarnessNotRunning,
     LiveMcpReconnectRefused,
     LiveMcpServerStatus,
@@ -518,6 +519,9 @@ _INTERRUPT_TIMEOUT_SECONDS = 1.5
 # but keep waiting — a long-running native tool can legitimately block
 # the stream far longer than any fixed deadline.
 _STREAM_IDLE_WARN_SECONDS = 600.0
+# The CLI starts a turn for a message it did not fold into the one that just
+# ended within about a second; past this, the client is replaced instead.
+_INJECTED_TURN_START_SECONDS = 10.0
 
 # ── Multimodal content block conversion ──────────────────────
 
@@ -1089,6 +1093,11 @@ def _deliver_text_uploads(
     return delivered
 
 
+async def _single_message_iter(frame: _JsonObject) -> AsyncIterator[_JsonObject]:
+    """Yield one prepared stdin frame for the SDK's ``AsyncIterable[dict]`` query path."""
+    yield frame
+
+
 async def _multimodal_message_iter(
     content_blocks: list[_JsonObject],
     *,
@@ -1198,6 +1207,29 @@ def _usage_from_observed_call(
         "context_tokens": _call_context_tokens(last_call_usage),
         "model": model,
     }
+
+
+def _add_turn_usage(
+    earlier: dict[str, Any],  # type: ignore[explicit-any]
+    later: dict[str, Any],  # type: ignore[explicit-any]
+) -> dict[str, Any]:  # type: ignore[explicit-any]
+    """Combine two CLI turns' usage into one Omnigent turn's usage.
+
+    Billing counts add up; ``context_tokens`` and every non-count field come
+    from *later*, the most recent window reading.
+
+    :param earlier: Usage of the CLI turn that ended first.
+    :param later: Usage of the CLI turn that ran a mid-turn message after it.
+    :returns: A new usage dict shaped like ``TurnComplete.usage``.
+    """
+    combined = dict(later)
+    for key, value in earlier.items():
+        if key == "context_tokens" or isinstance(value, bool) or not isinstance(value, int):
+            continue
+        later_value = later.get(key, 0)
+        if isinstance(later_value, int) and not isinstance(later_value, bool):
+            combined[key] = value + later_value
+    return combined
 
 
 def _sandbox_disabled_by_env() -> bool:
@@ -1393,6 +1425,12 @@ class _ClaudeClientState:
     safety_check_retried_ids: set[str] = field(default_factory=set)
     # Why the query was stopped after the safety-check retries ran out.
     safety_check_failure: str | None = None
+    # Whether a query is running that a mid-turn message can join.
+    turn_active: bool = False
+    # UUIDs of mid-turn messages the CLI has not yet echoed back as taken.
+    unconsumed_injections: set[str] = field(default_factory=set)
+    # The running turn's LLM_REQUEST policy input, which a mid-turn message is checked with.
+    llm_request_policy_data: _JsonObject | None = None
 
 
 def _safety_check_error(
@@ -3710,16 +3748,66 @@ class ClaudeSDKExecutor(Executor):
             )
             return False
 
-    async def enqueue_session_message(
-        self,
-        session_key: str,  # noqa: ARG002
-        content: str | Message,  # noqa: ARG002
-    ) -> bool:
-        # query() queues a NEW turn on the SDK's stdin; it does not inject
-        # into the turn already running. Returning False lets the adapter's
-        # buffer hold the message and re-deliver it as a continuation turn
-        # once the active turn ends, preserving in-order delivery.
-        return False
+    async def enqueue_session_message(self, session_key: str, content: str | Message) -> bool:
+        """Write a user message to the running query's stdin.
+
+        The CLI folds it into the running turn at the next tool boundary, or
+        runs it as its own turn right after; ``run_turn`` reads until the CLI
+        echoes it back, so either way its reply stays in the current turn.
+
+        :raises InjectionDeliveryAmbiguous: The write timed out part-way.
+        """
+        state = self._clients.get(session_key)
+        if state is None or not state.turn_active or state.interrupted:
+            return False
+        if not isinstance(content, str) or not content.strip():
+            return False
+        policy_eval = getattr(self, "_policy_evaluator", None)
+        if policy_eval is not None and state.llm_request_policy_data is not None:
+            request_data = state.llm_request_policy_data
+            messages_count = request_data.get("messages_count")
+            verdict = await policy_eval(
+                "PHASE_LLM_REQUEST",
+                {
+                    **request_data,
+                    "messages_count": (messages_count if isinstance(messages_count, int) else 0)
+                    + 1,
+                    "last_user_message": content[:500],
+                },
+            )
+            if verdict.action == "POLICY_ACTION_DENY":
+                # Refused here, the message runs as the next turn, which reports the denial.
+                return False
+            if not state.turn_active or state.interrupted:
+                return False
+        message_uuid = str(uuid.uuid4())
+        frame: _JsonObject = {
+            "type": "user",
+            "uuid": message_uuid,
+            "message": {"role": "user", "content": content},
+            "parent_tool_use_id": None,
+            "session_id": session_key,
+        }
+        # Recorded before the write so a result read meanwhile waits for it.
+        state.unconsumed_injections.add(message_uuid)
+        try:
+            await asyncio.wait_for(
+                state.client.query(_single_message_iter(frame), session_id=session_key),
+                timeout=_QUERY_START_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            raise InjectionDeliveryAmbiguous(
+                f"Claude SDK mid-turn message write timed out for session {session_key}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — a refused write leaves the message buffered
+            state.unconsumed_injections.discard(message_uuid)
+            logger.warning(
+                "Claude SDK mid-turn message write failed for session %s: %s",
+                session_key,
+                exc,
+            )
+            return False
+        return True
 
     @staticmethod
     async def _force_close_client(client: _ClaudeClient) -> None:
@@ -3810,9 +3898,7 @@ class ClaudeSDKExecutor(Executor):
         return True
 
     def supports_live_message_queue(self) -> bool:
-        # The SDK has no API to inject into an active turn; claiming this
-        # capability caused the one-turn-behind desync described in #3472.
-        return False
+        return True
 
     def supports_live_mcp_control(self) -> bool:
         return True
@@ -5107,6 +5193,8 @@ class ClaudeSDKExecutor(Executor):
                 "system_prompt_preview": (system_prompt[:200] if system_prompt else ""),
                 "last_user_message": _last_user_msg,
             }
+            # A mid-turn message is checked against this turn's request.
+            client_state.llm_request_policy_data = _req_data
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
@@ -5152,13 +5240,32 @@ class ClaudeSDKExecutor(Executor):
                 ) from exc
             if client_state is not None:
                 client_state.interruption_marker_pending = False
+                client_state.turn_active = True
             message_stream = client.receive_response()
+            # Usage of CLI turns that already ended, when a mid-turn message ran after them.
+            carried_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+            awaiting_injected_turn = False
             try:
                 while True:
                     next_task = asyncio.ensure_future(anext(message_stream))
                     idle_seconds = 0.0
                     try:
-                        while True:
+                        if awaiting_injected_turn:
+                            awaiting_injected_turn = False
+                            await asyncio.wait({next_task}, timeout=_INJECTED_TURN_START_SECONDS)
+                            if not next_task.done():
+                                # The CLI took the message without echoing it, or lost it;
+                                # the cleanup below replaces the client either way.
+                                next_task.cancel()
+                                with suppress(BaseException):
+                                    await next_task
+                                logger.warning(
+                                    "Claude SDK did not start a turn for a mid-turn message "
+                                    "(session %s); replacing the client.",
+                                    session_key,
+                                )
+                                break
+                        while not next_task.done():
                             done, _ = await asyncio.wait(
                                 {next_task}, timeout=_STREAM_IDLE_WARN_SECONDS
                             )
@@ -5179,7 +5286,23 @@ class ClaudeSDKExecutor(Executor):
                     try:
                         message = next_task.result()
                     except StopAsyncIteration:
-                        break
+                        if (
+                            client_state is None
+                            or not client_state.unconsumed_injections
+                            or client_state.interrupted
+                            or client_state.safety_check_failure is not None
+                            or terminal_error is not None
+                        ):
+                            break
+                        # The CLI runs a message that arrived too late to join the
+                        # turn as its own next turn; keep its reply in this one.
+                        aclose = getattr(message_stream, _ACLOSE_ATTR, None)
+                        if aclose is not None:
+                            await aclose()
+                        message_stream = client.receive_response()
+                        carried_usage = turn_usage
+                        awaiting_injected_turn = True
+                        continue
                     if isinstance(message, _StreamEvent):
                         got_stream_events = True
                         stream_evt = cast(_StreamEventObj, message)
@@ -5366,6 +5489,10 @@ class ClaudeSDKExecutor(Executor):
                         # Tool results come back as UserMessages containing
                         # ToolResultBlocks.  Match each back to its request.
                         user_msg = cast(_UserMessageObj, message)
+                        if client_state is not None:
+                            client_state.unconsumed_injections.discard(
+                                getattr(user_msg, "uuid", None) or ""
+                            )
                         content = user_msg.content
                         if isinstance(content, list):
                             for block in content:
@@ -5517,6 +5644,8 @@ class ClaudeSDKExecutor(Executor):
                                 # observed_model (config model is None when no model is pinned).
                                 "model": observed_model or model,
                             }
+                            if carried_usage is not None:
+                                turn_usage = _add_turn_usage(carried_usage, turn_usage)
 
                     elif isinstance(message, sdk.SystemMessage):
                         system_msg = cast(_SystemMessageObj, message)
@@ -5589,6 +5718,13 @@ class ClaudeSDKExecutor(Executor):
                         else:
                             logger.info("Claude CLI system message: %s", data)
             finally:
+                if client_state is not None:
+                    client_state.turn_active = False
+                    if client_state.unconsumed_injections:
+                        # The CLI would answer a message it still holds as the next
+                        # turn's reply; a fresh client replays history instead.
+                        client_state.unconsumed_injections.clear()
+                        self._evict_client_on_cancel(session_key, expected_client=client)
                 # ``receive_response`` returns an async generator, which
                 # always has ``aclose``; guard anyway for duck-typed test
                 # doubles that implement the iterator protocol without it.
