@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 ROLE_CONTINUATION_SOURCE_LABEL_KEY = "omnigent.role_continuation_source"
 ROLE_PERMISSION_CONFIG_LABEL_KEY = "omnigent.role_permission_config"
 ROLE_PERMISSION_MODE_LABEL_KEY = "omnigent.role_permission_mode"
+# `fresh` when neither the role nor the project chose a mode.
+ROLE_FRESH_UNSET = "unset"
 ROLE_PERMISSION_MODE_LABELS = {
     "claude-native": "omnigent.claude_native.permission_mode",
     "codex-native": "omnigent.codex_native.approval_mode",
@@ -169,16 +171,19 @@ def role_chosen_permission_mode(
     role_changed_at: int | None = None,
 ) -> str | None:
     """Resolve person, role and eligible project choices without requiring an agent spec."""
-    person_fresh = (
-        _applicable_role_permission_mode(harness, person_choice.get("fresh"))
-        if person_choice is not None
-        else None
-    )
+    person_fresh = person_choice.get("fresh") if person_choice is not None else None
+    if person_fresh != ROLE_FRESH_UNSET:
+        person_fresh = _applicable_role_permission_mode(harness, person_fresh)
     if person_fresh is not None:
         assert person_choice is not None
         fresh = role_chosen_permission_mode(harness, role_mode, project_mode)
         person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
-        return person_mode if person_fresh == fresh and person_mode is not None else fresh
+        return (
+            person_mode
+            if (fresh if fresh is not None else ROLE_FRESH_UNSET) == person_fresh
+            and person_mode is not None
+            else fresh
+        )
     # Missing times from an older writer always retain the saved-order policy.
     person_mode = None
     if (
@@ -211,11 +216,15 @@ def role_saved_permission_mode(
     role_changed_at: int | None = None,
 ) -> str:
     """Resolve role, eligible project and agent choices before the Factory default."""
-    person_fresh = (
-        _applicable_role_permission_mode(harness, person_choice.get("fresh"))
-        if person_choice is not None
-        else None
-    )
+    person_fresh = person_choice.get("fresh") if person_choice is not None else None
+    if person_fresh == ROLE_FRESH_UNSET:
+        assert person_choice is not None
+        tier = role_chosen_permission_mode(harness, role_mode, project_mode)
+        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
+        if tier is None and person_mode is not None:
+            return person_mode
+        return role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
+    person_fresh = _applicable_role_permission_mode(harness, person_fresh)
     if person_fresh is not None:
         assert person_choice is not None
         fresh = role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
@@ -279,6 +288,8 @@ def _valid_person_permission_choice(person: object, harness: object) -> dict[str
     ):
         if "fresh" in person:
             choice = dict(person)
+            if choice["fresh"] == ROLE_FRESH_UNSET:
+                return choice
             fresh = (
                 _applicable_role_permission_mode(harness, choice["fresh"])
                 if isinstance(harness, str)
@@ -325,7 +336,9 @@ def role_person_permission_labels(
     if record is None or record.get("harness") != harness:
         return {}
     person: dict[str, Any] = {"mode": mode, "at": now_epoch_us()}
-    if (fresh_mode := _applicable_role_permission_mode(harness, fresh)) is not None:
+    if fresh == ROLE_FRESH_UNSET:
+        person["fresh"] = fresh
+    elif (fresh_mode := _applicable_role_permission_mode(harness, fresh)) is not None:
         person["fresh"] = fresh_mode
     return {
         ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps({**record, "person": person}, sort_keys=True)

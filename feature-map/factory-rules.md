@@ -67,7 +67,8 @@ Only project owners can edit **Approvals**.
   start using the last owner choice from the session's picker, **Approve & switch to
   auto mode**, or the plan card's **Yes, and use auto mode** (`ExitPlanMode` with
   `allow_all_edits`), while the role's fresh-start mode still matches the mode recorded
-  with that choice. An unrelated role edit does not discard it. An Editor's or admin's
+  with that choice, including an explicit marker when both role and project modes were
+  unset. An unrelated role edit does not discard it. An Editor's or admin's
   approval or switch changes only the live session. If the fresh-start mode was unknown
   when the choice was recorded, its time must be later than the end of the role's last
   edit (or its creation for an untouched role). Otherwise the saved order applies: the role's

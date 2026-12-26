@@ -6861,12 +6861,16 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     actor: str,
 ) -> None:
     from omnigent.factory.role_launch import (
+        ROLE_FRESH_UNSET,
         ROLE_PERMISSION_MODE_LABEL_KEY,
+        ROLE_PERMISSION_MODE_LABELS,
         role_permission_args,
         role_permission_config_labels,
         role_person_permission_choice,
         role_session_permission_args,
     )
+    from omnigent.runner.session_init_protocol import build_runner_session_init_payload
+    from omnigent.server import session_instructions
     from tests.server.helpers import install_recording_runner
 
     native = (
@@ -6879,11 +6883,20 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if actor == "pin-only":
+        projects = SqlAlchemyProjectStore(db_uri)
+        project = projects.get(project_id, user_id=ALICE)
+        assert project is not None
+        projects.update(
+            project_id,
+            user_id=ALICE,
+            config={**project.config, "agent_id": NATIVE_AGENT_ID, "harness": harness},
+        )
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        agent_id=NATIVE_AGENT_ID,
+        agent_id=None if actor == "pin-only" else NATIVE_AGENT_ID,
         session_overrides={"permission_mode": initial} if actor != "pin-only" else {},
     )
     store = SqlAlchemyConversationStore(db_uri)
@@ -6931,12 +6944,43 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             assert person_choice is not None
             assert person_choice["mode"] == selected and person_choice["at"] > 0
             if actor == "pin-only":
-                assert "fresh" not in person_choice
+                assert person_choice["fresh"] == ROLE_FRESH_UNSET
             else:
                 assert person_choice["fresh"] == initial
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
+        if actor == "pin-only":
+            project = projects.get(project_id, user_id=ALICE)
+            assert project is not None
+            projects.update(
+                project_id,
+                user_id=ALICE,
+                config={**project.config, "permission_mode": initial},
+            )
+            live_keys = (
+                ROLE_PERMISSION_MODE_LABEL_KEY,
+                ROLE_PERMISSION_MODE_LABELS[harness],
+                "omnigent.claude_native.permission_mode_revision",
+            )
+            live_labels = {key: resumed.labels.get(key) for key in live_keys}
+            unregister = register_session_instructions_provider(
+                FactoryInstructionsProvider(client._transport.app.state.factory)
+            )
+            try:
+                payload = build_runner_session_init_payload(resumed, server_version="test")
+                sent = await session_instructions.session_init_payload_with_window(
+                    payload, resumed
+                )
+            finally:
+                unregister()
+            restarted = store.get_conversation(session.id)
+            assert restarted is not None
+            expected_args = role_permission_args(harness, initial)
+            assert restarted.terminal_launch_args == expected_args
+            assert sent["session_init"]["snapshot"]["terminal_launch_args"] == expected_args
+            assert {key: restarted.labels.get(key) for key in live_keys} == live_labels
+            assert role_person_permission_choice(restarted.labels) == person_choice
     finally:
         await runner.client.aclose()
 

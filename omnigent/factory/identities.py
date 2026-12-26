@@ -66,6 +66,7 @@ from omnigent.factory.role_agents import (
     split_agent_reference,
 )
 from omnigent.factory.role_launch import (
+    ROLE_FRESH_UNSET,
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
     is_top_level_role_session,
@@ -662,7 +663,10 @@ def identity_permission_modes(
 def role_fresh_permission_mode(
     factory: FactoryRuntime | None, conversation: Conversation
 ) -> str | None:
-    """Read only this role and project on an owner switch; never load an agent bundle."""
+    """Read this role and project, returning ROLE_FRESH_UNSET when neither decides.
+
+    Never load an agent bundle; None means the settings could not be resolved.
+    """
     if (
         factory is None
         or not is_top_level_role_session(conversation)
@@ -691,8 +695,7 @@ def role_fresh_permission_mode(
             )
             is None
         ):
-            _logger.info("Fresh permission mode requires an agent spec for %s", conversation.id)
-            return None
+            return ROLE_FRESH_UNSET
         return role_saved_permission_mode(
             role_permission_harness(conversation) or "", role_mode, project_mode
         )
