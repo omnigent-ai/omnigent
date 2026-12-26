@@ -93,6 +93,17 @@ with `journal_full`. Step names,
 goals, status text and the agent's questions have no length limit of their own;
 a goal keeps its line breaks.
 
+The step limit applies to agent plans, saved workflows and workflow runs. A
+server operator can change it with `OMNIGENT_WORKFLOW_MAX_STEPS`, a whole number
+from 1 to 500, e.g. `OMNIGENT_WORKFLOW_MAX_STEPS=200 omnigent server`. Any
+other value is logged and the default of 100 applies. The server reads it on
+each write; runners leave the step count to the server, but a runner older than
+this setting still refuses more than 100 steps itself. The 32 KiB and
+16,383-byte limits still apply, so a raised limit fits more short steps, not
+more detail per step. Lowering the limit doesn't change saved workflows: their
+names and descriptions stay editable, while a run or a step edit must fit the
+new limit, including the plan an automation's next run copies.
+
 Journal content, saved plans and workflow descriptions use bounded binary storage
 envelopes. The frame identifies raw plaintext, compressed plaintext, or ciphertext
 with its encryption configuration; the stored-byte limit includes the full frame.

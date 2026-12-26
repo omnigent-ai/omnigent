@@ -17,6 +17,7 @@ from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlSessionJournalEntry
 from omnigent.db.utils import get_or_create_engine, shared_read_scope
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.session_journal import (
+    PLAN_MAX_STEPS_ENV,
     InvalidJournalEntryError,
     JournalFullError,
     StepNotReadyError,
@@ -143,6 +144,19 @@ def test_a_retried_append_returns_the_first_attempts_entry(journal: SessionJourn
     assert _note(journal, "tool:call_2").entry.position == 1
     with pytest.raises(InvalidJournalEntryError, match="different kind of entry"):
         journal.append(SESSION, "plan", _plan("a"), idempotency_key="tool:call_1")
+
+
+def test_a_retried_plan_returns_its_entry_after_the_step_limit_is_lowered(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = _plan("a", "b", "c")
+    first = journal.append(SESSION, "plan", plan, idempotency_key="tool:call_1")
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "2")
+    retry = journal.append(SESSION, "plan", plan, idempotency_key="tool:call_1")
+    assert not retry.created and retry.entry == first.entry
+    with pytest.raises(InvalidJournalEntryError, match=r"^a plan has at most 2 steps"):
+        journal.append(SESSION, "plan", plan, idempotency_key="tool:call_2")
+    assert journal.list_entries(SESSION).entries == [first.entry]
 
 
 def test_a_status_without_a_step_names_the_only_step_of_the_plan(
@@ -1123,6 +1137,54 @@ def test_first_workflow_run_batches_fit_d1_parameter_budget(
     finally:
         sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
     assert len(parameter_counts) == 3
+
+
+@pytest.mark.parametrize("continuation_kind", ["status", "note"])
+def test_an_automation_run_does_not_copy_a_plan_over_a_lowered_step_limit(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch, continuation_kind: str
+) -> None:
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+    content = {"status": "started"} if continuation_kind == "status" else {"body": "Next"}
+    step = "a" if continuation_kind == "status" else None
+    journal.append(
+        SESSION, "plan", _plan("a", "b", "c"), idempotency_key="k1", scheduled_task_run_id=RUN
+    )
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "2")
+    # The run that wrote the plan carries on under it.
+    journal.append(
+        SESSION,
+        continuation_kind,
+        content,
+        idempotency_key="same",
+        scheduled_task_run_id=RUN,
+        step=step,
+    )
+    before = journal.list_entries(SESSION).entries
+    with pytest.raises(
+        InvalidJournalEntryError,
+        match=r"^a new run starts from the current plan of 3 steps, but "
+        r"a plan has at most 2 steps;",
+    ):
+        journal.append(
+            SESSION,
+            continuation_kind,
+            content,
+            idempotency_key="next",
+            scheduled_task_run_id=other_run,
+            step=step,
+        )
+    assert journal.list_entries(SESSION).entries == before
+    journal.append(
+        SESSION, "plan", _plan("a", "b"), idempotency_key="short", scheduled_task_run_id=other_run
+    )
+    journal.append(
+        SESSION,
+        continuation_kind,
+        content,
+        idempotency_key="next",
+        scheduled_task_run_id=other_run,
+        step=step,
+    )
 
 
 @pytest.mark.parametrize("continuation_kind", ["plan", "status", "note"])

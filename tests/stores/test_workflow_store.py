@@ -20,6 +20,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities.session_journal import PLAN_MAX_STEPS_ENV
 from omnigent.entities.workflow import InvalidWorkflowError, Workflow
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.workflow_store import (
@@ -298,6 +299,24 @@ def test_invalid_or_oversized_workflows_are_refused(store: WorkflowStore) -> Non
     with pytest.raises(InvalidWorkflowError, match=f"limit is {MAX_STORED_VALUE_BYTES}"):
         store.create(user_id=ALICE, name="big", description="d", steps=steps)
     assert store.list_page(user_id=ALICE, limit=10) == ([], False)
+
+
+def test_the_server_step_limit_applies_to_saved_steps_but_not_metadata_edits(
+    store: WorkflowStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = [{"id": f"s{index}", "name": f"Step {index}"} for index in range(150)]
+    monkeypatch.delenv(PLAN_MAX_STEPS_ENV, raising=False)
+    with pytest.raises(InvalidWorkflowError, match="at most 100 steps; the server's"):
+        store.create(user_id=ALICE, name="long", description="d", steps=steps)
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "150")
+    saved = store.create(user_id=ALICE, name="long", description="d", steps=steps)
+    assert len(saved.steps) == 150
+    # After the limit is lowered, metadata edits still work; a step edit must fit.
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "100")
+    renamed = store.update(saved.id, user_id=ALICE, name="longer", description="Run it.")
+    assert renamed is not None and renamed.steps == saved.steps
+    with pytest.raises(InvalidWorkflowError, match="at most 100 steps"):
+        store.update(saved.id, user_id=ALICE, steps=steps[:101])
 
 
 def test_get_many_reads_workflows_whoever_owns_them(store: WorkflowStore) -> None:

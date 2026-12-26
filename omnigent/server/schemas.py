@@ -3980,7 +3980,8 @@ class CreateWorkflowRequest(BaseModel):
     :param description: What the workflow is for, at most 2,000 characters and
         2,000 stored bytes after compression and the deployment's storage envelope.
     :param steps: Empty or omitted to create a draft. Otherwise a graph with unique
-        step IDs, dependencies inside it, no cycles, and at most 100 steps.
+        step IDs, dependencies inside it, no cycles, and at most 100 steps, or the
+        server's ``OMNIGENT_WORKFLOW_MAX_STEPS``.
     """
 
     model_config = ConfigDict(extra="forbid")

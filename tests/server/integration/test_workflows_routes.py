@@ -15,7 +15,7 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.db.db_models import MAX_STORED_VALUE_BYTES
-from omnigent.entities.session_journal import JournalEntryTooLargeError
+from omnigent.entities.session_journal import PLAN_MAX_STEPS_ENV, JournalEntryTooLargeError
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -492,6 +492,43 @@ async def test_telemetry_separates_drafts_saves_and_rejected_writes(
     }
     assert {row["user_id"] for row in events} == {ALICE}
     assert "private-" not in str(events)
+
+
+async def test_the_servers_step_limit_setting_lets_a_long_workflow_save_and_run(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = [{"id": f"s{index}", "name": f"Step {index}"} for index in range(150)]
+    body = {"name": "Long release", "description": "Many small steps.", "steps": steps}
+    monkeypatch.delenv(PLAN_MAX_STEPS_ENV, raising=False)
+    refused = await client.post("/v1/workflows", json=body, headers=_headers())
+    assert refused.status_code == 400
+    assert "a plan has at most 100 steps; the server's OMNIGENT_WORKFLOW_MAX_STEPS" in refused.text
+
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "150")
+    saved = await client.post("/v1/workflows", json=body, headers=_headers())
+    assert saved.status_code == 200, saved.text
+    agent = await create_test_agent(client, user=ALICE)
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "workflow_id": saved.json()["id"]},
+        headers=_headers(),
+    )
+    assert created.status_code == 201, created.text
+    journal = f"/v1/sessions/{created.json()['id']}/journal"
+    plans = (await client.get(journal, params={"kind": "plan"}, headers=_headers())).json()["data"]
+    assert [len(plan["content"]["steps"]) for plan in plans] == [150]
+
+    # After the operator lowers the limit, a new run of the saved workflow must fit it.
+    monkeypatch.setenv(PLAN_MAX_STEPS_ENV, "100")
+    listed = (await client.get("/v1/sessions", headers=_headers())).json()["data"]
+    too_long = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "workflow_id": saved.json()["id"]},
+        headers=_headers(),
+    )
+    assert too_long.status_code == 400, too_long.text
+    assert "a plan has at most 100 steps" in too_long.text
+    assert (await client.get("/v1/sessions", headers=_headers())).json()["data"] == listed
 
 
 async def test_writes_report_conflicts_bad_input_and_missing_workflows(
