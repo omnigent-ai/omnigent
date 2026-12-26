@@ -219,6 +219,7 @@ async def _start_codex_goal_runner_on_bound_host(
     conv: Conversation,
     app_state: State,
     conversation_store: ConversationStore,
+    request: Request | None = None,
 ) -> str | None:
     """
     Ask the session's existing host binding to spawn a runner.
@@ -234,6 +235,8 @@ async def _start_codex_goal_runner_on_bound_host(
     :param app_state: FastAPI app state carrying host registries and managed
         launch trackers.
     :param conversation_store: Store used for runner-id rotation.
+    :param request: The client request that needs the runner, or ``None``. A
+        managed wake a request started keeps its forced resume.
     :returns: Runner id expected to connect, or ``None`` if no launch was
         possible.
     :raises OmnigentError: If the host reports a non-retryable harness
@@ -261,6 +264,7 @@ async def _start_codex_goal_runner_on_bound_host(
         conv=conv,
         app_state=app_state,
         conversation_store=conversation_store,
+        request_driven=isinstance(request, Request),
     ):
         return None
     refreshed_conv = await asyncio.to_thread(
@@ -366,6 +370,7 @@ async def _launch_runner_for_codex_goal(
         conv=conv,
         app_state=request.app.state,
         conversation_store=conversation_store,
+        request=request,
     )
     runner_client = await _wait_for_runner_client(
         session_id,

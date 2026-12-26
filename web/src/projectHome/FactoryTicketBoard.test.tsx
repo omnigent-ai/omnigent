@@ -10699,6 +10699,98 @@ describe("Factory board retained state", () => {
     );
   });
 
+  it("shows a ticket kind's name on its board card", async () => {
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+          return [200, ticket({ labels: [kind] })];
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels: [kind] })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(panel).findByText("kind: SEV")).toBeVisible();
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("SEV");
+    expect(card).toHaveAccessibleDescription(/Kind: SEV/);
+    expect(card).not.toHaveAccessibleDescription(/kind-41c18e70/);
+    fireEvent.pointerMove(chips.querySelector('[data-slot="tooltip-trigger"]')!, {
+      pointerType: "mouse",
+    });
+    expect((await screen.findByRole("tooltip")).textContent).toBe("kind: SEV");
+  });
+
+  it("lists a card's other labels in its overflow popover beside the kind's name", async () => {
+    installResizableWidth(100);
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    const labels = [
+      kind,
+      { key: "priority", value: "Check the redirect before the next release" },
+      { key: "context", value: "" },
+    ];
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const labelRows = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(labelRows.firstElementChild).toHaveTextContent("SEV");
+    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+2 labels" });
+    fireEvent.mouseEnter(labelsTrigger);
+    const labelsList = await screen.findByRole("dialog", { name: "Ticket labels" });
+    const items = within(labelsList).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "priority: Check the redirect before the next release",
+      "context",
+    ]);
+    expect(card.parentElement).not.toHaveTextContent("kind-41c18e70");
+  });
+
+  it("keeps a ticket kind's id on its card when the work rules don't name it", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [
+            200,
+            {
+              data: [ticket({ labels: [{ key: "kind", value: "kind-retired" }] })],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("kind-retired");
+    expect(card).toHaveAccessibleDescription(/Kind: kind-retired/);
+  });
+
   it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
     const label = { key: "context", value: "A long label value with details. ".repeat(12).trim() };
     // A card's chip, rendered inside the card's link, takes no focus and has no tooltip.
