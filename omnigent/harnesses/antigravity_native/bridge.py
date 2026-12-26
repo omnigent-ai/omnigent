@@ -2429,18 +2429,21 @@ def _agy_idle_footer_without_input_box(pane: str) -> bool:
     return any(_AGY_IDLE_MARKER in row for row in _agy_footer_rows(lines, None))
 
 
-def _window_size_restore(socket_path: str, tmux_target: str) -> tuple[str, ...] | None:
+def _window_restores(socket_path: str, tmux_target: str) -> tuple[tuple[str, ...], ...] | None:
     """
-    Return the tmux command that puts back the window's own ``window-size`` option.
+    Return the tmux commands that put back the window's width and own ``window-size`` option.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
-    :returns: ``set-option`` arguments that set the window's current value, or unset it when
-        the window inherits one, or ``None`` when tmux cannot report it.
+    :returns: ``resize-window`` arguments for the current width, then ``set-option`` arguments
+        that set the window's current value, or unset it when the window inherits one, or
+        ``None`` when tmux cannot report them.
     """
+    show_width = ("display-message", "-p", "-t", tmux_target, "#{window_width}")
+    show_own_option = ("show-options", "-wv", "-t", tmux_target, "window-size")
     try:
         proc = subprocess.run(
-            ["tmux", "-S", socket_path, "show-options", "-wv", "-t", tmux_target, "window-size"],
+            ["tmux", "-S", socket_path, *show_width, ";", *show_own_option],
             check=False,
             capture_output=True,
             text=True,
@@ -2448,12 +2451,13 @@ def _window_size_restore(socket_path: str, tmux_target: str) -> tuple[str, ...] 
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
-    if proc.returncode != 0:
+    width, _, policy = proc.stdout.strip().partition("\n")
+    if proc.returncode != 0 or not width.isdigit():
         return None
-    policy = proc.stdout.strip()
+    resize = ("resize-window", "-t", tmux_target, "-x", width)
     if policy:
-        return ("set-option", "-w", "-t", tmux_target, "window-size", policy)
-    return ("set-option", "-wu", "-t", tmux_target, "window-size")
+        return resize, ("set-option", "-w", "-t", tmux_target, "window-size", policy)
+    return resize, ("set-option", "-wu", "-t", tmux_target, "window-size")
 
 
 def _resize_agy_to_redraw(socket_path: str, tmux_target: str) -> None:
@@ -2461,26 +2465,24 @@ def _resize_agy_to_redraw(socket_path: str, tmux_target: str) -> None:
     Make agy redraw, as resizing the Terminal would, by narrowing its window a column and back.
 
     Nothing is typed. ``resize-window`` pins the size through the window's ``window-size``
-    option, so once narrowed the width and that option are each put back, and an attached
-    Terminal sizes the window again.
+    option, so the width and that option are each put back even when narrowing fails, as tmux
+    may have applied it, and an attached Terminal sizes the window again.
 
     :param socket_path: tmux server socket path.
     :param tmux_target: tmux pane target.
     """
-    restore_policy = _window_size_restore(socket_path, tmux_target)
-    if restore_policy is None:
+    restores = _window_restores(socket_path, tmux_target)
+    if restores is None:
         _logger.warning("antigravity-native: could not read agy's window size to redraw it")
         return
     try:
         _run_tmux(socket_path, "resize-window", "-t", tmux_target, "-L", "1")
+        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
     except RuntimeError:
         _logger.warning("antigravity-native: could not resize agy to redraw it", exc_info=True)
-        return
-    try:
-        time.sleep(_TMUX_POLL_INTERVAL_S)  # agy must read the narrower width to see a change
     finally:
-        # Separate calls, so a failed widen still lets an attached Terminal size the window.
-        for restore in (("resize-window", "-t", tmux_target, "-R", "1"), restore_policy):
+        # Separate calls, so a failed width restore still lets an attached Terminal size it.
+        for restore in restores:
             try:
                 _run_tmux(socket_path, *restore)
             except RuntimeError:

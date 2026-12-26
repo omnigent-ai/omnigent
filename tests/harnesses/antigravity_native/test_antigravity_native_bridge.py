@@ -1389,9 +1389,10 @@ class _FakeAgyPane:
         self.typed: list[list[str]] = []
         # Window resizes and size options, which make agy redraw without typing into it.
         self.resized: list[list[str]] = []
-        # The window's own ``window-size`` value ``show-options`` reports; empty when inherited.
+        # The window's width and own ``window-size`` value tmux reports; empty when inherited.
+        self.window_width = 80
         self.window_size = ""
-        # A recorded command holding this argument exits non-zero, e.g. ``"-R"``.
+        # A recorded command holding this argument takes effect, then times out, e.g. ``"-L"``.
         self.failing_arg: str | None = None
 
     def run(self, cmd: list[str], **kwargs: object) -> SimpleNamespace:
@@ -1404,15 +1405,20 @@ class _FakeAgyPane:
             if self.capture_fault == "exit_status":
                 return SimpleNamespace(returncode=1, stdout="", stderr="no server running")
             stdout = self.screen
+        elif "show-options" in cmd:
+            stdout = f"{self.window_width}\n{self.window_size}".strip() + "\n"
         elif "display-message" in cmd:
             stdout = f"{self.pane_pid}\t{self.workspace}\n"
-        elif "show-options" in cmd:
-            stdout = f"{self.window_size}\n" if self.window_size else ""
         elif "has-session" not in cmd:
             resize = "resize-window" in cmd or "set-option" in cmd
             (self.resized if resize else self.typed).append(cmd)
+            if "resize-window" in cmd:  # tmux pins a resized window's size
+                self.window_size = "manual"
+                self.window_width = int(cmd[-1]) if "-x" in cmd else self.window_width - 1
+            elif "set-option" in cmd:
+                self.window_size = cmd[-1] if "-w" in cmd else ""
             if self.failing_arg is not None and self.failing_arg in cmd:
-                return SimpleNamespace(returncode=1, stdout="", stderr="no such window")
+                raise subprocess.TimeoutExpired(cmd, 10.0)
             for key, screen in self.reactions.items():
                 if key in cmd:
                     self.screen = screen
@@ -1655,9 +1661,16 @@ _UNSET_WINDOW_SIZE = ["set-option", "-wu", "-t", "main", "window-size"]
         (True, "", None, _UNSET_WINDOW_SIZE),
         (False, "largest", None, ["set-option", "-w", "-t", "main", "window-size", "largest"]),
         # A failed widen still unpins the window, so an attached Terminal sizes it again.
-        (True, "", "-R", _UNSET_WINDOW_SIZE),
+        (True, "", "-x", _UNSET_WINDOW_SIZE),
+        # tmux may apply a narrowing whose client timed out, so both are still put back.
+        (False, "largest", "-L", ["set-option", "-w", "-t", "main", "window-size", "largest"]),
     ],
-    ids=["redrawn-by-the-resize", "still-stale-keeps-window-size", "failed-widen-still-unpins"],
+    ids=[
+        "redrawn-by-the-resize",
+        "still-stale-keeps-window-size",
+        "failed-widen-still-unpins",
+        "timed-out-narrowing-still-restores",
+    ],
 )
 def test_stale_agy_screen_is_resized_to_redraw_before_typing(
     tmp_path: Path,
@@ -1686,9 +1699,10 @@ def test_stale_agy_screen_is_resized_to_redraw_before_typing(
     # Narrowed a column and back, then the window's own size option is put back.
     assert [cmd[3:] for cmd in agy_pane.resized] == [
         ["resize-window", "-t", "main", "-L", "1"],
-        ["resize-window", "-t", "main", "-R", "1"],
+        ["resize-window", "-t", "main", "-x", "80"],
         restore,
     ]
+    assert (agy_pane.window_width, agy_pane.window_size) == (80, window_size)
 
 
 def test_draft_agy_is_still_redrawing_away_does_not_block_delivery(
