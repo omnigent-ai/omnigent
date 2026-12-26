@@ -1530,6 +1530,7 @@ def claude_terminal_model_access(
     """Derive automatic terminal model access from the owning Claude SDK session."""
     from omnigent.inner.claude_model_access import HELPER_ENV, resolve_claude_model_access
     from omnigent.inner.claude_sdk_executor import (
+        _brokered_gateway_profile,
         _claude_user_settings_env_with_sources,
         _resolve_gateway_env,
         _resolve_sandbox_cwd,
@@ -1552,13 +1553,20 @@ def claude_terminal_model_access(
     user_settings_source_paths: tuple[Path, ...] = ()
     user_settings_has_api_key_helper = False
     if launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY") in ("1", "true"):
+        # The harness process sees runner overrides beneath its spawn env.
+        session_env = {**os.environ, **launch_env}
+        host_override = session_env.get("HARNESS_CLAUDE_SDK_GATEWAY_HOST") or None
+        auth_command_override = session_env.get("HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND") or None
         model_env.update(
             _resolve_gateway_env(
                 profile,
-                base_url_override=launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"),
-                host_override=launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_HOST"),
-                auth_command_override=launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"),
+                base_url_override=session_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL") or None,
+                host_override=host_override,
+                auth_command_override=auth_command_override,
             )
+        )
+        profile = _brokered_gateway_profile(
+            profile, host_override=host_override, auth_command_override=auth_command_override
         )
     else:
         settings_env, user_settings_source_paths, user_settings_has_api_key_helper = (

@@ -1505,6 +1505,140 @@ def test_terminal_uses_selected_provider_and_does_not_grant_other_harnesses(
     build.assert_not_called()
 
 
+@pytest.mark.parametrize("entrypoint", ["sdk_constructor", "terminal"])
+@pytest.mark.parametrize(
+    ("configured_gateway", "runner_env", "credential"),
+    [
+        pytest.param(False, {}, "owner-token", id="profile"),
+        pytest.param(True, {}, "owner-token", id="configured-gateway"),
+        pytest.param(
+            False,
+            {"HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "printf %s factory-key"},
+            "factory-key",
+            id="static-override",
+        ),
+        pytest.param(
+            False,
+            {"HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "factory-token-reader"},
+            None,
+            id="renewable-override",
+        ),
+        pytest.param(
+            False,
+            {
+                "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL": "https://workspace.example.com/ai-gateway/anthropic",
+                "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "factory-token-reader",
+            },
+            None,
+            id="endpoint-and-renewable-override",
+        ),
+    ],
+)
+def test_brokered_gateway_mints_from_profile_only_for_its_own_auth_command(
+    auth_runtime: tuple[Path, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entrypoint: str,
+    configured_gateway: bool,
+    runner_env: dict[str, str],
+    credential: str | None,
+) -> None:
+    from omnigent.inner import claude_model_access as module
+    from omnigent.inner import claude_sdk_executor as claude
+    from omnigent.inner.claude_sdk_harness import _build_claude_sdk_executor
+    from omnigent.runtime import workflow
+    from omnigent.spec.types import DatabricksAuth
+
+    _, _, workspace = auth_runtime
+    host = "https://workspace.example.com"
+    for name in tuple(os.environ):
+        if name.startswith(("CLAUDE_", "ANTHROPIC_", "HARNESS_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    config_file = tmp_path / "databricks" / ".databrickscfg"
+    config_file.parent.mkdir()
+    config_file.write_text(f"[owner-profile]\nhost = {host}\nauth_type = databricks-cli\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
+    for name, value in runner_env.items():
+        monkeypatch.setenv(name, value)
+    # No saved workspace state; a configured gateway adds its settings to the spawn env.
+    monkeypatch.setattr(workflow, "get_workspace_url_for_profile", lambda profile: None)
+    build_spawn_env = workflow._build_claude_sdk_spawn_env
+    saved_gateway = {
+        "HARNESS_CLAUDE_SDK_GATEWAY_HOST": host,
+        "HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL": f"{host}/ai-gateway/anthropic",
+        "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND": "configured-gateway-auth",
+    }
+    monkeypatch.setattr(
+        workflow,
+        "_build_claude_sdk_spawn_env",
+        lambda spec, **kwargs: {
+            **build_spawn_env(spec, **kwargs),
+            **(saved_gateway if configured_gateway else {}),
+        },
+    )
+    mint = AsyncMock(return_value="owner-token")
+    monkeypatch.setattr(module, "mint_profile_token", mint)
+    policy = SandboxPolicy("linux_bwrap", True, [workspace], [workspace], [], False)
+    monkeypatch.setattr(claude, "resolve_sandbox", lambda *_: policy)
+    backend = Mock()
+    backend.wrap_launcher_argv.side_effect = lambda argv, *args, **kwargs: ["bwrap", *argv]
+    monkeypatch.setattr(claude, "get_backend", lambda _: backend)
+    start_proxy = Mock(
+        return_value=Mock(
+            relay_port=34567,
+            socket_path=workspace / "relay.sock",
+            ca_bundle_path=workspace / "ca.pem",
+        )
+    )
+    monkeypatch.setattr(claude, "start_egress_proxy", start_proxy)
+    launcher = workspace / "launcher"
+    launcher.touch()
+    monkeypatch.setattr(claude, "create_exec_launcher", Mock(return_value=str(launcher)))
+    monkeypatch.setattr(claude, "_find_system_claude", lambda: "/bin/claude")
+    spec = AgentSpec(
+        spec_version=1,
+        executor=ExecutorSpec(
+            type="omnigent",
+            config={"harness": "claude-sdk"},
+            model="databricks-claude",
+            auth=DatabricksAuth(profile="owner-profile"),
+        ),
+        os_env=OSEnvSpec(cwd=".", sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
+    )
+
+    def session_credential() -> str:
+        if entrypoint == "terminal":
+            access = workflow.claude_terminal_model_access(spec)
+            assert access is not None
+            return access.credential()
+        # The harness process inherits the runner environment beneath its spawn env.
+        for name, value in workflow._build_claude_sdk_spawn_env(spec).items():
+            monkeypatch.setenv(name, value)
+        prepared = _build_claude_sdk_executor()._prepared_cli
+        assert prepared is not None and prepared.model_access is not None
+        try:
+            return prepared.model_access.credential()
+        finally:
+            prepared.close()
+
+    if credential is None:
+        with pytest.raises(
+            ClaudeCredentialConfigurationError, match="renewable shell auth helper"
+        ):
+            session_credential()
+        start_proxy.assert_not_called()
+        mint.assert_not_called()
+        return
+    assert session_credential() == credential
+    if credential == "owner-token":
+        assert mint.await_args.kwargs["host"] == host
+        assert mint.await_args.kwargs["profile"] == "owner-profile"
+    else:
+        mint.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("field", "reference"),
     [

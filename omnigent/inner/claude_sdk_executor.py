@@ -2144,6 +2144,23 @@ def _claude_user_settings_env_with_sources(
     )
 
 
+def _brokered_gateway_profile(
+    profile: str | None,
+    *,
+    host_override: str | None,
+    auth_command_override: str | None,
+) -> str | None:
+    """Return the profile a brokered parent may mint from instead of running the auth command.
+
+    The parent mints the profile's own credential, which replaces only the
+    profile-derived command or the configured gateway host's command. An auth
+    command override can select another identity, so it gets no profile.
+    """
+    if auth_command_override is not None and host_override is None:
+        return None
+    return profile
+
+
 def _resolve_gateway_env(
     profile: str | None = None,
     *,
@@ -3087,7 +3104,15 @@ class ClaudeSDKExecutor(Executor):
                     worker_env=self._extra_env,
                     bundle_dir=self._bundle_dir,
                     agent_name=self._agent_name,
-                    databricks_profile=self._databricks_profile if self._gateway else None,
+                    databricks_profile=(
+                        _brokered_gateway_profile(
+                            self._databricks_profile,
+                            host_override=self._gateway_host,
+                            auth_command_override=self._gateway_auth_command,
+                        )
+                        if self._gateway
+                        else None
+                    ),
                     user_settings_source_paths=user_settings_source_paths,
                     user_settings_has_api_key_helper=user_settings_has_api_key_helper,
                     # The CLI owns its header deadline; allow the relay scheduling grace.
