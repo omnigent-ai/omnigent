@@ -4850,9 +4850,13 @@ def register_resources_routes(
 
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
-        conv = await _validate_session(session_id)
-        if not tunnel_is_local(conv, host_registry):
+        # Check locality from the session's connectivity fields before the full
+        # read, so a session whose runner and host aren't here costs one light query.
+        found = await asyncio.to_thread(conversation_store.get_session_connectivity, [session_id])
+        connectivity = next(iter(found.values()), None)
+        if connectivity is None or not tunnel_is_local(connectivity, host_registry):
             return
+        conv = await _validate_session(session_id)
         stored = (
             await asyncio.to_thread(pull_request_store.read, session_id)
             if pull_request_store is not None

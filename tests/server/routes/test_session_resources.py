@@ -61,6 +61,7 @@ from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     DeliveryClaim,
+    SessionConnectivity,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -180,6 +181,16 @@ class _ConversationStore:
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         """Return the conversation or None."""
         return self._conversations.get(conversation_id)
+
+    def get_session_connectivity(
+        self, conversation_ids: list[str]
+    ) -> dict[str, SessionConnectivity]:
+        """Return the runner and host binding of each known conversation."""
+        return {
+            conversation_id: SessionConnectivity(conv.runner_id, conv.host_id, False)
+            for conversation_id in conversation_ids
+            if (conv := self._conversations.get(conversation_id)) is not None
+        }
 
     def get_item(self, conversation_id: str, item_id: str) -> Any:
         """Return an appended item by stable id or fake id, else ``None``."""
@@ -4501,6 +4512,38 @@ async def test_background_pr_refreshes_and_plain_reads_ask_the_runner_for_a_fres
     assert all("allow_cached" not in params for params in github_reads)
     # With permissions off the plain read is the owner's; the refresh has no caller to ask for.
     assert [params.get("account_rights") for params in github_reads] == [None, True]
+
+
+@pytest.mark.asyncio
+async def test_a_background_pr_refresh_skips_a_session_tunneled_elsewhere(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """A session whose runner isn't on this replica costs only its connectivity read."""
+    from omnigent.server.session_pull_requests import PullRequestRefresher
+
+    del runner_globals_reset
+    SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=_PR_SESSION)
+    conversation_store = _ConversationStore()
+    conversation_store.storage_location = db_uri  # type: ignore[attr-defined]
+    conversation_store._conversations[_PR_SESSION].runner_id = "runner_elsewhere"
+    full_reads: list[str] = []
+    get_conversation = conversation_store.get_conversation
+
+    def counted_get_conversation(conversation_id: str) -> Conversation | None:
+        full_reads.append(conversation_id)
+        return get_conversation(conversation_id)
+
+    conversation_store.get_conversation = counted_get_conversation  # type: ignore[method-assign]
+    refresher = PullRequestRefresher()
+    _sessions_app(conversation_store, pull_request_refresher=refresher)
+    runner = _FakeRunnerClient(payload=_pr_info())
+    set_runner_router(_OnlineRunnerRouter(runner))  # type: ignore[arg-type]
+    refresher.request(_PR_SESSION)
+    await asyncio.sleep(0)
+    while refresher._running:
+        await asyncio.gather(*refresher._running.values())
+    assert full_reads == []
+    assert runner.calls == []
 
 
 @pytest.mark.asyncio
