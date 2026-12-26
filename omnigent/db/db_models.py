@@ -1292,6 +1292,63 @@ class SqlProjectTicketEvent(OmnigentBase):
     )
 
 
+class SqlProjectTicketAskRecord(OmnigentBase):
+    """One responder's Inbox record for a ticket ask event.
+
+    Relationships are maintained by the application, without foreign keys.
+    ``done_at`` is NULL while the record is open. No product code uses this table yet.
+    """
+
+    __tablename__ = "project_ticket_ask_records"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    ticket_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    # Match the ticket owner/requester width of 256 characters; compare identities exactly.
+    responder_id: Mapped[str] = mapped_column(
+        String(256).with_variant(
+            MySQLVarchar(256, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+        ),
+        nullable=False,
+    )
+    ask_event_id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    # Open = 1, done = 2.
+    state: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    # Unix epoch seconds, supplied by the application.
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    done_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("state IN (1, 2)", name="ck_project_ticket_ask_records_state"),
+        *sqlite_value_checks(
+            "project_ticket_ask_records",
+            text_chars={"responder_id": 256},
+            uuids=("id", "project_id", "ticket_id", "ask_event_id"),
+            integers=("workspace_id", "state", "created_at", "updated_at", "done_at"),
+        ),
+        UniqueConstraint(
+            "workspace_id",
+            "project_id",
+            "ticket_id",
+            "ask_event_id",
+            "responder_id",
+            name="uq_project_ticket_ask_records_ask_responder",
+        ),
+        Index(
+            "ix_project_ticket_ask_records_responder_state_updated",
+            "workspace_id",
+            "responder_id",
+            "state",
+            "updated_at",
+            "id",
+        ),
+    )
+
+
 class SqlProjectTicketSession(OmnigentBase):
     """
     SQLAlchemy model for the ``project_ticket_sessions`` table.
