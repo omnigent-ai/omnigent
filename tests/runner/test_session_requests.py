@@ -199,6 +199,47 @@ async def test_moved_host_is_re_resolved_and_retried_once_on_the_new_owner():
     assert get_session_host(CHILD) == MOVED_HOST
 
 
+def make_unkeyed_client(respond) -> httpx.AsyncClient:
+    """A runner whose host connected unkeyed, so its own requests carry no key."""
+    return httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://server",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal_names_the_key", [True, False])
+async def test_opted_out_runner_still_reaches_a_keyed_host_on_another_replica(
+    monkeypatch: pytest.MonkeyPatch, refusal_names_the_key: bool
+):
+    """The opt-out keeps the runner's own key off, not the key of the host a refusal points to."""
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0")
+    if refusal_names_the_key:
+        replicas = Replicas(TARGET_HOST, named=TARGET_HOST)
+    else:
+        replicas = Replicas(TARGET_HOST, {CHILD: snapshot(TARGET_HOST)})
+    async with make_unkeyed_client(replicas) as client:
+        # The second message starts with the target's host already cached.
+        first = await client.post(EVENTS, json=PAYLOAD)
+        second = await client.post(EVENTS, json=PAYLOAD)
+    assert first.status_code == second.status_code == 202
+    assert replicas.sends == [None, TARGET_HOST, None, TARGET_HOST]
+    assert len(replicas.lookups) == (0 if refusal_names_the_key else 2)
+
+
+@pytest.mark.asyncio
+async def test_opted_out_runner_sends_requests_no_refusal_redirected_unkeyed(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("OMNIGENT_HOST_SLICE_KEY_ENABLED", "0")
+    set_session_host(CHILD, RUNNER_HOST)
+    replicas = Replicas(None)
+    async with make_unkeyed_client(replicas) as client:
+        response = await client.post(EVENTS, json=PAYLOAD)
+    assert response.status_code == 202
+    assert replicas.sends == [None]
+
+
 @pytest.mark.asyncio
 async def test_unchanged_host_retries_keyless_once_for_hosts_that_predate_keying():
     set_session_host(CHILD, TARGET_HOST)

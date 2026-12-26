@@ -218,3 +218,20 @@ def test_select_schema_states_the_executors_value_limits() -> None:
 
 def test_snapshot_description_admits_older_apps_lack_viewport_metadata() -> None:
     assert "Older apps return the plain tree" in BrowserSnapshotTool().description()
+
+
+@pytest.mark.parametrize("label", [None, "on", "trusted"])
+async def test_native_relay_shows_what_the_hosts_chrome_performs(label: str | None) -> None:
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+
+    filtered = await filter_native_relay_browser_tools(
+        _flat(),
+        session_id="conv_1",
+        server_client=None,
+        session_labels={BROWSER_AGENT_TOOLS_LABEL: label} if label else {},
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS,
+    )
+    # The switch off still hides the advanced tools; otherwise every tool it performs shows.
+    expected = BASIC if label == "trusted" else HOST_CHROME_BROWSER_TOOLS
+    assert _names(filtered) == expected | {"list_comments"}
+    assert ("button" in _click(filtered)["parameters"]["properties"]) is (label != "trusted")

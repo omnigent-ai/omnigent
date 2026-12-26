@@ -109,8 +109,6 @@ export interface MentionBrowserParams {
    * a literal, not the deleted tag.
    */
   segments?: readonly string[];
-  /** Takes the Files of chips a reset drops, so they go out as tray files. */
-  onDemoteChips?: (files: File[]) => void;
   /**
    * Tags the caller keeps (a grid cell's session draft) instead of this hook's
    * own state. The caller's draft drops a tag once its token leaves the text,
@@ -158,14 +156,19 @@ export interface MentionBrowser {
   setMentionedSessions: React.Dispatch<React.SetStateAction<SessionMention[]>>;
   /** Tag a session, replacing the typed ``@query`` with its token. */
   attachSession: (session: SessionMention) => void;
-  /** Inserts pasted files as chips at the input's selection; returns those it could not insert. */
+  /**
+   * Inserts pasted files as chips at the input's selection. Returns the files placed, named as their
+   * chips, for the tray, and those it could not insert.
+   */
   attachPastedFiles: (
     files: readonly File[],
     target: ComposerTextTarget,
     trayFiles: readonly File[],
-  ) => File[];
+  ) => { placed: File[]; refused: File[] };
   /** The pasted-file chips in the draft, released ones excluded. */
   mentionedAttachments: PastedAttachment[];
+  /** Turns the chips of a file leaving the tray into plain text, which undo can't make chips again. */
+  dechipFile: (file: File) => void;
   /** Tokens of everything tagged so far, for highlighting and Backspace. */
   mentionTokens: string[];
   /**
@@ -211,7 +214,6 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     initialMentions,
     segments,
     tags,
-    onDemoteChips,
   } = params;
   const [mentionIndex, setMentionIndex] = useState(-1);
   const [localItems, setLocalItems] = useState<MentionItem[]>(() => initialMentions?.files ?? []);
@@ -429,14 +431,9 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
   };
 
   const resetMentions = (mentions?: TaggedMentions) => {
-    // Every reset goes through here: a live chip leaves as a tray file, so its File is kept. The
-    // latest chips come from activeRef, which a paste updates before the next render.
-    const liveChips = attachmentsOf(activeRef.current);
-    if (liveChips.length > 0) {
-      onDemoteChips?.(liveChips.map((attachment) => attachment.file));
-      activeRef.current = { ...activeRef.current, attachments: [] };
-      setMentionedAttachments([]);
-    }
+    // A chip's file is in the tray, which keeps it; the reset drops only the chip.
+    activeRef.current = { ...activeRef.current, attachments: [] };
+    setMentionedAttachments([]);
     releasedRef.current = NO_TAGS;
     restorePointsRef.current.clear();
     setMentionedItems(mentions?.files ?? []);
@@ -509,11 +506,12 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     files: readonly File[],
     target: ComposerTextTarget,
     trayFiles: readonly File[],
-  ): File[] => {
+  ): { placed: File[]; refused: File[] } => {
     // The input may have unmounted between the paste and this call.
-    if (!target.isConnected) return [...files];
+    if (!target.isConnected) return { placed: [], refused: [...files] };
     const added: PastedAttachment[] = [];
     const addedNames: string[] = [];
+    let refused: File[] = [];
     for (const [index, file] of files.entries()) {
       // A chip is the composer's own reference, so it also avoids the spellings already typed.
       const named = nameAttachmentFile(file, {
@@ -523,7 +521,8 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       });
       const token = `@${named.name}`;
       if (!insertTokenAt(target, target.selectionStart, target.selectionEnd, token)) {
-        return files.slice(index);
+        refused = files.slice(index);
+        break;
       }
       added.push({ token, file: named });
       // Record the chip now: a file refused later in this paste must see it when it is named.
@@ -538,7 +537,19 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
       setMentionIndex(-1);
       setMentionedAttachments((prev) => [...prev, ...added]);
     }
-    return [];
+    return { placed: added.map((attachment) => attachment.file), refused };
+  };
+
+  const dechipFile = (file: File) => {
+    const attachments = [
+      ...attachmentsOf(activeRef.current),
+      ...attachmentsOf(releasedRef.current),
+    ].filter((it) => it.file === file);
+    const chips = { files: [], sessions: [], attachments };
+    for (const chip of attachments) restorePointsRef.current.delete(chip.token);
+    activeRef.current = withoutTags(activeRef.current, chips);
+    releasedRef.current = withoutTags(releasedRef.current, chips);
+    setMentionedAttachments((prev) => prev.filter((it) => it.file !== file));
   };
 
   const attachSession = (session: SessionMention) => {
@@ -716,6 +727,7 @@ export function useMentionBrowser(params: MentionBrowserParams): MentionBrowser 
     attachSession,
     attachPastedFiles,
     mentionedAttachments,
+    dechipFile,
     mentionTokens,
     tagFiles,
     ownedMentionTokens,

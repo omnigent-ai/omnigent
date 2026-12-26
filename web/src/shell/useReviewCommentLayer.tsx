@@ -7,7 +7,7 @@ import type { ReviewRevealTarget } from "@/components/diff-review/reviewNavigati
 import { positionAt } from "@/components/diff-review/textAnchors";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import { useComments, type Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import {
   attachLinesToAgent,
@@ -42,13 +42,17 @@ export interface ReviewCommentContext {
   storedComments?: boolean;
   /** Where Add comment sends the selection, with the file text its offsets are in. */
   onAddComment?: (path: string, selection: ActiveSelection, text: string) => void;
+  /** How the session names a file of this review, as for a worktree's; the path itself without it. */
+  sessionPath?: (path: string) => string;
 }
 
 /** A context that offers Add comment and Attach to agent, with no comments of its own shown. */
 export function actionsOnlyCommentContext({
   canCommentOn,
   onAddComment,
-}: Required<Pick<ReviewCommentContext, "canCommentOn" | "onAddComment">>): ReviewCommentContext {
+  sessionPath,
+}: Required<Pick<ReviewCommentContext, "canCommentOn" | "onAddComment">> &
+  Pick<ReviewCommentContext, "sessionPath">): ReviewCommentContext {
   return {
     currentComments: [],
     activeSelection: null,
@@ -56,6 +60,7 @@ export function actionsOnlyCommentContext({
     canCommentOn,
     storedComments: false,
     onAddComment,
+    ...(sessionPath && { sessionPath }),
   };
 }
 
@@ -82,10 +87,12 @@ export function useReviewCommentLayer({
 }) {
   const showsStored = context !== undefined && context.storedComments !== false;
   const commentsQuery = useComments(showsStored ? conversationId : undefined);
-  // The same permission gate as the Monaco diff.
+  // The same permission gates as the Monaco diff: commenters comment, and only editors
+  // attach to the agent.
+  const canComment = useCanComment(conversationId);
   const canEdit = useCanEdit(conversationId);
-  const canEditRef = useRef(canEdit);
-  canEditRef.current = canEdit;
+  const canCommentRef = useRef(canComment);
+  canCommentRef.current = canComment;
   const currentComments = context?.currentComments;
   const activeSelection = context?.activeSelection ?? null;
 
@@ -135,7 +142,7 @@ export function useReviewCommentLayer({
         if (
           !event.position ||
           !text.slice(event.start, event.end).trim() ||
-          !canEditRef.current ||
+          !canCommentRef.current ||
           !state.context.canCommentOn(event.path)
         ) {
           clearPending();
@@ -178,7 +185,10 @@ export function useReviewCommentLayer({
   );
   // Commenting can also stop being allowed while a selection is pending.
   const pendingAllowed =
-    pending !== null && pendingCurrent && canEdit && (context?.canCommentOn(pending.path) ?? false);
+    pending !== null &&
+    pendingCurrent &&
+    canComment &&
+    (context?.canCommentOn(pending.path) ?? false);
   useEffect(() => {
     if (pending && !pendingAllowed) clearPending();
   }, [pending, pendingAllowed, clearPending]);
@@ -188,7 +198,7 @@ export function useReviewCommentLayer({
     if (
       !pending ||
       !pendingAllowed ||
-      !canEditRef.current ||
+      !canCommentRef.current ||
       !state.context?.canCommentOn(pending.path)
     ) {
       clearPending();
@@ -211,10 +221,11 @@ export function useReviewCommentLayer({
     if (!pending || !pendingAllowed) return;
     const lines = currentLines.get(pending.path);
     const lineRange = lines && selectedLineRange(lines, pending.start, pending.end);
-    if (lineRange) attachLinesToAgent(pending.path, lineRange);
+    const sessionPath = latest.current.context?.sessionPath;
+    if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
 
-  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath);
+  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath, canEdit);
   useSelectionActionCommands({
     available: pendingAllowed,
     canAttachToAgent,

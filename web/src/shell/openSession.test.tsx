@@ -7,7 +7,9 @@ import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { isOpenSession, usePublishOpenSession } from "./openSession";
 
 const roots = new Map<string, string>();
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useActiveRootSessionId: (id: string | null) => (id === null ? null : (roots.get(id) ?? id)),
 }));
 

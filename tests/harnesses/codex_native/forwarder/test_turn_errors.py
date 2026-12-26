@@ -12,6 +12,7 @@ import json
 import logging
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -1273,9 +1274,9 @@ async def test_post_turn_status_edge_clean_idle_has_no_output(
 @pytest.mark.parametrize("flush", ["compaction", "diff"])
 @pytest.mark.parametrize("turn_status", ["completed", "failed"])
 async def test_terminal_status_survives_flush_auth_failure(
-    tmp_path: Path, flush: str, turn_status: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flush: str, turn_status: str
 ) -> None:
-    """A pre-send output failure must not prevent the known terminal status post."""
+    """Durable output recovers credentials before the known terminal status post."""
     _seed_active_turn(tmp_path, "turn_123")
     state = fwd._CodexForwarderState()
     if flush == "compaction":
@@ -1288,12 +1289,17 @@ async def test_terminal_status_survives_flush_auth_failure(
         event["params"]["turn"]["error"] = {"message": "native turn failed"}
     posts: list[dict[str, Any]] = []
     attempted_types: list[str] = []
+    attempted_bodies: list[dict[str, Any]] = []
+    monkeypatch.setattr(fwd, "_sleep", AsyncMock())
 
     class OutputAuthFailure(httpx.Auth):
         def auth_flow(self, request: httpx.Request) -> Any:
             body = json.loads(request.content)
             attempted_types.append(body["type"])
-            if body["type"] != "external_session_status":
+            attempted_bodies.append(body)
+            if body["type"] != "external_session_status" and (
+                flush == "compaction" or len(attempted_types) == 1
+            ):
                 raise failure
             yield request
 
@@ -1306,24 +1312,29 @@ async def test_terminal_status_survives_flush_auth_failure(
         auth=OutputAuthFailure(),
         transport=httpx.MockTransport(accept),
     ) as client:
-        with pytest.raises(DatabricksAuthError) as caught:
-            await _deliver_to_parent(
-                client,  # type: ignore[arg-type]
-                tmp_path,
-                state,
-                event,
-            )
+        if flush == "compaction":
+            with pytest.raises(DatabricksAuthError) as caught:
+                await _deliver_to_parent(client, tmp_path, state, event)
+            assert caught.value is failure
+        else:
+            await _deliver_to_parent(client, tmp_path, state, event)
 
-    assert caught.value is failure
     expected = "idle" if turn_status == "completed" else "failed"
     expected_data = {"status": expected, "response_id": "codex_turn_123"}
     if turn_status == "failed":
         expected_data["output"] = "native turn failed"
-    assert posts == [{"type": "external_session_status", "data": expected_data}]
-    assert attempted_types == [
-        "external_compaction_status" if flush == "compaction" else "external_conversation_item",
-        "external_session_status",
-    ]
+    assert posts[-1] == {"type": "external_session_status", "data": expected_data}
+    if flush == "compaction":
+        assert len(posts) == 1
+        assert attempted_types == ["external_compaction_status", "external_session_status"]
+    else:
+        assert attempted_bodies[0] == attempted_bodies[1]
+        assert attempted_types == ["external_conversation_item"] * 3 + ["external_session_status"]
+        assert [post["data"]["item_type"] for post in posts[:-1]] == [
+            "function_call",
+            "function_call_output",
+        ]
+        assert posts[1]["data"]["item_data"]["output"] == "diff --git a/example.py b/example.py"
     bridge = read_bridge_state(tmp_path)
     assert bridge is not None and bridge.active_turn_id is None
     assert state.turn_failure_surfaced is (turn_status == "failed")

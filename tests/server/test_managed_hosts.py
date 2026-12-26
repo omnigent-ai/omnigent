@@ -9,9 +9,10 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import types
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -43,6 +44,7 @@ from omnigent.onboarding.sandboxes.registry import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
+from omnigent.server.feature_flags import Feature
 from omnigent.server.managed_hosts import (
     BOXLITE_MANAGED_TOKEN_TTL_S,
     DAYTONA_MANAGED_TOKEN_TTL_S,
@@ -75,9 +77,13 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.host_store import Host, HostStore
+from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
+from tests._helpers.import_host_harness import serving_features
+from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import (
     FakeSandboxLauncher,
     HostStartInvocation,
@@ -415,8 +421,8 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     """
     The documented daytona YAML shape parses into a config whose
     factory constructs Daytona launchers carrying the configured image
-    and env-passthrough names, with the daytona token TTL (no platform
-    lifetime cap; 7-day policy bound).
+    and env-passthrough names, sizing, auto-delete and named secrets,
+    with the daytona token TTL (no platform lifetime cap; 7-day policy bound).
     """
     cfg = parse_sandbox_config(
         {
@@ -425,6 +431,12 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
             "daytona": {
                 "image": "docker.io/me/omnigent-host:latest",
                 "env": ["OPENAI_API_KEY", "GIT_TOKEN"],
+                "cpu": 4,
+                "memory": 8,
+                "disk": 20,
+                "auto_stop_minutes": 60,
+                "auto_delete_interval": 60,
+                "secrets": {"MY_API_KEY": "my-secret-name"},
             },
         }
     )
@@ -438,15 +450,34 @@ def test_parse_valid_daytona_config_builds_parameterized_factory(
     assert cfg.launcher_factory() is fake
     assert fake.image == "docker.io/me/omnigent-host:latest"
     assert fake.env == ["OPENAI_API_KEY", "GIT_TOKEN"]
+    assert (fake.cpu, fake.memory, fake.disk) == (4, 8, 20)
+    assert fake.auto_delete_interval == 60
+    assert fake.auto_stop_minutes == 60
+    assert fake.daytona_secrets == {"MY_API_KEY": "my-secret-name"}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("image", "example.com/host:latest"), ("cpu", 2), ("memory", 4), ("disk", 10)],
+)
+def test_daytona_snapshot_conflicts_with_image_settings(field: str, value: object) -> None:
+    with pytest.raises(ValueError, match=rf"sandbox\.daytona\.snapshot.*{field}"):
+        parse_sandbox_config(
+            {
+                "provider": "daytona",
+                "server_url": "https://server.example.com",
+                "daytona": {"snapshot": "host-release", field: value},
+            }
+        )
 
 
 def test_parse_daytona_without_section_defaults(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    `provider: daytona` + `server_url` is a complete config: image and
-    env are optional and reach the launcher as None (its own env-var
-    fallbacks / official-image default apply).
+    `provider: daytona` + `server_url` is a complete config: image,
+    env, sizing and secrets are optional and reach the launcher as None
+    (its own env-var fallbacks / official-image and size defaults apply).
     """
     cfg = parse_sandbox_config({"provider": "daytona", "server_url": "https://s.example.com"})
     assert cfg is not None
@@ -455,7 +486,32 @@ def test_parse_daytona_without_section_defaults(
     install_fake_daytona_launcher(monkeypatch, fake)
     assert cfg.launcher_factory() is fake
     assert fake.image is None
+    assert fake.snapshot is None
     assert fake.env is None
+    assert (fake.cpu, fake.memory, fake.disk, fake.auto_delete_interval) == (None,) * 4
+    assert fake.auto_stop_minutes is None
+    assert fake.daytona_secrets is None
+
+
+@pytest.mark.parametrize(("minutes", "ok"), [(19, False), (20, True), (0, True)])
+def test_daytona_auto_stop_must_outlast_the_keepalive(
+    monkeypatch: pytest.MonkeyPatch, minutes: int, ok: bool
+) -> None:
+    """
+    A positive idle auto-stop shorter than twice the 600 s keepalive could
+    stop a sandbox whose runner is still working; ``0`` keeps it disabled.
+    """
+    monkeypatch.delenv("OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S", raising=False)
+    raw = {
+        "provider": "daytona",
+        "server_url": "https://s.example.com",
+        "daytona": {"auto_stop_minutes": minutes},
+    }
+    if ok:
+        assert parse_sandbox_config(raw) is not None
+    else:
+        with pytest.raises(ValueError, match="twice the keepalive interval"):
+            parse_sandbox_config(raw)
 
 
 def test_parse_valid_blaxel_config_builds_parameterized_factory(
@@ -1874,6 +1930,10 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         # daytona section present but malformed.
         ({"provider": "daytona", "server_url": "https://s", "daytona": "x"}, "sandbox.daytona"),
         (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"snapshot": " "}},
+            "sandbox.daytona.snapshot",
+        ),
+        (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"image": "  "}},
             "sandbox.daytona.image",
         ),
@@ -1884,6 +1944,31 @@ def test_parse_microsandbox_public_server_keeps_explicit_host_ports(
         (
             {"provider": "daytona", "server_url": "https://s", "daytona": {"env": ["", "X"]}},
             "sandbox.daytona.env",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"memory": 0}},
+            "sandbox.daytona.memory",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"cpu": "4"}},
+            "sandbox.daytona.cpu",
+        ),
+        (
+            {
+                "provider": "daytona",
+                "server_url": "https://s",
+                "daytona": {"auto_delete_interval": -1},
+            },
+            "sandbox.daytona.auto_delete_interval",
+        ),
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"secrets": ["X"]}},
+            "sandbox.daytona.secrets",
+        ),
+        # A typo would otherwise be ignored and silently keep the default size.
+        (
+            {"provider": "daytona", "server_url": "https://s", "daytona": {"momory": 8}},
+            "sandbox.daytona",
         ),
         # blaxel section present but malformed.
         ({"provider": "blaxel", "server_url": "https://s", "blaxel": "x"}, "sandbox.blaxel"),
@@ -2796,7 +2881,7 @@ async def test_launch_success_registers_host_and_returns_workspace(
         assert config_writes == [render_host_config_write_command(slice_key)]
     # The workspace was created in the sandbox's home and returned.
     assert result.workspace == "/root/workspace"
-    assert any("mkdir -p /root/workspace" in cmd for cmd in fake.commands)
+    assert any('mkdir -p "$HOME/workspace"' in cmd for cmd in fake.commands)
     # The start command dials back to the configured server URL.
     start = fake.host_starts[0]
     assert "--server https://srv.example.com" in start.command
@@ -3124,7 +3209,11 @@ async def test_launch_persists_start_assigned_sandbox_id(db_uri: str) -> None:
     )
     config = _injected_config(fake)
 
-    result = await launch_managed_host(config=config, owner=_OWNER, host_store=host_store)
+    state = ManagedLaunch(settled=asyncio.Event())
+    result = await launch_managed_host(
+        config=config, owner=_OWNER, host_store=host_store, launch_state=state
+    )
+    assert state.started_sandbox_id == "microvm-real-1"
 
     host = host_store.get_host(result.host_id)
     assert host is not None
@@ -3218,9 +3307,13 @@ async def test_relaunch_terminates_real_sandbox_when_id_write_fails(
     monkeypatch.setattr(host_store, "update_sandbox_id", _failing_write)
     fake._started_sandbox_id = "microvm-gen-2"
 
+    state = ManagedLaunch(settled=asyncio.Event())
     with pytest.raises(HTTPException):
-        await relaunch_managed_host(host=host, host_store=host_store, config=config)
+        await relaunch_managed_host(
+            host=host, host_store=host_store, config=config, launch_state=state
+        )
 
+    assert state.started_sandbox_id == "microvm-gen-2"
     assert "microvm-gen-2" in fake.terminated
     kept = host_store.get_host(first.host_id)
     assert kept is not None
@@ -3480,6 +3573,57 @@ async def test_cancelled_launch_releases_provider_recovery_hint(
     await terminate_managed_host(host, host_store, _injected_config(fake))
     assert fake.terminated == (["old-sandbox"] if relaunch else []) + ["sb-fake-1"]
     assert host_store.list_hosts(_OWNER) == []
+
+
+@pytest.mark.parametrize("in_flight_at_open", [True, False])
+async def test_launch_watch_keeps_a_launch_that_succeeded_while_it_was_open(
+    in_flight_at_open: bool,
+) -> None:
+    """A successful launch leaves the tracker; a watch opened before it settled still has it."""
+    tracker = ManagedLaunchTracker()
+    if in_flight_at_open:
+        tracker.begin("conv-watch")
+    with tracker.watch("conv-watch") as watch:
+        if not in_flight_at_open:
+            assert watch.joinable() is None
+            tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        assert launch is not None and watch.joinable() is launch
+
+        tracker.finish("conv-watch")
+
+        assert tracker.get("conv-watch") is None
+        assert watch.joinable() is launch and launch.error is None
+
+
+async def test_launch_watch_offers_no_failed_launch_and_stops_following_once_closed() -> None:
+    """A caller retries a failed launch, and a closed watch is no longer told of new ones."""
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as watch:
+        tracker.begin("conv-watch")
+        tracker.fail("conv-watch", "resume failed")
+        assert watch.joinable() is None
+        failed = watch.seen
+
+    tracker.begin("conv-watch")
+
+    assert watch.seen is failed
+
+
+async def test_launch_watch_keeps_following_after_an_overlapping_watch_closes() -> None:
+    """Two callers decide at once; the one still deciding hears of a launch after the other left.
+
+    Their watches hold equal fields, so closing one must not close the other.
+    """
+    tracker = ManagedLaunchTracker()
+    with tracker.watch("conv-watch") as still_deciding:
+        with tracker.watch("conv-watch"):
+            pass
+        tracker.begin("conv-watch")
+        launch = tracker.get("conv-watch")
+        tracker.finish("conv-watch")
+
+        assert launch is not None and still_deciding.joinable() is launch
 
 
 async def test_launch_non_click_exception_terminates_and_deletes_host(db_uri: str) -> None:
@@ -4413,6 +4557,7 @@ async def test_run_managed_wake_forwards_recorded_repo(
     assert captured["repos"] == (
         [parse_repo_workspace(raw_repo)] if raw_repo is not None and raw_repo != "bad" else []
     )
+    assert captured["session_id"] == "conv_1"
     assert tracker.get("conv_1") is None
 
 
@@ -4458,17 +4603,18 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     tracker.begin("conv-wake")
     state = tracker.get("conv-wake")
     assert state is not None
-    with pytest.raises(OmnigentError, match="still provisioning"):
-        await _await_settled_managed_launch(state)
-
     conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
+    with pytest.raises(OmnigentError, match="still provisioning"):
+        await _await_settled_managed_launch(state, conv, conversations)
+
     wake = asyncio.create_task(
         orchestration._run_managed_wake(
             session_id="conv-wake",
             conv=conv,
             sandbox_config=config,
             tracker=tracker,
-            conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+            conversation_store=conversations,
             host_store=host_store,
             host_registry=None,
             tunnel_registry=None,
@@ -4479,7 +4625,7 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
             lambda: fake.resumed if resume_preserves_host else len(fake.host_starts) == 2
         )
         with pytest.raises(OmnigentError) as error:
-            await _await_settled_managed_launch(state)
+            await _await_settled_managed_launch(state, conv, conversations)
     finally:
         wake.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -4527,7 +4673,10 @@ async def test_host_resume_supported_requires_resumable_matching_launcher(db_uri
     assert host_resume_supported(no_sandbox, _injected_config(resumable)) is False
 
 
-async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(db_uri: str) -> None:
+@pytest.mark.parametrize("session_hook", [False, True], ids=["legacy", "session-aware"])
+async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, session_hook: bool
+) -> None:
     """A resumable managed host wakes in place under the same sandbox id."""
     host_store = HostStore(db_uri)
 
@@ -4560,14 +4709,19 @@ async def test_resume_managed_host_wakes_same_sandbox_and_refreshes_token(db_uri
 
     host_store.set_offline(first.host_id)
     assert host_resume_supported(host_store.get_host(first.host_id), config) is True
+    session_ids: list[str] = []
+    if session_hook:
+        monkeypatch.setattr(fake, "set_session_id", session_ids.append, raising=False)
 
     await resume_managed_host(
         first.host_id,
         host_store,
         config,
+        session_id="session-wake",
         repos=[parse_repo_workspace("https://github.com/org/repo.git#main")],
     )
 
+    assert session_ids == (["session-wake"] if session_hook else [])
     assert fake.resumed == ["sb-fake-1"]
     assert fake.started_workspaces == ["/root/workspace", "/root/workspace"]
     assert len(fake.provisioned_names) == 1
@@ -4734,6 +4888,717 @@ async def test_resume_managed_host_force_wakes_fresh_online_row(db_uri: str) -> 
         "62d4405ba38711fe34bebfeb5a7adaf2", fake.host_starts[0].token
     )
     assert resolved is not None and resolved.host_id == "62d4405ba38711fe34bebfeb5a7adaf2"
+
+
+class _StatusIsloFake(_IsloFakeLauncher):
+    """Islo fake whose provider status is scripted, and whose resume can be held open."""
+
+    def __init__(self, *, running: bool | Exception | None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.running = running
+        self.status_calls = 0
+        self.resume_entered = threading.Event()
+        self.resume_gate: threading.Event | None = None
+
+    def is_running(self, sandbox_id: str) -> bool | None:
+        del sandbox_id
+        self.status_calls += 1
+        if isinstance(self.running, Exception):
+            raise self.running
+        return self.running
+
+    def resume(self, sandbox_id: str) -> None:
+        self.resume_entered.set()
+        if self.resume_gate is not None:
+            assert self.resume_gate.wait(10)
+        super().resume(sandbox_id)
+
+
+@pytest.fixture
+def resume_single_flight() -> Iterator[set[Feature]]:
+    """Serve ``managed_resume_single_flight`` on; discard it from the set to turn it off live."""
+    with serving_features({Feature.MANAGED_RESUME_SINGLE_FLIGHT}) as active:
+        yield active
+
+
+def _register_sleeping_host(host_store: HostStore, host_id: str, *, online: bool = False) -> Host:
+    """A managed Islo host whose row reads offline, as after an idle stop, or *online*.
+
+    The row is written a second early, so any heartbeat the test causes is newer.
+    """
+    import omnigent.stores.host_store as hosts
+
+    observed_at = now_epoch() - 1
+    with pytest.MonkeyPatch.context() as clock:
+        clock.setattr(hosts, "now_epoch", lambda: observed_at)
+        host_store.register_managed_host(
+            host_id=host_id,
+            name="managed-resume-" + host_id[:6],
+            user_id=_OWNER,
+            token="tok-" + host_id[:6],
+            provider="islo",
+            sandbox_id="sb-" + host_id[:6],
+            token_expires_at=now_epoch() + 3600,
+        )
+        if online:
+            host_store.upsert_on_connect(
+                host_id=host_id, name="managed-resume-" + host_id[:6], user_id=_OWNER
+            )
+    host = host_store.get_host(host_id)
+    assert host is not None and host_store.is_online(host_id) is online
+    return host
+
+
+def _connect_on_start(host_store: HostStore) -> Callable[[HostStartInvocation], None]:
+    """Simulate a started host reconnecting over the tunnel with its new token."""
+
+    def _register(invocation: HostStartInvocation) -> None:
+        host_store.upsert_on_connect(
+            host_id=invocation.host_id,
+            name=invocation.host_name,
+            user_id=_OWNER,
+            managed_token=invocation.token,
+        )
+
+    return _register
+
+
+def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -> list[float]:
+    """Record when *host_store* reads a host row, as a wake waiting on another replica does."""
+    reads: list[float] = []
+    original = host_store.get_host
+
+    def _read(host_id: str, *, include_deleted: bool = False) -> Host | None:
+        reads.append(time.monotonic())
+        return original(host_id, include_deleted=include_deleted)
+
+    monkeypatch.setattr(host_store, "get_host", _read)
+    return reads
+
+
+@pytest.mark.parametrize(
+    ("running", "row_online", "resumed"),
+    [
+        # Only a running sandbox whose host is live on another replica is left alone.
+        (True, True, False),
+        # Running but online nowhere: the forced resume re-execs the host, as before.
+        (True, False, True),
+        # An idle-paused host can keep a fresh row after its tunnel drops, so only a
+        # provider that reports the sandbox running skips.
+        (False, True, True),
+        (None, True, True),
+        (click.ClickException("status lookup failed"), True, True),
+    ],
+    ids=[
+        "running-online-skips",
+        "running-offline-resumes",
+        "fresh-row-stopped-resumes",
+        "unknown-resumes",
+        "lookup-error-resumes",
+    ],
+)
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
+    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
+) -> None:
+    """A wake no request started leaves a host alone only while it is live on another replica."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(
+        host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c", online=row_online
+    )
+    fake = _StatusIsloFake(
+        running=running, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+
+    await resume_managed_host(
+        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
+    )
+
+    # A resume re-arms the row for the token its restarted host presents; a skip keeps
+    # the sleeping host's token.
+    original = "tok-" + host.host_id[:6]
+    assert (host_store.resolve_launch_token(host.host_id, original) is None) is resumed
+    if resumed:
+        (started,) = fake.host_starts
+        assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+        assert host_store.is_online(host.host_id) is True
+    # The wake finished its lease, so the next wake can claim it.
+    current = host_store.get_host(host.host_id)
+    assert current is not None
+    assert host_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE) is True
+
+
+@pytest.mark.parametrize(
+    ("caller", "single_flight"),
+    [
+        ("request-joins-wake", True),
+        ("timer-starts-wake", True),
+        ("timer-starts-wake", False),
+        ("timer-after-tunnel-teardown", True),
+        ("timer-after-host-reconnects", True),
+    ],
+    ids=[
+        "request-joins-wake",
+        "timer-starts-wake-on",
+        "timer-starts-wake-off",
+        "timer-after-tunnel-teardown",
+        "timer-after-host-reconnects",
+    ],
+)
+async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_single_flight: set[Feature],
+    caller: str,
+    single_flight: bool,
+) -> None:
+    """A wake resumes a running host this replica has no live tunnel to, as with the flag off.
+
+    A timer's wake that finds this replica's stale tunnel resumes it, even once the tunnel's
+    own teardown has removed it: that tunnel's heartbeats kept the row online. One that finds
+    no tunnel leaves the host alone, though the host reconnects here during the check. A side
+    chat's request that joins a timer's wake that skipped a host live elsewhere still gets it
+    resumed; recovery passes no request on, so its routing key doesn't guard the source's wake.
+    """
+    from starlette.requests import Request
+
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.stores.conversation_store import (
+        SIDE_CHAT_LABEL_KEY,
+        SIDE_CHAT_SOURCE_LABEL_KEY,
+    )
+
+    if not single_flight:
+        resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+    monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    host = _register_sleeping_host(host_store, "6d8f0a2c4e1b4d3f5a7c9e1b3d5f7a9c", online=True)
+    registry = HostRegistry()
+
+    def _connect_tunnel() -> None:
+        registry.register(
+            host.host_id,
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=host.name),
+            owner=_OWNER,
+        )
+
+    if caller in ("timer-starts-wake", "timer-after-tunnel-teardown"):
+        # The row is still fresh, but this replica's tunnel to the host has gone silent.
+        _connect_tunnel()
+        tunnel = registry.get(host.host_id)
+        assert tunnel is not None
+        tunnel.last_frame_at = time.time() - 3600
+    source = conv_store.create_conversation(
+        agent_id=None, host_id=host.host_id, workspace="/root/workspace"
+    )
+    conv_store.set_runner_id(source.id, "runner-gone")
+    side_chat = conv_store.fork_conversation(
+        source.id,
+        extra_labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: source.id},
+    )
+    fake = _StatusIsloFake(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+    app_state = SimpleNamespace(
+        host_store=host_store,
+        sandbox_config=_injected_config(fake),
+        managed_launches=ManagedLaunchTracker(),
+        host_registry=registry,
+        tunnel_registry=None,
+    )
+    timer = orchestration.ensure_runner_connected(
+        session_id=source.id,
+        conv=source,
+        app_state=app_state,
+        conversation_store=conv_store,
+        runner_router=None,
+        unattended=True,
+    )
+    requestless: asyncio.Task[object] | None = None
+    release = threading.Event()
+    if caller in ("timer-after-tunnel-teardown", "timer-after-host-reconnects"):
+        loop = asyncio.get_running_loop()
+        report_running = fake.is_running
+        changed = threading.Event()
+
+        def _change_tunnel() -> None:
+            if caller == "timer-after-tunnel-teardown":
+                registry.deregister(host.host_id)
+            else:
+                _connect_tunnel()
+            changed.set()
+
+        def _status_while_tunnel_changes(sandbox_id: str) -> bool | None:
+            # While recovery asks the provider, the found tunnel's own teardown removes it, or
+            # the host reconnects here though recovery found no tunnel.
+            if not changed.is_set():
+                loop.call_soon_threadsafe(_change_tunnel)
+                assert changed.wait(5)
+            return report_running(sandbox_id)
+
+        fake.is_running = _status_while_tunnel_changes  # type: ignore[method-assign]
+    if caller == "request-joins-wake":
+        status_calls = 0
+        held = threading.Event()
+        report_status = fake.is_running
+
+        def _hold_resume_decision(sandbox_id: str) -> bool | None:
+            nonlocal status_calls
+            status_calls += 1
+            if status_calls == 2:
+                # With no tunnel here, the timer's wake skips the host the row shows live
+                # elsewhere; its skip check waits until the request has joined it.
+                held.set()
+                assert release.wait(10)
+            return report_status(sandbox_id)
+
+        fake.is_running = _hold_resume_decision  # type: ignore[method-assign]
+        requestless = asyncio.create_task(timer)
+        assert await asyncio.to_thread(held.wait, 10)
+        host_reads = _record_host_reads(monkeypatch, host_store)
+        waker = orchestration._recover_side_chat_runner_via_source(
+            side_chat,
+            request=Request({"type": "http", "method": "POST", "path": "/", "headers": []}),
+            app_state=app_state,
+            conversation_store=conv_store,
+            runner_router=None,
+            user_id=None,
+            permission_store=None,
+        )
+    else:
+        waker = timer
+    recovery = asyncio.create_task(waker)
+    if requestless is not None:
+        # The request reads the host in its stale-tunnel check, then again as it joins the wake.
+        await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
+        release.set()
+    with pytest.raises(OmnigentError) as exc:
+        await asyncio.wait_for(recovery, 10)
+    if requestless is not None:
+        await asyncio.gather(requestless, return_exceptions=True)
+    await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
+    assert exc.value.code == ErrorCode.WRONG_REPLICA
+    assert host_store.is_online(host.host_id) is True
+    original = "tok-" + host.host_id[:6]
+    if caller == "timer-after-host-reconnects":
+        # The wake no request started leaves the running, live host alone.
+        assert fake.resumed == []
+        assert host_store.resolve_launch_token(host.host_id, original) is not None
+    else:
+        assert fake.resumed == [host.sandbox_id]
+        (started,) = fake.host_starts
+        assert host_store.resolve_launch_token(host.host_id, original) is None
+        assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+
+
+@pytest.mark.parametrize(
+    ("winner_fails", "row_online", "loser_skip_if_running"),
+    [
+        # A request's forced wake leaves a host the winner just woke alone.
+        (False, False, False),
+        # A paused sandbox can keep a fresh row; when the winner fails, that row is no
+        # sign of a wake, so the waiting wake resumes the host itself.
+        (True, True, True),
+    ],
+    ids=["winner-wakes-request-loser-stays", "winner-fails-loser-resumes"],
+)
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_two_replicas_waking_one_host_resume_it_once(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    winner_fails: bool,
+    row_online: bool,
+    loser_skip_if_running: bool,
+) -> None:
+    """Two replicas waking one host share its resume lease: the second waits for the first."""
+    import omnigent.server.managed_hosts as managed
+
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.05)
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(
+        first_store, "3e5f7a9b1c2d4e6f8a0b2c4d6e8f0a1b", online=row_online
+    )
+    winner = _StatusIsloFake(
+        running=False,
+        on_host_start=_connect_on_start(first_store),
+        can_resume=True,
+        fail_on_resume=winner_fails,
+    )
+    winner.resume_gate = threading.Event()
+    loser = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(second_store), can_resume=True
+    )
+
+    first = asyncio.create_task(
+        resume_managed_host(
+            host.host_id, first_store, _injected_config(winner), force=True, skip_if_running=True
+        )
+    )
+    assert await asyncio.to_thread(winner.resume_entered.wait, 10)
+    # The other replica has its own process-local resume lock.
+    monkeypatch.setattr(managed, "_resume_locks", {})
+    host_reads = _record_host_reads(monkeypatch, second_store)
+    second = asyncio.create_task(
+        resume_managed_host(
+            host.host_id,
+            second_store,
+            _injected_config(loser),
+            force=True,
+            skip_if_running=loser_skip_if_running,
+        )
+    )
+    # It reads the host for its claim, then again as it waits for the first replica's resume.
+    await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
+    assert not second.done()
+    winner.resume_gate.set()
+    if winner_fails:
+        with pytest.raises(HTTPException):
+            await first
+    else:
+        await first
+    await asyncio.wait_for(second, 10)
+
+    assert winner.resumed == ([] if winner_fails else [host.sandbox_id])
+    assert loser.resumed == ([host.sandbox_id] if winner_fails else [])
+    # Exactly one host started, and the token it was given is the one the row accepts.
+    (started,) = [*winner.host_starts, *loser.host_starts]
+    assert first_store.resolve_launch_token(host.host_id, started.token) is not None
+    assert first_store.is_online(host.host_id) is True
+
+
+@pytest.mark.parametrize(
+    ("poll_interval_s", "rendezvous_s"),
+    [
+        # The waiting wake's next poll comes after the flip: its wait ends there.
+        (0.5, None),
+        # The shared deadline passes before that poll.
+        (30.0, 1.0),
+    ],
+    ids=["off-during-wait", "off-at-deadline"],
+)
+async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_claims(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    resume_single_flight: set[Feature],
+    poll_interval_s: float,
+    rendezvous_s: float | None,
+) -> None:
+    """Off mid-resume, the winner stops renewing but drains; a waiting wake resumes unleased.
+
+    The waiting wake stops polling at its next poll, or at the shared deadline if that comes first.
+    """
+    import omnigent.server.managed_hosts as managed
+
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", poll_interval_s)
+    if rendezvous_s is not None:
+        monkeypatch.setattr(managed, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", rendezvous_s)
+    monkeypatch.setattr(managed, "_MANAGED_RECOVERY_HEARTBEAT_S", 0.05)
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "7c9e1a3b5d2f4c6e8a0b2d4f6a8c0e1b")
+    host_reads = _record_host_reads(monkeypatch, second_store)
+    contender_waiting = threading.Event()
+    # Whether single-flight was on at each of the winner's lease renewals.
+    renewals: list[bool] = []
+    # How many host reads the waiting wake had made when single-flight turned off.
+    reads_at_flip: list[int] = []
+    original_update = first_store.update_managed_recovery
+
+    def _update(host_id: str, token: str, **kwargs: Any) -> bool:
+        updated = original_update(host_id, token, **kwargs)
+        if not kwargs.get("finished"):
+            renewals.append(Feature.MANAGED_RESUME_SINGLE_FLIGHT in resume_single_flight)
+            if contender_waiting.is_set() and not reads_at_flip:
+                # Turn it off between two renewals, while the other replica waits.
+                resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+                reads_at_flip.append(len(host_reads))
+        return updated
+
+    monkeypatch.setattr(first_store, "update_managed_recovery", _update)
+    winner = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    )
+    winner.resume_gate = threading.Event()
+    loser = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(second_store), can_resume=True
+    )
+    first = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(winner), force=True)
+    )
+    assert await asyncio.to_thread(winner.resume_entered.wait, 10)
+    monkeypatch.setattr(managed, "_resume_locks", {})
+    second = asyncio.create_task(
+        resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
+    )
+    # Its claim's host read, then its wait's first poll.
+    await poll_until_async(lambda: len(host_reads) >= 2, timeout_s=5)
+    contender_waiting.set()
+    await poll_until_async(lambda: bool(reads_at_flip), timeout_s=5)
+
+    # The waiting wake polls no more and resumes without the lease, rather than failing at
+    # the deadline: it reads the host once to resume it and once to see it registered.
+    await asyncio.wait_for(second, 10)
+    assert len(host_reads) - reads_at_flip[0] == 2
+    (started,) = loser.host_starts
+    assert loser.resumed == [host.sandbox_id]
+    assert first_store.resolve_launch_token(host.host_id, started.token) is not None
+    # The winner renewed only while it was on, drains its resume, and finishes its lease.
+    winner.resume_gate.set()
+    await asyncio.wait_for(first, 10)
+    assert renewals and all(renewals)
+    assert (winner.resumed, winner.host_starts) == ([host.sandbox_id], [])
+    current = second_store.get_host(host.host_id)
+    assert current is not None
+    assert second_store.claim_managed_recovery(current, "next", lease=MANAGED_RESUME_LEASE)
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_cancelled_resume_keeps_its_lease_until_the_provider_call_returns(
+    db_uri: str,
+) -> None:
+    """Another replica can't claim a resume whose provider call outlives its cancelled wake."""
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "4c6e8a0b2d4f4a6c8e0a2c4e6a8c0e2a")
+    fake = _StatusIsloFake(
+        running=False, on_host_start=_connect_on_start(first_store), can_resume=True
+    )
+    fake.resume_gate = threading.Event()
+    wake = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(fake), force=True)
+    )
+    assert await asyncio.to_thread(fake.resume_entered.wait, 10)
+
+    wake.cancel()
+    done, _ = await asyncio.wait({wake}, timeout=0.5)
+    assert not done
+    assert second_store.claim_managed_recovery(host, "other", lease=MANAGED_RESUME_LEASE) is False
+    fake.resume_gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await wake
+
+    assert fake.resumed == [host.sandbox_id]
+    current = second_store.get_host(host.host_id)
+    assert current is not None
+    assert second_store.claim_managed_recovery(current, "other", lease=MANAGED_RESUME_LEASE)
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_wake_cancelled_during_its_claim_leaves_no_held_lease(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A claim that commits after its wake is cancelled is finished; another replica can claim."""
+    first_store = HostStore(db_uri)
+    second_store = HostStore(db_uri)
+    host = _register_sleeping_host(first_store, "6b8d0f2a4c6e4b8d0f2a4c6e8b0d2f4a")
+    entered, gate, committed = threading.Event(), threading.Event(), threading.Event()
+    original_claim = first_store.claim_managed_recovery
+
+    def _blocked_claim(read: Host, token: str, *, lease: str) -> bool:
+        entered.set()
+        assert gate.wait(10)
+        try:
+            return original_claim(read, token, lease=lease)
+        finally:
+            committed.set()
+
+    monkeypatch.setattr(first_store, "claim_managed_recovery", _blocked_claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+    wake = asyncio.create_task(
+        resume_managed_host(host.host_id, first_store, _injected_config(fake), force=True)
+    )
+    assert await asyncio.to_thread(entered.wait, 10)
+
+    wake.cancel()
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await wake
+    assert await asyncio.to_thread(committed.wait, 10)
+
+    assert fake.resumed == []
+    assert second_store.claim_managed_recovery(host, "other", lease=MANAGED_RESUME_LEASE)
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_resume_claim_on_a_replaced_sandbox_retires_only_the_old_one(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A generation replaced before the claim is retired; the host's new sandbox is left alone."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "5d4c3b2a1f0e4d9c8b7a6f5e4d3c2b1a")
+    old_sandbox = host.sandbox_id
+    assert old_sandbox is not None
+    original_claim = host_store.claim_managed_recovery
+
+    def _replace_before_claim(read: Host, token: str, *, lease: str) -> bool:
+        assert host_store.detach_stale_managed_sandbox(
+            read.host_id, sandbox_id=old_sandbox, expected_updated_at=read.updated_at
+        )
+        assert host_store.bind_sandbox(read.host_id, provider="islo", sandbox_id="sb-new")
+        return original_claim(read, token, lease=lease)
+
+    monkeypatch.setattr(host_store, "claim_managed_recovery", _replace_before_claim)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(
+        host.host_id, host_store, _injected_config(fake), force=True, skip_if_running=True
+    )
+
+    assert fake.resumed == []
+    assert fake.terminated == [old_sandbox]
+    current = host_store.get_host(host.host_id)
+    assert current is not None and current.sandbox_id == "sb-new"
+
+
+@pytest.mark.parametrize(
+    "gives_up",
+    [None, "claims", "deadline"],
+    ids=["winner-registers-ready", "claims-exhausted-fails", "deadline-fails"],
+)
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_wake_that_loses_the_claim_settles_by_whether_the_winners_host_registers(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, gives_up: str | None
+) -> None:
+    """A losing wake waits out a slow winner, and fails if the host never heartbeats."""
+    import omnigent.server.managed_hosts as managed
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
+
+    # The winner's resume outlasts the loser's reconnect poll.
+    monkeypatch.setattr(sessions_module, "_HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.05)
+    if gives_up == "claims":
+        # Each online wait gives up at once, so the wake makes all its claims.
+        monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.0)
+    elif gives_up == "deadline":
+        monkeypatch.setattr(managed, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.0)
+    host_store = HostStore(db_uri)
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    # A paused sandbox keeps a fresh online row, which isn't a sign of the winner's resume.
+    host = _register_sleeping_host(
+        host_store, "2b4d6f8a0c1e4a3c5e7a9c1e3a5c7e9b", online=gives_up is not None
+    )
+    conv = conv_store.create_conversation(
+        agent_id=None, host_id=host.host_id, workspace="/root/workspace"
+    )
+    winner = HostStore(db_uri)
+    assert winner.claim_managed_recovery(host, "winner", lease=MANAGED_RESUME_LEASE) is True
+    fake = _StatusIsloFake(running=False, can_resume=True)
+    tracker = ManagedLaunchTracker()
+    tracker.begin(conv.id)
+    launch = tracker.get(conv.id)
+    assert launch is not None
+    host_reads = _record_host_reads(monkeypatch, host_store)
+
+    wake = asyncio.create_task(
+        orchestration._run_managed_wake(
+            session_id=conv.id,
+            conv=conv,
+            sandbox_config=_injected_config(fake),
+            tracker=tracker,
+            conversation_store=conv_store,
+            host_store=host_store,
+            host_registry=SimpleNamespace(get=lambda _host_id: None),
+            tunnel_registry=None,
+            skip_if_running=True,
+        )
+    )
+    if gives_up is None:
+        # Its host reads span longer than the reconnect poll, so the wait outlasted it.
+        await poll_until_async(
+            lambda: len(host_reads) >= 2 and host_reads[-1] - host_reads[0] >= 0.5, timeout_s=5
+        )
+        assert not wake.done()
+        # The winner's host registers on its replica, and its resume finishes.
+        winner.upsert_on_connect(host_id=host.host_id, name=host.name, user_id=_OWNER)
+        assert winner.update_managed_recovery(
+            host.host_id, "winner", finished=True, lease=MANAGED_RESUME_LEASE
+        )
+    await asyncio.wait_for(wake, 10)
+
+    assert launch.settled.is_set() and fake.resumed == []
+    assert (launch.error is None) is (gives_up is None)
+    if gives_up == "claims":
+        assert len(host_reads) == managed._RESUME_CLAIM_ATTEMPTS
+
+
+@pytest.mark.usefixtures("resume_single_flight")
+async def test_wake_that_loses_the_claim_leaves_a_host_that_registers_after_its_wait_alone(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A forced wake whose wait gave up just before the winner's host registered doesn't resume."""
+    import omnigent.server.managed_hosts as managed
+
+    # The online wait gives up without a read, so the wake's next host read follows it.
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 0.0)
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "4c6e8a0b2d1f4e3a5c7e9b1d3f5a7c9e")
+    winner = HostStore(db_uri)
+    assert winner.claim_managed_recovery(host, "winner", lease=MANAGED_RESUME_LEASE) is True
+    original_read = host_store.get_host
+    reads = 0
+
+    def _read(host_id: str, *, include_deleted: bool = False) -> Host | None:
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            # The winner's host registers on its replica, and its resume finishes.
+            winner.upsert_on_connect(host_id=host_id, name=host.name, user_id=_OWNER)
+            assert winner.update_managed_recovery(
+                host_id, "winner", finished=True, lease=MANAGED_RESUME_LEASE
+            )
+        return original_read(host_id, include_deleted=include_deleted)
+
+    monkeypatch.setattr(host_store, "get_host", _read)
+    fake = _StatusIsloFake(running=False, can_resume=True)
+
+    await resume_managed_host(host.host_id, host_store, _injected_config(fake), force=True)
+
+    assert (reads, fake.resumed) == (2, [])
+
+
+async def test_single_flight_is_read_at_each_resume_and_off_resumes_as_before(
+    db_uri: str, resume_single_flight: set[Feature]
+) -> None:
+    """On, a request-less wake leaves a running sandbox whose host is live alone. Turned off
+    before the next wake, that wake forces the resume as before, with no status call or lease."""
+    host_store = HostStore(db_uri)
+    host = _register_sleeping_host(host_store, "8a0c2e4a6c8e4a0c2e4a6c8e0a2c4e6a", online=True)
+    fake = _StatusIsloFake(
+        running=True, on_host_start=_connect_on_start(host_store), can_resume=True
+    )
+    config = _injected_config(fake)
+    original = "tok-" + host.host_id[:6]
+
+    await resume_managed_host(host.host_id, host_store, config, force=True, skip_if_running=True)
+    # Left alone: the sleeping host's token still works.
+    assert host_store.resolve_launch_token(host.host_id, original) is not None
+    assert fake.status_calls == 1
+
+    resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+    with recorded_statements(db_uri) as statements:
+        await resume_managed_host(
+            host.host_id, host_store, config, force=True, skip_if_running=True
+        )
+
+    # Resumed: the row now accepts only the restarted host's token, and that host registered.
+    (started,) = fake.host_starts
+    assert host_store.resolve_launch_token(host.host_id, original) is None
+    assert host_store.resolve_launch_token(host.host_id, started.token) is not None
+    assert host_store.is_online(host.host_id) is True
+    assert fake.status_calls == 1
+    assert [sql for sql in statements if "preferences" in sql] == []
 
 
 async def test_resume_managed_host_noops_for_non_resumable_provider(db_uri: str) -> None:
@@ -6469,7 +7334,9 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
     session_id = "conv_provider_rows"
     try:
         with caplog.at_level(logging.INFO):
-            helpers._publish_sandbox_status_impl(session_id, "provisioning", provider="arclet")
+            helpers._publish_sandbox_status_impl(
+                session_id, "provisioning", provider="test-sandbox"
+            )
             helpers._publish_sandbox_status_impl(session_id, "starting")
             helpers._publish_sandbox_status_impl(session_id, "failed", "host never connected")
     finally:
@@ -6480,9 +7347,15 @@ def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -
         if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
     ]
     assert rows == [
-        ("sandbox_launch_stage", {"stage": "provisioning", "provider": "arclet"}),
-        ("sandbox_launch_stage", {"stage": "starting", "provider": "arclet"}),
-        ("sandbox_launch_failed", {"stage": "starting", "provider": "arclet"}),
+        (
+            "sandbox_launch_stage",
+            {"stage": "provisioning", "provider": "test-sandbox", "error": None},
+        ),
+        ("sandbox_launch_stage", {"stage": "starting", "provider": "test-sandbox", "error": None}),
+        (
+            "sandbox_launch_failed",
+            {"stage": "starting", "provider": "test-sandbox", "error": "host never connected"},
+        ),
     ]
 
 
@@ -6661,7 +7534,13 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
                 terminal_launch_args=None,
             )
 
-        def append(self, session_id: str, items: list[object]) -> list[object]:
+        def append(
+            self,
+            session_id: str,
+            items: list[object],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[object]:
             assert session_id == "conv_1"
             appended.extend(items)
             return items
@@ -6730,9 +7609,9 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     # above, which this test stubs False forever — so a fixed-turn hold made the
     # test fail for a reason unrelated to the invariant.
     #
-    # Hold until the racer has demonstrably checked instead. Three reads are the
-    # whole exchange: the winner checks and re-reads after kicking, and the racer
-    # checks once and rendezvouses.
+    # Hold until the racer has demonstrably checked instead. Four reads are the
+    # whole exchange: the winner checks, re-reads after the routing guard and again
+    # after kicking, and the racer checks once and rendezvouses.
     raced = asyncio.Event()
     reads = 0
     tracker_get = tracker.get
@@ -6740,7 +7619,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     def _counting_get(session_id: str) -> ManagedLaunch | None:
         nonlocal reads
         reads += 1
-        if reads >= 3:
+        if reads >= 4:
             raced.set()
         return tracker_get(session_id)
 
@@ -6798,6 +7677,94 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
     assert engaged == [True, True]
     assert len(calls) == 1
     assert calls[0]["agent_id"] == builtin.id
+
+
+async def test_unattended_relaunch_backs_off_after_failed_launches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An automation does not relaunch a sandbox whose launches keep failing.
+
+    Each failure doubles the wait an unattended caller must sit out; a user's
+    message still relaunches at once, and a success clears the streak.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.server.managed_hosts import unattended_relaunch_backoff_s
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(orchestration, "host_resume_supported", lambda *a, **k: False)
+    now = [1000.0]
+    tracker = ManagedLaunchTracker(clock=lambda: now[0])
+    outcomes = ["fail", "fail", "fail", "succeed", "fail"]
+    launches: list[str] = []
+
+    async def _launch(**kwargs: object) -> None:
+        session_id = str(kwargs["session_id"])
+        outcome = outcomes[len(launches)]
+        launches.append(outcome)
+        if outcome == "fail":
+            tracker.fail(session_id, "managed host did not come online within 720s")
+        else:
+            tracker.finish(session_id)
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _launch)
+    dead_host = SimpleNamespace(
+        sandbox_provider="modal", user_id=_OWNER, status="offline", updated_at=0
+    )
+    app_state = SimpleNamespace(
+        host_store=SimpleNamespace(get_host=lambda _hid: dead_host, is_online=lambda _hid: False),
+        sandbox_config=SimpleNamespace(configs=()),
+        managed_launches=tracker,
+        agent_store=None,
+        host_registry=None,
+        tunnel_registry=None,
+    )
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=None)
+
+    async def _relaunch(*, unattended: bool) -> bool:
+        try:
+            return await orchestration._maybe_relaunch_managed_sandbox(
+                session_id="conv_1",
+                conv=conv,
+                app_state=app_state,
+                conversation_store=SimpleNamespace(),
+                unattended=unattended,
+            )
+        finally:
+            await asyncio.gather(*list(orchestration._managed_launch_tasks))
+
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail"]
+
+    # A user's message is not held back, and its failure doubles the wait.
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=False)
+    now[0] += 15 * 60 + 1
+    with pytest.raises(OmnigentError, match=r"2 time\(s\) in a row.*another 15 min"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail"]
+
+    # Once the wait passes, an automation tries again; a success clears the streak.
+    now[0] += 15 * 60
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    now[0] += 60 * 60 + 1
+    assert await _relaunch(unattended=True) is True
+    with pytest.raises(OmnigentError, match="failed to launch"):
+        await _relaunch(unattended=True)
+    with pytest.raises(OmnigentError, match=r"1 time\(s\) in a row"):
+        await _relaunch(unattended=True)
+    assert launches == ["fail", "fail", "fail", "succeed", "fail"]
+    # The wait never grows past four hours however long the sandbox stays broken.
+    assert [unattended_relaunch_backoff_s(n) for n in (4, 5, 6, 50)] == [
+        7200.0,
+        14400.0,
+        14400.0,
+        14400.0,
+    ]
 
 
 # ── Gensee sandbox provider ─────────────────────────────────
@@ -7392,3 +8359,263 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
     else:
         assert await request == expected
     assert updates[0] is False and updates[-1] is True
+
+
+async def test_wait_for_host_online_wakes_on_local_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host registering on this replica, even mid DB check, ends the wait early."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
+    loop = asyncio.get_running_loop()
+    registry = HostRegistry()
+    online = threading.Event()
+
+    def _register() -> None:
+        registry.register(
+            "host_sandbox",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
+            owner=_OWNER,
+        )
+
+    def _is_online(_host_id: str) -> bool:
+        # The host registers between this check and the wait that follows it.
+        if online.is_set():
+            return True
+        online.set()
+        loop.call_soon_threadsafe(_register)
+        return False
+
+    set_server_host_registry(registry)
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_sandbox"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+
+
+@pytest.mark.parametrize(
+    ("registered_age_ms", "expected_process_started_ms", "expected_hello_ms"),
+    [
+        pytest.param(1500, 1500, 3000, id="first-hello-on-this-replica"),
+        pytest.param(None, None, 3000, id="older-host-reports-no-age"),
+        pytest.param("elsewhere", None, None, id="hello-on-another-replica"),
+    ],
+)
+async def test_host_startup_timer_logs_the_split_of_the_starting_stage(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    registered_age_ms: int | str | None,
+    expected_process_started_ms: int | None,
+    expected_hello_ms: int | None,
+) -> None:
+    """One server log line places the start command, host process start, hello and online."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _HostStartupTimer
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    now = [1000.0]
+    monkeypatch.setattr("omnigent.server.managed_hosts.time.time", lambda: now[0])
+    monkeypatch.setattr("omnigent.server.host_registry.time.time", lambda: now[0])
+    stages: list[tuple[str, str | None]] = []
+    registry = HostRegistry()
+    set_server_host_registry(registry)
+    caplog.set_level(logging.INFO, logger="omnigent.server.managed_hosts")
+    try:
+        timer = _HostStartupTimer(lambda stage, details=None: stages.append((stage, details)))
+        assert timer.on_stage is not None
+        now[0] += 7.0  # cloning is not part of the starting stage
+        timer.on_stage("starting")
+        now[0] += 2.0
+        timer.command_returned()
+        now[0] += 1.0
+        if registered_age_ms != "elsewhere":
+            registry.register(
+                "host_sandbox",
+                SimpleNamespace(),  # type: ignore[arg-type]
+                HostHelloFrame(
+                    version="0.1.0",
+                    frame_protocol_version=1,
+                    name="sandbox",
+                    process_age_ms=registered_age_ms,  # type: ignore[arg-type]
+                ),
+                owner=_OWNER,
+            )
+        now[0] += 0.5
+        timer.log_online("host_sandbox")
+    finally:
+        set_server_host_registry(None)
+
+    assert stages == [("starting", None)]
+    (row,) = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "managed_host_startup"
+    ]
+    assert row.attributes == {
+        "host_id": "host_sandbox",
+        "start_command_ms": 2000,
+        "host_process_started_ms": expected_process_started_ms,
+        "host_hello_ms": expected_hello_ms,
+        "host_online_ms": 3500,
+    }
+    # The plain line carries the same split, for deployments without structured logs.
+    assert row.getMessage() == (
+        "Managed host host_sandbox startup, ms after the starting stage: "
+        f"start command returned 2000, host process started {expected_process_started_ms}, "
+        f"host hello {expected_hello_ms}, launch saw host online 3500"
+    )
+    # Launchers that predate the observer keep receiving none.
+    assert _HostStartupTimer(None).on_stage is None
+
+
+async def test_host_startup_timer_never_changes_the_outcome_of_a_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stages reach the observer as the launcher called it, and timing errors are swallowed."""
+    from omnigent.server.managed_hosts import _HostStartupTimer
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    timer = _HostStartupTimer(lambda *args, **kwargs: calls.append((args, kwargs)))
+    assert timer.on_stage is not None
+    timer.on_stage("starting")
+    timer.on_stage("action_required", "Sign in on your laptop.")
+    timer.on_stage("action_required", details="Sign in on your laptop.")
+    assert calls == [
+        (("starting",), {}),
+        (("action_required", "Sign in on your laptop."), {}),
+        (("action_required",), {"details": "Sign in on your laptop."}),
+    ]
+
+    # The observer's own failure is the launch's failure, as before the timer existed.
+    def _refuse(stage: str) -> None:
+        raise RuntimeError(f"observer refused {stage}")
+
+    refusing = _HostStartupTimer(_refuse).on_stage
+    assert refusing is not None
+    with pytest.raises(RuntimeError, match="observer refused starting"):
+        refusing("starting")
+
+    # A failure while reading the registry for the log line stays inside the timer.
+    def _broken_registry() -> None:
+        raise RuntimeError("registry unavailable")
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", _broken_registry
+    )
+    timer.command_returned()
+    timer.log_online("host_sandbox")
+
+
+async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no local registration, the wait still ends once the DB reports the host online."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 0.01)
+    checks: list[str] = []
+
+    def _is_online(host_id: str) -> bool:
+        checks.append(host_id)
+        return len(checks) >= 3
+
+    set_server_host_registry(HostRegistry())
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_remote"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+    assert checks == ["host_remote"] * 3
+
+
+@pytest.mark.parametrize(
+    ("ready_after", "read_seconds", "timeout_s", "expected_delays", "expected_reads"),
+    [
+        pytest.param(6, 0, 60, [1, 2, 4, 5, 5], 6, id="backoff-and-cap"),
+        pytest.param(None, 0, 6, [1, 2, 3], 3, id="remaining-deadline"),
+        pytest.param(None, 7, 6, [], 1, id="database-read-past-deadline"),
+    ],
+)
+async def test_wait_for_host_online_bounds_database_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    ready_after: int | None,
+    read_seconds: int,
+    timeout_s: int,
+    expected_delays: list[int],
+    expected_reads: int,
+) -> None:
+    import omnigent.server.managed_hosts as managed
+
+    elapsed = 0.0
+    reads = 0
+    delays: list[float] = []
+
+    # Control only this module's clock and database so event-loop timers remain real.
+    def is_online(host_id: str) -> bool:
+        nonlocal elapsed, reads
+        assert host_id == "host_remote"
+        elapsed += read_seconds
+        reads += 1
+        return ready_after is not None and reads >= ready_after
+
+    async def sleep(delay: float) -> None:
+        nonlocal elapsed
+        delays.append(delay)
+        elapsed += delay
+
+    monkeypatch.setattr(
+        managed, "asyncio", SimpleNamespace(to_thread=asyncio.to_thread, sleep=sleep)
+    )
+    monkeypatch.setattr(managed, "time", SimpleNamespace(monotonic=lambda: elapsed))
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", timeout_s)
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.common.get_server_host_registry", lambda: None
+    )
+    store = SimpleNamespace(is_online=is_online)
+    if ready_after is None:
+        with pytest.raises(HTTPException, match="did not come online") as caught:
+            await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+        assert caught.value.status_code == 502
+    else:
+        await managed._wait_for_host_online(store, "host_remote")  # type: ignore[arg-type]
+    assert delays == expected_delays
+    assert reads == expected_reads
+
+
+def test_failed_launch_stage_logs_a_bounded_single_line_reason(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routes._sessions import helpers
+
+    reason = "sandbox launch failed: quota\nexceeded for owner " + "x" * 300
+    # The publisher is the subject; isolate its external stream sink.
+    monkeypatch.setattr("omnigent.runtime.session_stream.publish", lambda _sid, _event: None)
+    try:
+        with caplog.at_level(logging.INFO):
+            helpers._publish_sandbox_status_impl("conv_stage_log", "provisioning")
+            helpers._publish_sandbox_status_impl("conv_failed_log", "failed", reason)
+    finally:
+        helpers._session_sandbox_status_cache.pop("conv_stage_log", None)
+        helpers._session_sandbox_status_cache.pop("conv_failed_log", None)
+    stage, failure = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) in {"sandbox_launch_stage", "sandbox_launch_failed"}
+    ]
+    logged_reason = vars(failure)["attributes"]["error"]
+    assert failure.levelno == logging.ERROR
+    assert logged_reason.startswith("sandbox launch failed: quota exceeded for owner ")
+    assert len(logged_reason) == 200
+    assert logged_reason.endswith("…")
+    assert vars(stage)["attributes"]["error"] is None

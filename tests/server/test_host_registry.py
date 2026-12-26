@@ -164,10 +164,9 @@ def test_deregister_fails_pending_import_streams() -> None:
 
     assert registry.deregister("host_imp") is True
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
-    assert "disconnected mid-import" in str(data["error"])
+    # A terminal marker, not a failed "done": the import reports the disconnect.
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
     assert conn.pending_import_local == {}
 
 
@@ -181,9 +180,8 @@ def test_register_replacement_fails_stale_pending_import_streams() -> None:
 
     registry.register("host_imp2", FakeWebSocket(), _make_hello(), owner="bob")
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
 
 
 async def test_deregister_fails_inventory_waiters_and_ignores_settled_futures() -> None:
@@ -283,37 +281,6 @@ async def test_inventory_waiters_on_closed_owner_loop_are_ignored() -> None:
     closed_skills.cancel()
     closed_mcp.cancel()
     closed_enabled.cancel()
-
-
-async def test_wait_for_host_wakes_on_register_in_its_workspace() -> None:
-    """A waiter wakes when its host registers in its workspace and leaves no waiter behind.
-
-    A caller that already handled the current connection waits for its replacement.
-    """
-    registry = HostRegistry()
-    host_id = "00112233445566778899aabbccddeeff"
-    with workspace_scope(111):
-        waiting = asyncio.ensure_future(registry.wait_for_host(host_id, timeout_s=5.0))
-        await asyncio.sleep(0)
-    with workspace_scope(222):
-        registry.register(host_id, FakeWebSocket(), _make_hello(), owner="alice")
-    await asyncio.sleep(0)
-    assert not waiting.done()
-
-    with workspace_scope(111):
-        conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="alice")
-        assert await asyncio.wait_for(waiting, timeout=1.0) is conn
-        assert await registry.wait_for_host(host_id, timeout_s=0.0) is conn
-        assert await registry.wait_for_host(host_id, timeout_s=0.01, replacing=conn) is None
-        replaced = asyncio.ensure_future(
-            registry.wait_for_host(host_id, timeout_s=5.0, replacing=conn)
-        )
-        await asyncio.sleep(0)
-        replacement = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="alice")
-        assert await asyncio.wait_for(replaced, timeout=1.0) is replacement
-        registry.deregister(host_id)
-        assert await registry.wait_for_host(host_id, timeout_s=0.01) is None
-    assert registry._host_waits == {}
 
 
 def test_deregister_returns_false_for_unknown() -> None:
@@ -448,15 +415,26 @@ def test_register_replaces_stale_connection() -> None:
 
 
 @pytest.mark.parametrize(
-    ("registered_version", "connecting_version", "connecting_owner", "silent_s", "refused"),
+    (
+        "registered_version",
+        "connecting_version",
+        "connecting_owner",
+        "liveness_window_s",
+        "silent_s",
+        "refused",
+    ),
     [
-        ("0.24.0", "0.3.0", "dave", 0.0, True),
-        ("0.24.0", "0.24.0.dev20261123", "dave", 0.0, True),
-        ("0.24.0", "0.24.0", "dave", 0.0, False),
-        ("0.3.0", "0.24.0", "dave", 0.0, False),
-        ("0.24.0", "0.3.0", "dave", 91.0, False),
-        ("0.24.0", "0.3.0", "erin", 0.0, False),
-        ("0.24.0", "not-a-version", "dave", 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0.dev20261123", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.3.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 91.0, False),
+        ("0.24.0", "0.3.0", "erin", None, 0.0, False),
+        ("0.24.0", "not-a-version", "dave", None, 0.0, False),
+        # The connection's own ping window, not the caller's current cadence, decides.
+        ("0.24.0", "0.3.0", "dave", 180.0, 100.0, True),
+        ("0.24.0", "0.3.0", "dave", 180.0, 181.0, False),
+        ("0.24.0", "0.3.0", "dave", 30.0, 60.0, False),
     ],
     ids=[
         "older-refused",
@@ -466,12 +444,16 @@ def test_register_replaces_stale_connection() -> None:
         "silent-incumbent-replaced",
         "other-owner-not-matched",
         "unparsable-version-replaces",
+        "own-window-outlasts-a-cadence-cut",
+        "own-window-past",
+        "own-narrower-window-decides",
     ],
 )
 def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered_version: str,
     connecting_version: str,
     connecting_owner: str,
+    liveness_window_s: float | None,
     silent_s: float,
     refused: bool,
 ) -> None:
@@ -480,6 +462,7 @@ def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered = registry.register(
         "host_ddd", FakeWebSocket(), _make_hello(version=registered_version), owner="dave"
     )
+    registered.liveness_window_s = liveness_window_s
     registered.last_frame_monotonic -= silent_s
 
     newer = registry.live_newer_duplicate(
@@ -767,3 +750,22 @@ def test_mcp_launch_activation_defaults_closed_and_reads_gate_per_launch():
     assert registry.mcp_disabled_servers_active_harnesses() is None
     # Exhausting the callable also fails closed.
     assert registry.mcp_disabled_servers_active_harnesses() is None
+
+
+async def test_registration_signal_is_set_when_the_host_registers() -> None:
+    """A subscriber sees the registration and is released when it leaves."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_wait", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.wait_for(registered.wait(), timeout=1.0)
+    assert registry._registration_waiters == {}
+
+
+async def test_registration_signal_ignores_other_hosts() -> None:
+    """Another host's registration does not set the signal."""
+    registry = HostRegistry()
+    with registry.registration_signal("host_wait") as registered:
+        registry.register("host_other", FakeWebSocket(), _make_hello(), owner="alice")
+        await asyncio.sleep(0)
+        assert not registered.is_set()
+    assert registry._registration_waiters == {}

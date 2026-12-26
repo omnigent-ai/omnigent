@@ -705,8 +705,7 @@ def _resolve_session_id_for_resume(
         return session_id
     if not resume_picker:
         return None
-    from omnigent_client import OmnigentClient
-
+    from omnigent.cli_auth import open_sdk_client
     from omnigent.host.identity import load_host_identity_if_present
     from omnigent.repl._resume_picker import pick_conversation_by_wrapper_label_from_sdk
 
@@ -721,10 +720,7 @@ def _resolve_session_id_for_resume(
     invoking_host_id = identity.host_id if identity is not None else None
 
     async def _drive() -> str | None:
-        async with OmnigentClient(
-            base_url=base_url,
-            headers=headers if headers else None,
-        ) as client:
+        async with open_sdk_client(base_url, headers=headers if headers else None) as client:
             return await pick_conversation_by_wrapper_label_from_sdk(
                 client,
                 wrapper_value=_WRAPPER_LABEL_VALUE,

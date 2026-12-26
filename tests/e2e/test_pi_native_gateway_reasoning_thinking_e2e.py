@@ -354,18 +354,24 @@ def pi_home(tmp_path: Path, workspace_url: str) -> Path:
     return home
 
 
-def test_pi_native_gateway_reasoning_models_offer_thinking_levels(pi_home: Path) -> None:
+def test_pi_native_gateway_reasoning_models_offer_thinking_levels(
+    pi_home: Path, pi_cli_server: Callable[[dict[str, str]], str]
+) -> None:
     """GPT and Gemini gateway models must enable thinking like Claude does."""
     env = cli_env(pi_home)
+    server_url = pi_cli_server(env)
     dump_dir = (
         Path(os.environ.get("OMNIGENT_E2E_RECORD_DIR") or pi_home.parent) / "pi-thinking-screens"
     )
     dump_dir.mkdir(parents=True, exist_ok=True)
+    # An empty workspace: project resources such as .agents/skills make Pi ask for trust.
+    workspace = pi_home / "workspace"
+    workspace.mkdir(exist_ok=True)
 
     child = pexpect.spawn(
         str(omnigent_bin()),
-        ["pi", "--server", ""],  # auto-spawn a local server + runner
-        cwd=str(_REPO_ROOT),
+        ["pi", "--server", server_url],
+        cwd=str(workspace),
         env=env,
         encoding="utf-8",
         codec_errors="replace",

@@ -14,10 +14,8 @@ This module is the single write chokepoint. The in-memory caches remain
 the synchronous source on the tunnel-holding replica; every cache write
 also enqueues a row write here. Writes are:
 
-- **best-effort** — a failed write logs and is dropped; live state is
-  display state, and the next transition rewrites it. A dropped write
-  also evicts its dedupe entry, so the next *identical* publish is not
-  swallowed and gets a fresh attempt (see :func:`_submit`).
+- **best-effort** — failures are logged and dropped. A dropped write invalidates
+  its dedupe entry, so the next identical publish can try again.
 - **ordered** — a single-worker executor serializes writes, so a
   ``running`` → ``idle`` pair can never apply out of order.
 - **off the event loop** — the store is synchronous SQLAlchemy; callers
@@ -39,6 +37,7 @@ unaffected.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import logging
@@ -47,6 +46,8 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
+
+from cachetools import LRUCache
 
 from omnigent.db.enum_codecs import SESSION_LIVE_STATUS
 from omnigent.db.workspace_cache import WorkspaceScopedCache
@@ -77,14 +78,23 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 # runner process and unit tests that never configure it are unaffected).
 _scheduled_task_store: ScheduledTaskStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
-_executor: ThreadPoolExecutor | None = None
+_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
 # in-memory caches these writes mirror; entries live for the process.
 _last_status: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
-# Last count persisted per session, for dedupe.
-_last_pending: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
+
+
+# Only the ordered writer accesses this workspace-scoped state. Eviction is
+# acceptable: a straggler must be delayed between the index lock and enqueue
+# while enough other sessions are written to evict its entry.
+_pending_count_state: WorkspaceScopedCache[str, tuple[int, int | None]] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# Configuration can change without touching writer-owned ordering state.
+_pending_count_configuration: tuple[ConversationStore | None, int] = (None, 0)
+_pending_count_writer_epoch = -1
 # Children read before lowering a stored pending count; a full page leaves it as is.
 _PENDING_COUNT_REPAIR_CHILD_LIMIT = 128
 # Sessions one repair may examine, counting the same-runner children it corrects.
@@ -121,18 +131,31 @@ def configure(
     :param host_session_recoverer: Configured recovery integration; ``None`` keeps
         recovery lifecycle writes disabled.
     """
-    global _store, _scheduled_task_store, _host_session_recoverer
+    global _store, _scheduled_task_store, _host_session_recoverer, _pending_count_configuration
+    _pending_count_configuration = (store, _pending_count_configuration[1] + 1)
     _store = store
     _host_session_recoverer = host_session_recoverer
     _scheduled_task_store = scheduled_task_store
     _last_status.clear()
-    _last_pending.clear()
     _last_blocked_on.clear()
     _handoffs.clear()
     _last_liveness_stamp.clear()
     with _child_activity_lock:
         _active_child_parents.clear()
         _active_child_counts.clear()
+
+
+def records_recovery_turns(store: ConversationStore) -> bool:
+    """
+    Whether :func:`record_recovery_turn` can record anything into *store*.
+
+    Reads only configuration, so a caller on the event loop can skip the worker hop.
+
+    :param store: The store the caller would record into.
+    :returns: ``True`` when a recovery integration is configured for *store*.
+    """
+    recoverer = _host_session_recoverer
+    return recoverer is not None and recoverer.store is store and store.supports_session_recovery
 
 
 def record_recovery_turn(
@@ -144,14 +167,20 @@ def record_recovery_turn(
     finished: bool,
 ) -> None:
     """Persist lifecycle fences only for an explicitly configured recovery integration."""
-    if _host_session_recoverer is not None and _host_session_recoverer.store is store:
-        from omnigent.server.routes.sessions import _is_native_terminal_session
+    recoverer = _host_session_recoverer
+    if recoverer is None or not records_recovery_turns(store) or not runner_id:
+        return
+    from omnigent.server.host_session_recovery import turn_evidence_host_id
+    from omnigent.server.routes.sessions import _is_native_terminal_session
 
-        conv = store.get_conversation(session_id)
-        # Native response frames acknowledge delivery; external status owns the turn.
-        if conv is not None and _is_native_terminal_session(conv):
-            return
-        _host_session_recoverer.record_turn(session_id, runner_id, response_id, finished=finished)
+    conv = store.get_conversation(session_id)
+    # Rows recovery ignores need no harness lookup; record_turn reuses this read.
+    if conv is None or turn_evidence_host_id(conv, runner_id) is None:
+        return
+    # Native response frames acknowledge delivery; external status owns the turn.
+    if _is_native_terminal_session(conv):
+        return
+    recoverer.record_turn(session_id, runner_id, response_id, finished=finished, conversation=conv)
 
 
 def _remove_active_child(session_id: str) -> None:
@@ -194,7 +223,12 @@ def conversation_store() -> ConversationStore | None:
     return _store
 
 
-def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type: ignore[no-untyped-def]
+def submit(
+    description: str,
+    fn: Callable[..., Any],
+    *args: Any,
+    on_failure: Callable[[], None] | None = None,
+) -> Future[Any]:
     """
     Run one store-backed task on the ordered background worker.
 
@@ -217,19 +251,22 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
         publish instead of being swallowed.
     :returns: Future containing the result, or ``None`` after a logged write failure.
     """
-    global _executor
-    if _executor is None:
-        _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
-
     ctx = contextvars.copy_context()
 
     def _run() -> Any:
         try:
             return fn(*args)
         except Exception:  # best-effort display state
-            _logger.warning("session live-state write failed (%s)", description, exc_info=True)
+            with contextlib.suppress(Exception):
+                _logger.warning(
+                    "session live-state write failed (%s): session=%s status=%s",
+                    description,
+                    *(args if description == "live_status" else (None, None)),
+                    exc_info=True,
+                )
             if on_failure is not None:
                 on_failure()
+            return None
 
     return _executor.submit(ctx.run, _run)
 
@@ -426,23 +463,70 @@ def persist_pending_count(conversation_id: str, count: int) -> None:
     :param conversation_id: Session/conversation identifier.
     :param count: Outstanding elicitations, ``>= 0``.
     """
-    if _store is None or _last_pending.get(conversation_id) == count:
+    store, epoch = _pending_count_configuration
+    if store is None:
         return
-    _last_pending[conversation_id] = count
+    revision = pending_elicitations.count_notification_revision()
+    submit("pending_count", _write_pending_count, store, conversation_id, revision, count, epoch)
 
-    def _evict() -> None:
-        # See persist_live_status._evict: keep the dedupe cache honest so a
-        # dropped count write can be re-attempted by the next publish.
-        if _last_pending.get(conversation_id) == count:
-            _last_pending.pop(conversation_id, None)
 
-    submit(
-        "pending_count",
-        _store.set_pending_elicitation_count,
-        conversation_id,
-        count,
-        on_failure=_evict,
-    )
+def _prepare_pending_count_state(epoch: int) -> bool:
+    """Reset writer-owned state when a newer store configuration reaches the writer."""
+    global _pending_count_writer_epoch
+    if epoch < _pending_count_writer_epoch:
+        return False
+    if epoch != _pending_count_writer_epoch:
+        _pending_count_state.clear()
+        _pending_count_writer_epoch = epoch
+    return True
+
+
+def _write_pending_count(
+    store: ConversationStore, conversation_id: str, revision: int, count: int, epoch: int
+) -> None:
+    """Apply an ordered count submission on the live-state writer."""
+    if not _prepare_pending_count_state(epoch):
+        return
+    last_revision, last_count = _pending_count_state.get(conversation_id, (0, None))
+    # Revision 0 is an unsequenced direct call: apply it in queue order without
+    # resetting the watermark established by index notifications.
+    if revision and revision < last_revision:
+        return
+    watermark = max(revision, last_revision)
+    if count == last_count:
+        _pending_count_state[conversation_id] = (watermark, count)
+        return
+    # A failed write must fence older submissions but not dedupe a later publish.
+    _pending_count_state[conversation_id] = (watermark, None)
+    store.set_pending_elicitation_count(conversation_id, count)
+    _pending_count_state[conversation_id] = (watermark, count)
+
+
+# Longest an answer waits for its count write; past it the write lands after the answer.
+_PENDING_COUNT_SETTLE_TIMEOUT_S = 2.0
+
+
+async def settle_pending_count_writes() -> None:
+    """
+    Wait, bounded, until the pending-count writes queued so far are applied.
+
+    The ordered writer runs submissions in order, so a no-op queued now runs
+    after every count write queued before it. An answer that awaits this
+    returns only once its drop is stored, so a list read from any replica
+    no longer counts the answered prompt.
+    """
+    if _pending_count_configuration[0] is None:
+        return
+    # Straight onto the ordered worker, not through submit(): the marker writes
+    # nothing, so it needs no request context and no store-side setup.
+    settled = _executor.submit(lambda: None)
+    try:
+        await asyncio.wait_for(asyncio.wrap_future(settled), _PENDING_COUNT_SETTLE_TIMEOUT_S)
+    except TimeoutError:
+        _logger.warning(
+            "pending count writes did not settle within %.1fs; answering first",
+            _PENDING_COUNT_SETTLE_TIMEOUT_S,
+        )
 
 
 def reconcile_pending_count(
@@ -469,11 +553,11 @@ def reconcile_pending_count(
     :returns: Future of ``True`` once the repair ran, of ``None`` when it was
         skipped or failed; ``None`` without a store.
     """
-    store = _store
+    store, epoch = _pending_count_configuration
     if store is None:
         return None
     handoffs = _handoffs.get(conversation_id, 0)
-    repair = _PendingCountRepair(store, runner_id)
+    repair = _PendingCountRepair(store, runner_id, epoch)
     return _submit_while_owned(
         conversation_id,
         "pending_count_repair",
@@ -485,16 +569,23 @@ def reconcile_pending_count(
     )
 
 
+def _pending_count_snapshot(conversation_id: str) -> tuple[int, int]:
+    counts, revisions = pending_elicitations.counts_and_revisions_for([conversation_id])
+    return counts[conversation_id], revisions[conversation_id]
+
+
 class _PendingCountRepair:
     """One repair of a session's stored pending count and its same-runner children."""
 
-    def __init__(self, store: ConversationStore, runner_id: str | None) -> None:
+    def __init__(self, store: ConversationStore, runner_id: str | None, epoch: int) -> None:
         """
         :param store: Store holding the session and its children.
         :param runner_id: The runner this replica holds for the session, or ``None``.
+        :param epoch: Store configuration generation.
         """
         self._store = store
         self._runner_id = runner_id
+        self._epoch = epoch
         self._budget = _PENDING_COUNT_REPAIR_SESSION_BUDGET
 
     def repair(self, conversation_id: str, stored: int, owned: Callable[[], bool]) -> int:
@@ -507,16 +598,22 @@ class _PendingCountRepair:
             before every write.
         :returns: The count the row holds after the repair.
         """
+        if not _prepare_pending_count_state(self._epoch):
+            return stored
+        # The caller's stored value may differ from this replica's last write.
+        # Fence older callbacks even when reconciliation does not write.
+        live, revision = _pending_count_snapshot(conversation_id)
+        last_revision, _ = _pending_count_state.get(conversation_id, (0, None))
+        _pending_count_state[conversation_id] = (max(last_revision, revision), None)
         self._budget -= 1
-        live = pending_elicitations.count_for(conversation_id)
         if live == stored or (
             live < stored
             and self._children_may_count_prompts(conversation_id, owned, correct=True)
         ):
             return stored
         # Read again: a prompt published during the child reads is counted now.
-        count = pending_elicitations.count_for(conversation_id)
-        if not self._write(conversation_id, count, owned):
+        count, revision = _pending_count_snapshot(conversation_id)
+        if not self._write(conversation_id, count, revision, owned):
             return stored
         if count >= stored:
             return count
@@ -532,17 +629,21 @@ class _PendingCountRepair:
             restore = True
         if not restore:
             return count
-        restored = max(stored, pending_elicitations.count_for(conversation_id))
-        return restored if self._write(conversation_id, restored, owned) else count
+        live, revision = _pending_count_snapshot(conversation_id)
+        restored = max(stored, live)
+        return restored if self._write(conversation_id, restored, revision, owned) else count
 
-    def _write(self, conversation_id: str, count: int, owned: Callable[[], bool]) -> bool:
+    def _write(
+        self, conversation_id: str, count: int, revision: int, owned: Callable[[], bool]
+    ) -> bool:
         """Store *count* unless the session has been handed off; report whether it did."""
         if not owned():
             return False
+        last_revision, _ = _pending_count_state.get(conversation_id, (0, None))
+        watermark = max(last_revision, revision)
+        _pending_count_state[conversation_id] = (watermark, None)
         self._store.set_pending_elicitation_count(conversation_id, count)
-        # This replica's last write no longer describes the row, so the next
-        # count change must reach the store even when it repeats that value.
-        _last_pending.pop(conversation_id, None)
+        _pending_count_state[conversation_id] = (watermark, count)
         return True
 
     def _child_owned(

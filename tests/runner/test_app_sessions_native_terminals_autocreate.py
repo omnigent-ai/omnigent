@@ -10,7 +10,7 @@ import logging
 import os
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -81,9 +81,14 @@ from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
-from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
-from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
-from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY
+from omnigent.runner.session_instructions import (
+    forget_session_instructions,
+    remember_session_skills,
+)
+from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
+from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+from omnigent.spec.types import AgentSpec, ExecutorSpec, MCPServerConfig, ToolGroupsConfig
+from omnigent.stores.conversation_store import FORK_CARRY_HISTORY_LABEL_KEY, SIDE_CHAT_LABEL_KEY
 from omnigent.terminals import TerminalRegistry
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.pi_native import seed_pi_own_login_catalog
@@ -121,6 +126,7 @@ class _RecordingClaudeRegistry(SessionResourceRegistry):
         spec: Any,
         resource_role: str | None = None,
         parent_os_env: Any = None,
+        prepare_terminal: Any = None,
     ) -> SessionResourceView:
         """Record the spec and return a terminal resource view."""
         del terminal_name, session_key
@@ -166,6 +172,13 @@ class _ResumeSnapshotServerClient(NullServerClient):
                 return payload
 
         return _Response()
+
+
+def _fresh_claude_startup_prompt(args: list[str]) -> str:
+    flag = "--append-system-prompt-file"
+    assert args.count(flag) == 1
+    assert "--append-system-prompt" not in args
+    return Path(args[args.index(flag) + 1]).read_text(encoding="utf-8")
 
 
 def _load_claude_invocation_settings(args: list[str]) -> dict[str, Any]:
@@ -710,6 +723,114 @@ async def test_auto_create_pi_terminal_unmanaged_keeps_pinned_model(
 
 
 @pytest.mark.asyncio
+async def test_auto_create_pi_terminal_registers_selected_registry_mcp_tools(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The session's MCP tools reach Pi's registered tools without displacing built-ins."""
+    import omnigent.harnesses.pi_native.bridge as pi_native_bridge
+    import omnigent.harnesses.pi_native.credentials as pi_native_credentials
+    import omnigent.harnesses.pi_native.main as pi_native
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-bridge")
+    monkeypatch.setattr(pi_native, "resolve_pi_executable", lambda: "pi")
+    monkeypatch.setattr(
+        pi_native_credentials, "resolve_pi_native_provider", lambda **_kwargs: None
+    )
+
+    async def _fake_launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=None,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", _fake_launch_config)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        terminal_registry = None
+
+        async def launch_required_terminal(
+            self, *, session_id: str, spec: Any, **_kwargs: Any
+        ) -> SessionResourceView:
+            captured["spec"] = spec
+            return SessionResourceView(
+                id="terminal_pi_main",
+                type="terminal",
+                session_id=session_id,
+                name="pi:main",
+                metadata={"terminal_name": "pi", "session_key": "main", "running": True},
+            )
+
+    discovered_tools: dict[str, list[dict[str, Any]]] = {
+        "/v1/mcp/tracker": [
+            {
+                "name": "echo",
+                "description": "Echo the given text",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+            }
+        ],
+        f"/v1/sessions/{_PI_SESSION_ID}/mcp": [
+            {"name": "docs__search", "description": "Search the docs"},
+            {"name": "list_comments", "description": "Proxy copy"},
+        ],
+    }
+
+    class _RegistryGatewayClient(NullServerClient):
+        async def post(self, url: str, **kwargs: Any) -> NullServerClient._Response:
+            body = kwargs.get("json") or {}
+            if body.get("method") != "tools/list":
+                return self._Response()
+            if url == "/v1/mcp/broken":
+                raise httpx.ConnectError("service unavailable")
+            tools = discovered_tools.get(url, [])
+
+            class _ToolsList(NullServerClient._Response):
+                def json(self) -> dict[str, Any]:
+                    return {"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}
+
+            return _ToolsList()
+
+    agent_spec = AgentSpec(
+        spec_version=1,
+        name="pi-native-ui",
+        mcp_servers=[
+            MCPServerConfig(name="tracker", transport="registry"),
+            MCPServerConfig(name="broken", transport="registry"),
+            MCPServerConfig(name="docs", transport="http", url="https://mcp.example.com"),
+        ],
+    )
+
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        _FakeResourceRegistry(),  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=_RegistryGatewayClient(),  # type: ignore[arg-type]
+        agent_spec=agent_spec,
+    )
+
+    config = json.loads(
+        Path(captured["spec"].env[pi_native_bridge.PI_NATIVE_CONFIG_ENV_VAR]).read_text()
+    )
+    tool_names = [tool["name"] for tool in config["tools"]]
+    tools = {tool["name"]: tool for tool in config["tools"]}
+    assert tools["tracker__echo"] == {
+        "name": "tracker__echo",
+        "description": "Echo the given text",
+        "parameters": {"type": "object", "properties": {"text": {"type": "string"}}},
+    }
+    assert "docs__search" in tools
+    # An unreachable service and a colliding proxy name leave the built-ins intact.
+    assert not any(name.startswith("broken__") for name in tool_names)
+    assert tool_names.count("list_comments") == 1
+    assert tools["list_comments"]["description"] != "Proxy copy"
+
+
+@pytest.mark.asyncio
 async def test_auto_create_pi_terminal_unmanaged_refuses_slash_bearing_managed_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -895,111 +1016,143 @@ async def test_auto_create_pi_terminal_cli_version_at_floor_or_unknown_proceeds(
     )
 
     assert captured["spec"].command == "pi"
+    assert "--approve" not in captured["spec"].args
+    assert "-a" not in captured["spec"].args
 
 
 @pytest.mark.parametrize(
-    (
-        "project",
-        "global_file",
-        "user_args",
-        "mode",
-        "approve",
-        "authored",
-        "unreadable",
-        "expected",
-    ),
+    ("user_args", "mode", "expected_appends"),
     [
-        (True, True, [], "append", True, True, None, ["project", "authored"]),
-        (False, True, [], "append", True, True, None, ["global", "authored"]),
-        (False, False, [], "append", True, True, None, ["authored"]),
-        (True, True, [], "append", False, True, None, ["global", "authored"]),
-        (True, True, ["--no-approve"], "append", True, True, None, ["global", "authored"]),
-        (True, True, ["-na", "-a"], "append", True, True, None, ["project", "authored"]),
-        (
-            True,
-            True,
-            ["--append-system-prompt", "custom"],
-            "append",
-            True,
-            True,
-            None,
-            ["authored", "custom"],
-        ),
-        (True, True, ["--append-system-prompt", ""], "append", True, True, None, ["authored", ""]),
-        (True, True, ["--system-prompt", "User base"], "replace", True, True, None, [""]),
-        (True, True, [], "append", True, False, None, []),
-        (True, True, [], "append", True, True, "project", ["global", "authored"]),
-        (False, True, [], "append", True, True, "global", ["authored"]),
-    ],
-    ids=[
-        "project",
-        "global-fallback",
-        "missing",
-        "no-trust-override",
-        "no-approve",
-        "trust-last-wins",
-        "user-append",
-        "user-empty-append",
-        "replace-user-base",
-        "no-authored",
-        "project-unreadable",
-        "global-unreadable",
+        ([], "append", []),
+        (["--approve"], "append", []),
+        (["--no-approve"], "append", []),
+        (["--append-system-prompt", "custom"], "append", ["authored", "custom"]),
+        (["--append-system-prompt", ""], "append", ["authored", ""]),
+        (["--system-prompt", "User base"], "replace", [""]),
     ],
 )
 def test_native_pi_preserves_append_discovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    project: bool,
-    global_file: bool,
-    user_args: list[str],
-    mode: str,
-    approve: bool,
-    authored: bool,
-    unreadable: str | None,
-    expected: list[str],
+    tmp_path: Path, user_args: list[str], mode: str, expected_appends: list[str]
 ) -> None:
-    workspace = tmp_path / "workspace with spaces"
-    project_config = workspace / ".pi"
-    agent_dir = tmp_path / "active-agent"
-    project_config.mkdir(parents=True)
-    agent_dir.mkdir()
-    paths = {
-        "project": project_config / "APPEND_SYSTEM.md",
-        "global": agent_dir / "APPEND_SYSTEM.md",
-        "authored": tmp_path / "authored.md",
-    }
-    for name, present in (("project", project), ("global", global_file), ("authored", authored)):
-        if present:
-            paths[name].write_text(name)
-    if unreadable is not None:
-        original_stat = Path.stat
-
-        def stat(path: Path, *args: Any, **kwargs: Any) -> Any:
-            if path == paths[unreadable]:
-                raise PermissionError("Parent directory is not searchable")
-            return original_stat(path, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "stat", stat)
+    instructions = tmp_path / "authored.md"
     args = _build_pi_native_args(
         terminal_launch_args=user_args,
         extension_path=tmp_path / "extension.js",
         session_dir=tmp_path,
         external_session_id=None,
-        instructions_path=paths["authored"] if authored else None,
+        instructions_path=instructions,
         context_files=False,
         system_prompt_mode=mode,
-        workspace=workspace,
-        agent_dir=agent_dir,
-        approve=approve,
     )
     assert [
         args[index + 1] for index, arg in enumerate(args) if arg == "--append-system-prompt"
-    ] == [str(paths[value].resolve()) if value in paths else value for value in expected]
+    ] == [str(instructions) if value == "authored" else value for value in expected_appends]
+    assert "--no-context-files" in args
     if user_args:
         assert args[-len(user_args) :] == user_args
     if mode == "replace":
-        assert args[args.index("--system-prompt") + 1] == str(paths["authored"])
-        assert args[-2:] == ["--system-prompt", "User base"]
+        assert args[args.index("--system-prompt") + 1] == str(instructions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_args", "mode", "use_extension"),
+    [
+        ([], "append", True),
+        (["--approve"], "append", True),
+        (["--no-approve"], "append", True),
+        (["--append-system-prompt", "custom"], "append", False),
+        (["--append-system-prompt", ""], "append", False),
+        ([], "replace", False),
+    ],
+)
+async def test_auto_create_pi_preserves_discovery_and_instruction_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: list[str],
+    mode: str,
+    use_extension: bool,
+) -> None:
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=user_args,
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            name="pi",
+            executor=ExecutorSpec(config={"system_prompt_mode": mode, "context_files": False}),
+            instructions="Authored role",
+        ),
+    )
+    spec = captured["spec"]
+    path = spec.env["OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS"]
+    assert bool(path) is use_extension
+    if use_extension:
+        assert "Authored role" in Path(path).read_text()
+        assert "--append-system-prompt" not in spec.args
+    assert "--no-context-files" in spec.args
+
+
+async def test_auto_create_pi_sets_conversation_id_env_over_host_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Pi terminal gets the server conversation id, never a host-inherited value."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+
+    async def launch_config(**_kwargs: Any) -> _PiNativeLaunchConfig:
+        return _PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=[],
+            external_session_id=None,
+        )
+
+    monkeypatch.setattr("omnigent.runner.app._pi_native_launch_config", launch_config)
+    await _auto_create_pi_terminal(
+        _PI_SESSION_ID,
+        captured["registry"],
+        lambda _sid, _evt: None,
+        server_client=NullServerClient(),
+        agent_spec=AgentSpec(spec_version=1, name="pi", executor=ExecutorSpec(config={})),
+    )
+    assert captured["spec"].env["OMNIGENT_SESSION_ID"] == _PI_SESSION_ID
+
+
+@pytest.mark.asyncio
+async def test_auto_create_pi_loads_setup_project_only_while_offered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Lead's Pi launch loads ``setup-project``; a relaunch after the offer ends doesn't."""
+    captured = _pi_launch_test_stubs(tmp_path, monkeypatch, (0, 84, 2))
+    skill_arg = ["--skill", str(FRAMEWORK_SKILLS_DIR / "setup-project")]
+    try:
+        for offered in (["setup-project"], []):
+            remember_session_skills(_PI_SESSION_ID, offered)
+            await _auto_create_pi_terminal(
+                _PI_SESSION_ID,
+                captured["registry"],
+                lambda _sid, _evt: None,
+                server_client=NullServerClient(),
+                agent_spec=AgentSpec(spec_version=1, name="lead", executor=ExecutorSpec()),
+            )
+            args = captured["spec"].args
+            pairs = [args[index : index + 2] for index, arg in enumerate(args) if arg == "--skill"]
+            assert pairs == ([skill_arg] if offered else [])
+    finally:
+        forget_session_instructions(_PI_SESSION_ID)
 
 
 async def _launch_pi_terminal_args(
@@ -1127,7 +1280,7 @@ async def test_auto_create_pi_terminal_keeps_gateway_routing_for_slash_model(
             spec_version=1, name="pi", executor=ExecutorSpec(), instructions="Authored role"
         ),
     )
-    assert args[args.index("--append-system-prompt") + 1] == str(append_file)
+    assert "--append-system-prompt" not in args
     assert str(own_login / "APPEND_SYSTEM.md") not in args
 
     assert "--provider" in args
@@ -1508,6 +1661,20 @@ def _stub_kiro_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("omnigent.runner.app._kiro_native_launch_config", _fake_launch_config)
 
 
+def _init_body(session_id: str, agent_id: str, instructions: str | None) -> dict[str, Any]:
+    """A create-session body whose envelope carries *instructions*, or leaves the field out."""
+    envelope: dict[str, Any] = {
+        "protocol_version": 2,
+        "server_version": "1.0",
+        "session_id": session_id,
+        "agent_id": agent_id,
+        "snapshot": {"created_at": 1, "updated_at": 1},
+    }
+    if instructions is not None:
+        envelope["session_instructions"] = instructions
+    return {"session_id": session_id, "agent_id": agent_id, "session_init": envelope}
+
+
 def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import omnigent.harnesses.devin_native.bridge as bridge
     import omnigent.harnesses.devin_native.main as main
@@ -1518,7 +1685,7 @@ def _stub_devin_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
 ) -> None:
     from omnigent.harnesses.devin_native import bridge
     from omnigent.runner.native import orchestration
@@ -1544,14 +1711,17 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             raise _TerminalLaunchCaptured
 
     rule = workspace / ".windsurf" / "rules" / "omnigent-agent-instructions.md"
-    for session_id, authored in (
-        ("plain-session", None),
-        ("authored-session", "Follow the authored role."),
-        ("fallback-session", "Follow the other role."),
+    for session_id, authored, session_instructions in (
+        ("plain-session", None, None),
+        ("instructed-session", None, "Follow the project's guidance."),
+        ("authored-session", "Follow the authored role.", None),
+        ("fallback-session", "Follow the other role.", None),
     ):
         spec = AgentSpec(
             spec_version=1, name="devin", executor=ExecutorSpec(), instructions=authored
         )
+        if session_instructions:
+            latest_instructions[session_id] = session_instructions
         with pytest.raises(_TerminalLaunchCaptured):
             await orchestration._auto_create_devin_terminal(
                 session_id, Registry(), lambda *_args: None, server_client=None, agent_spec=spec
@@ -1564,6 +1734,8 @@ async def test_devin_image_guidance_leaves_the_rule_for_authored_sessions(
             if session_id == "fallback-session"
             else WORKSPACE_IMAGE_INSTRUCTION
         )
+        if session_instructions:
+            expected += f"\n\n{session_instructions}"
         assert preamble == expected
         if authored is None:
             assert not rule.exists()
@@ -1920,6 +2092,148 @@ async def test_auto_create_native_terminal_inherits_agent_sandbox(
     )
     assert launched_sandbox.type == "none"
     assert captured["parent_os_env"] is agent_os_env
+
+
+@pytest.mark.parametrize("registered", [False, True], ids=["no-provider", "provider"])
+@pytest.mark.asyncio
+async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
+    registered: bool, monkeypatch: pytest.MonkeyPatch, latest_instructions: dict[str, str]
+) -> None:
+    """The first launch and a re-created terminal both add the latest init's text.
+
+    A later envelope without the field, as sent after a failed provider read, keeps
+    the text. An explicit "" clears it, and deleting the session removes it. An init
+    that joins one already in progress still applies its own text or clear.
+    """
+    from omnigent.runner.native import orchestration
+
+    async def _no_memory(*_args: object, workspace: object = None) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "memory_startup_guidance", _no_memory)
+    native_spec = AgentSpec(
+        spec_version=1,
+        name="pi_code",
+        executor=ExecutorSpec(type="omnigent", config={"harness": "pi-native"}),
+    )
+
+    resolver_calls = 0
+    fail_init = False
+    release_init: asyncio.Event | None = None
+    init_paused = asyncio.Event()
+
+    async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        nonlocal resolver_calls
+        del agent_id, session_id
+        resolver_calls += 1
+        if release_init is not None:
+            init_paused.set()
+            await release_init.wait()
+        if fail_init:
+            raise ValueError("Synthetic shared initialization failure")
+        return native_spec
+
+    composed: list[str] = []
+
+    async def _fake_launch(ctx: Any) -> SessionResourceView:
+        # Build the instructions the way the Pi launcher does for this session.
+        composed.append(
+            await orchestration._native_startup_instructions(ctx.agent_spec, None, ctx.session_id)
+        )
+        return SessionResourceView(
+            id="terminal_pi_main", type="terminal", session_id=ctx.session_id, name="pi:main"
+        )
+
+    monkeypatch.setattr("omnigent.runner.native._launch_pi", _fake_launch)
+    session_id, agent_id = "c4b1e6f2a9d84e0b8f3a7c5d2e1b9a60", "9a3f0c1e7b2d4e6f8a0b1c2d3e4f5a6b"
+    text = "Project guidance." if registered else None
+    plain = orchestration._native_startup_instructions_from_spec(native_spec)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=_resolver,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+        terminal_registry=TerminalRegistry(),
+    )
+
+    async def init(instructions: str | None) -> None:
+        response = await client.post(
+            "/v1/sessions", json=_init_body(session_id, agent_id, instructions)
+        )
+        assert response.status_code == 201, response.text
+
+    async def init_joined_by(
+        joined_instructions: str | None, *, mismatched_field: str | None = None
+    ) -> None:
+        # The first init saves its text and then waits in spec resolution, while a
+        # second init for the same session joins it instead of starting its own.
+        nonlocal release_init
+        release_init = asyncio.Event()
+        init_paused.clear()
+        calls_before = resolver_calls
+        compositions_before = len(composed)
+        first = asyncio.create_task(
+            client.post("/v1/sessions", json=_init_body(session_id, agent_id, text))
+        )
+        await init_paused.wait()
+        joined_body = _init_body(session_id, agent_id, joined_instructions)
+        if mismatched_field is not None:
+            joined_body["session_init"][mismatched_field] = "a" * 32
+        joined = asyncio.create_task(client.post("/v1/sessions", json=joined_body))
+        await asyncio.sleep(0)
+        release_init.set()
+        release_init = None
+        responses = await asyncio.gather(first, joined)
+        if fail_init:
+            assert responses[0].status_code != 201, responses[0].text
+            assert responses[1].status_code == responses[0].status_code
+        else:
+            assert [response.status_code for response in responses] == [201, 201]
+        if not fail_init:
+            assert len(composed) - compositions_before == 1
+            assert composed[-1] == f"{plain}\n\n{text}"
+        assert resolver_calls - calls_before == 1, "the second init did not join the first"
+
+    async def relaunch() -> str:
+        # The fake launch registers no terminal, so this call launches again, as when
+        # the Terminal view re-creates a terminal, or after an idle terminal was closed.
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/terminals",
+            json={"terminal": "pi", "session_key": "main", "ensure_native_terminal": True},
+        )
+        assert response.status_code == 200, response.text
+        return composed[-1]
+
+    async with _runner_client(app) as client:
+        await init(text)
+        assert composed == [f"{plain}\n\n{text}" if text else plain]
+        assert await relaunch() == composed[0]
+        if registered:
+            await init(None)
+            assert await relaunch() == composed[0]
+            await init("")
+            # An explicit clear is kept, so it reads apart from text never received.
+            assert latest_instructions == {session_id: ""}
+            assert await relaunch() == plain
+            await init(text)
+            assert latest_instructions == {session_id: text}
+            await init_joined_by("")
+            assert latest_instructions == {session_id: ""}
+            assert await relaunch() == plain
+            await init_joined_by("Updated guidance.")
+            assert latest_instructions == {session_id: "Updated guidance."}
+            assert await relaunch() == f"{plain}\n\nUpdated guidance."
+            await init_joined_by(None)
+            assert latest_instructions == {session_id: text}
+            assert await relaunch() == composed[0]
+            for mismatched_field in ("session_id", "agent_id", "sub_agent_name"):
+                await init_joined_by("Rejected guidance.", mismatched_field=mismatched_field)
+                assert latest_instructions == {session_id: text}, mismatched_field
+            fail_init = True
+            await init_joined_by("Rejected guidance.")
+            assert latest_instructions == {session_id: text}
+            deleted = await client.delete(f"/v1/sessions/{session_id}")
+            assert deleted.status_code < 300, deleted.text
+            assert latest_instructions == {}
 
 
 @pytest.mark.parametrize("terminal_name", ["goose", "hermes", "kiro", "qwen"])
@@ -2424,7 +2738,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Host-spawned launch emits ``--append-system-prompt`` with the agent's
+    Host-spawned launch emits ``--append-system-prompt-file`` with the agent's
     author instructions and stable image guidance.
 
     The managed-host wiring in ``runner/native/orchestration.py``
@@ -2457,6 +2771,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec
@@ -2493,9 +2808,7 @@ async def test_auto_create_claude_terminal_passes_startup_instructions(
     )
 
     args = captured["spec"].args
-    assert "--append-system-prompt" in args, f"missing --append-system-prompt in {args!r}"
-    idx = args.index("--append-system-prompt")
-    assert args[idx + 1] == (
+    assert _fresh_claude_startup_prompt(args) == (
         f"Be a concise, careful coding assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     )
 
@@ -2549,6 +2862,7 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec
@@ -2586,6 +2900,78 @@ async def test_auto_create_claude_terminal_turns_its_own_memory_off_with_omnigen
     )
 
     assert captured["spec"].env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preset", [None, "0", "1"])
+@pytest.mark.parametrize("feature_off", [False, True])
+async def test_claude_launch_opt_out_matches_feature_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str | None,
+    feature_off: bool,
+) -> None:
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    if preset is None:
+        monkeypatch.delenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CODE_DISABLE_AUTO_MEMORY", preset)
+    note = tmp_path / "claude-config" / "projects" / "project" / "memory" / "note.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("A local note")
+    bundle = tmp_path / "bundle"
+    stale_skill = bundle / "skills" / "import-memory"
+    stale_skill.parent.mkdir(parents=True)
+    stale_skill.symlink_to(FRAMEWORK_SKILLS_DIR / "import-memory", target_is_directory=True)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    paths: list[str] = []
+    relay: list[dict[str, Any]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": False})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json={"labels": {}})
+
+    async def ensure(_session: str, **kwargs: Any) -> None:
+        relay.append(kwargs)
+
+    captured: dict[str, Any] = {}
+    await _auto_create_claude_terminal(
+        "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=httpx.AsyncClient(
+            base_url="http://test-server", transport=httpx.MockTransport(respond)
+        ),
+        agent_spec=AgentSpec(
+            spec_version=1,
+            memory_preference_available=not feature_off,
+            tool_groups=ToolGroupsConfig(memory=not feature_off),
+        ),
+        bundle_dir=bundle,
+        ensure_comment_relay=ensure,
+    )
+    assert "CLAUDE_CODE_DISABLE_AUTO_MEMORY" not in captured["spec"].env
+    prompt = _fresh_claude_startup_prompt(captured["spec"].args)
+    assert "## Long-term memory" not in prompt
+    assert "Claude Code's own memory" not in prompt
+    assert "/v1/memory/entries" not in paths
+    assert not stale_skill.exists()
+    if feature_off:
+        assert relay == []
+    else:
+        assert relay[0]["memory_suppressed"] is True
 
 
 @pytest.mark.asyncio
@@ -2644,7 +3030,7 @@ async def test_auto_create_claude_terminal_offers_its_own_notes_on_the_first_lau
             agent_spec=agent_spec,
         )
         args = captured["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
 
     offers = [("Claude Code's own memory" in prompt) for prompt in prompts]
     assert offers == ([True, False] if offered else [False, False])
@@ -2720,7 +3106,7 @@ async def test_auto_create_claude_terminal_keeps_the_offer_for_a_retry_after_a_f
     prompts = []
     for _ in range(2):
         args = (await _launch())["spec"].args
-        prompts.append(args[args.index("--append-system-prompt") + 1])
+        prompts.append(_fresh_claude_startup_prompt(args))
     assert [("Claude Code's own memory" in prompt) for prompt in prompts] == [True, False]
 
 
@@ -2791,7 +3177,7 @@ async def test_auto_create_claude_terminal_offers_the_notes_of_the_launched_clau
     )
 
     args = captured["spec"].args
-    prompt = args[args.index("--append-system-prompt") + 1]
+    prompt = _fresh_claude_startup_prompt(args)
     assert str(tmp_path / "runner-config") not in prompt
     offers = tmp_path / "omnigent-data" / "memory-import-offers"
     if case == "wrapper-config-dir":
@@ -2921,6 +3307,7 @@ async def test_auto_create_claude_terminal_inherits_agent_sandbox(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Record the spec + parent_os_env and return a resource view."""
             del terminal_name, session_key
@@ -3301,6 +3688,7 @@ async def test_auto_create_claude_terminal_does_not_cache_transient_resolver_fai
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key, spec, resource_role, parent_os_env
             return SessionResourceView(
@@ -3372,6 +3760,7 @@ async def _run_auto_create_cursor_terminal(
     monkeypatch: pytest.MonkeyPatch,
     agent_spec: AgentSpec | None,
     terminal_launch_args: list[str] | None,
+    model_override: str | None = None,
 ) -> dict[str, Any]:
     """Drive ``_auto_create_cursor_terminal`` and return what it wired up.
 
@@ -3447,7 +3836,11 @@ async def _run_auto_create_cursor_terminal(
                 metadata={"terminal_name": "cursor", "session_key": "main", "running": True},
             )
 
-    snapshot = {"workspace": str(workspace), "terminal_launch_args": terminal_launch_args}
+    snapshot = {
+        "workspace": str(workspace),
+        "terminal_launch_args": terminal_launch_args,
+        "model_override": model_override,
+    }
     fake_client = httpx.AsyncClient(
         base_url="http://test-server",
         transport=httpx.MockTransport(lambda req: httpx.Response(200, json=snapshot)),
@@ -3511,6 +3904,26 @@ async def test_auto_create_cursor_terminal_inherits_agent_os_env(
 
     assert captured["parent_os_env"] is agent_os_env
     assert captured["spec"].os_env.sandbox is agent_os_env.sandbox
+
+
+@pytest.mark.asyncio
+async def test_auto_create_cursor_terminal_launches_with_create_time_model_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model picked before the first message reaches the first cursor-agent process."""
+    captured = await _run_auto_create_cursor_terminal(
+        tmp_path=tmp_path,
+        monkeypatch=monkeypatch,
+        agent_spec=AgentSpec(
+            spec_version=1, name="cursor", executor=ExecutorSpec(model="sonnet-4-thinking")
+        ),
+        terminal_launch_args=None,
+        model_override="claude-opus-5-5",
+    )
+    spec = captured["spec"]
+    assert spec.args.count("--model") == 1
+    assert spec.args[spec.args.index("--model") + 1] == "claude-opus-5-5"
 
 
 @pytest.mark.parametrize(
@@ -3706,9 +4119,11 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         bridge_dir: Path,
         resume_copy: bool = False,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path | None:
         """Record the resume id and cost and optionally provide a transcript."""
         assert not resume_copy
+        assert reference_boundary is None
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         del client, session_id, workspace
         synth_calls.append(external_session_id)
@@ -3733,6 +4148,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         snapshot["external_session_id"] = snapshot_external_id
     if fork_carry_history:
         snapshot["labels"] = {FORK_CARRY_HISTORY_LABEL_KEY: "1"}
+    snapshot.setdefault("labels", {})["omnigent.claude_native.launch_permission_mode"] = "auto"
     recorded_user_texts = [
         initial_prompt if initial_prompt_recorded else "An earlier instruction."
     ]
@@ -3753,6 +4169,7 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a terminal resource view without spawning a TTY."""
             del terminal_name, session_key
@@ -3811,11 +4228,20 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
         # A fork's rebuild starts its own count.
         assert synth_costs == [None] * int(fork_carry_history)
 
-    # Startup gets image guidance; session-title metadata stays out of it.
-    assert (
-        launched_args[launched_args.index("--append-system-prompt") + 1]
-        == WORKSPACE_IMAGE_INSTRUCTION
-    )
+    # Startup gets image guidance; session-title metadata stays out of it. A
+    # resumed conversation can replay its recorded system prompt, so a resume
+    # gets the guidance through SessionStart instead of the flag.
+    resumed = snapshot_external_id is not None and resume_transcript_available
+    assert ("--resume" in launched_args) is resumed
+    bridge_dir = Path(launched_args[launched_args.index("--settings") + 1]).parent
+    startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    if resumed:
+        assert "--append-system-prompt" not in launched_args
+        assert "--append-system-prompt-file" not in launched_args
+        assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
+    else:
+        assert _fresh_claude_startup_prompt(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
+        assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
     assert launched_args[permission_mode_index + 1] == "auto"
@@ -3868,9 +4294,11 @@ async def test_auto_create_claude_terminal_resumes_a_copy_while_a_background_job
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3936,9 +4364,11 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         """Record the id the transcript is rebuilt under."""
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace, bridge_dir
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -3965,13 +4395,22 @@ async def test_auto_create_claude_terminal_resumes_in_place_when_the_registry_ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side_chat", [False, True], ids=["fork", "side-chat"])
 @pytest.mark.parametrize("source_transcript", ["missing", "unreadable", "available"])
 async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
     source_transcript: str,
+    side_chat: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A fork rebuilds missing local history and resumes it in the chosen directory."""
+    """
+    A fork rebuilds missing local history and resumes it in the chosen directory.
+
+    A side chat's copied history is marked as reference only, once and right
+    after it, on its first launch, when a relaunch reuses the local transcript,
+    and when a relaunch rebuilds its own turns. A rebuild after compaction keeps
+    no note after the side chat's own instructions.
+    """
     from unittest.mock import AsyncMock
 
     from omnigent.harnesses.claude_native import main as claude_native
@@ -4023,6 +4462,17 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
 
     history_requests: list[str] = []
     patched_ids: list[str] = []
+    history_items: list[dict[str, Any]] = [
+        {
+            # A side chat's copied items share its id's leading characters.
+            "id": session_id[:12] + "0" * 20,
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+        }
+    ]
+
+    history_unavailable = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "PATCH":
@@ -4032,21 +4482,259 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
-        return httpx.Response(
-            200,
-            json={
-                "data": [
-                    {
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {"type": "input_text", "text": "Remember the recovery context."}
-                        ],
-                    }
-                ],
-                "has_more": False,
-            },
+        if history_unavailable:
+            return httpx.Response(500, json={"error": {"code": "internal_error"}})
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    labels = {
+        "omnigent.fork.source_external_session_id": source_uuid,
+        "omnigent.fork.carry_history": "1",
+    }
+    if side_chat:
+        labels[SIDE_CHAT_LABEL_KEY] = "1"
+
+    async def launch(external_session_id: str | None) -> Any:
+        captured: dict[str, Any] = {}
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+        ) as client:
+            await _auto_create_claude_terminal(
+                session_id,
+                _RecordingClaudeRegistry(captured),
+                lambda _sid, _evt: None,
+                server_client=client,
+                session_init=RunnerSessionInitEnvelope(
+                    protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                    server_version="test",
+                    session_id=session_id,
+                    agent_id="agent",
+                    snapshot=RunnerSessionInitSnapshot(
+                        created_at=0,
+                        updated_at=0,
+                        workspace=str(workspace),
+                        external_session_id=external_session_id,
+                        labels=labels,
+                    ),
+                ),
+                auth_token_factory=lambda: None,
+                resolve_launch_config=AsyncMock(return_value=None),
+            )
+            await asyncio.sleep(0)
+        return captured["spec"]
+
+    spec = await launch(None)
+    assert spec.os_env.cwd == str(workspace)
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert resume_id != source_uuid
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
+    assert records and all(record["cwd"] == str(workspace) for record in records)
+    assert all(record["sessionId"] == resume_id for record in records)
+    assert "Remember the recovery context." in transcript.read_text(encoding="utf-8")
+    assert bool(history_requests) is (source_transcript != "available")
+    assert forwarder.call_args.kwargs["start_at_end"] is True
+    # The forwarder starts past the whole synthesized prefix — the clone plus
+    # its boundary record on the clone path — so the boundary is never posted
+    # back as a new item. Measuring before the boundary write makes this fail.
+    assert forwarder.call_args.kwargs["start_at_offset"] == transcript.stat().st_size
+    if source_transcript != "missing":
+        assert source_path.read_text(encoding="utf-8") == source_text + "\n"
+
+    def transcript_texts() -> list[tuple[str, bool]]:
+        lines = transcript.read_text(encoding="utf-8").splitlines()
+        return [
+            (record["message"]["content"], record.get("isMeta") is True)
+            for record in map(json.loads, lines)
+            if "message" in record
+        ]
+
+    copied = [("Remember the recovery context.", False)]
+    boundary = [(SIDE_REFERENCE_ONLY_INSTRUCTIONS, True)] if side_chat else []
+    assert transcript_texts() == copied + boundary
+    if source_transcript == "available":
+        # The clone is the parent's records plus exactly one appended boundary
+        # record, chained onto the parent's leaf ("source-message") so a
+        # resumed conversation walks parent history, then boundary, then the
+        # side chat's own turns. The record carries the stable uuid both
+        # transcript paths derive for this side chat.
+        expected_boundary_uuid = claude_native._synthetic_claude_transcript_uuid(
+            session_id=session_id,
+            external_session_id=resume_id,
+            item=claude_native._side_chat_reference_boundary_item(
+                SIDE_REFERENCE_ONLY_INSTRUCTIONS
+            ),
+            index=0,
         )
+        boundary_records = [
+            record
+            for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+            if record.get("uuid") == expected_boundary_uuid
+        ]
+        if side_chat:
+            assert len(boundary_records) == 1
+            assert boundary_records[0]["parentUuid"] == "source-message"
+            assert boundary_records[0]["sessionId"] == resume_id
+            assert boundary_records[0]["cwd"] == str(workspace)
+            assert boundary_records[0]["message"] == {
+                "role": "user",
+                "content": SIDE_REFERENCE_ONLY_INSTRUCTIONS,
+            }
+        else:
+            assert boundary_records == []
+
+    # Without server history, the relaunch resumes the local transcript as it is.
+    local_texts = transcript_texts()
+    history_unavailable = True
+    spec = await launch(resume_id)
+    history_unavailable = False
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == local_texts
+
+    history_items.append(
+        {
+            "id": "fb499e6b60525e56af49eff99a44dedf",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Hi"}],
+        }
+    )
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
+
+    summary = "Summary of the conversation so far."
+    history_items += [
+        {
+            "id": "cmp_side_chat",
+            "type": "compaction",
+            "token_count": 10,
+            "compacted_messages": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": summary}],
+                }
+            ],
+        },
+        {
+            "id": "b2e5c4f9a0d1e3f5a7b9c1d3e5f7a9b1",
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Now list the files."}],
+        },
+    ]
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "clone_outcome", ["declined", "raised", "empty-history"], ids=["declined", "raised", "fresh"]
+)
+async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
+    clone_outcome: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A side chat whose clone cannot carry the boundary falls back, never resumes raw.
+
+    When the boundary placement is declined (the parent transcript holds no
+    conversation to fence off) or raises (a failed write), the clone is
+    discarded — no file is published — and the item-history rebuild inserts
+    the boundary instead. With no history to rebuild either, the session
+    launches fresh rather than resuming inherited history unfenced.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    if clone_outcome in ("declined", "empty-history"):
+        # Bookkeeping-only rows: no chained record, so the clone is declined.
+        source_path.write_text(
+            json.dumps({"type": "summary", "leafUuid": "abc"})
+            + "\n"
+            + json.dumps({"type": "api-request", "request": {}})
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
+        source_path.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": "source-message",
+                    "parentUuid": None,
+                    "cwd": "/missing-workspace",
+                    "sessionId": source_uuid,
+                    "message": {"role": "user", "content": "Remember the recovery context."},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        if clone_outcome == "raised":
+            import click
+
+            def broken_append(self: object, *args: object, **kwargs: object) -> None:
+                raise click.ClickException("boundary write exploded")
+
+            monkeypatch.setattr(
+                claude_native._SideChatCloneBoundaryScan, "append_to", broken_append
+            )
+
+    history_items: list[dict[str, Any]] = (
+        []
+        if clone_outcome == "empty-history"
+        else [
+            {
+                # A side chat's copied items share its id's leading characters.
+                "id": session_id[:12] + "0" * 20,
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Remember the recovery context."}],
+            }
+        ]
+    )
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
 
     captured: dict[str, Any] = {}
     async with httpx.AsyncClient(
@@ -4066,9 +4754,11 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
                     created_at=0,
                     updated_at=0,
                     workspace=str(workspace),
+                    external_session_id=None,
                     labels={
                         "omnigent.fork.source_external_session_id": source_uuid,
                         "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
                     },
                 ),
             ),
@@ -4076,22 +4766,180 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             resolve_launch_config=AsyncMock(return_value=None),
         )
         await asyncio.sleep(0)
-
     spec = captured["spec"]
-    assert spec.os_env.cwd == str(workspace)
+
+    if clone_outcome == "empty-history":
+        # Nothing inherited and nothing owned: launch fresh, never --resume.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The clone was discarded, so the item-history rebuild inserted the boundary.
     assert "--resume" in spec.args
     resume_id = spec.args[spec.args.index("--resume") + 1]
     assert resume_id != source_uuid
     assert patched_ids == [resume_id]
     transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
-    records = [json.loads(line) for line in transcript.read_text(encoding="utf-8").splitlines()]
-    assert records and all(record["cwd"] == str(workspace) for record in records)
-    assert all(record["sessionId"] == resume_id for record in records)
-    assert "Remember the recovery context." in transcript.read_text(encoding="utf-8")
-    assert bool(history_requests) is (source_transcript != "available")
-    assert forwarder.call_args.kwargs["start_at_end"] is True
-    if source_transcript != "missing":
-        assert source_path.read_text(encoding="utf-8") == source_text + "\n"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [
+        ("Remember the recovery context.", False),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+    ]
+    # No half-written clone was published alongside the rebuilt transcript.
+    project_dir = claude_native._claude_project_dir_for_cwd(workspace)
+    assert [path.name for path in project_dir.glob("*.jsonl")] == [f"{resume_id}.jsonl"]
+    assert not list(project_dir.glob("*.tmp"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "history_kind",
+    ["empty-message", "hidden-instruction"],
+    ids=["empty-message", "hidden-instruction"],
+)
+async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that_reaches_the_model(
+    history_kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The rebuild's boundary follows copied history that reaches the model.
+
+    The clone is declined (a bookkeeping-only parent), so the rebuild decides.
+    An empty copied message produces no record at all: nothing is resumable
+    and the session launches fresh. A hidden instruction still reaches the
+    model, so the rebuilt transcript carries the boundary between it and the
+    side chat's own greeting.
+    """
+    from unittest.mock import AsyncMock
+
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.runner.native import orchestration
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    session_id = "5cdbea97a2fb0c659bc09605401e2bb2"
+    source_uuid = "11111111-1111-1111-1111-111111111111"
+    workspace = tmp_path / "chosen-workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
+    monkeypatch.setattr(
+        claude_native_bridge, "ensure_claude_workspace_trusted", lambda *a, **k: None
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_PROJECTS_DIR", tmp_path / "projects")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(orchestration, "resolve_cli_binary", lambda _: None)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_: {})
+    forwarder = AsyncMock()
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", forwarder
+    )
+
+    # A bookkeeping-only parent declines the clone, so the rebuild decides.
+    source_path = tmp_path / "projects" / "old-workspace" / f"{source_uuid}.jsonl"
+    source_path.parent.mkdir(parents=True)
+    source_path.write_text(
+        json.dumps({"type": "summary", "leafUuid": "abc"})
+        + "\n"
+        + json.dumps({"type": "api-request", "request": {}})
+        + "\n",
+        encoding="utf-8",
+    )
+    copied_text = (
+        "" if history_kind == "empty-message" else "Use the parent's skill to run the checks."
+    )
+    copied_item: dict[str, Any] = {
+        "id": session_id[:12] + "0" * 20,
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": copied_text}],
+    }
+    if history_kind == "hidden-instruction":
+        copied_item["is_meta"] = True
+        history_items = [
+            copied_item,
+            {
+                "id": "fb499e6b60525e56af49eff99a44dedf",
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Hi"}],
+            },
+        ]
+    else:
+        history_items = [copied_item]
+    patched_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            external_id = json.loads(request.content).get("external_session_id")
+            if external_id:
+                patched_ids.append(external_id)
+            return httpx.Response(200, json={})
+        assert request.url.path == f"/v1/sessions/{session_id}/items"
+        return httpx.Response(200, json={"data": history_items, "has_more": False})
+
+    captured: dict[str, Any] = {}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8000"
+    ) as client:
+        await _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry(captured),
+            lambda _sid, _evt: None,
+            server_client=client,
+            session_init=RunnerSessionInitEnvelope(
+                protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+                server_version="test",
+                session_id=session_id,
+                agent_id="agent",
+                snapshot=RunnerSessionInitSnapshot(
+                    created_at=0,
+                    updated_at=0,
+                    workspace=str(workspace),
+                    external_session_id=None,
+                    labels={
+                        "omnigent.fork.source_external_session_id": source_uuid,
+                        "omnigent.fork.carry_history": "1",
+                        SIDE_CHAT_LABEL_KEY: "1",
+                    },
+                ),
+            ),
+            auth_token_factory=lambda: None,
+            resolve_launch_config=AsyncMock(return_value=None),
+        )
+        await asyncio.sleep(0)
+    spec = captured["spec"]
+
+    if history_kind == "empty-message":
+        # No record came of the copied history: nothing to resume, launch fresh.
+        assert "--resume" not in spec.args
+        assert patched_ids == []
+        return
+
+    # The hidden instruction is fenced: the boundary separates it from the
+    # side chat's own greeting.
+    assert "--resume" in spec.args
+    resume_id = spec.args[spec.args.index("--resume") + 1]
+    assert patched_ids == [resume_id]
+    transcript = claude_native._claude_project_dir_for_cwd(workspace) / f"{resume_id}.jsonl"
+    texts = [
+        (record["message"]["content"], record.get("isMeta") is True)
+        for record in map(json.loads, transcript.read_text(encoding="utf-8").splitlines())
+        if "message" in record
+    ]
+    assert texts == [
+        ("Use the parent's skill to run the checks.", True),
+        (SIDE_REFERENCE_ONLY_INSTRUCTIONS, True),
+        ("Hi", False),
+    ]
 
 
 @pytest.mark.asyncio
@@ -4136,9 +4984,11 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
         bridge_dir: Path,
         resume_copy: bool,
         resume_cost_usd: float | None = None,
+        reference_boundary: str | None = None,
     ) -> Path:
         assert bridge_dir == bridge_dir_for_bridge_id(session_id)
         assert not resume_copy
+        assert reference_boundary is None
         del client, session_id, workspace
         synth_calls.append(external_session_id)
         return tmp_path / f"{external_session_id}.jsonl"
@@ -4190,6 +5040,7 @@ async def test_auto_create_claude_terminal_cold_resume_fallback_uses_pre_wipe_br
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key, spec
             return SessionResourceView(
@@ -4274,6 +5125,7 @@ async def test_auto_create_claude_terminal_emits_resource_created_event(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return the terminal resource view the runner would launch."""
             del spec
@@ -4556,6 +5408,7 @@ async def test_auto_create_claude_terminal_resets_stale_bridge_id_label(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a minimal terminal view so the launch doesn't error."""
             del spec
@@ -4680,6 +5533,7 @@ async def test_auto_create_claude_terminal_honours_cleared_bridge_label(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Return a minimal terminal view so the launch doesn't error."""
             del spec, resource_role
@@ -4781,6 +5635,7 @@ class _LiveClaudeResourceRegistry(SessionResourceRegistry):
         spec: Any,
         resource_role: str | None = None,
         parent_os_env: Any = None,
+        prepare_terminal: Any = None,
     ) -> SessionResourceView:
         """Return a running terminal view."""
         del spec, resource_role, parent_os_env
@@ -4893,6 +5748,11 @@ async def test_claude_skill_bundle_survives_retries_and_transfer_until_bridge_cl
     materialized_bundle: bool,
 ) -> None:
     """Generated skills share the bridge lifetime; supplied bundles remain caller-owned."""
+    # Some sandboxes can't read /proc/sys, so owner claims carry no boot identity and a
+    # dead owner never counts as gone. Pin the claim identity; the sweep still needs the
+    # owner process to be dead.
+    monkeypatch.setattr("omnigent.native.owner_claim.current_boot_id", lambda: "test-boot")
+    monkeypatch.setattr("omnigent.native.owner_claim.current_pid_namespace", lambda: "pid:[1]")
     isolate_provider_resolution(monkeypatch, tmp_path / "config-home")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
@@ -5458,7 +6318,13 @@ class _AntigravitySnapshotServerClient:
             return _Response({"labels": labels})
         # The session snapshot: non-None so the host-spawn check reports the
         # session needs a terminal, and carries the same labels.
-        return _Response({"id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d", "labels": labels})
+        return _Response(
+            {
+                "id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                "labels": labels,
+            }
+        )
 
 
 _ANTIGRAVITY_AUTO_CREATE_SCENARIOS = [
@@ -5584,6 +6450,7 @@ async def test_create_session_antigravity_auto_create_guard_skips_rotation_targe
         :returns: None.
         """
         del resource_registry, publish_event
+        assert _kwargs.get("agent_spec") == native_spec
         created.append(session_id)
 
     monkeypatch.setattr(
@@ -6654,9 +7521,16 @@ async def test_codex_tui_resume_gates_hook_trust_on_wrapper_version(
             id="unknown-wrapper-keeps-existing-fallback",
         ),
         pytest.param(
-            "command: user-codex-wrapper\n    args: [codex, --]",
+            "command: user-codex-wrapper\n    args: [--, codex, --sandbox, wrapper-only]",
+            True,
+            ("user-codex-wrapper", ("--", "codex", "--sandbox", "wrapper-only"), (), (0, 173, 0)),
+            (0, 173, 0),
+            id="wrapper-without-codex-separator",
+        ),
+        pytest.param(
+            "command: user-codex-wrapper\n    args: [codex, --, --sandbox, read-only]",
             False,
-            ("user-codex-wrapper", ("codex", "--"), (), (0, 153, 4)),
+            ("user-codex-wrapper", ("codex", "--", "--sandbox", "read-only"), (), (0, 153, 4)),
             None,
             id="wrapper-fresh",
         ),
@@ -6698,7 +7572,9 @@ async def test_resolve_codex_terminal_cli_probes_wrapper_only_on_resume(
         terminal_cli.codex_cli_version,
     ) == expected
     assert probes == (
-        [("user-codex-wrapper", "codex", "--")] if terminal_cli.command and resume else []
+        [(terminal_cli.command, *terminal_cli.wrapper_args, *terminal_cli.codex_args)]
+        if terminal_cli.command and resume
+        else []
     )
 
 
@@ -6778,6 +7654,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             """Record the spec and return a terminal resource view."""
             del terminal_name, session_key
@@ -6806,7 +7683,7 @@ async def test_auto_create_claude_terminal_registers_permission_hook(
     # early no longer cascades into "no server running" (#540).
     assert spec.keep_alive_after_exit is True
     args = spec.args
-    assert args[args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(args) == WORKSPACE_IMAGE_INSTRUCTION
     settings = _load_claude_invocation_settings(args)
     assert "PermissionRequest" in settings["hooks"]
     permission_hook = settings["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -6912,6 +7789,7 @@ async def _run_auto_create_claude_terminal_for_routing_class(
             spec: Any,
             resource_role: str | None = None,
             parent_os_env: Any = None,
+            prepare_terminal: Any = None,
         ) -> SessionResourceView:
             del terminal_name, session_key
             captured["spec"] = spec
@@ -7032,7 +7910,7 @@ async def test_a_routed_claude_native_launch_keeps_the_spawn_gate_and_the_pin(
     )
     # A pinned session's spawns stay on the claude family, so it gets neither
     # the routed-spawn note nor the pre-approvals the cross-family hop needs.
-    assert spec.args[spec.args.index("--append-system-prompt") + 1] == WORKSPACE_IMAGE_INSTRUCTION
+    assert _fresh_claude_startup_prompt(spec.args) == WORKSPACE_IMAGE_INSTRUCTION
 
 
 async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_routed(
@@ -7061,7 +7939,7 @@ async def test_an_auto_harness_launch_without_a_cost_control_stamp_is_still_rout
     # The custom-slot pin tracks the launched 1M-capable Opus and carries [1m].
     assert spec.env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "databricks-claude-opus-4-7[1m]"
     # And the auto-harness extras, which only make sense alongside the router.
-    assert "--append-system-prompt" in spec.args
+    assert "mcp__omnigent__sys_session_create" in _fresh_claude_startup_prompt(spec.args)
     allowed = spec.args[spec.args.index("--allowedTools") + 1]
     assert "mcp__omnigent__sys_session_create" in allowed
 
@@ -7605,6 +8483,910 @@ async def test_auto_create_claude_terminal_validates_managed_gateway_pick(
     await fake_client.aclose()
 
 
+_DEFAULT_OPUS_ROW = {"id": "opus", "model": "system.ai.claude-opus-5-5[1m]", "isDefault": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "listed", "expected_model", "reset_pick"),
+    [
+        # A saved system.ai pick maps onto the catalog's only namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+        ),
+        # The reverse direction.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "system.ai.claude-haiku-5-5"}],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+        # Two namesakes: no unique mapping, so the pick resets as before.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+                {"id": "other", "model": "other_catalog.other_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # [1m] is part of the model name: a bare pick never maps onto a 1M entry.
+        (
+            "system.ai.claude-haiku-5-5",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5[1m]"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # ...and a 1M pick never maps onto a bare entry.
+        (
+            "system.ai.claude-haiku-5-5[1m]",
+            [{"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # Two non-system.ai namespaces never map: the other service stays unmatched.
+        (
+            "my_catalog.my_schema.claude-haiku-5-5",
+            [{"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A different model that shares a prefix is not the namesake.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {
+                    "id": "haiku",
+                    "model": "my_catalog.my_schema.claude-haiku-5-5-with-guardrails",
+                }
+            ],
+            "system.ai.claude-opus-5-5[1m]",
+            True,
+        ),
+        # A pick the catalog lists exactly is launched as picked, not mapped.
+        (
+            "system.ai.claude-haiku-5-5",
+            [
+                {"id": "haiku", "model": "system.ai.claude-haiku-5-5"},
+                {"id": "other", "model": "my_catalog.my_schema.claude-haiku-5-5"},
+            ],
+            "system.ai.claude-haiku-5-5",
+            False,
+        ),
+    ],
+)
+async def test_auto_create_claude_terminal_maps_pick_to_listed_namesake(
+    pick: str,
+    listed: list[dict[str, str]],
+    expected_model: str,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pick the catalog lists only under another namespace launches on that entry.
+
+    The saved pick is kept (no reset) when the namesake is unique; an ambiguous
+    or ``[1m]``/guardrail-different match keeps the existing reset to Default.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"}})
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog([*listed, _DEFAULT_OPUS_ROW], None, stale=False)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5061",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    assert probes == [], "a fresh stored catalog answers the launch without a probe"
+    await fake_client.aclose()
+
+
+# Catalog rows as hosts report them: the 1M Opus row carries its ``[1m]`` marker
+# on the picker id while its wire model is bare.
+_REAL_SHAPE_CATALOG = [
+    {
+        "id": "my_catalog.my_schema.claude-opus-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-opus-5-5",
+        "isDefault": True,
+    },
+    {
+        "id": "my_catalog.my_schema.claude-sonnet-5-5[1m]",
+        "model": "my_catalog.my_schema.claude-sonnet-5-5",
+    },
+    {
+        "id": "my_catalog.my_schema.claude-haiku-5-5",
+        "model": "my_catalog.my_schema.claude-haiku-5-5",
+    },
+]
+
+_CATALOG_HAIKU_ROW = {"id": "haiku", "model": "my_catalog.my_schema.claude-haiku-5-5"}
+_OTHER_CATALOG_HAIKU_ROW = {"id": "haiku", "model": "other_catalog.other_schema.claude-haiku-5-5"}
+
+
+def _seed_claude_catalog(rows: list[dict[str, object]], config: object, *, stale: bool) -> None:
+    """
+    Write *rows* to the real catalog store under this launch config's fingerprint.
+
+    The launch reads the store through the real ``claude_launch_catalog``, so the
+    gate's freshness decision and namesake matching run on the stored rows. A
+    stale entry is aged past the freshness TTL before the launch.
+    """
+    import os
+    import time
+
+    from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.models import model_catalog_store
+
+    fingerprint = claude_catalog_fingerprint(config)
+    model_catalog_store.write_catalog("claude-native", fingerprint, rows)
+    if stale:
+        path = model_catalog_store.catalog_path("claude-native", fingerprint)
+        old = time.time() - (model_catalog_store.CATALOG_STALE_AFTER_S + 60)
+        os.utime(path, (old, old))
+
+
+def _use_real_claude_catalog(
+    monkeypatch: pytest.MonkeyPatch, outcome: list[dict[str, object]] | None
+) -> list[object]:
+    """
+    Restore the real store-backed catalog resolvers and patch only the probe.
+
+    The autouse fixture stubs both resolvers to ``None``; the launch path under
+    test reads the seeded store through the real functions. ``outcome`` is what
+    the external discovery probe returns, ``None`` makes it fail.
+
+    Returns the list of configs the probe was called with, so a test can assert
+    how many probes a launch awaited.
+    """
+    from tests.runner.conftest import (
+        REAL_CLAUDE_LAUNCH_CATALOG,
+        REAL_CLAUDE_REPROBED_LAUNCH_CATALOG,
+    )
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main.claude_reprobed_launch_catalog",
+        REAL_CLAUDE_REPROBED_LAUNCH_CATALOG,
+    )
+    calls: list[object] = []
+
+    async def _probe(config: object) -> list[dict[str, object]] | None:
+        calls.append(config)
+        return outcome
+
+    probe_name = "probe_claude_model_options" if outcome is None else "claude_model_catalog"
+    monkeypatch.setattr(f"omnigent.harnesses.claude_native.main.{probe_name}", _probe)
+    return calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pick", "expected_model", "reset_pick"),
+    [
+        ("system.ai.claude-opus-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5[1m]", False),
+        ("system.ai.claude-sonnet-5-5", "my_catalog.my_schema.claude-sonnet-5-5", False),
+        # Control: an exactly listed bare row launches the same spelling.
+        (
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            False,
+        ),
+        # An unlisted 1M pick resets to the default row's wire model.
+        ("system.ai.claude-haiku-5-5[1m]", "my_catalog.my_schema.claude-opus-5-5", True),
+    ],
+)
+async def test_auto_create_claude_terminal_maps_pick_to_real_shape_namesake(
+    pick: str,
+    expected_model: str,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A pick maps onto the row whose spelling it matches, with the real catalog store.
+
+    The launch resolves no provider config (Claude's own login), so the gate's
+    1M marker insertion, which needs a configured endpoint, does not run here.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    _seed_claude_catalog(_REAL_SHAPE_CATALOG, None, stale=False)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={"model_override": pick, "labels": {}})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "1a2b3c4d5e6f47899a0b1c2d3e4f5062",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    assert probes == [], "a fresh stored catalog answers the launch without a probe"
+    await fake_client.aclose()
+
+
+_RESUMED_CLAUDE_SESSION = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff"
+_REAL_SHAPE_OPUS = "my_catalog.my_schema.claude-opus-5-5"
+# Claude Code reports a Claude model without [1m] but keeps it on other models, so a
+# 1M Claude row matches by its bare wire model and this row by its marked one.
+_GLM_1M_ROW = {
+    "id": "my_catalog.my_schema.glm-5-3[1m]",
+    "model": "my_catalog.my_schema.glm-5-3[1m]",
+}
+
+
+_REAL_SHAPE_WITH_GLM = [*_REAL_SHAPE_CATALOG, _GLM_1M_ROW]
+# Claude's own login can list a model twice, with the [1m] row as the default.
+_ONE_M_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5"},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]", "isDefault": True},
+]
+_PLAIN_DEFAULT_CATALOG = [
+    {"id": "opus", "model": "claude-opus-5", "isDefault": True},
+    {"id": "opus[1m]", "model": "claude-opus-5[1m]"},
+]
+_GLM = "my_catalog.my_schema.glm-5-3"
+# A non-Claude model listed twice: its report keeps [1m], so it must match exactly.
+_GLM_PLAIN_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM, "isDefault": True},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]"},
+]
+_GLM_1M_DEFAULT_CATALOG = [
+    {"id": _GLM, "model": _GLM},
+    {"id": f"{_GLM}[1m]", "model": f"{_GLM}[1m]", "isDefault": True},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    (
+        "catalog",
+        "stale",
+        "discovery_fails",
+        "pick",
+        "reported_model",
+        "external_session_id",
+        "expected_model",
+        "healthy_catalog",
+        "spec_model",
+    ),
+    [
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            None,
+            " my_catalog.my_schema.claude-haiku-5-5 \t",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+            None,
+            id="listed",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            None,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "my_catalog.my_schema.claude-sonnet-5-5",
+            False,
+            None,
+            id="1m-claude",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            None,
+            _GLM_1M_ROW["model"],
+            _RESUMED_CLAUDE_SESSION,
+            _GLM_1M_ROW["model"],
+            False,
+            None,
+            id="1m-other",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            False,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="1m-default",
+        ),
+        # A Claude report that kept [1m] names its row exactly.
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            False,
+            None,
+            "claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="1m-claude-plain-default",
+        ),
+        pytest.param(
+            _GLM_PLAIN_DEFAULT_CATALOG,
+            False,
+            False,
+            None,
+            f"{_GLM}[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            f"{_GLM}[1m]",
+            False,
+            None,
+            id="1m-other-plain-default",
+        ),
+        pytest.param(
+            _GLM_1M_DEFAULT_CATALOG,
+            False,
+            False,
+            None,
+            _GLM,
+            _RESUMED_CLAUDE_SESSION,
+            _GLM,
+            False,
+            None,
+            id="plain-other-1m-default",
+        ),
+        # A stale catalog cannot vouch for the reported model: launch bare.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            True,
+            False,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="stale-listed",
+        ),
+        pytest.param(
+            [{"id": "opus", "model": "system.ai.claude-opus-4-8", "isDefault": True}],
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-1m-default",
+        ),
+        pytest.param(
+            _PLAIN_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-folded",
+        ),
+        pytest.param(
+            [],
+            False,
+            True,
+            None,
+            "system.ai.claude-opus-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-no-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report",
+        ),
+        pytest.param(
+            [],
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-empty-catalog",
+        ),
+        pytest.param(
+            None,
+            False,
+            True,
+            None,
+            None,
+            _RESUMED_CLAUDE_SESSION,
+            None,
+            False,
+            None,
+            id="discovery-failure-no-report-missing-catalog",
+        ),
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            True,
+            "system.ai.claude-haiku-5-5",
+            "system.ai.claude-opus-5-5",
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            False,
+            "system.ai.claude-sonnet-5",
+            id="discovery-failure-explicit-namesake",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus-4-8[1m]",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            True,
+            None,
+            id="discovery-failure-canonical-healthy-catalog",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "--dangerous-option",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-invalid-option",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-opus 4-8",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-invalid-whitespace",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            " claude-opus-5 ",
+            _RESUMED_CLAUDE_SESSION,
+            "claude-opus-5[1m]",
+            False,
+            None,
+            id="discovery-failure-padded",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            "claude-retired-1",
+            "claude-opus-5",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-opus-4-8[1m]",
+            False,
+            None,
+            id="discovery-failure-unserved-pick",
+        ),
+        pytest.param(
+            _ONE_M_DEFAULT_CATALOG,
+            False,
+            True,
+            None,
+            "claude-unlisted-1",
+            _RESUMED_CLAUDE_SESSION,
+            "system.ai.claude-sonnet-5[1m]",
+            False,
+            "system.ai.claude-sonnet-5",
+            id="discovery-failure-spec-pin",
+        ),
+        # An unlisted model falls back, even when the catalog lists its family.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            None,
+            "claude-opus-4-8",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            False,
+            None,
+            id="same-family",
+        ),
+        # An unavailable explicit pick keeps falling back to the catalog default.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            "other_catalog.other_schema.claude-retired-1",
+            "my_catalog.my_schema.claude-haiku-5-5",
+            _RESUMED_CLAUDE_SESSION,
+            _REAL_SHAPE_OPUS,
+            False,
+            None,
+            id="unavailable-pick",
+        ),
+        # A new session keeps the catalog default even with a reported model.
+        pytest.param(
+            _REAL_SHAPE_WITH_GLM,
+            False,
+            False,
+            None,
+            "my_catalog.my_schema.claude-haiku-5-5",
+            None,
+            _REAL_SHAPE_OPUS,
+            False,
+            None,
+            id="new-session",
+        ),
+    ],
+)
+async def test_auto_create_claude_terminal_selects_launch_model_for_catalog_freshness(
+    catalog: list[dict[str, object]] | None,
+    stale: bool,
+    discovery_fails: bool,
+    pick: str | None,
+    reported_model: str | None,
+    external_session_id: str | None,
+    expected_model: str | None,
+    healthy_catalog: bool,
+    spec_model: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery failures preserve a resume report; TTL staleness defers to the CLI."""
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PROTOCOL_VERSION,
+        RunnerSessionInitSnapshot,
+    )
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    launch_config = None
+    if discovery_fails:
+        from omnigent.harnesses.claude_native.main import resolve_native_claude_config
+
+        cached_model = "system.ai.claude-opus-4-8"
+        config_home = isolate_provider_resolution(monkeypatch, tmp_path / "config")
+        (config_home / "config.yaml").write_text(
+            "providers:\n  workspace:\n    kind: databricks\n"
+            "    profile: test-profile\n    default: true\n"
+        )
+        profile_path = tmp_path / "profiles.ini"
+        profile_path.write_text(
+            "[test-profile]\nhost = https://example.com\n"
+            "token = synthetic-token\nauth_type = pat\n"
+        )
+        monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(profile_path))
+        monkeypatch.setattr(
+            "omnigent.onboarding.databricks_config._DATABRICKSCFG_PATH", profile_path
+        )
+        workspace_cache = json.dumps(
+            {
+                "workspaces": {
+                    "https://example.com": {
+                        "claude_models": {"opus": cached_model},
+                        "agents": {
+                            "claude": {
+                                "model": cached_model,
+                                "base_url": "https://example.com/ai-gateway/anthropic",
+                                "auth_command": "printf synthetic-token",
+                            }
+                        },
+                    }
+                }
+            }
+        )
+        original_exists, original_read_text = Path.exists, Path.read_text
+
+        def _read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path.name == "state.json":
+                return workspace_cache
+            return original_read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(
+            Path, "exists", lambda path: path.name == "state.json" or original_exists(path)
+        )
+        monkeypatch.setattr(Path, "read_text", _read_text)
+        discovery_requests: list[httpx.Request] = []
+
+        def _offline(_client: httpx.Client, request: httpx.Request, **_kwargs: Any) -> None:
+            assert request.url.host == "example.com"
+            discovery_requests.append(request)
+            raise httpx.ConnectError("discovery unavailable", request=request)
+
+        monkeypatch.setattr(httpx.Client, "send", _offline)
+        launch_config = resolve_native_claude_config(spec=None)
+        assert len(discovery_requests) == 2
+        assert launch_config is not None and launch_config.model == cached_model
+    catalog_config = launch_config
+    if healthy_catalog:
+        assert launch_config is not None
+        catalog_config = replace(
+            launch_config, routable_models=(cached_model,), catalog_stale=False
+        )
+    if catalog is not None:
+        _seed_claude_catalog(catalog, catalog_config, stale=stale)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=None)
+    transcript = tmp_path / f"{_RESUMED_CLAUDE_SESSION}.jsonl"
+    transcript.write_text('{"type": "user", "message": {"role": "user"}}\n')
+
+    async def _rebuilt_transcript(*_args: object, **_kwargs: object) -> Path:
+        return transcript
+
+    # The transcript rebuild reads server history; this test is about the launch model.
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._ensure_local_claude_resume_transcript",
+        _rebuilt_transcript,
+    )
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> Any:
+        return launch_config
+
+    session_id = "1a2b3c4d5e6f47899a0b1c2d3e4f5063"
+    await _auto_create_claude_terminal(
+        session_id,
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        agent_spec=(
+            AgentSpec(spec_version=1, name="pinned-agent", executor=ExecutorSpec(model=spec_model))
+            if spec_model is not None
+            else None
+        ),
+        # The init envelope is the snapshot production sends; the session GET omits the field.
+        session_init=RunnerSessionInitEnvelope(
+            protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+            server_version="test",
+            session_id=session_id,
+            agent_id="agent",
+            snapshot=RunnerSessionInitSnapshot(
+                created_at=0,
+                updated_at=0,
+                model_override=pick,
+                reported_model=reported_model,
+                external_session_id=external_session_id,
+            ),
+        ),
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert (args[args.index("--model") + 1] if "--model" in args else None) == expected_model
+    if healthy_catalog:
+        assert probes, "the healthy fingerprint must miss under the failure config"
+    if discovery_fails:
+        # A concrete --model takes precedence over the cached tier alias.
+        assert captured["spec"].env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == cached_model
+    if pick is None:
+        # The resume pins its launch only; the session stays on Default.
+        assert [body for body in patches if "model_override" in body] == []
+    await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refresh", "expected_model", "reset_pick"),
+    [
+        # The fresh probe lists the namesake under another namespace: launch on it, keep the pick.
+        ("moved", "other_catalog.other_schema.claude-haiku-5-5", False),
+        # The fresh probe no longer lists the namesake: reset to the default row's model.
+        ("removed", "system.ai.claude-opus-5-5[1m]", True),
+        # No fresh rows: the stale namesake is not trusted, so the launch is the bare
+        # Default and the pick survives for the next relaunch.
+        ("fails", None, False),
+    ],
+)
+async def test_auto_create_claude_terminal_refreshes_a_stale_namesake_before_mapping_it(
+    refresh: str,
+    expected_model: str | None,
+    reset_pick: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A stale namesake is mapped only after a fresh probe confirms it.
+
+    The stored rows list the pick's namesake, but the entry is past its TTL, so
+    the launch awaits one re-probe and maps only on the fresh rows.
+    """
+    from omnigent.harnesses.claude_native.main import claude_catalog_fingerprint
+    from omnigent.models import model_catalog_store
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    managed_settings = tmp_path / "managed-settings.json"
+    managed_settings.write_text("{}")
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.main._CLAUDE_CODE_MANAGED_SETTINGS_PATHS",
+        (managed_settings,),
+    )
+    stale_rows = [_DEFAULT_OPUS_ROW, _CATALOG_HAIKU_ROW]
+    fresh_rows: dict[str, list[dict[str, object]] | None] = {
+        "moved": [_DEFAULT_OPUS_ROW, _OTHER_CATALOG_HAIKU_ROW],
+        "removed": [_DEFAULT_OPUS_ROW],
+        "fails": None,
+    }
+    _seed_claude_catalog(stale_rows, None, stale=True)
+    probes = _use_real_claude_catalog(monkeypatch, outcome=fresh_rows[refresh])
+    captured: dict[str, Any] = {}
+    patches: list[dict[str, Any]] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+        return httpx.Response(
+            200, json={"model_override": "system.ai.claude-haiku-5-5", "labels": {}}
+        )
+
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(_handle_request)
+    )
+
+    async def _resolve() -> None:
+        return None
+
+    await _auto_create_claude_terminal(
+        "3c4d5e6f7a8b49c0d1e2f3a4b5c6d7e8",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        resolve_launch_config=_resolve,
+    )
+    args = captured["spec"].args
+    assert probes, "the launch must await a re-probe before trusting the stale namesake"
+    if expected_model is None:
+        assert "--model" not in args
+    else:
+        assert args[args.index("--model") + 1] == expected_model
+    assert [body for body in patches if "model_override" in body] == (
+        [{"model_override": "default"}] if reset_pick else []
+    )
+    fingerprint = claude_catalog_fingerprint(None)
+    if fresh_rows[refresh] is None:
+        assert model_catalog_store.read_catalog("claude-native", fingerprint) == stale_rows
+    else:
+        assert (
+            model_catalog_store.read_catalog("claude-native", fingerprint) == fresh_rows[refresh]
+        )
+    await fake_client.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("freshness", ["fresh", "stale"])
 async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
@@ -7700,4 +9482,229 @@ async def test_auto_create_claude_terminal_default_pin_requires_a_fresh_catalog(
         # The background re-probe healed the store for the next launch.
         assert model_catalog_store.read_catalog("claude-native", fingerprint) == refreshed
 
+    await fake_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [True, False])
+async def test_a_request_window_reaches_claude_only_for_an_identity_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: bool
+) -> None:
+    """An older server forwards a window unchecked; only a trusted identity session takes it."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role-id"} if identity else {}
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(
+            lambda _request: httpx.Response(200, json={"labels": labels})
+        ),
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        auto_compact_window=120_000,
+        record_launch_config=lambda *_args: None,
+    )
+    await fake_client.aclose()
+    expected = "120000" if identity else None
+    assert captured["spec"].env.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") == expected
+
+
+async def _claude_launch_with_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    labels: dict[str, str],
+    status: int = 200,
+    **request: Any,
+) -> tuple[dict[str, Any], int]:
+    """Recreate a Claude pane without an envelope; return its spec env and session reads.
+
+    The transport answers the session's own GET with *labels* and *status*, and counts it.
+    """
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.delenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+    session_path = "/v1/sessions/13efa494411f3ae60211e6be5635062a"
+    reads = 0
+
+    def answer(request_: httpx.Request) -> httpx.Response:
+        nonlocal reads
+        if request_.method == "GET" and request_.url.path == session_path:
+            reads += 1
+            return httpx.Response(status, json={"labels": labels})
+        return httpx.Response(200, json={"labels": labels})
+
+    captured: dict[str, Any] = {}
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server", transport=httpx.MockTransport(answer)
+    )
+    await _auto_create_claude_terminal(
+        "13efa494411f3ae60211e6be5635062a",
+        _RecordingClaudeRegistry(captured),
+        lambda _sid, _evt: None,
+        server_client=fake_client,
+        record_launch_config=lambda *_args: None,
+        **request,
+    )
+    await fake_client.aclose()
+    return captured["spec"].env, reads
+
+
+@pytest.mark.asyncio
+async def test_a_recreated_pane_applies_the_stored_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recreating a pane with no handshake keeps the role's stored window, from one read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_an_off_directive_recreates_the_pane_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit off recreates the pane without the stored window, from the same read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "120000"},
+        auto_compact_disabled=True,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_window_request_wins_over_the_stored_window_from_one_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A window request on an identity pane takes precedence, and reuses the launch read."""
+    from omnigent.stores.conversation_store import (
+        AUTO_COMPACT_WINDOW_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+    )
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id", AUTO_COMPACT_WINDOW_LABEL_KEY: "90000"},
+        auto_compact_window=120_000,
+    )
+    assert env["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] == "120000"
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_failed_session_read_launches_without_a_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the session can't be read, the pane still launches, with no window."""
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    env, reads = await _claude_launch_with_request(
+        tmp_path,
+        monkeypatch,
+        labels={PROJECT_IDENTITY_LABEL_KEY: "role-id"},
+        status=404,
+        auto_compact_window=120_000,
+    )
+    assert "CLAUDE_CODE_AUTO_COMPACT_WINDOW" not in env
+    assert reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked_write", [0, 1], ids=["augment", "decline"])
+async def test_cancelled_claude_launch_drains_its_settings_writes(
+    blocked_write: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cancelled launch waits for its settings write, so no stale write lands after it."""
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "root")
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "home" / ".claude"))
+    monkeypatch.setenv(claude_native_bridge.PROJECT_MCP_SERVERS_ENV_VAR, "decline")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".mcp.json").write_text(
+        '{"mcpServers": {"build-helper": {"command": "/usr/bin/true"}}}', encoding="utf-8"
+    )
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(workspace))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config-home"))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    monkeypatch.setattr(
+        "omnigent.harnesses.claude_native.forwarder.supervise_forwarder", _no_op_forwarder
+    )
+
+    loop = asyncio.get_running_loop()
+    write_reached, release = asyncio.Event(), threading.Event()
+    settings_writes: list[str] = []
+    real_replace = os.replace
+
+    def _latched_replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name == "claude-settings.json":
+            settings_writes.append(Path(src).read_text(encoding="utf-8"))
+            if len(settings_writes) == blocked_write + 1:
+                loop.call_soon_threadsafe(write_reached.set)
+                assert release.wait(budget(10))
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", _latched_replace)
+    fake_client = httpx.AsyncClient(
+        base_url="http://test-server",
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={"labels": {}})),
+    )
+    session_id = "f89fd41f6eefee45b2117ac0fcbc73fa"
+    launch = asyncio.create_task(
+        _auto_create_claude_terminal(
+            session_id,
+            _RecordingClaudeRegistry({}),
+            lambda _sid, _evt: None,
+            server_client=fake_client,
+        )
+    )
+    try:
+        await asyncio.wait_for(write_reached.wait(), timeout=budget(10))
+        launch.cancel()
+        await asyncio.sleep(0.2)
+        assert not launch.done(), "Cancellation returned while a settings write was pending"
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(launch, timeout=budget(10))
+    settings = bridge_dir_for_bridge_id(session_id) / "claude-settings.json"
+    written = settings.read_text(encoding="utf-8")
+    await asyncio.sleep(0.2)  # custom-lint: disable=sleep-then-assert -- no later write
+    assert settings.read_text(encoding="utf-8") == written == settings_writes[-1]
     await fake_client.aclose()

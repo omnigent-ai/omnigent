@@ -50,6 +50,7 @@ import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { fetchSessionRepositoryBranches, forkSession, launchRunner } from "@/lib/sessionsApi";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
+import { rememberForkSource } from "@/lib/forkSources";
 import { useAvailableAgents, prefetchAvailableAgentDetails } from "@/hooks/useAvailableAgents";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { partitionAgentsByKind } from "@/lib/agentGrouping";
@@ -57,6 +58,7 @@ import { useSessionAgent } from "@/hooks/useAgents";
 import { useSession } from "@/hooks/useSession";
 import type { NativeModelOption, Session } from "@/lib/types";
 import { useHosts, useHostModelOptions, type Host } from "@/hooks/useHosts";
+import { cursorBaseModelId } from "@/lib/cursorModelIds";
 import {
   newSandboxModelOptions,
   noReachableModelsMessage,
@@ -269,50 +271,37 @@ export interface ForkRunConfigValue {
   codexBypassSandbox?: boolean;
 }
 
+export interface ForkRunConfigProps {
+  targetHarness: string | null;
+  targetAgent: Pick<AvailableAgent, "name" | "harness">;
+  sourceSession: Session | null;
+  sameFamilyAsSource: boolean;
+  sameAgentAsSource: boolean;
+  selectedHostId: string | null;
+  modelCatalog?: {
+    options: NativeModelOption[];
+    loading: boolean;
+    emptyReason?: string | null;
+    /** The fork keeps the source's saved model whatever this list offers. */
+    keepsSourceModel?: boolean;
+  };
+  modelCatalogKey?: string;
+  /**
+   * Names whose settings these are, for a form that keeps this mounted while its agent
+   * changes; when it changes, every pick starts over on the new agent's own.
+   */
+  settingsKey?: string;
+  remembered?: ForkRunConfigValue;
+  onChange: (value: ForkRunConfigValue) => void;
+  /** Reports whether the model to send still waits on the destination's catalog. */
+  onModelPendingChange?: (pending: boolean) => void;
+}
+
 /**
- * Model / effort / permission-mode pickers for a fork, mirroring the
- * new-session dialog's harness-config rows. Only rendered for a NATIVE target
- * harness (Claude Code / Codex / Pi / Cursor / Antigravity) — SDK and non-coding
- * targets have no per-session run knobs the fork can express.
- *
- * Seeding mirrors the two backend carry rules so the displayed value always
- * matches what the fork will do: model/effort seed from the source when the
- * target is in the same PROVIDER FAMILY (`sameFamilyAsSource`), and the
- * permission/approval/mode pickers seed from the source only on a same-AGENT
- * fork (`sameAgentAsSource`); otherwise each seeds the target's default. See
- * the parent for how those two flags are derived from the backend's
- * `copy_model_settings` / `copy_terminal_launch_args` gates. The Run workflow
- * dialog passes no source, so every picker starts on its default there.
- *
- * Emission is opt-in per control: a field is sent when the user changes that
- * control; choosing a model also settles its effort. An untouched control omits
- * its field, so the fork request carries nothing for it and the server's own
- * inherit / reset-by-family path decides — which is exactly the seeded meaning.
- * This is what keeps the section honest against the async model catalog: a
- * submit before the catalog resolves can't emit a spurious `model_override`.
- *
- * @param targetHarness - Effective target harness key (e.g. "claude-native"),
- *   or null for a non-native target (the section renders nothing).
- * @param targetAgent - The `{ name, harness }` the fork will bind, for
- *   capability detection.
- * @param sourceSession - Source session, read to seed the pickers.
- * @param sameFamilyAsSource - Whether the fork keeps the source's harness
- *   family; seeds model + effort (which the backend carries within a family).
- * @param sameAgentAsSource - Whether the fork keeps the source's exact agent;
- *   seeds the launch-arg pickers (permission / approval / mode), which the
- *   backend carries only on a same-agent fork.
- * @param selectedHostId - Host whose model catalog feeds the model picker; null
- *   leaves it on Default until a host is chosen.
- * @param modelCatalog - Models to offer instead of the host's, e.g. a new
- *   sandbox's, and why none are listed; omitted to list the selected host's.
- * @param modelCatalogKey - Where the model list comes from; when it changes,
- *   the model and effort picks start over.
- * @param remembered - Settings to start on in place of the source's, e.g. the
- *   last ones used for a new session. With it, every shown control reports its
- *   value, changed or not: a new session has no source to inherit from.
- * @param onChange - Reports the ready-to-send value on every change.
+ * The choices behind {@link ForkRunConfig}, whose parameters it takes, for a form that shows
+ * them with its own controls: what each control offers, its value and how to change it.
  */
-export function ForkRunConfig({
+export function useForkRunConfig({
   targetHarness,
   targetAgent,
   sourceSession,
@@ -321,20 +310,11 @@ export function ForkRunConfig({
   selectedHostId,
   modelCatalog,
   modelCatalogKey,
+  settingsKey,
   remembered,
   onChange,
-}: {
-  targetHarness: string | null;
-  targetAgent: Pick<AvailableAgent, "name" | "harness">;
-  sourceSession: Session | null;
-  sameFamilyAsSource: boolean;
-  sameAgentAsSource: boolean;
-  selectedHostId: string | null;
-  modelCatalog?: { options: NativeModelOption[]; loading: boolean; emptyReason?: string | null };
-  modelCatalogKey?: string;
-  remembered?: ForkRunConfigValue;
-  onChange: (value: ForkRunConfigValue) => void;
-}) {
+  onModelPendingChange,
+}: ForkRunConfigProps) {
   const reportAll = remembered !== undefined;
   const hasPermission = nativeAgentHasCapability(targetAgent, "permissionMode");
   const hasApproval = nativeAgentHasCapability(targetAgent, "approvalMode");
@@ -357,6 +337,10 @@ export function ForkRunConfig({
   );
   const catalogOptions = modelCatalog?.options ?? hostCatalog.data;
   const modelsLoading = modelCatalog?.loading ?? hostCatalog.isLoading;
+  // Loaded, or failed once: retries keep the query pending but can't be waited on.
+  const catalogSettled =
+    !modelsLoading ||
+    (modelCatalog === undefined && (hostCatalog.failureCount > 0 || hostCatalog.isError));
   const modelOptions = useMemo(
     () =>
       (catalogOptions ?? []).map((option) => ({
@@ -382,8 +366,14 @@ export function ForkRunConfig({
       : sameFamilyAsSource
         ? sourceSession?.modelOverride
         : null;
-    return picked && modelOptions.some((m) => m.id === picked) ? picked : MODEL_SELECT_DEFAULT;
-  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions]);
+    if (!picked) return MODEL_SELECT_DEFAULT;
+    if (modelOptions.some((m) => m.id === picked)) return picked;
+    // Cursor lists base ids: show the source variant's base while the untouched row sends
+    // nothing, so the fork still copies the exact variant.
+    const base =
+      !remembered && targetHarness === "cursor-native" ? cursorBaseModelId(picked) : null;
+    return base && modelOptions.some((m) => m.id === base) ? base : MODEL_SELECT_DEFAULT;
+  }, [remembered, sameFamilyAsSource, sourceSession, modelOptions, targetHarness]);
   const [model, setModel] = useState(seededModel);
   const effortOptions = useMemo(
     () =>
@@ -487,6 +477,8 @@ export function ForkRunConfig({
     permission: false,
     mode: false,
   });
+  // A pick dropped because the destination changed, until the user picks again.
+  const [discardedPick, setDiscardedPick] = useState<string | null>(null);
   const changeModel = (v: string) => {
     const nextEfforts = nativeEffortOptions(
       targetHarness,
@@ -495,6 +487,7 @@ export function ForkRunConfig({
     );
     // Settle effort too, so a clone cannot inherit an effort the new model rejects.
     setTouched((t) => ({ ...t, model: true, effort: true }));
+    setDiscardedPick(null);
     setModel(v);
     setEffort(
       nextEfforts?.some((option) => option.value === selectedEffort)
@@ -515,14 +508,65 @@ export function ForkRunConfig({
     setMode(v);
   };
 
+  // Another agent's settings: its picks start over here, while rendering, so nothing reports
+  // the last agent's picks as this one's. The effort follows the model once it has settled.
+  const [settingsOf, setSettingsOf] = useState(settingsKey);
+  if (settingsOf !== settingsKey) {
+    setSettingsOf(settingsKey);
+    setTouched({ model: false, effort: false, permission: false, mode: false });
+    setDiscardedPick(null);
+    setModel(seededModel);
+    setPermission(seededPermission);
+    setMode(seededModeValue);
+  }
+
   // A model picked from another destination's list, and the effort that goes
   // with it, starts over rather than naming a model this list may lack.
   const catalogKeyRef = useRef(modelCatalogKey);
+  const pickRef = useRef({ touched: false, model: MODEL_SELECT_DEFAULT });
+  useEffect(() => {
+    pickRef.current = { touched: touched.model, model };
+  }, [touched.model, model]);
   useEffect(() => {
     if (catalogKeyRef.current === modelCatalogKey) return;
     catalogKeyRef.current = modelCatalogKey;
+    const pick = pickRef.current;
+    setDiscardedPick(pick.touched && pick.model !== MODEL_SELECT_DEFAULT ? pick.model : null);
     setTouched((t) => ({ ...t, model: false, effort: false }));
   }, [modelCatalogKey]);
+  // Shown as Default, but a same-agent fork would otherwise copy the source's model: the
+  // pick from the last host, or the source's own model, isn't offered at the destination.
+  // A host's or provider's list bounds the launched model; a saved-inference source keeps its own.
+  const hostCatalogShown = modelCatalog === undefined;
+  // Only Cursor's host catalog is checked here; other harnesses keep the server's carry.
+  const cursorTarget = targetHarness === "cursor-native";
+  // Cursor lists base ids, so a variant the source launched is offered when its base is.
+  const catalogOffers = (id: string) =>
+    modelOptions.some((m) => m.id === id || m.id === cursorBaseModelId(id));
+  const catalogLacks = (id: string | null | undefined) =>
+    catalogSettled && !!id && !catalogOffers(id);
+  const carriesSourceModelAcross =
+    cursorTarget &&
+    !modelCatalog?.keepsSourceModel &&
+    !remembered &&
+    sameFamilyAsSource &&
+    // A given catalog is a new sandbox's; otherwise the destination is the picked host.
+    (!hostCatalogShown || (sourceSession?.hostId ?? null) !== selectedHostId) &&
+    !!sourceSession?.modelOverride;
+  const sourceModelOffHost = carriesSourceModelAcross && catalogLacks(sourceSession?.modelOverride);
+  const reseededToDefault =
+    model === MODEL_SELECT_DEFAULT &&
+    ((cursorTarget && hostCatalogShown && catalogLacks(discardedPick)) || sourceModelOffHost);
+  // Until the catalog settles, a submit can't tell Default from the model it would copy.
+  const modelPending =
+    showModel &&
+    !touched.model &&
+    !catalogSettled &&
+    ((cursorTarget && hostCatalogShown && !!discardedPick) || carriesSourceModelAcross);
+  useEffect(() => {
+    onModelPendingChange?.(modelPending);
+  }, [modelPending, onModelPendingChange]);
+  useEffect(() => () => onModelPendingChange?.(false), [onModelPendingChange]);
 
   // Re-seed whenever the seeding basis changes (agent switch, source load), but
   // never clobber a control the user already touched — a catalog refetch that
@@ -539,6 +583,13 @@ export function ForkRunConfig({
   useEffect(() => {
     if (!touched.mode) setMode(seededModeValue);
   }, [seededModeValue, touched.mode]);
+  // A pick the current host's catalog does not offer must not ride the fork
+  // (e.g. after switching hosts). Once that catalog has resolved, fall back to
+  // the explicit Default rather than letting the source model be inherited.
+  useEffect(() => {
+    if (!cursorTarget || !touched.model || modelsLoading || model === MODEL_SELECT_DEFAULT) return;
+    if (!modelOptions.some((m) => m.id === model)) setModel(MODEL_SELECT_DEFAULT);
+  }, [cursorTarget, touched.model, modelsLoading, model, modelOptions]);
 
   // Report the ready-to-send value on every change. Each field is included
   // ONLY when its control was touched (see `touched` above); an untouched
@@ -548,6 +599,8 @@ export function ForkRunConfig({
     const value: ForkRunConfigValue = {};
     if (showModel && (touched.model || reportAll)) {
       value.modelOverride = model === MODEL_SELECT_DEFAULT ? "default" : model;
+    } else if (showModel && reseededToDefault) {
+      value.modelOverride = "default";
     }
     if (touched.effort || (showEffort && reportAll)) {
       value.reasoningEffort = selectedEffort === EFFORT_SELECT_NONE ? "default" : selectedEffort;
@@ -584,6 +637,7 @@ export function ForkRunConfig({
     hasAgySkip,
     isCodex,
     model,
+    reseededToDefault,
     selectedEffort,
     permission,
     mode,
@@ -592,12 +646,106 @@ export function ForkRunConfig({
     onChange,
   ]);
 
-  if (
-    targetHarness === null ||
-    (!showModel && !hasPermission && !hasApproval && !hasCursor && !hasAgySkip)
-  ) {
-    return null;
-  }
+  return {
+    /** Whether the target has any of these settings. */
+    shown: showModel || hasPermission || hasApproval || hasCursor || hasAgySkip,
+    showModel,
+    showEffort,
+    hasPermission,
+    hasApproval,
+    hasCursor,
+    hasAgySkip,
+    isCodex,
+    model,
+    changeModel,
+    modelOptions,
+    modelSelectOptions,
+    modelsLoading,
+    effortOptions,
+    selectedEffort,
+    changeEffort,
+    permission,
+    changePermission,
+    mode,
+    changeMode,
+    // Codex offers the dangerous full bypass as a fourth option, as the new-session page
+    // does; other approval harnesses list only the three presets.
+    approvalOptions: isCodex
+      ? [...CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_BYPASS_APPROVAL_OPTION]
+      : CODEX_NATIVE_APPROVAL_MODES,
+  };
+}
+
+/**
+ * Model / effort / permission-mode pickers for a fork, mirroring the
+ * new-session dialog's harness-config rows. Only rendered for a NATIVE target
+ * harness (Claude Code / Codex / Pi / Cursor / Antigravity) — SDK and non-coding
+ * targets have no per-session run knobs the fork can express.
+ *
+ * Seeding mirrors the two backend carry rules so the displayed value always
+ * matches what the fork will do: model/effort seed from the source when the
+ * target is in the same PROVIDER FAMILY (`sameFamilyAsSource`), and the
+ * permission/approval/mode pickers seed from the source only on a same-AGENT
+ * fork (`sameAgentAsSource`); otherwise each seeds the target's default. See
+ * the parent for how those two flags are derived from the backend's
+ * `copy_model_settings` / `copy_terminal_launch_args` gates. The Run workflow
+ * dialog passes no source, so every picker starts on its default there.
+ *
+ * Emission is opt-in per control: a field is sent when the user changes that
+ * control; choosing a model also settles its effort. An untouched control omits
+ * its field, so the fork request carries nothing for it and the server's own
+ * inherit / reset-by-family path decides — which is exactly the seeded meaning.
+ * This is what keeps the section honest against the async model catalog: a
+ * submit before the catalog resolves can't emit a spurious `model_override`.
+ *
+ * @param targetHarness - Effective target harness key (e.g. "claude-native"),
+ *   or null for a non-native target (the section renders nothing).
+ * @param targetAgent - The `{ name, harness }` the fork will bind, for
+ *   capability detection.
+ * @param sourceSession - Source session, read to seed the pickers.
+ * @param sameFamilyAsSource - Whether the fork keeps the source's harness
+ *   family; seeds model + effort (which the backend carries within a family).
+ * @param sameAgentAsSource - Whether the fork keeps the source's exact agent;
+ *   seeds the launch-arg pickers (permission / approval / mode), which the
+ *   backend carries only on a same-agent fork.
+ * @param selectedHostId - Host whose model catalog feeds the model picker; null
+ *   leaves it on Default until a host is chosen.
+ * @param modelCatalog - Models to offer instead of the host's, e.g. a new
+ *   sandbox's, and why none are listed; omitted to list the selected host's.
+ * @param modelCatalogKey - Where the model list comes from; when it changes,
+ *   the model and effort picks start over.
+ * @param remembered - Settings to start on in place of the source's, e.g. the
+ *   last ones used for a new session. With it, every shown control reports its
+ *   value, changed or not: a new session has no source to inherit from.
+ * @param onChange - Reports the ready-to-send value on every change.
+ */
+export function ForkRunConfig(props: ForkRunConfigProps) {
+  const { targetHarness, selectedHostId, modelCatalog } = props;
+  const {
+    shown,
+    showModel,
+    showEffort,
+    hasPermission,
+    hasApproval,
+    hasCursor,
+    hasAgySkip,
+    isCodex,
+    model,
+    changeModel,
+    modelOptions,
+    modelSelectOptions,
+    modelsLoading,
+    effortOptions,
+    selectedEffort,
+    changeEffort,
+    permission,
+    changePermission,
+    mode,
+    changeMode,
+    approvalOptions,
+  } = useForkRunConfig(props);
+
+  if (targetHarness === null || !shown) return null;
 
   return (
     <div className="flex flex-col gap-4" data-testid="fork-session-run-config">
@@ -677,15 +825,9 @@ export function ForkRunConfig({
             <DescribedSelect
               value={mode}
               onValueChange={changeMode}
-              // Codex offers the DANGEROUS full-bypass as a 4th option, exactly
-              // as the new-session dialog does; other approval harnesses list
-              // only the three presets. Selecting it arms bypass on the fork
-              // (a fresh, deliberate opt-in — the source's is always dropped).
-              options={
-                isCodex
-                  ? [...CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_BYPASS_APPROVAL_OPTION]
-                  : CODEX_NATIVE_APPROVAL_MODES
-              }
+              // Selecting the bypass arms it on the fork (a fresh, deliberate opt-in —
+              // the source's is always dropped).
+              options={approvalOptions}
               testId="fork-session-config-approval"
               ariaLabel="Approval"
               triggerClassName="text-sm"
@@ -936,6 +1078,7 @@ function SupportedForkSessionForm({
   // section. Empty until that section (rendered only for a native target)
   // reports its seeded value.
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
+  const [runConfigModelPending, setRunConfigModelPending] = useState(false);
   // Working directory + git worktree live behind "Advanced settings",
   // collapsed by default (they prefill sensibly from the source, so the
   // common "clone & start in the same place" path needs no input).
@@ -1395,6 +1538,7 @@ function SupportedForkSessionForm({
         options: [],
         loading: false,
         emptyReason: "The fork keeps the original session's model settings.",
+        keepsSourceModel: true,
       };
     }
     return {
@@ -1537,7 +1681,8 @@ function SupportedForkSessionForm({
     }
     return null;
   })();
-  const canSubmit = submitBlocker === null && !sandboxBranchesPending;
+  const submitPending = sandboxBranchesPending || runConfigModelPending;
+  const canSubmit = submitBlocker === null && !submitPending;
   const fieldError = (field: ForkField) =>
     showErrors && submitBlocker?.field === field ? submitBlocker.message : null;
   useEffect(() => {
@@ -1647,7 +1792,7 @@ function SupportedForkSessionForm({
   }
 
   async function handleFork(): Promise<void> {
-    if (sandboxBranchesPending) return;
+    if (submitPending) return;
     if (submitBlocker !== null) {
       // Point at what's missing rather than ignoring the click.
       setShowErrors(true);
@@ -1787,6 +1932,8 @@ function SupportedForkSessionForm({
           console.warn(`Clone ${fork.id}: background runner launch failed`, e);
         });
       }
+      // A Custom-ordered sidebar lists the fork right below its source.
+      rememberForkSource(fork.id, sourceSessionId);
       // Show the fork now and keep it listed while the list refetch lags.
       insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(fork));
       // Fire-and-forget: the sidebar refresh must not gate navigation.
@@ -2124,6 +2271,7 @@ function SupportedForkSessionForm({
             modelCatalog={sandboxModelCatalog}
             modelCatalogKey={modelCatalogSource}
             onChange={setRunConfig}
+            onModelPendingChange={setRunConfigModelPending}
           />
         )}
 
@@ -2349,7 +2497,7 @@ function SupportedForkSessionForm({
           data-testid="fork-session-submit"
           onClick={handleFork}
           loading={busy}
-          disabled={sandboxBranchesPending}
+          disabled={submitPending}
           // Greyed but clickable: a blocked click points at the missing field.
           aria-disabled={!canSubmit || undefined}
           className="aria-disabled:opacity-50"

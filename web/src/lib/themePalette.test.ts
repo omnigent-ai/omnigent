@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { UNFOCUSED_SELECTION_STRENGTH } from "@/shell/codeMirror/codeMirrorTheme";
+import { contrastRatio, composite, parseColor, type Rgb, linearChannel } from "./colorContrast";
 import { setEmbedRoot, setEmbedScopeRoot } from "./host";
 import {
   applyThemePalette,
@@ -15,44 +16,8 @@ import {
 
 const STORAGE_KEY = "omnigent:ui-theme-palette";
 
-type Rgb = [number, number, number];
-
-/** Parses the `#rrggbb` and `rgba(r, g, b, a)` forms the palettes use. */
-function parseColor(value: string): { rgb: Rgb; alpha: number } {
-  const hex = /^#([0-9a-f]{6})$/i.exec(value);
-  if (hex) {
-    const rgb = [0, 2, 4].map((offset) => Number.parseInt(hex[1].slice(offset, offset + 2), 16));
-    return { rgb: rgb as Rgb, alpha: 1 };
-  }
-  const rgba = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(value);
-  if (!rgba) throw new Error(`unsupported color: ${value}`);
-  return {
-    rgb: [Number(rgba[1]), Number(rgba[2]), Number(rgba[3])],
-    alpha: rgba[4] === undefined ? 1 : Number(rgba[4]),
-  };
-}
-
-/** The colour actually painted when `top` is drawn over an opaque `under`. */
-function composite(top: { rgb: Rgb; alpha: number }, under: Rgb): Rgb {
-  return under.map((channel, i) => channel + (top.rgb[i] - channel) * top.alpha) as Rgb;
-}
-
-const linear = (channel: number) => {
-  const value = channel / 255;
-  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-};
-
-function luminance([r, g, b]: Rgb): number {
-  return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
-}
-
-function contrast(first: Rgb, second: Rgb): number {
-  const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
-  return (high + 0.05) / (low + 0.05);
-}
-
 function lab([r, g, b]: Rgb): [number, number, number] {
-  const [lr, lg, lb] = [r, g, b].map(linear);
+  const [lr, lg, lb] = [r, g, b].map(linearChannel);
   const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
   const x = f((lr * 0.4124 + lg * 0.3576 + lb * 0.1805) / 0.95047);
   const y = f(lr * 0.2126 + lg * 0.7152 + lb * 0.0722);
@@ -208,7 +173,9 @@ describe("themePalette", () => {
       expect(blue).toBeGreaterThan(green);
       const accent = parseColor(tokens.accent).rgb;
       expect(Math.max(...accent) - Math.min(...accent)).toBeLessThanOrEqual(8);
-      expect(contrast(parseColor(tokens.accentForeground).rgb, accent)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(parseColor(tokens.accentForeground).rgb, accent)).toBeGreaterThanOrEqual(
+        4.5,
+      );
       expect(tokens.sidebarPrimary).toBe("var(--link)");
     }
   });
@@ -218,7 +185,7 @@ describe("themePalette", () => {
       const { link, background, cardSolid } = palette.tokens[mode];
       for (const surface of [background, cardSolid]) {
         expect(
-          contrast(parseColor(link).rgb, parseColor(surface).rgb),
+          contrastRatio(parseColor(link).rgb, parseColor(surface).rgb),
           `${palette.label} ${mode} on ${surface}`,
         ).toBeGreaterThanOrEqual(4.5);
       }
@@ -242,6 +209,20 @@ describe("themePalette", () => {
     for (const mode of ["light", "dark"] as const) {
       expect(palette.tokens[mode].sidebarActive).toContain("var(--primary)");
       expect(palette.tokens[mode].sidebarActiveForeground).toBe("var(--primary)");
+    }
+  });
+
+  // A muted session's sidebar title differs from other titles only in this colour
+  // while a status badge hides its bell, so it must stay visibly dimmer.
+  it.each(PALETTES)("keeps $label muted sidebar titles visibly dimmer", (palette) => {
+    for (const mode of ["light", "dark"] as const) {
+      const { background, sidebar, sidebarForeground, mutedForeground } = palette.tokens[mode];
+      const label = `${palette.label} ${mode}`;
+      const surface = composite(parseColor(sidebar), parseColor(background).rgb);
+      const title = composite(parseColor(sidebarForeground), surface);
+      const muted = composite(parseColor(mutedForeground), surface);
+      expect(contrastRatio(muted, surface), label).toBeLessThan(contrastRatio(title, surface));
+      expect(contrastRatio(title, muted), label).toBeGreaterThanOrEqual(1.5);
     }
   });
 
@@ -269,7 +250,7 @@ describe("themePalette", () => {
       // whether the palette uses an opaque pair or a translucent wash.
       const highlight = composite(parseColor(selectionBackground), page);
       expect(
-        contrast(parseColor(selectionForeground).rgb, highlight),
+        contrastRatio(parseColor(selectionForeground).rgb, highlight),
         label,
       ).toBeGreaterThanOrEqual(4.5);
       expect(deltaE(highlight, page), label).toBeGreaterThanOrEqual(8);
@@ -309,9 +290,9 @@ describe("themePalette", () => {
         const textColor = parseColor(text).rgb;
         const where = `${label} ${state}`;
         expect(deltaE(highlight, page), where).toBeGreaterThanOrEqual(minDeltaE);
-        expect(contrast(highlight, page), where).toBeGreaterThanOrEqual(1.12);
+        expect(contrastRatio(highlight, page), where).toBeGreaterThanOrEqual(1.12);
         expect(
-          contrast(textColor, highlight) / contrast(textColor, page),
+          contrastRatio(textColor, highlight) / contrastRatio(textColor, page),
           where,
         ).toBeGreaterThanOrEqual(kept);
       }

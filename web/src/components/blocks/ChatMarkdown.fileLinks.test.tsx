@@ -11,11 +11,40 @@
 // Both should instead open the FileViewer, exactly as an inline-code path does.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MemoryRouter } from "react-router-dom";
+import { FoldedTicketMarkdown } from "@/projectHome/FactoryTicketMarkdown";
+import type { LoadedTicketPullRequests } from "@/projectHome/FactoryTicketPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
-import { mentionPillMarkdown } from "@/lib/mentionPills";
+import { FileActionHost } from "@/shell/fileCommands/FileActionHost";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
+import type { ServerInfo } from "@/lib/capabilities";
+import type * as RunnerHealthProviderModule from "@/hooks/RunnerHealthProvider";
+import type * as SandboxAutoWakeModule from "@/hooks/useSandboxAutoWake";
+import {
+  mentionPillMarkdown,
+  type PersonMentionForm,
+  type RoleMentionForm,
+} from "@/lib/mentionPills";
+import { userColor } from "@/lib/userBadge";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
+import { ToolCard } from "./ToolCard";
+import type * as EditorLinksModule from "@/lib/editorLinks";
+import { TooltipProvider } from "@/components/ui/tooltip";
+
+const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
+  launchEditorLinkMock: vi.fn(),
+  editorHost: { local: null as string | null, ssh: null as string | null },
+}));
+vi.mock("@/lib/editorLinks", async (importOriginal) => ({
+  ...(await importOriginal<typeof EditorLinksModule>()),
+  launchEditorLink: launchEditorLinkMock,
+}));
+vi.mock("@/lib/desktopHostId", () => ({ useDesktopHostId: () => editorHost.local }));
+vi.mock("@/hooks/useHostSshTarget", () => ({
+  useHostSshTarget: (hostId: string | null) => (hostId ? editorHost.ssh : null),
+}));
 
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
 import { showToast } from "@/components/ui/toast";
@@ -24,6 +53,22 @@ const { copyTextMock } = vi.hoisted(() => ({
   copyTextMock: vi.fn<(text: string) => Promise<void>>(),
 }));
 vi.mock("@/lib/clipboard", () => ({ copyText: copyTextMock }));
+const { requestSandboxWakeMock, workspaceHealth } = vi.hoisted(() => ({
+  requestSandboxWakeMock: vi.fn(),
+  workspaceHealth: {
+    runnerOnline: undefined as boolean | undefined,
+    hostOnline: undefined as boolean | null | undefined,
+  },
+}));
+vi.mock("@/hooks/useSandboxAutoWake", async (importOriginal) => ({
+  ...(await importOriginal<typeof SandboxAutoWakeModule>()),
+  requestSandboxWake: requestSandboxWakeMock,
+}));
+vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
+  ...(await importOriginal<typeof RunnerHealthProviderModule>()),
+  useSessionRunnerOnline: () => workspaceHealth.runnerOnline,
+  useSessionHostOnline: () => workspaceHealth.hostOnline,
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";
 
@@ -31,9 +76,15 @@ const toastMock = vi.mocked(showToast);
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  launchEditorLinkMock.mockReset();
+  editorHost.local = null;
+  editorHost.ssh = null;
   fetchMock.mockReset();
   toastMock.mockReset();
   copyTextMock.mockReset().mockResolvedValue(undefined);
+  requestSandboxWakeMock.mockReset();
+  workspaceHealth.runnerOnline = undefined;
+  workspaceHealth.hostOnline = undefined;
   vi.mocked(toast.success).mockReset();
   vi.mocked(toast.error).mockReset();
   vi.stubGlobal("fetch", fetchMock);
@@ -86,7 +137,9 @@ const FILE_VIEWER = {
   isChangedPath: (p: string) => changedPaths.includes(p),
   conversationId: undefined as string | undefined,
   workspaceRoot: WORKSPACE as string | null,
-  workspaceHome: "/home/u",
+  workspaceHome: "/home/u" as string | null,
+  sandboxResumable: false,
+  sessionHostId: null as string | null,
 };
 
 // Same shape, but with a live conversation id so the existence check can run
@@ -97,23 +150,67 @@ const FILE_VIEWER_WITH_SESSION = {
   conversationId: "conv_1",
 };
 
+/** A server with the tabs sidebar on, whose window-wide host runs file actions. */
+const TABS_SIDEBAR_SERVER = { features: { workspace_sidebar_v2: true } } as unknown as ServerInfo;
+
 function renderMarkdown(
   markdown: string,
   changed: string[] = [],
   viewer: typeof FILE_VIEWER = FILE_VIEWER,
-): void {
+  serverInfo: ServerInfo | "loading" = "loading",
+  // The window's file action host, as the app shell mounts it with the tabs sidebar.
+  {
+    host = serverInfo !== "loading",
+    personMentions = [],
+    roleMentions = [],
+    folded = false,
+    content,
+    linkedPullRequests,
+  }: {
+    host?: boolean;
+    personMentions?: readonly PersonMentionForm[];
+    roleMentions?: readonly RoleMentionForm[];
+    folded?: boolean;
+    content?: React.ReactNode;
+    linkedPullRequests?: LoadedTicketPullRequests;
+  } = {},
+): (nextViewer: typeof FILE_VIEWER) => void {
   changedPaths = changed;
   openFile.mockClear();
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
-  render(
+  const tree = (currentViewer: typeof FILE_VIEWER) => (
     <QueryClientProvider client={client}>
-      <FileViewerContext.Provider value={viewer}>
-        <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
-      </FileViewerContext.Provider>
-    </QueryClientProvider>,
+      <CapabilitiesContext.Provider value={serverInfo}>
+        <FileViewerContext.Provider value={currentViewer}>
+          {host && <FileActionHost />}
+          {content ??
+            (folded ? (
+              <MemoryRouter>
+                <FoldedTicketMarkdown
+                  personMentions={personMentions}
+                  roleMentions={roleMentions}
+                  linkedPullRequests={linkedPullRequests}
+                >
+                  {markdown}
+                </FoldedTicketMarkdown>
+              </MemoryRouter>
+            ) : (
+              <FilePathAwareMessageResponse
+                personMentions={personMentions}
+                roleMentions={roleMentions}
+              >
+                {markdown}
+              </FilePathAwareMessageResponse>
+            ))}
+        </FileViewerContext.Provider>
+      </CapabilitiesContext.Provider>
+    </QueryClientProvider>
   );
+  // Re-renders the same mount with another viewer, as when the environment answers.
+  const { rerender } = render(tree(viewer));
+  return (nextViewer) => rerender(tree(nextViewer));
 }
 
 describe("markdown links to workspace files", () => {
@@ -124,16 +221,35 @@ describe("markdown links to workspace files", () => {
     expect(
       await screen.findByRole("button", { name: "Play video: Screen recording" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Screen recording" })[0]);
     expect(openFile).toHaveBeenCalledWith("demo.webm");
   });
 
-  it("renders a workspace recording inline and keeps its file-viewer link", () => {
-    renderMarkdown("[Screen recording](demo.webm)", ["demo.webm"], FILE_VIEWER_WITH_SESSION);
-    expect(screen.getByRole("button", { name: "Play video: Screen recording" })).toBeVisible();
-    expect(screen.getAllByText("Screen recording")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Screen recording" }));
-    expect(openFile).toHaveBeenCalledWith("demo.webm");
+  it("keeps recording links in the text and plays them in one row after it", () => {
+    renderMarkdown(
+      "See the [before clip](before.webm) and the [after clip](after.webm) for details.",
+      ["before.webm", "after.webm"],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    // The sentence reads unbroken: both links stay where they were written.
+    const paragraph = screen.getByText(/^See the/);
+    expect(paragraph).toHaveTextContent("See the before clip and the after clip for details.", {
+      normalizeWhitespace: true,
+    });
+    const link = within(paragraph).getByRole("button", { name: "before clip" });
+    expect(link).toHaveAttribute("title", "before.webm");
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("before.webm");
+
+    const before = screen.getByRole("button", { name: "Play video: before clip" });
+    const after = screen.getByRole("button", { name: "Play video: after clip" });
+    const row = screen.getByTestId("message-videos");
+    expect(row).toContainElement(before);
+    expect(row).toContainElement(after);
+    expect(paragraph).not.toContainElement(before);
+    expect(paragraph.compareDocumentPosition(row)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(before.compareDocumentPosition(after)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
   it("renders direct remote video links but leaves ordinary links alone", () => {
@@ -142,6 +258,9 @@ describe("markdown links to workspace files", () => {
       "[Demo](https://example.com/demo.mp4?signature=abc) and [docs](https://example.com/page)",
     );
     expect(document.querySelectorAll("video")).toHaveLength(0);
+    const demo = screen.getByRole("link", { name: "Demo" });
+    expect(demo).toHaveAttribute("href", "https://example.com/demo.mp4?signature=abc");
+    expect(demo).toHaveAttribute("title", "https://example.com/demo.mp4?signature=abc");
     const docs = screen.getByRole("link", { name: "docs" });
     expect(docs).toHaveAttribute("href", "https://example.com/page");
     expect(docs).toHaveAttribute("target", "_blank");
@@ -181,6 +300,81 @@ describe("markdown links to workspace files", () => {
 
     fireEvent.keyDown(screen.getByRole("button", { name: "notes.md" }), { key: "Enter" });
     expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+  });
+
+  it("keeps recognized file paths clickable while asleep and requests a wake only on activation", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown(
+      "[reports/output.csv](reports/output.csv), see `reports/chart.png` and [src/app.ts](src/app.ts)",
+      ["src/app.ts"],
+      { ...FILE_VIEWER_WITH_SESSION, sandboxResumable: true },
+    );
+
+    const linkedFile = screen.getByRole("button", { name: "reports/output.csv" });
+    const inlineFile = screen.getByRole("button", { name: "reports/chart.png" });
+    // Open only to wake the sandbox, they keep the text colour until a listing confirms them.
+    expect(linkedFile).toHaveAttribute("data-unverified");
+    expect(inlineFile).toHaveAttribute("data-unverified");
+    expect(screen.getByRole("button", { name: "src/app.ts" })).not.toHaveAttribute(
+      "data-unverified",
+    );
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    fireEvent.click(linkedFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledOnce();
+    expect(requestSandboxWakeMock).toHaveBeenCalledWith("conv_1");
+    expect(openFile).toHaveBeenCalledWith("reports/output.csv");
+
+    fireEvent.click(inlineFile);
+    expect(requestSandboxWakeMock).toHaveBeenCalledTimes(2);
+    expect(openFile).toHaveBeenLastCalledWith("reports/chart.png");
+  });
+
+  it("resolves an absolute path against the bound workspace until the environment answers", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    const asleepViewer = {
+      ...FILE_VIEWER_WITH_SESSION,
+      workspaceRoot: null,
+      workspaceHome: null,
+      pendingWorkspaceRoot: WORKSPACE,
+      sandboxResumable: true,
+    };
+    const answer = renderMarkdown(
+      `\`${WORKSPACE}/reports/chart.png\` and [~/ws/notes.md](~/ws/notes.md)`,
+      [],
+      asleepViewer,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: `${WORKSPACE}/reports/chart.png` }));
+    expect(openFile).toHaveBeenCalledWith("reports/chart.png");
+    // With no home to expand `~`, the link stays plain text rather than reading as dead.
+    expect(screen.queryByRole("button", { name: "~/ws/notes.md" })).toBeNull();
+    expect(screen.getByText("~/ws/notes.md")).toBeInTheDocument();
+
+    // Once the environment answers with its root, the same link opens the same file.
+    const answeredViewer = {
+      ...asleepViewer,
+      workspaceRoot: WORKSPACE,
+      workspaceHome: "/home/u",
+      pendingWorkspaceRoot: null,
+    };
+    openFile.mockClear();
+    answer(answeredViewer);
+    fireEvent.click(screen.getByRole("button", { name: `${WORKSPACE}/reports/chart.png` }));
+    expect(openFile).toHaveBeenCalledExactlyOnceWith("reports/chart.png");
+  });
+
+  it("does not make an unavailable non-resumable host look openable", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown("[reports/output.csv](reports/output.csv)", [], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.queryByRole("button", { name: "reports/output.csv" })).toBeNull();
+    expect(requestSandboxWakeMock).not.toHaveBeenCalled();
   });
 
   it("preserves a root-level filename with a cited line through sanitization", () => {
@@ -590,7 +784,10 @@ describe("dead file links give feedback instead of a silent no-op", () => {
     );
     renderMarkdown("[README.md](README.md:12)", [], FILE_VIEWER_WITH_SESSION);
 
-    fireEvent.click(await screen.findByRole("button", { name: "README.md" }));
+    const link = await screen.findByRole("button", { name: "README.md" });
+    // The listing's hit verifies it, so it keeps the link colour.
+    expect(link).not.toHaveAttribute("data-unverified");
+    fireEvent.click(link);
     expect(openFile).toHaveBeenCalledWith("README.md", { line: 12 });
     expect(toastMock).not.toHaveBeenCalled();
   });
@@ -651,6 +848,180 @@ describe("mention pills from tagged files", () => {
     expect(openFile).toHaveBeenLastCalledWith("src/a.ts");
     fireEvent.click(span);
     expect(openFile).toHaveBeenLastCalledWith("src/b.ts");
+  });
+});
+
+describe("person mention pills", () => {
+  it("uses the matcher's Unicode equivalence for role ambiguity without dropping distinct spellings", () => {
+    renderMarkdown("@Writer @Wrıter @ß @ẞ @Σ @ς", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Writer", label: "Writer", roleId: "writer" },
+        { form: "Wrıter", label: "Wrıter", roleId: "other-writer" },
+        { form: "ß", label: "ß", roleId: "one" },
+        { form: "ẞ", label: "ẞ", roleId: "two" },
+        { form: "Σ", label: "Σ", roleId: "three" },
+        { form: "ς", label: "ς", roleId: "four" },
+      ],
+      personMentions: [
+        { form: "wrıter", label: "Person" },
+        { form: "ß", label: "Person" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill").map((pill) => pill.textContent)).toEqual([
+      "W@Writer",
+      "W@Wrıter",
+    ]);
+    expect(screen.queryByTestId("person-mention-pill")).toBeNull();
+    expect(document.body).toHaveTextContent("@ß @ẞ @Σ @ς");
+  });
+
+  it.each([undefined, [], ["https://github.com/example/repo/pull/12"]])(
+    "keeps role chips in folded and expanded ticket activity with PR cache %j",
+    (urls) => {
+      renderMarkdown(
+        `Ask @PR 12 about PR 12, not \\#12.\n\n${"Details. ".repeat(110)}\n\nThen @PR 12.`,
+        [],
+        FILE_VIEWER,
+        "loading",
+        {
+          folded: true,
+          roleMentions: [{ form: "PR 12", label: "PR 12", roleId: "engineer" }],
+          linkedPullRequests: urls && { complete: true, urls },
+        },
+      );
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@PR 12");
+      expect(screen.queryAllByRole("link").map((link) => link.getAttribute("href"))).toEqual(
+        urls ?? [],
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+      expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
+
+  it("uses the same safe matcher for role chips and keeps the role's avatar identity", () => {
+    renderMarkdown(
+      "Ask @OMNIGENT ENGINEER, @Omnigent Engineer Lead! @Build/Test-owner. @Ann Lee. @Unknown @Engineer " +
+        "é@Omnigent Engineer @Omnigent Engineerño @Omnigent Engineer.other " +
+        "`@Omnigent Engineer` ``@Omnigent Engineer``\n" +
+        "~~~\n@Omnigent Engineer\n~~~\n" +
+        "[linked @Omnigent Engineer](https://example.test) " +
+        '[@Omnigent Engineer](#mention "omnigent-person-mention:0")',
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        roleMentions: [
+          { form: "Omnigent Engineer", label: "Omnigent Engineer", roleId: "engineer" },
+          { form: "Omnigent Engineer Lead", label: "Omnigent Engineer Lead", roleId: "lead" },
+          { form: "Build/Test-owner", label: "Build/Test-owner", roleId: "builder" },
+        ],
+        personMentions: [{ form: "ann lee", label: "Ann Lee" }],
+      },
+    );
+    const pills = screen.getAllByTestId("role-mention-pill");
+    expect(pills).toHaveLength(3);
+    expect(pills[2]).toHaveTextContent("@Build/Test-owner");
+    expect(pills[0]).toHaveTextContent("@Omnigent Engineer");
+    expect(pills[1]).toHaveTextContent("@Omnigent Engineer Lead");
+    expect(pills[0].querySelector('[data-slot="avatar-fallback"]')).toHaveStyle({
+      backgroundColor: userColor("engineer"),
+    });
+    expect(pills[0].closest("a")).toBeNull();
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann Lee");
+    expect(screen.getByRole("link", { name: "linked @Omnigent Engineer" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Omnigent Engineer" })).toBeVisible();
+    expect(document.querySelectorAll("code")).toHaveLength(3);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps retired and ambiguous role forms plain without falling through to people or shorter roles", () => {
+    renderMarkdown("@Engineer Lead, @Engineer! @Ann Lee. @Ann.", [], FILE_VIEWER, "loading", {
+      roleMentions: [
+        { form: "Engineer", label: "Engineer", roleId: "engineer" },
+        { form: "Engineer Lead", label: "Engineer Lead", roleId: null },
+        { form: "Ann Lee", label: "Ann Lee", roleId: null },
+      ],
+      personMentions: [
+        { form: "ann lee", label: "Ann Lee" },
+        { form: "ann", label: "Ann" },
+      ],
+    });
+    expect(screen.getAllByTestId("role-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("role-mention-pill")).toHaveTextContent("@Engineer");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent("@Engineer Lead,");
+    expect(document.body).toHaveTextContent("@Ann Lee.");
+  });
+
+  it("chips trusted plain text without changing code, links, URLs or authored markers", () => {
+    const marker = '[@CEO](#mention "omnigent-mention:person:CEO")';
+    const personMarker = '[@Ann Lee](#mention "omnigent-person-mention:Ann Lee")';
+    renderMarkdown(
+      "Ask @Ann Lee, not é@Ann Lee or @Ann Leeño. " +
+        "`@Ann Lee` ``@Ann Lee``\n" +
+        "~~~\n@Ann Lee\n~~~\n````\n@Ann Lee\n````\n" +
+        "[linked @Ann Lee](https://example.test/@ann) " +
+        `https://example.test/@ann ${marker} ${personMarker}`,
+      [],
+      FILE_VIEWER,
+      "loading",
+      { personMentions: [{ form: "ann lee", label: "Ann Lee" }] },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann Lee");
+    expect(pill).toHaveTextContent("AL");
+    expect(pill.closest("a")).toBeNull();
+    const rawCodeMentions = [...document.querySelectorAll("code")].filter((code) =>
+      code.textContent?.includes("@Ann Lee"),
+    );
+    expect(rawCodeMentions).toHaveLength(4);
+    rawCodeMentions.forEach((code) => expect(code).toHaveTextContent("@Ann Lee"));
+    expect(screen.getByRole("link", { name: "linked @Ann Lee" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@CEO" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "@Ann Lee" })).toBeVisible();
+    expect(
+      screen.queryByText("@CEO", { selector: '[data-testid="person-mention-pill"]' }),
+    ).toBeNull();
+  });
+
+  it("leaves unknown identifier continuations plain beside a trusted short form", () => {
+    renderMarkdown(
+      "Ask @Ann. Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+      [],
+      FILE_VIEWER,
+      "loading",
+      {
+        personMentions: [
+          { form: "ann", label: "Ann" },
+          { form: "ann.lee", label: "Ann Lee" },
+        ],
+      },
+    );
+
+    const [pill] = screen.getAllByTestId("person-mention-pill");
+    expect(screen.getAllByTestId("person-mention-pill")).toHaveLength(1);
+    expect(pill).toHaveTextContent("@Ann");
+    expect(document.body).toHaveTextContent(
+      "Then @ann.other, @ann.éclair, @ann-other, @ann+other, and @ann.lee@other.",
+    );
+  });
+
+  it("uses trusted Unicode forms without requiring native randomUUID", () => {
+    vi.stubGlobal("crypto", {
+      getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto),
+    });
+    renderMarkdown("Ask @ς.", [], FILE_VIEWER, "loading", {
+      personMentions: [{ form: "σ", label: "Sigma" }],
+    });
+
+    expect(screen.getByTestId("person-mention-pill")).toHaveTextContent("@Sigma");
   });
 });
 
@@ -832,4 +1203,631 @@ describe("copying a file link's path", () => {
     expect(fireEvent.contextMenu(screen.getByRole("link", { name: "docs" }))).toBe(true);
     expect(screen.queryByRole("menuitem")).toBeNull();
   });
+});
+
+describe("a file link's menu with the tabs sidebar", () => {
+  const menuItems = () => screen.getAllByRole("menuitem").map((item) => item.textContent);
+
+  it("keeps a link's menu when its text is inline code", async () => {
+    renderMarkdown(
+      "[`docs/handoff.md`](docs/handoff.md:21) and [`src/a.ts`](https://example.test/x)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+    );
+    // The code span shows the file's short label inside the link.
+    fireEvent.contextMenu(screen.getByText("handoff.md"));
+    await screen.findByRole("menuitem", { name: "Open file" });
+    expect(menuItems()).toEqual(["Open file", "Copy path", "Copy relative path"]);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    // An external link's code text keeps the browser's own link menu.
+    expect(fireEvent.contextMenu(screen.getByText("src/a.ts"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("opens the cited line, and copies the full and the workspace path", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md:21)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+    );
+    const link = screen.getByRole("button", { name: "Handoff" });
+
+    fireEvent.contextMenu(link);
+    const open = await screen.findByRole("menuitem", { name: "Open file" });
+    // A viewer with no session has no link to copy.
+    expect(menuItems()).toEqual(["Open file", "Copy path", "Copy relative path"]);
+    fireEvent.click(open);
+    expect(openFile).toHaveBeenCalledWith("docs/handoff.md", { line: 21 });
+
+    fireEvent.contextMenu(link);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy relative path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/handoff.md"));
+
+    fireEvent.contextMenu(link);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() =>
+      expect(copyTextMock).toHaveBeenLastCalledWith(`${WORKSPACE}/docs/handoff.md`),
+    );
+  });
+
+  it("offers one copy, of the workspace path, while the workspace location is unknown", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md)",
+      ["docs/handoff.md"],
+      { ...FILE_VIEWER, workspaceRoot: null },
+      TABS_SIDEBAR_SERVER,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Open file", "Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/handoff.md"));
+    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("Copied relative path"));
+  });
+
+  it("offers no Open file for a link that can't open, and copies its full path", async () => {
+    renderMarkdown(`[Handoff](${WORKSPACE}/docs/missing.md)`, [], FILE_VIEWER, TABS_SIDEBAR_SERVER);
+    fireEvent.contextMenu(screen.getByText("Handoff"));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path", "Copy relative path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it("offers no Open file for a confirmed-missing link, and copies its path", async () => {
+    // The session's listing of docs/ answers, without the file.
+    fetchMock.mockResolvedValue(dirListing([`${WORKSPACE}/docs/other.md`]));
+    renderMarkdown(
+      `[missing](${WORKSPACE}/docs/gone.md)`,
+      [],
+      FILE_VIEWER_WITH_SESSION,
+      TABS_SIDEBAR_SERVER,
+    );
+
+    fireEvent.contextMenu(await screen.findByRole("button", { name: "missing" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path", "Copy relative path", "Copy link to file"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy relative path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith("docs/gone.md"));
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["climbs out of the workspace", `${WORKSPACE}/../../../etc/hosts`],
+    ["climbs out from a relative path", "docs/../../secret.md"],
+    ["starts at an unknown home", "~/notes.md"],
+  ])("offers only Copy path, of the text as cited, for a path that %s", async (_label, href) => {
+    renderMarkdown(
+      `[Elsewhere](${href})`,
+      [],
+      { ...FILE_VIEWER_WITH_SESSION, workspaceHome: null },
+      TABS_SIDEBAR_SERVER,
+    );
+    fireEvent.contextMenu(screen.getByText("Elsewhere"));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+    expect(copyTextMock.mock.calls[0][0]).toBe(href);
+  });
+
+  it("keeps a working Copy path where no host runs file actions, as on the approval page", async () => {
+    renderMarkdown(
+      "[Handoff](docs/handoff.md:21)",
+      ["docs/handoff.md"],
+      FILE_VIEWER,
+      TABS_SIDEBAR_SERVER,
+      {
+        host: false,
+      },
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/handoff.md`));
+  });
+
+  it("keeps the single Copy path item without the tabs sidebar", async () => {
+    renderMarkdown("[Handoff](docs/handoff.md:21)", ["docs/handoff.md"]);
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Handoff" }));
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(menuItems()).toEqual(["Copy path"]);
+  });
+
+  it.each(["local", "ssh"] as const)(
+    "offers the shared link and editor actions for a workspace markdown link on a %s host",
+    async (hostKind) => {
+      editorHost[hostKind] = hostKind === "local" ? "local-host" : "dev-host.ssh";
+      renderMarkdown(
+        "[notes](docs/notes.md:12)",
+        ["docs/notes.md"],
+        {
+          ...FILE_VIEWER_WITH_SESSION,
+          sessionHostId: hostKind === "local" ? "local-host" : "remote-host",
+        },
+        TABS_SIDEBAR_SERVER,
+      );
+      const link = screen.getByRole("button", { name: "notes" });
+      fireEvent.contextMenu(link);
+      await screen.findByRole("menuitem", { name: "Copy link to file" });
+      expect(menuItems()).toEqual([
+        "Open file",
+        "Copy path",
+        "Copy relative path",
+        "Copy link to file",
+        "Open in VS Code",
+        "Open in Cursor",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy link to file" }));
+      await waitFor(() =>
+        expect(copyTextMock).toHaveBeenCalledWith(
+          `${window.location.origin}/c/conv_1?file=docs%2Fnotes.md`,
+        ),
+      );
+      fireEvent.contextMenu(link);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Open in VS Code" }));
+      expect(launchEditorLinkMock).toHaveBeenCalledWith(
+        hostKind === "local"
+          ? `vscode://file${WORKSPACE}/docs/notes.md`
+          : `vscode://vscode-remote/ssh-remote+dev-host.ssh${WORKSPACE}/docs/notes.md:1:1`,
+      );
+    },
+  );
+});
+
+describe("file path menus across chat output", () => {
+  beforeEach(() => {
+    // jsdom has no layout; the simulated text hit occupies these pointer coordinates.
+    vi.spyOn(Range.prototype, "getClientRects").mockReturnValue([
+      new DOMRect(20, 30, 20, 20),
+    ] as unknown as DOMRectList);
+  });
+
+  // A markdown link keeps its file actions outside the workspace; inline code copies its path.
+  it.each([
+    ["markdown", false, ["Copy path", "Open in VS Code", "Open in Cursor"]],
+    ["markdown", true, ["Open file", "Copy path", "Open in VS Code", "Open in Cursor"]],
+    ["inline", false, ["Copy path"]],
+    ["inline", true, ["Copy path"]],
+  ] as const)(
+    "menus an outside-workspace %s path (verified: %s)",
+    async (surface, verified, items) => {
+      const path = "/home/u/reviews/change-1/staging.toml";
+      const citation = `${path}:12:4`;
+      fetchMock.mockResolvedValue(verified ? dirListing([path]) : jsonResponse({ error: {} }, 500));
+      editorHost.ssh = "dev-host.ssh";
+      renderMarkdown(
+        surface === "markdown" ? `[staging](${citation})` : `\`${citation}\``,
+        [],
+        { ...FILE_VIEWER_WITH_SESSION, sessionHostId: "remote-host" },
+        TABS_SIDEBAR_SERVER,
+      );
+      await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+      const reference = verified
+        ? await screen.findByRole("button", { name: surface === "markdown" ? "staging" : citation })
+        : screen.getByText(surface === "markdown" ? "staging" : citation);
+      expect(openFile).not.toHaveBeenCalled();
+      fireEvent.contextMenu(reference);
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(items);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(path));
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["src/first.ts", "src/second.ts"])(
+    "targets only %s in multiline rendered tool output",
+    async (path) => {
+      renderMarkdown("", [], FILE_VIEWER_WITH_SESSION, "loading", {
+        content: (
+          <TooltipProvider>
+            <ToolCard
+              name="lookup"
+              arguments={{}}
+              output={"src/first.ts\nsrc/second.ts"}
+              state="output-available"
+            />
+          </TooltipProvider>
+        ),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      await screen.findByText(path);
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: screen.getByText(path).firstChild!, offset: 5 }),
+      });
+      try {
+        fireEvent.contextMenu(screen.getByText(path), { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/${path}`));
+        expect(openFile).not.toHaveBeenCalled();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
+  it.each(["markdown", "inline"])(
+    "offers only Copy path on a %s reference without the sidebar",
+    async (surface) => {
+      renderMarkdown(
+        surface === "markdown" ? "[notes](docs/notes.md:12)" : "`docs/notes.md:12`",
+        ["docs/notes.md"],
+        FILE_VIEWER_WITH_SESSION,
+      );
+      const reference = screen.getByRole("button", {
+        name: surface === "markdown" ? "notes" : "docs/notes.md:12",
+      });
+      fireEvent.contextMenu(reference);
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Copy path",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["src/first.ts", "src/second.ts"])(
+    "targets only %s when a <br> alone separates the paths",
+    async (path) => {
+      copyTextMock.mockClear();
+      // A reply's raw <br> renders with no newline text beside it.
+      renderMarkdown("Files src/first.ts<br>src/second.ts");
+      const line = screen.getByText((_, element) => element?.tagName === "P");
+      const textNode = Array.from(line.childNodes).find((child) =>
+        child.textContent?.includes(path),
+      )!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(path) + 4 }),
+      });
+      try {
+        fireEvent.contextMenu(line, { clientX: 30, clientY: 40 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/${path}`);
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
+  it.each([
+    ["x.txt", true],
+    ["permission", false],
+  ])("in a JSON error, the pointer on %s offers Copy path: %s", async (word, offers) => {
+    copyTextMock.mockClear();
+    renderMarkdown('{"error": "/home/u/x.txt: permission denied"}');
+    const output = screen.getByText((_, element) => element?.tagName === "P");
+    const textNode = output.firstChild!;
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
+    });
+    try {
+      const opened = !fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+      expect(opened).toBe(offers);
+      if (offers) {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith("/home/u/x.txt");
+      }
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each([
+    ["script.py", null],
+    ["python3", "/usr/bin/python3"],
+  ])("in a quoted JSON command, the pointer on %s copies %s", async (word, copied) => {
+    copyTextMock.mockClear();
+    renderMarkdown('{"command": "/usr/bin/python3 script.py"}');
+    const output = screen.getByText((_, element) => element?.tagName === "P");
+    const textNode = output.firstChild!;
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
+    });
+    try {
+      expect(!fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(copied !== null);
+      if (copied !== null) {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+        expect(copyTextMock).toHaveBeenCalledWith(copied);
+      }
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each(["/usr/bin/env python3", "/usr/bin/python3 script.py"])(
+    "keeps the native menu on the inline-code command %s",
+    (command) => {
+      renderMarkdown(`Run \`${command}\` first`);
+      expect(fireEvent.contextMenu(screen.getByText(command))).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    },
+  );
+
+  it("resolves a path across rendered text nodes with the range-based caret API", async () => {
+    renderMarkdown("Created docs/**notes.md** successfully");
+    const output = screen.getByText("notes.md");
+    const caret = document.createRange();
+    caret.setStart(output.firstChild!, 3);
+    Object.defineProperty(document, "caretRangeFromPoint", {
+      configurable: true,
+      value: () => caret,
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+    } finally {
+      Reflect.deleteProperty(document, "caretRangeFromPoint");
+    }
+  });
+
+  it("keeps the native menu when the pointer is outside the text", () => {
+    renderMarkdown("Created docs/notes.md");
+    const output = screen.getByText("Created docs/notes.md");
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: output.firstChild!, offset: 15 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each(["and/or", "1/2", "acme/app", "/clear", "Node.js", "example.com", "e.g."])(
+    "keeps the native menu on the prose word %s in output and inline code",
+    (word) => {
+      renderMarkdown(`Use ${word} here, or \`${word}\``);
+      const output = screen.getByText((_, element) => element?.tagName === "P");
+      const textNode = output.firstChild!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: textNode, offset: "Use ".length + 1 }),
+      });
+      try {
+        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(true);
+        fireEvent.contextMenu(screen.getByText(word, { selector: "code" }));
+        expect(screen.queryByRole("menu")).toBeNull();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
+
+  /** Select `node`'s text as the reader would, or as macOS does on a right-click. */
+  function selectText(node: Node | null) {
+    act(() => {
+      document.getSelection()!.removeAllRanges();
+      if (node) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        document.getSelection()!.addRange(range);
+      }
+    });
+  }
+
+  function rightPress(element: Element) {
+    act(() => {
+      fireEvent.pointerDown(element, { button: 2, clientX: 30, clientY: 40 });
+    });
+  }
+
+  describe.each(["output", "inline code"] as const)("a right-click on a %s path", (surface) => {
+    const markdown = surface === "output" ? "Created docs/notes.md" : "Edit `docs/notes.md` now";
+    const target = () =>
+      surface === "output"
+        ? screen.getByText("Created docs/notes.md")
+        : screen.getByText("docs/notes.md", { selector: "code" });
+
+    beforeEach(() => {
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: target().firstChild!, offset: surface === "output" ? 12 : 4 }),
+      });
+    });
+    afterEach(() => {
+      selectText(null);
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    });
+
+    it("keeps the native menu over the reader's selection, so Copy copies it", () => {
+      renderMarkdown(markdown);
+      selectText(target().parentElement);
+      rightPress(target());
+      expect(fireEvent.contextMenu(target(), { clientX: 30, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+
+    it("still offers Copy path when macOS selects the word under the right-click", async () => {
+      renderMarkdown(markdown);
+      rightPress(target());
+      // macOS selects the clicked word after the press and before the menu opens.
+      selectText(target().firstChild);
+      expect(fireEvent.contextMenu(target(), { clientX: 30, clientY: 40 })).toBe(false);
+      expect(await screen.findByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    });
+  });
+
+  it.each(["local", "ssh"] as const)(
+    "offers only Copy path with a configured %s editor host",
+    async (hostKind) => {
+      editorHost[hostKind] = hostKind === "local" ? "local-host" : "dev-host.ssh";
+      renderMarkdown("`docs/notes.md:12`", ["docs/notes.md"], {
+        ...FILE_VIEWER,
+        sessionHostId: hostKind === "local" ? "local-host" : "remote-host",
+      });
+      fireEvent.contextMenu(screen.getByRole("button", { name: "docs/notes.md:12" }));
+      await screen.findByRole("menuitem", { name: "Copy path" });
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        "Copy path",
+      ]);
+      fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+      expect(launchEditorLinkMock).not.toHaveBeenCalled();
+      expect(openFile).not.toHaveBeenCalled();
+    },
+  );
+
+  it("copies an unverified inline path while leaving non-path code alone", async () => {
+    renderMarkdown("`docs/missing.md` and `git status` and `https://example.test/docs`");
+    expect(fireEvent.contextMenu(screen.getByText("git status"))).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(fireEvent.contextMenu(screen.getByText("https://example.test/docs"))).toBe(true);
+    fireEvent.contextMenu(screen.getByText("docs/missing.md"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/missing.md`));
+  });
+
+  it.each([
+    ["README.md:3", `${WORKSPACE}/README.md`],
+    [".gitignore", `${WORKSPACE}/.gitignore`],
+  ])("copies the root-level inline path %s that no lookup confirms", async (text, copied) => {
+    renderMarkdown(`See \`${text}\``);
+    fireEvent.contextMenu(screen.getByText(text));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(copied));
+  });
+
+  it("keeps the native menu for inline code containing a URL", () => {
+    const command = "/review:post https://example.test/project/pull/123";
+    renderMarkdown(`\`${command}\``);
+    const code = screen.getByText(command);
+    Object.defineProperty(document, "caretPositionFromPoint", {
+      configurable: true,
+      value: () => ({ offsetNode: code.firstChild!, offset: 3 }),
+    });
+    try {
+      expect(fireEvent.contextMenu(code, { clientX: 30, clientY: 40 })).toBe(true);
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(openFile).not.toHaveBeenCalled();
+    } finally {
+      Reflect.deleteProperty(document, "caretPositionFromPoint");
+    }
+  });
+
+  it.each(["output", "tool heading"] as const)(
+    "copies a %s path against the pending root while the environment loads",
+    async (surface) => {
+      copyTextMock.mockClear();
+      const pending = { ...FILE_VIEWER, workspaceRoot: null, pendingWorkspaceRoot: WORKSPACE };
+      if (surface === "output") {
+        renderMarkdown("Created docs/notes.md", [], pending);
+        const output = screen.getByText("Created docs/notes.md");
+        Object.defineProperty(document, "caretPositionFromPoint", {
+          configurable: true,
+          value: () => ({ offsetNode: output.firstChild!, offset: 12 }),
+        });
+        try {
+          fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+          fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+        } finally {
+          Reflect.deleteProperty(document, "caretPositionFromPoint");
+        }
+      } else {
+        renderMarkdown("", [], pending, "loading", {
+          content: (
+            <ToolCard
+              name="Read"
+              arguments={{ file_path: "docs/notes.md" }}
+              output="file contents"
+              state="output-available"
+            />
+          ),
+        });
+        fireEvent.contextMenu(screen.getByText("docs/notes.md"));
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
+      }
+      await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
+      expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`);
+    },
+  );
+
+  it("offers only Copy path on a file-tool heading without expanding or opening it", async () => {
+    editorHost.local = "local-host";
+    renderMarkdown("", [], { ...FILE_VIEWER, sessionHostId: "local-host" }, "loading", {
+      content: (
+        <ToolCard
+          name="Read"
+          arguments={{ file_path: `${WORKSPACE}/docs/notes.md` }}
+          output="file contents"
+          state="output-available"
+        />
+      ),
+    });
+    const heading = screen.getByRole("link", { name: "docs/notes.md" });
+    const trigger = screen.getByRole("button", { name: /Read/ });
+    fireEvent.contextMenu(heading);
+    await screen.findByRole("menuitem", { name: "Copy path" });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(["Copy path"]);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`));
+    expect(launchEditorLinkMock).not.toHaveBeenCalled();
+    expect(trigger).toHaveAttribute("data-state", "closed");
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["chat", "tool result", "raw tool result", "diagnostic output"])(
+    "copies the path under the pointer in %s",
+    async (surface) => {
+      const text =
+        surface === "diagnostic output"
+          ? "docs/notes.md:12:4:error"
+          : "Created docs/notes.md:12 successfully";
+      renderMarkdown(
+        surface === "chat" ? text : "",
+        ["docs/notes.md"],
+        FILE_VIEWER_WITH_SESSION,
+        "loading",
+        {
+          content:
+            surface === "chat" ? undefined : (
+              <ToolCard
+                name="lookup"
+                arguments={{}}
+                output={surface === "tool result" ? JSON.stringify({ summary: text }) : text}
+                state="output-available"
+              />
+            ),
+        },
+      );
+      if (surface !== "chat") fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
+      const output = await screen.findByText(text);
+      const node = output.firstChild!;
+      Object.defineProperty(document, "caretPositionFromPoint", {
+        configurable: true,
+        value: () => ({ offsetNode: node, offset: text.indexOf("notes") }),
+      });
+      try {
+        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+        await screen.findByRole("menuitem", { name: "Copy path" });
+        expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+          "Copy path",
+        ]);
+        fireEvent.click(screen.getByRole("menuitem", { name: "Copy path" }));
+        await waitFor(() =>
+          expect(copyTextMock).toHaveBeenCalledWith(`${WORKSPACE}/docs/notes.md`),
+        );
+        expect(openFile).not.toHaveBeenCalled();
+      } finally {
+        Reflect.deleteProperty(document, "caretPositionFromPoint");
+      }
+    },
+  );
 });

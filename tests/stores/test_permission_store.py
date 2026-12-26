@@ -14,13 +14,24 @@ import re
 import uuid
 
 import pytest
-from sqlalchemy import event, insert
+from sqlalchemy import and_, event, insert, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.db.db_models import SqlWorkflowShare, workspace_scope
-from omnigent.entities import ScheduledTaskPermission, SessionPermission, WorkflowPermission
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.db.db_models import (
+    SqlSessionPermission,
+    SqlUser,
+    SqlWorkflowShare,
+    current_workspace_id,
+    workspace_scope,
+)
+from omnigent.entities import (
+    ResolvedAccess,
+    ScheduledTaskPermission,
+    SessionPermission,
+    WorkflowPermission,
+)
+from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -29,6 +40,10 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
+)
+from omnigent.server.sharing_settings import (
+    PublicSharingMaxLevel,
+    public_sharing_policy_scope,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -45,6 +60,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
 )
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -1067,6 +1083,24 @@ def test_resolve_access_public_grant_only(store: SqlAlchemyPermissionStore, db_u
     )
 
 
+def test_session_grant_rejects_aliases_of_the_public_key(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    grantee = "__públic__"
+    _ensure_user(store, grantee)
+    conversation_id = _create_conversation(db_uri)
+
+    if store._engine.dialect.name == "mysql":
+        with pytest.raises(OmnigentError) as rejected:
+            store.grant(grantee, conversation_id, LEVEL_READ)
+        assert rejected.value.code == ErrorCode.INVALID_INPUT
+        assert store.list_for_session(conversation_id)[0] == []
+    else:
+        store.grant(grantee, conversation_id, LEVEL_READ)
+        assert store.get(grantee, conversation_id) is not None
+    assert store.get(RESERVED_USER_PUBLIC, conversation_id) is None
+
+
 def test_resolve_access_admin_flag(store: SqlAlchemyPermissionStore, db_uri: str) -> None:
     """``resolve_access`` reflects the admin flag with no grants present.
 
@@ -1111,6 +1145,79 @@ def test_resolve_access_none_user(store: SqlAlchemyPermissionStore, db_uri: str)
     assert resolved.is_admin is False
     assert resolved.user_grant_level is None
     assert resolved.public_grant_level is None
+
+
+@pytest.mark.parametrize(
+    ("registered", "admin", "deleted"),
+    [(False, False, False), (True, False, False), (True, True, False), (True, True, True)],
+    ids=["external", "registered", "admin", "deleted-admin"],
+)
+def test_resolve_access_reads_only_three_scalars_in_one_statement(
+    store: SqlAlchemyPermissionStore,
+    db_uri: str,
+    registered: bool,
+    admin: bool,
+    deleted: bool,
+) -> None:
+    principal = "reader@example.test"
+    if registered:
+        store.ensure_user(principal, is_admin=admin)
+    conv_id = _create_conversation(db_uri)
+    store.grant(principal, conv_id, LEVEL_EDIT)
+    store.grant(RESERVED_USER_PUBLIC, conv_id, LEVEL_READ)
+    if deleted:
+        with Session(store._engine) as session:
+            session.execute(
+                update(SqlUser)
+                .where(
+                    SqlUser.workspace_id == current_workspace_id(),
+                    SqlUser.id == principal,
+                )
+                .values(deleted_at=1)
+            )
+            session.commit()
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        resolved = store.resolve_access(principal, conv_id)
+        assert store.resolve_access(principal, conv_id) == resolved
+    assert resolved == ResolvedAccess(
+        is_admin=admin and not deleted,
+        user_grant_level=LEVEL_EDIT,
+        public_grant_level=LEVEL_READ,
+    )
+    reads = [statement for statement in statements if statement.startswith("SELECT ")]
+    assert len(reads) == 1, reads
+    assert "users.password_hash" not in reads[0]
+    assert "users.account_generation" not in reads[0]
+
+    store._resolve_cache_ttl_s = 0
+    with workspace_scope(current_workspace_id() + 1):
+        with recorded_statements(engines=[store._engine]) as statements:
+            assert store.resolve_access(principal, conv_id) == ResolvedAccess(False, None, None)
+    assert len([statement for statement in statements if statement.startswith("SELECT ")]) == 1
+
+
+def test_resolve_access_keeps_database_principal_comparison(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    principal = "reader@example.test"
+    store.ensure_user(principal, is_admin=True)
+    conv_id = _create_conversation(db_uri)
+    store.grant(principal, conv_id, LEVEL_EDIT)
+    store.grant(RESERVED_USER_PUBLIC, conv_id, LEVEL_READ)
+
+    case_insensitive = store._engine.dialect.name == "mysql"
+    assert store.resolve_access(principal.upper(), conv_id) == ResolvedAccess(
+        is_admin=case_insensitive,
+        user_grant_level=LEVEL_EDIT if case_insensitive else None,
+        public_grant_level=LEVEL_READ,
+    )
+    assert store.resolve_access(RESERVED_USER_PUBLIC, conv_id) == ResolvedAccess(
+        False, LEVEL_READ, LEVEL_READ
+    )
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.resolve_access(None, conv_id) == ResolvedAccess(False, None, None)
+    assert statements == []
 
 
 # ── reassign_user_grants (local→admin migration on first-run accounts setup) ──
@@ -1248,6 +1355,56 @@ def test_get_permission_level_no_grants(store: SqlAlchemyPermissionStore, db_uri
     assert store.get_permission_level("alice", conv) is None
 
 
+@pytest.mark.parametrize(
+    ("direct", "public"),
+    [(None, None), (LEVEL_EDIT, None), (None, LEVEL_MANAGE), (LEVEL_READ, LEVEL_EDIT)],
+)
+@pytest.mark.parametrize("ceiling", list(PublicSharingMaxLevel))
+def test_get_permission_level_reads_grants_together(
+    store: SqlAlchemyPermissionStore,
+    db_uri: str,
+    direct: int | None,
+    public: int | None,
+    ceiling: PublicSharingMaxLevel,
+) -> None:
+    user = "viewer@example.test"
+    _ensure_user(store, user)
+    conversation_id = _create_conversation(db_uri)
+    if direct is not None:
+        store.grant(user, conversation_id, direct)
+    if public is not None:
+        store.grant(RESERVED_USER_PUBLIC, conversation_id, public)
+    levels = [value for value in (direct, min(public, ceiling.level) if public else None) if value]
+
+    with public_sharing_policy_scope(lambda: ceiling), recorded_statements(db_uri) as statements:
+        assert store.get_permission_level(user, conversation_id) == (
+            max(levels) if levels else None
+        )
+
+    reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    assert len(reads) == 2, reads
+    assert all("password_hash" not in statement for statement in reads)
+    store.revoke(user, conversation_id)
+    store.revoke(RESERVED_USER_PUBLIC, conversation_id)
+    assert store.get_permission_level(user, conversation_id) is None
+
+
+def test_get_permission_level_preserves_custom_grant_lookup(db_uri: str) -> None:
+    conversation_id = _create_conversation(db_uri)
+
+    class MappedPermissions(SqlAlchemyPermissionStore):
+        def get(self, user_id: str, session_id: str) -> SessionPermission | None:
+            return super().get(
+                user_id, conversation_id if session_id == "session-alias" else session_id
+            )
+
+    store = MappedPermissions(db_uri)
+    store.grant("viewer@example.test", conversation_id, LEVEL_EDIT)
+    assert store.get_permission_level("viewer@example.test", "session-alias") == LEVEL_EDIT
+    store.revoke("viewer@example.test", conversation_id)
+    assert store.get_permission_level("viewer@example.test", "session-alias") is None
+
+
 # ── set_admin ─────────────────────────────────────────────────────────────────
 
 
@@ -1270,8 +1427,9 @@ def test_set_admin_demotes_user(store: SqlAlchemyPermissionStore) -> None:
 # ── list_for_sessions (bulk) ──────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("keyset", [False, True], ids=["all", "keyset"])
 def test_list_for_sessions_returns_grouped_grants(
-    store: SqlAlchemyPermissionStore, db_uri: str
+    store: SqlAlchemyPermissionStore, db_uri: str, keyset: bool
 ) -> None:
     """list_for_sessions returns grants grouped by conversation_id."""
     _ensure_user(store, "alice")
@@ -1286,6 +1444,86 @@ def test_list_for_sessions_returns_grouped_grants(
     assert len(result[conv_a]) == 2
     assert len(result[conv_b]) == 1
     assert result[conv_b][0].user_id == "alice"
+
+    if keyset:
+        conversations = SqlAlchemyConversationStore(db_uri)
+        for index in range(100):
+            store.grant(f"Reader-{index:03}@example.com", conv_a, LEVEL_READ)
+        with recorded_statements(db_uri) as owner_statements:
+            conversations.get_session_owner_bounded(conv_a)
+        grants = (
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == conv_a)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(101)
+            .subquery()
+        )
+        expected_owner_statement = select(
+            grants.c.user_id, grants.c.level, SqlUser.deleted_at
+        ).outerjoin(
+            SqlUser,
+            and_(
+                SqlUser.workspace_id == current_workspace_id(),
+                SqlUser.id == grants.c.user_id,
+            ),
+        )
+        owner_reads = [sql for sql in owner_statements if sql.lstrip().startswith("SELECT")]
+        assert owner_reads == [
+            str(expected_owner_statement.compile(dialect=store._engine.dialect))
+        ], owner_reads
+        snapshot = conversations.get_session_owner_bounded(conv_a, include_grants=True)
+        assert not snapshot.complete and snapshot.grants is not None
+        with recorded_statements(db_uri) as statements:
+            remaining = store.list_for_sessions(
+                [conv_a, conv_b], after_user_ids={conv_a: snapshot.grants[-1].user_id}
+            )
+        reads = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+        assert len(reads) == 1 and "NOT IN" not in reads[0], reads
+        assert "session_permissions.user_id >" in reads[0]
+        assert len(remaining[conv_a]) == 1
+        assert remaining[conv_b] == result[conv_b]
+        assert {grant.user_id for grant in remaining[conv_a]}.isdisjoint(
+            grant.user_id for grant in snapshot.grants
+        )
+        assert {grant.user_id for grant in (*snapshot.grants, *remaining[conv_a])} == {
+            grant.user_id for grant in store.list_for_sessions([conv_a])[conv_a]
+        }
+        for viewer in (
+            "Reader-000@example.com",
+            "reader-000@example.com",
+            "Reader-050a@example.com",
+            "zz-reader@example.com",
+            remaining[conv_a][0].user_id,
+        ):
+            cursor_snapshot = conversations.get_session_owner_bounded(
+                conv_a, include_grants=True, cursor_viewer=viewer
+            )
+            granted = store.get(viewer, conv_a) is not None
+            with recorded_statements(db_uri) as cursor_reads:
+                if granted:
+                    conversations.list_conversations(
+                        after=conv_a,
+                        accessible_by=viewer,
+                        cursor_positions={},
+                        cursor_grants={conv_a: cursor_snapshot},
+                    )
+                else:
+                    with pytest.raises(StaleCursorError):
+                        conversations.list_conversations(
+                            after=conv_a,
+                            accessible_by=viewer,
+                            cursor_positions={},
+                            cursor_grants={conv_a: cursor_snapshot},
+                        )
+            point_reads = [
+                sql
+                for sql in cursor_reads
+                if sql.lstrip().startswith("SELECT session_permissions.conversation_id")
+                and "session_permissions.conversation_id =" in sql
+            ]
+            assert len(point_reads) == (cursor_snapshot.cursor_granted is None), point_reads
+        return
 
     for user_id in {grant.user_id for grants in result.values() for grant in grants}:
         assert store.list_for_sessions([conv_a, conv_b], user_id=user_id) == {
@@ -1326,6 +1564,18 @@ def _checkout_counter(store: SqlAlchemyPermissionStore) -> tuple[list[int], obje
     return count, lambda: event.remove(store._engine, "checkout", _on_checkout)
 
 
+def _assert_resolve_cache_index(store: SqlAlchemyPermissionStore) -> None:
+    expected: dict[str, set[tuple[str, int, str, str | None]]] = {}
+    for key in store._resolve_cache:
+        expected.setdefault(key[0], set()).add(key)
+    assert {
+        session_id: bucket.keys
+        for session_id, bucket in store._resolve_cache_keys_by_session.items()
+    } == expected
+    for bucket in store._resolve_cache_keys_by_session.values():
+        assert 0 < len(bucket.keys) <= bucket.high_watermark < 2 * len(bucket.keys)
+
+
 def test_resolve_access_caches_positive_result(
     store: SqlAlchemyPermissionStore, db_uri: str
 ) -> None:
@@ -1344,6 +1594,31 @@ def test_resolve_access_caches_positive_result(
     assert first.user_grant_level == 2
     assert second == first
     assert count[0] == 1, f"second resolve must hit cache (no checkout), got {count[0]}"
+
+
+def test_resolve_access_cache_keeps_workspaces_apart(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    """A session id can repeat across workspaces (two imports of one external session);
+    a decision cached in one isn't served in another."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conv_id = _create_conversation(db_uri)
+    _ensure_user(store, "alice@test.com")
+    store.grant("alice@test.com", conv_id, level=4)
+    with workspace_scope(7):
+        SqlAlchemyConversationStore(db_uri).create_conversation(conversation_id=conv_id)
+        _ensure_user(store, "alice@test.com")
+
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level == 4
+    with workspace_scope(7):
+        assert store.resolve_access("alice@test.com", conv_id).user_grant_level is None
+        assert not store.check_access("alice@test.com", conv_id, 1)
+    # Each workspace's own decision is still cached and evicted by a write to the id.
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level == 4
+    _assert_resolve_cache_index(store)
+    store.revoke("alice@test.com", conv_id)
+    assert store.resolve_access("alice@test.com", conv_id).user_grant_level is None
 
 
 def test_resolve_access_does_not_cache_no_access(
@@ -1400,6 +1675,42 @@ def test_revoking_public_grant_evicts_all_users_for_session(
     assert store.resolve_access("erin@test.com", conv_id).public_grant_level is None
 
 
+@pytest.mark.parametrize("session_count", [1, 32])
+def test_session_cache_invalidation_does_not_scan_other_sessions(
+    store: SqlAlchemyPermissionStore, db_uri: str, session_count: int
+) -> None:
+    store._resolve_cache_clock = lambda: 0.0
+    compared_sessions: list[str] = []
+
+    class CountingSessionId(str):
+        def __eq__(self, other: object) -> bool:
+            compared_sessions.append(str(self))
+            return super().__eq__(other)
+
+        __hash__ = str.__hash__
+
+    sessions = [CountingSessionId(_create_conversation(db_uri)) for _ in range(session_count)]
+    for conversation_id in sessions:
+        store.grant(RESERVED_USER_PUBLIC, conversation_id, LEVEL_READ)
+    for conversation_id in sessions:
+        assert store.resolve_access("alice", conversation_id).public_grant_level == LEVEL_READ
+    target = str(sessions[0])
+    assert store.resolve_access("bob", sessions[0]).public_grant_level == LEVEL_READ
+
+    compared_sessions.clear()
+    assert store.revoke(RESERVED_USER_PUBLIC, target)
+    assert len(compared_sessions) <= 2
+    assert all(conversation_id == target for conversation_id in compared_sessions)
+    assert len(store._resolve_cache) == session_count - 1
+
+    with recorded_statements(engines=[store._engine]) as statements:
+        for conversation_id in sessions[1:]:
+            assert store.resolve_access("alice", conversation_id).public_grant_level == LEVEL_READ
+    assert statements == []
+    for user_id in ("alice", "bob"):
+        assert store.resolve_access(user_id, target).public_grant_level is None
+
+
 def test_set_admin_evicts_resolve_cache(store: SqlAlchemyPermissionStore, db_uri: str) -> None:
     """Flipping the admin flag evicts cached decisions across all sessions."""
     _ensure_user(store, "frank@test.com")
@@ -1408,6 +1719,7 @@ def test_set_admin_evicts_resolve_cache(store: SqlAlchemyPermissionStore, db_uri
 
     assert store.resolve_access("frank@test.com", conv_id).is_admin is True
     store.set_admin("frank@test.com", False)
+    assert store._resolve_cache_keys_by_session == {}
     assert store.resolve_access("frank@test.com", conv_id).is_admin is False
 
 
@@ -1427,6 +1739,8 @@ def test_resolve_access_cache_expires_after_ttl(
         store.resolve_access("grace@test.com", conv_id)  # hit
         assert count[0] == 1, "within TTL the repeat must be a cache hit"
         now[0] += store._resolve_cache_ttl_s + 1.0
+        assert store._resolve_cache_lookup(conv_id, "grace@test.com") is None
+        assert store._resolve_cache_keys_by_session == {}
         store.resolve_access("grace@test.com", conv_id)  # expired → re-read
         assert count[0] == 2, "after TTL the entry must be re-read from the DB"
     finally:
@@ -1449,6 +1763,7 @@ def test_resolve_access_cache_disabled_when_ttl_zero(
     finally:
         detach()
     assert count[0] == 2, "a disabled cache must read on every call"
+    assert store._resolve_cache_keys_by_session == {}
 
 
 def test_reassign_user_grants_evicts_resolve_cache(
@@ -1462,6 +1777,7 @@ def test_reassign_user_grants_evicts_resolve_cache(
 
     assert store.resolve_access("local", conv_id).user_grant_level == 3  # cached
     store.reassign_user_grants("local", "alice@test.com")
+    assert store._resolve_cache_keys_by_session == {}
     # The grant moved: local must be denied and alice granted, both fresh.
     assert store.resolve_access("local", conv_id).user_grant_level is None
     assert store.resolve_access("alice@test.com", conv_id).user_grant_level == 3
@@ -1498,6 +1814,7 @@ def test_resolve_access_cache_refuses_store_racing_a_write(
     assert racing.user_grant_level == 2
     # ...but it must not have been cached on top of the revoke's eviction.
     assert len(store._resolve_cache) == 0, "a read racing a write must not re-poison the cache"
+    assert store._resolve_cache_keys_by_session == {}
     assert store.resolve_access("judy@test.com", conv_id).user_grant_level is None
 
 
@@ -1519,6 +1836,7 @@ def test_resolve_access_cache_evicts_least_recently_used_over_cap(
     for conv_id in (conv_a, conv_b, conv_c):
         store.resolve_access("ivan@test.com", conv_id)
     assert len(store._resolve_cache) == 2, "cache must not exceed its entry cap"
+    assert set(store._resolve_cache_keys_by_session) == {conv_b, conv_c}
 
     count, detach = _checkout_counter(store)
     try:
@@ -1527,6 +1845,136 @@ def test_resolve_access_cache_evicts_least_recently_used_over_cap(
     finally:
         detach()
     assert count[0] == 1, f"only the LRU-evicted entry should re-read, got {count[0]}"
+
+
+def test_resolve_cache_index_keeps_other_viewers_after_lru_eviction(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    store._resolve_cache_clock = lambda: 0.0
+    store._resolve_cache_max_entries = 2
+    target, other = [_create_conversation(db_uri) for _ in range(2)]
+    for conversation_id in (target, other):
+        store.grant(RESERVED_USER_PUBLIC, conversation_id, LEVEL_READ)
+    for user_id in ("alice", "bob"):
+        store.resolve_access(user_id, target)
+    store.resolve_access("alice", other)
+
+    assert {
+        session_id: bucket.keys
+        for session_id, bucket in store._resolve_cache_keys_by_session.items()
+    } == {
+        target: {(target, 0, "bob", None)},
+        other: {(other, 0, "alice", None)},
+    }
+    _assert_resolve_cache_index(store)
+    store.revoke(RESERVED_USER_PUBLIC, target)
+    assert store.resolve_access("bob", target).public_grant_level is None
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.resolve_access("alice", other).public_grant_level == LEVEL_READ
+    assert statements == []
+
+
+def test_session_cache_index_tracks_replaced_entries_and_account_generations(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    from omnigent.db.account_authority import account_authority_scope
+
+    store._resolve_cache_clock = lambda: 0.0
+    conv_id = _create_conversation(db_uri)
+    store.grant(RESERVED_USER_PUBLIC, conv_id, LEVEL_READ)
+    for generation in ("first", "second"):
+        with account_authority_scope("alice", generation):
+            access = store.resolve_access("alice", conv_id)
+            # Concurrent readers can both cache the same key after their reads.
+            store._resolve_cache_store(
+                conv_id, "alice", access, store._resolve_cache_generation_now()
+            )
+    assert {
+        session_id: bucket.keys
+        for session_id, bucket in store._resolve_cache_keys_by_session.items()
+    } == {conv_id: {(conv_id, 0, "alice", "first"), (conv_id, 0, "alice", "second")}}
+    _assert_resolve_cache_index(store)
+    assert len(store._resolve_cache) == 2
+
+    store.revoke(RESERVED_USER_PUBLIC, conv_id)
+    assert store._resolve_cache_keys_by_session == {}
+    for generation in ("first", "second"):
+        with account_authority_scope("alice", generation):
+            assert store.resolve_access("alice", conv_id).public_grant_level is None
+
+
+def test_resolve_cache_index_compacts_after_viewer_churn(
+    store: SqlAlchemyPermissionStore, db_uri: str
+) -> None:
+    store._resolve_cache_clock = lambda: 0.0
+    cap = store._resolve_cache_max_entries = 2048
+    sessions = [_create_conversation(db_uri) for _ in range(32)]
+    for session_id in sessions:
+        store.grant(RESERVED_USER_PUBLIC, session_id, LEVEL_READ)
+    access = ResolvedAccess(False, None, LEVEL_READ)
+    generation = store._resolve_cache_generation_now()
+
+    for phase, session_id in enumerate(sessions):
+        # Keep one viewer from each earlier session while evicting its other viewers.
+        for previous in sessions[:phase]:
+            assert store._resolve_cache_lookup(previous, "viewer-0") == access
+        for viewer in range(cap - phase):
+            store._resolve_cache_store(session_id, f"viewer-{viewer}", access, generation)
+        assert len(store._resolve_cache) == cap
+        _assert_resolve_cache_index(store)
+        assert (
+            sum(bucket.high_watermark for bucket in store._resolve_cache_keys_by_session.values())
+            == cap
+        )
+
+    for session_id in sessions:
+        assert store._resolve_cache_lookup(session_id, "viewer-0") == access
+        sampled = store._resolve_cache_generation_now()
+        assert store.revoke(RESERVED_USER_PUBLIC, session_id)
+        store._resolve_cache_store(session_id, "in-flight-viewer", access, sampled)
+        assert store._resolve_cache_lookup(session_id, "in-flight-viewer") is None
+        assert store.resolve_access("viewer-0", session_id).public_grant_level is None
+        assert session_id not in store._resolve_cache_keys_by_session
+        _assert_resolve_cache_index(store)
+    assert store._resolve_cache == {}
+    assert store._resolve_cache_keys_by_session == {}
+
+
+def test_resolve_cache_index_rebuilds_after_half_its_viewers_expire(
+    store: SqlAlchemyPermissionStore,
+) -> None:
+    now = [0.0]
+    store._resolve_cache_clock = lambda: now[0]
+    session_id = uuid.uuid4().hex
+    access = ResolvedAccess(False, None, LEVEL_READ)
+    generation = store._resolve_cache_generation_now()
+    for viewer in range(4):
+        store._resolve_cache_store(session_id, f"viewer-{viewer}", access, generation)
+    now[0] = 1.0
+    for viewer in range(4, 8):
+        store._resolve_cache_store(session_id, f"viewer-{viewer}", access, generation)
+    bucket = store._resolve_cache_keys_by_session[session_id]
+    original_keys = bucket.keys
+    now[0] = store._resolve_cache_ttl_s
+
+    for viewer in range(3):
+        assert store._resolve_cache_lookup(session_id, f"viewer-{viewer}") is None
+        assert bucket.keys is original_keys
+        assert bucket.high_watermark == 8
+        _assert_resolve_cache_index(store)
+    assert store._resolve_cache_lookup(session_id, "viewer-3") is None
+    assert bucket.keys is not original_keys
+    assert bucket.high_watermark == len(bucket.keys) == 4
+    _assert_resolve_cache_index(store)
+    for viewer in range(4, 8):
+        assert store._resolve_cache_lookup(session_id, f"viewer-{viewer}") == access
+
+    now[0] += 1.0
+    for viewer in range(4, 8):
+        assert store._resolve_cache_lookup(session_id, f"viewer-{viewer}") is None
+        _assert_resolve_cache_index(store)
+    assert store._resolve_cache == {}
+    assert store._resolve_cache_keys_by_session == {}
 
 
 # ── validate_grants (default) ─────────────────────────────────────────────────
@@ -1554,7 +2002,20 @@ def test_scheduled_task_grant_upserts_and_revoke_removes(
     _ensure_user(store, "alice@example.com")
 
     assert store.supports_scheduled_task_grants is True
-    granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    from tests._helpers.statements import recorded_statements
+
+    # Ordinary grant admission keeps the same bounded statements when privacy checks change.
+    with recorded_statements(db_uri) as statements:
+        granted = store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_READ)
+    assert [
+        next(
+            table
+            for table in ("scheduled_task_shares", "scheduled_tasks", "users")
+            if table in sql
+        )
+        for sql in statements
+        if sql.startswith(("SELECT", "INSERT", "UPDATE", "DELETE"))
+    ] == ["users", "scheduled_tasks", "scheduled_task_shares", "scheduled_task_shares"]
     assert granted == ScheduledTaskPermission("alice@example.com", task_id, LEVEL_READ)
     store.grant_for_scheduled_task("alice@example.com", task_id, LEVEL_EDIT)
     assert store.list_for_scheduled_task(task_id)[0][0].level == LEVEL_EDIT

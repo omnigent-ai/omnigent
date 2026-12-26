@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi import HTTPException
 
 from omnigent.host.frames import (
     HostHelloFrame,
@@ -22,6 +24,9 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes._session_create_validation import (
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes._workspace_validation import (
     WorkspaceValidationError,
     validate_workspace,
@@ -171,6 +176,33 @@ def _set_stat(
         "canonical_path": canonical if exists else None,
         "error": error,
     }
+
+
+async def test_factory_runtime_accepts_an_absolute_host_workspace() -> None:
+    """Factory mutation validation accepts a complete connected target."""
+    workspace = await validate_factory_project_runtime_config(
+        {"host_id": _HOST_ID, "workspace": "/work/project"},
+        user_id=None,
+        host_store=None,
+    )
+
+    assert workspace == "/work/project"
+
+
+async def test_factory_runtime_rejects_another_users_host() -> None:
+    """Mutation validation authorizes the connected host before saving it."""
+    host_store = SimpleNamespace(
+        get_host=lambda _host_id: SimpleNamespace(user_id="bob@example.test")
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await validate_factory_project_runtime_config(
+            {"host_id": _HOST_ID, "workspace": "/work/project"},
+            user_id="alice@example.test",
+            host_store=host_store,
+        )
+
+    assert error.value.status_code == 403
 
 
 # ── Step 0: host online check ────────────────────────────

@@ -1,11 +1,14 @@
+import { ApiError } from "@/lib/apiError";
+import * as identity from "@/lib/identity";
+import type * as ProjectsApi from "@/lib/projectsApi";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
-import { useProjects, useResolveOrCreateProjectId } from "@/hooks/useConversations";
+import { useProjects } from "@/hooks/useConversations";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { type HostDirectoryListing, useHostFilesystem } from "@/hooks/useHostFilesystem";
 import { type Host, useHostModelOptions, useHosts } from "@/hooks/useHosts";
@@ -38,7 +41,6 @@ vi.mock("@/hooks/useAvailableAgents", () => ({ useAvailableAgents: vi.fn() }));
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
   ...(await importOriginal<typeof ConversationsModule>()),
   useProjects: vi.fn(),
-  useResolveOrCreateProjectId: vi.fn(),
 }));
 vi.mock("@/hooks/useHostFilesystem", () => ({ useHostFilesystem: vi.fn() }));
 vi.mock("@/hooks/useSandboxModelOptions", async (importOriginal) => ({
@@ -149,7 +151,11 @@ const PROJECTS = [
   { id: "proj_tests", name: "Tests", icon: "🧪" },
   { id: "proj_reports", name: "Reports" },
 ];
-const resolveProjectId = vi.fn();
+const createProject = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/projectsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof ProjectsApi>()),
+  createProject: (...args: unknown[]) => createProject(...args),
+}));
 const startedSession = () =>
   vi
     .mocked(createSession)
@@ -162,8 +168,7 @@ describe("WorkflowSessionDialog", () => {
     consumePendingInitialPrompt("conv_run");
     navigate.mockClear();
     vi.mocked(createSession).mockReset();
-    resolveProjectId.mockReset();
-    vi.mocked(useResolveOrCreateProjectId).mockReturnValue(resolveProjectId);
+    createProject.mockReset();
     vi.mocked(useProjects).mockReturnValue({
       data: PROJECTS,
       isSuccess: true,
@@ -402,6 +407,92 @@ describe("WorkflowSessionDialog", () => {
     });
   });
 
+  describe("while remembered agents are still being looked up", () => {
+    /** The hook's answer: `status` says where each stored id that no listed agent has stands. */
+    function mockAgentLookup(statuses: Record<string, "found" | "absent" | "pending">) {
+      vi.mocked(useAvailableAgents).mockReturnValue({
+        data: [CLAUDE_CODE, CODEX],
+        pinnedAgentStatus: {
+          [CLAUDE_CODE.id]: "found",
+          [CODEX.id]: "found",
+          ...statuses,
+        },
+      } as unknown as ReturnType<typeof useAvailableAgents>);
+    }
+
+    function rememberAgents(workflowAgentId: string | null, lastAgentId: string) {
+      setHosts([{ host_id: "host_1", name: "desk" }]);
+      localStorage.setItem("omnigent:last-host-choice", "host_1");
+      localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));
+      localStorage.setItem("omnigent:last-agent-id", lastAgentId);
+      if (workflowAgentId !== null) {
+        localStorage.setItem(
+          CHOICES,
+          JSON.stringify({
+            [`run:${WORKFLOW.id}`]: {
+              projectId: null,
+              target: "host_1",
+              workspaces: { host_1: "/srv/app" },
+              repos: null,
+              agentId: workflowAgentId,
+              settings: {},
+            },
+          }),
+        );
+      }
+    }
+
+    it("keeps the workflow's own agent when only the global preference is unresolved", () => {
+      rememberAgents(CODEX.id, "ag_only_in_a_session");
+      mockAgentLookup({ ag_only_in_a_session: "pending" });
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent")).toHaveTextContent("Codex");
+      expect(submit()).toBeEnabled();
+    });
+
+    it.each(["pending"] as const)(
+      "runs no other agent in place of a remembered one that is %s",
+      (status) => {
+        rememberAgents(null, "ag_only_in_a_session");
+        mockAgentLookup({ ag_only_in_a_session: status });
+        renderDialog();
+
+        expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Claude Code");
+        expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Codex");
+        expect(submit()).toBeDisabled();
+      },
+    );
+
+    it("reports the workflow's own agent as unavailable and needs another pick", async () => {
+      // The global preference is available, but must not run in the workflow's place.
+      rememberAgents("ag_gone", CODEX.id);
+      mockAgentLookup({ ag_gone: "absent" });
+      startedSession();
+      renderDialog();
+
+      expect(screen.getByTestId("workflow-session-agent-unavailable")).toHaveTextContent(
+        "no longer available",
+      );
+      expect(screen.getByTestId("workflow-session-agent")).not.toHaveTextContent("Codex");
+      expect(submit()).toBeDisabled();
+
+      fireEvent.keyDown(screen.getByTestId("workflow-session-agent"), { key: "Enter" });
+      fireEvent.click(await screen.findByRole("option", { name: "Claude Code" }));
+      expect(screen.queryByTestId("workflow-session-agent-unavailable")).toBeNull();
+      expect(submit()).toBeEnabled();
+    });
+
+    it("falls back to the default when only the global preference is unavailable", () => {
+      rememberAgents(null, "ag_gone");
+      mockAgentLookup({ ag_gone: "absent" });
+      renderDialog();
+
+      expect(screen.queryByTestId("workflow-session-agent-unavailable")).toBeNull();
+      expect(submit()).toBeEnabled();
+    });
+  });
+
   it("remembers a picked project per workflow, including clearing it", async () => {
     setHosts([{ host_id: "host_1" }]);
     localStorage.setItem("omnigent:recent-workspaces", JSON.stringify({ host_1: ["/srv/app"] }));
@@ -413,7 +504,7 @@ describe("WorkflowSessionDialog", () => {
     fireEvent.click(submit());
     await waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
     expect(vi.mocked(createSession).mock.calls[0]![2]).toMatchObject({ projectId: "proj_tests" });
-    expect(resolveProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
     expect(JSON.parse(localStorage.getItem(CHOICES)!)[`run:${WORKFLOW.id}`].projectId).toBe(
       "proj_tests",
     );
@@ -441,27 +532,44 @@ describe("WorkflowSessionDialog", () => {
     expect(screen.getByTestId("workflow-session-project")).toHaveTextContent("No project");
   });
 
-  it("creates a typed project before launching a sandbox and remembers its id", async () => {
-    setHosts([]);
-    resolveProjectId.mockResolvedValue("proj_new");
-    startedSession();
-    renderDialog(SANDBOXES);
-    fireEvent.keyDown(screen.getByTestId("workflow-session-project"), { key: "Enter" });
-    fireEvent.change(await screen.findByLabelText("Search or create project"), {
-      target: { value: "Release checks" },
-    });
-    fireEvent.click(await screen.findByRole("menuitem", { name: /Create Release checks/ }));
-    fireEvent.click(submit());
-    await waitFor(() => expect(navigate).toHaveBeenCalled());
-    expect(resolveProjectId).toHaveBeenCalledWith("Release checks");
-    expect(vi.mocked(createSession).mock.calls[0]![2]).toMatchObject({
-      projectId: "proj_new",
-      sandbox: { provider: "modal" },
-    });
-    expect(JSON.parse(localStorage.getItem(CHOICES)!)[`run:${WORKFLOW.id}`].projectId).toBe(
-      "proj_new",
-    );
-  });
+  it.each([false, true])(
+    "creates or recovers a typed project before launching a sandbox (conflict=%s)",
+    async (conflict) => {
+      setHosts([]);
+      createProject.mockResolvedValue({ id: "proj_new", name: "Release checks" });
+      if (conflict) {
+        createProject.mockRejectedValueOnce(new ApiError("Project exists", 409, null));
+        const fetchSpy = vi
+          .spyOn(identity, "authenticatedFetch")
+          .mockResolvedValueOnce(
+            Response.json({ data: [{ id: "proj_new", name: "Release checks" }] }),
+          );
+        onTestFinished(() => fetchSpy.mockRestore());
+      }
+      startedSession();
+      renderDialog(SANDBOXES);
+      fireEvent.keyDown(screen.getByTestId("workflow-session-project"), { key: "Enter" });
+      fireEvent.change(await screen.findByLabelText("Search or create project"), {
+        target: { value: "Release checks" },
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: /Create Release checks/ }));
+      await waitFor(() =>
+        expect(screen.getByTestId("workflow-session-project")).toHaveTextContent("Release checks"),
+      );
+      fireEvent.click(submit());
+      await waitFor(() => expect(navigate).toHaveBeenCalled());
+      expect(createProject).toHaveBeenCalledWith("Release checks");
+      expect(createProject).toHaveBeenCalledTimes(1);
+      if (conflict) expect(identity.authenticatedFetch).toHaveBeenCalledWith("/v1/projects");
+      expect(vi.mocked(createSession).mock.calls[0]![2]).toMatchObject({
+        projectId: "proj_new",
+        sandbox: { provider: "modal" },
+      });
+      expect(JSON.parse(localStorage.getItem(CHOICES)!)[`run:${WORKFLOW.id}`].projectId).toBe(
+        "proj_new",
+      );
+    },
+  );
 
   it.each([
     { state: "loading", isSuccess: false, isError: false, label: "Loading…" },
@@ -491,7 +599,7 @@ describe("WorkflowSessionDialog", () => {
     fireEvent.click(submit());
     await waitFor(() => expect(navigate).toHaveBeenCalled());
     expect(vi.mocked(createSession).mock.calls[0]![2]?.projectId).toBeUndefined();
-    expect(resolveProjectId).not.toHaveBeenCalled();
+    expect(createProject).not.toHaveBeenCalled();
   });
 
   it("keeps each workflow's choices, and New workflow's, to themselves", async () => {

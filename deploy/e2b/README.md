@@ -225,8 +225,10 @@ Modal guide.
   **scoped, short-lived** credentials: a fine-grained PAT limited to the
   repos a session needs, a gateway token over a root provider key.
   (Modal's launcher attaches named Modal secrets, so its values stay in
-  Modal's secret store — a stronger posture; same trade-off as the
-  Daytona provider.)
+  Modal's secret store — a stronger posture. Daytona's
+  `sandbox.daytona.env` has the same trade-off; its
+  `sandbox.daytona.secrets` avoids it for credentials sent in HTTPS
+  request headers.)
 - **All managed sandboxes share one E2B account + API key.** Cross-user
   isolation between Omnigent users rides on E2B's sandbox boundaries, and
   the shared key can enumerate and kill any user's sandbox. Scope the

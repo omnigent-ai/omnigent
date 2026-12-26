@@ -16,6 +16,7 @@ import type { SideChatModelSettings } from "./sideChat";
 import type { MessageContentBlock } from "./blocks";
 import type { McpServerStartup } from "./events";
 import { authenticatedFetch } from "./identity";
+import { ApiError, apiErrorFromResponse, WRONG_REPLICA_CODE } from "./apiError";
 import { isAndroidShell, isElectronShell, isIOSShell } from "@/lib/nativeBridge";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessionHost";
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
@@ -71,6 +72,13 @@ export interface PostEventResponse {
    *  denial text via SSE but did not start a turn or persist the
    *  user message, so no `session.input.consumed` will follow. */
   denied?: boolean;
+  /** True when the session could not take the message: its harness cannot
+   *  start (a native terminal or runner failed to launch, or the host refused
+   *  the launch), so the message was consumed into a failed turn and nothing
+   *  will deliver it. `reason` says why. */
+  rejected?: boolean;
+  /** Why the input was denied or rejected, for the user. */
+  reason?: string;
   /**
    * Server-assigned pending-input id for a native-terminal web
    * message, e.g. ``"pending_a1b2c3"``. It identifies the snapshot's
@@ -162,6 +170,12 @@ interface SessionResponseWire {
    * Absent otherwise.
    */
   background_agents?: BackgroundTaskInfo[] | null;
+  /**
+   * The turn has ended while the session waits on background work, such as
+   * sub-agents or workers it started; `status` still reads ``"running"``.
+   * Absent on older servers.
+   */
+  waiting?: boolean;
   created_at: number;
   /** Unix seconds of the last persisted change; absent on older servers. */
   updated_at?: number | null;
@@ -341,6 +355,9 @@ interface PendingInputWire {
   pending_id: string;
   content: MessageContentBlock[];
   created_by?: string;
+  preceding_item_ids?: string[];
+  following_item_ids?: string[];
+  origin?: string;
 }
 
 function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInput[] {
@@ -348,20 +365,23 @@ function pendingInputsFromWire(wire: PendingInputWire[] | undefined): PendingInp
     pendingId: p.pending_id,
     content: p.content,
     ...(p.created_by !== undefined ? { createdBy: p.created_by } : {}),
+    ...(p.preceding_item_ids !== undefined ? { precedingItemIds: p.preceding_item_ids } : {}),
+    ...(p.following_item_ids !== undefined ? { followingItemIds: p.following_item_ids } : {}),
+    ...(typeof p.origin === "string" ? { origin: p.origin } : {}),
   }));
 }
 
 /**
  * The snapshot's status as the live stream would report it. The server keeps
- * a claude-native background-agent wait at ``"running"`` so released headless
- * clients keep polling, and names the agents beside it.
+ * a waiting turn at ``"running"`` so released headless clients keep polling,
+ * and marks it with ``waiting`` (and a claude-native wait's agents) beside it.
  */
 function snapshotStatus(wire: SessionResponseWire): SessionStatus {
   const waitingOnAgents =
-    wire.status === "running" &&
-    Array.isArray(wire.background_agents) &&
-    wire.background_agents.length > 0;
-  return waitingOnAgents ? "waiting" : wire.status;
+    Array.isArray(wire.background_agents) && wire.background_agents.length > 0;
+  return wire.status === "running" && (wire.waiting === true || waitingOnAgents)
+    ? "waiting"
+    : wire.status;
 }
 
 function sessionFromWire(wire: SessionResponseWire): Session {
@@ -440,103 +460,19 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
-/**
- * An HTTP error from an AP route, carrying the server's machine-readable
- * `code` so callers can branch on the failure kind (e.g. show a friendly
- * message for ``runner_unavailable``) instead of string-matching the
- * status line.
- *
- * The server's :class:`OmnigentError` serializes as
- * ``{"error": {"code": "...", "message": "..."}}`` (see the FastAPI
- * exception handler in ``server/app.py``); `code` is `null` when the
- * body wasn't in that shape.
- */
-export class ApiError extends Error {
-  readonly status: number;
-  readonly code: string | null;
-  /** The response's `Retry-After`, in milliseconds, when it sent one. */
-  readonly retryAfterMs: number | null;
-  constructor(
-    message: string,
-    status: number,
-    code: string | null,
-    retryAfterMs: number | null = null,
-  ) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.code = code;
-    this.retryAfterMs = retryAfterMs;
-  }
-}
-
-const IMF_FIXDATE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
-
-/**
- * Parse a `Retry-After` header, either delta-seconds or an HTTP date.
- *
- * @param value - The header value, or `null` when absent.
- * @param now - Clock for the HTTP-date form.
- * @returns Milliseconds to wait, or `null` when absent or malformed.
- */
-export function parseRetryAfterMs(value: string | null, now: number = Date.now()): number | null {
-  if (value === null) return null;
-  const trimmed = value.trim();
-  if (/^\d+$/.test(trimmed)) return Number(trimmed) * 1_000;
-  // Only IMF-fixdate, the form RFC 9110 requires senders to use. Date.parse
-  // accepts far more ("-1", "Mon 1", "January 1, 2027"), and a misread hint
-  // would skip or stretch the backoff; anything else falls back to it.
-  if (!IMF_FIXDATE.test(trimmed)) return null;
-  const date = Date.parse(trimmed);
-  return Number.isNaN(date) ? null : Math.max(0, date - now);
-}
-
-/**
- * Build an {@link ApiError} from a non-OK response, preferring the
- * server's `error.message` / `error.code` over the bare status line.
- * Falls back to ``"<status> <statusText>"`` when the body is missing or
- * not the AP error shape.
- *
- * Routes that raise FastAPI's `HTTPException` directly (the upload route's
- * 415/413, the 501 "not configured" guards) serialize as `{"detail": "…"}`
- * instead, so that shape is read too — otherwise those failures reach the
- * user as a bare status line ("415 ", with statusText empty over HTTP/2)
- * rather than the reason the server actually gave.
- *
- * Databricks-backed stores propagate rejections as a top-level
- * `{"error_code": "…", "message": "…"}` envelope (e.g. a title the
- * workspace storage refuses), so that shape is read as well.
- */
-export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
-  let message = `${res.status} ${res.statusText}`.trim();
-  let code: string | null = null;
-  try {
-    const body = (await res.json()) as {
-      error?: { code?: string; message?: string };
-      detail?: unknown;
-      message?: unknown;
-      error_code?: unknown;
-    };
-    // FastAPI's validation errors put a list in `detail`; only a plain
-    // string is a message meant for the user.
-    if (body.error?.message) message = body.error.message;
-    else if (typeof body.detail === "string" && body.detail) message = body.detail;
-    else if (typeof body.message === "string" && body.message) message = body.message;
-    if (body.error?.code) code = body.error.code;
-    else if (typeof body.error_code === "string" && body.error_code) code = body.error_code;
-  } catch {
-    // Non-JSON / empty body — keep the status-line fallback.
-  }
-  // `headers` is optional on hand-built Response stand-ins.
-  const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, retryAfterMs);
-}
+export {
+  ApiError,
+  apiErrorFromResponse,
+  parseRetryAfterMs,
+  validationDetailMessage,
+} from "./apiError";
 
 function postEventResponseFromWire(wire: {
   queued: boolean;
   item_id?: string;
   denied?: boolean;
+  rejected?: boolean;
+  reason?: string;
   pending_id?: string;
   recovered?: boolean;
   recovery?: PostEventResponse["recovery"];
@@ -546,6 +482,8 @@ function postEventResponseFromWire(wire: {
     queued: wire.queued,
     itemId: wire.item_id,
     denied: wire.denied,
+    rejected: wire.rejected,
+    reason: wire.reason,
     pendingId: wire.pending_id,
     recovered: wire.recovered,
     recovery: wire.recovery,
@@ -715,9 +653,45 @@ export interface ImportFailureRef {
   externalSessionId: string | null;
   source: string | null;
   reason: string;
+  /** Stable import code (e.g. ``session_too_large``); null from a server that predates codes. */
+  code: string | null;
+  /** Whether re-running the import can succeed without the user changing anything. */
+  retryable: boolean;
+  /** Server log correlation id, when the server reported one. */
+  errorId: string | null;
 }
 
-/** Result of a batch local import (`POST /v1/imports/local`). */
+/**
+ * A failure of the import as a whole — a stream `error` event, a pre-stream
+ * HTTP error, or the response body breaking before its terminal `done`
+ * (client-side ``stream_interrupted``).
+ */
+export interface ImportErrorInfo {
+  /** Stable import code; null when an older server sent none. */
+  code: string | null;
+  message: string;
+  retryable: boolean;
+  errorId: string | null;
+  /** Shell commands that fix the problem (e.g. rebuilding Python with SQLite). */
+  fixCommands: ImportFixCommand[];
+  hostName: string | null;
+}
+
+/** One way to fix an import failure: when it applies, and what to paste into a shell. */
+export interface ImportFixCommand {
+  /** e.g. "macOS"; null from a server that sent bare strings. */
+  label: string | null;
+  /** Exactly what the copy button copies. */
+  command: string;
+}
+
+/** One `progress` event: sessions processed so far, out of `total` when known. */
+export interface ImportProgress {
+  done: number;
+  total: number | null;
+}
+
+/** Result of a batch local import (`POST /v1/imports/local[/stream]`). */
 export interface LocalImportResult {
   imported: number;
   alreadyImported: number;
@@ -725,14 +699,223 @@ export interface LocalImportResult {
   sessions: ImportedSessionRef[];
   /** One entry per failed session, with a reason; length equals `failed`. */
   failures: ImportFailureRef[];
+  /**
+   * Sessions not imported because there was nothing to import (code
+   * `session_empty`: no history). Not failures: nothing was lost.
+   */
+  skipped: number;
+  /** One entry per skipped session; length equals `skipped`. */
+  skippedSessions: ImportFailureRef[];
+  /** How many sessions the host found; null when it didn't say. */
+  total: number | null;
+  /** False when the import stopped early (`error` set) — the tally is partial. */
+  complete: boolean;
+  /** Why the import stopped early; null when it ran to completion. */
+  error: ImportErrorInfo | null;
+}
+
+/** Client-side code for a response body that broke before its `done` event. */
+export const STREAM_INTERRUPTED_IMPORT_CODE = "stream_interrupted";
+
+// Retry semantics per import code (mirrors omnigent/session_import/errors.py).
+// A code missing here is a newer peer's: treat it as retryable, since offering
+// a retry that fails again costs less than hiding one that would have worked.
+const IMPORT_CODE_RETRYABLE: Readonly<Record<string, boolean>> = {
+  session_too_large: false,
+  already_imported: false,
+  // A half-written import is still there on a re-run; only --force replaces it.
+  import_incomplete: false,
+  host_python_missing_sqlite: false,
+  host_offline: true,
+  host_unreachable: true,
+  host_disconnected: true,
+  host_unresponsive: true,
+  host_not_connected: false,
+  session_unreadable: false,
+  session_empty: false,
+  session_save_timeout: true,
+  session_save_denied: false,
+  host_read_failed: false,
+  encryption_unavailable: true,
+  time_limit_reached: true,
+  stream_interrupted: true,
+  invalid_request: false,
+  internal: true,
+};
+
+// Codes for sessions that weren't imported because there was nothing to import.
+const SKIPPED_IMPORT_CODES: ReadonlySet<string> = new Set(["session_empty"]);
+
+/**
+ * Move skip-coded entries out of `failures` into `skippedSessions`, for a
+ * server that reports an empty session as a failure, and fix both counts.
+ */
+function separateSkipped(
+  failed: number,
+  failures: ImportFailureRef[],
+  skipped: number,
+  skippedSessions: ImportFailureRef[],
+): Pick<LocalImportResult, "failed" | "failures" | "skipped" | "skippedSessions"> {
+  const moved = failures.filter((f) => f.code !== null && SKIPPED_IMPORT_CODES.has(f.code));
+  if (moved.length === 0) return { failed, failures, skipped, skippedSessions };
+  return {
+    failed: Math.max(0, failed - moved.length),
+    failures: failures.filter((f) => !moved.includes(f)),
+    skipped: skipped + moved.length,
+    skippedSessions: [...skippedSessions, ...moved],
+  };
+}
+
+/** Whether an import that failed with `code` can succeed when simply re-run. */
+export function importCodeIsRetryable(code: string | null): boolean {
+  return code === null ? true : (IMPORT_CODE_RETRYABLE[code] ?? true);
+}
+
+function stringOrNull(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+/** `fix_commands` entries: `{label, command}` objects, or bare strings from older servers. */
+function fixCommandsFrom(value: unknown): ImportFixCommand[] {
+  if (!Array.isArray(value)) return [];
+  const fixes: ImportFixCommand[] = [];
+  for (const entry of value) {
+    if (typeof entry === "string") {
+      if (entry.trim().length > 0) fixes.push({ label: null, command: entry });
+    } else if (entry !== null && typeof entry === "object") {
+      const { label, command } = entry as Record<string, unknown>;
+      if (typeof command === "string" && command.trim().length > 0) {
+        fixes.push({ label: stringOrNull(label), command });
+      }
+    }
+  }
+  return fixes;
+}
+
+// A message may end "… Error ID: err_0123abcd."; the id is shown under Details
+// instead of inline.
+const INLINE_ERROR_ID_RE = /\s*Error ID: (err_[0-9a-f]+)\.?$/;
+
+/** Split a trailing inline error id off `text`, keeping `errorId` when one was sent. */
+function splitInlineErrorId(
+  text: string,
+  errorId: string | null,
+): { text: string; errorId: string | null } {
+  const match = INLINE_ERROR_ID_RE.exec(text);
+  if (match === null || (errorId !== null && match[1] !== errorId)) return { text, errorId };
+  return { text: text.slice(0, match.index), errorId: match[1] };
 }
 
 /** Map one `failed`/`failures[]` wire record to an {@link ImportFailureRef}. */
 function toImportFailureRef(evt: Record<string, unknown>): ImportFailureRef {
+  const code = stringOrNull(evt.code);
+  const { text: reason, errorId } = splitInlineErrorId(
+    typeof evt.reason === "string" ? evt.reason : "This session could not be imported.",
+    stringOrNull(evt.error_id),
+  );
   return {
     externalSessionId: typeof evt.external_session_id === "string" ? evt.external_session_id : null,
     source: typeof evt.source === "string" ? evt.source : null,
-    reason: typeof evt.reason === "string" ? evt.reason : "This session could not be imported.",
+    reason,
+    code,
+    retryable: typeof evt.retryable === "boolean" ? evt.retryable : importCodeIsRetryable(code),
+    errorId,
+  };
+}
+
+/** Map a stream `error` event to an {@link ImportErrorInfo}. */
+function importErrorFromEvent(evt: Record<string, unknown>): ImportErrorInfo {
+  const code = stringOrNull(evt.code);
+  const { text: message, errorId } = splitInlineErrorId(
+    stringOrNull(evt.message) ?? "Import failed. Try again.",
+    stringOrNull(evt.error_id),
+  );
+  return {
+    code,
+    message,
+    retryable: typeof evt.retryable === "boolean" ? evt.retryable : importCodeIsRetryable(code),
+    errorId,
+    fixCommands: fixCommandsFrom(evt.fix_commands),
+    hostName: stringOrNull(evt.host_name),
+  };
+}
+
+/** The client-side error for a response body that ended before `done`. */
+function streamInterruptedError(processed: number): ImportErrorInfo {
+  const unit = processed === 1 ? "session" : "sessions";
+  return {
+    code: STREAM_INTERRUPTED_IMPORT_CODE,
+    message:
+      processed > 0
+        ? `The connection to Omnigent dropped after ${processed} ${unit}. Import again to continue — sessions already imported are skipped.`
+        : "The connection to Omnigent dropped before any sessions were imported. Import again — sessions already imported are skipped.",
+    retryable: true,
+    errorId: null,
+    fixCommands: [],
+    hostName: null,
+  };
+}
+
+// HTTP statuses whose request can succeed as-is when re-sent, for an error from
+// a server that predates `import_code`/`retryable` (409 was its "host is offline").
+const LEGACY_RETRYABLE_STATUSES = new Set([408, 409, 429]);
+
+/** The friendly text for a host whose tunnel is on another replica. */
+function wrongReplicaMessage(hostName: string | null): string {
+  const whose = hostName !== null ? `“${hostName}”'s` : "your machine's";
+  return `Couldn't reach ${whose} connection. Try again in a few seconds.`;
+}
+
+/**
+ * Describe whatever {@link importLocalSessions} threw (a pre-stream HTTP
+ * {@link ApiError}, or an unexpected error) as an {@link ImportErrorInfo}, so
+ * callers render every import failure the same way. `hostName` names the
+ * machine for errors from servers that don't.
+ */
+export function importErrorFromException(
+  e: unknown,
+  options: { hostName?: string | null } = {},
+): ImportErrorInfo {
+  if (e instanceof ApiError) {
+    const hostName = stringOrNull(e.errorFields.host_name) ?? options.hostName ?? null;
+    // A wrong_replica that survived the keyed/keyless re-address: the tunnel is
+    // moving between replicas. Older servers send only "host is on another replica".
+    if (e.code === WRONG_REPLICA_CODE && e.importCode === null) {
+      return {
+        code: "host_unreachable",
+        message: wrongReplicaMessage(hostName),
+        retryable: true,
+        errorId: null,
+        fixCommands: [],
+        hostName,
+      };
+    }
+    const code = e.importCode ?? (e.status === 422 ? "invalid_request" : null);
+    const retryable =
+      e.retryable ??
+      (code !== null
+        ? importCodeIsRetryable(code)
+        : e.status >= 500 || LEGACY_RETRYABLE_STATUSES.has(e.status));
+    const { text: message, errorId } = splitInlineErrorId(
+      e.message,
+      stringOrNull(e.errorFields.error_id),
+    );
+    return {
+      code,
+      message,
+      retryable,
+      errorId,
+      fixCommands: fixCommandsFrom(e.errorFields.fix_commands),
+      hostName,
+    };
+  }
+  return {
+    code: null,
+    message: e instanceof Error && e.message ? e.message : "Import failed. Try again.",
+    retryable: true,
+    errorId: null,
+    fixCommands: [],
+    hostName: null,
   };
 }
 
@@ -745,15 +928,17 @@ function toImportFailureRef(evt: Record<string, unknown>): ImportFailureRef {
  *
  * Prefers the streaming endpoint `POST /v1/imports/local/stream` (NDJSON):
  * `onSession` fires for each newly imported session as its frame lands, so
- * callers list sessions live instead of waiting out the whole batch. A
- * mid-stream host failure, or a stream that closes before its terminal `done`
- * tally, throws after the sessions read so far have been delivered through
- * `onSession` (a by-ID import whose one session arrived resolves instead, since
- * it has nothing left to do). Against a server too old to have the streaming
- * endpoint (404), it falls back to the buffered `POST /v1/imports/local`, which
- * returns the whole tally at once (`onSession` then fires for every session
- * together). Either way the resolved {@link LocalImportResult} carries the
- * final tally.
+ * callers list sessions live instead of waiting out the whole batch, and
+ * `options.onProgress` fires per `progress` event ("7 of 20"). A failure after
+ * the stream started does NOT throw: the result keeps every session and failure
+ * received so far and carries the reason in `error` (`complete: false`) — the
+ * server's `error` event, or ``stream_interrupted`` when the body broke before
+ * its `done` event (network drop, proxy cut, truncated NDJSON). A by-ID import
+ * whose one session arrived is complete even without `done`. Pre-stream HTTP
+ * errors throw an {@link ApiError} (see {@link importErrorFromException}).
+ * Against a server too old to have the streaming endpoint (404), it falls back
+ * to the buffered `POST /v1/imports/local`, which returns the whole tally at
+ * once (`onSession` then fires for every session together).
  */
 export async function importLocalSessions(
   hostId: string,
@@ -761,17 +946,38 @@ export async function importLocalSessions(
   limit: number,
   onSession?: (session: ImportedSessionRef) => void,
   sessionId?: string,
+  options: { onProgress?: (progress: ImportProgress) => void } = {},
 ): Promise<LocalImportResult> {
   const body = { host_id: hostId, source, limit, session_id: sessionId };
-  const res = await authenticatedFetch("/v1/imports/local/stream", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Omnigent-Client": getClientSurface(),
-      ...browserAgentToolsRequestHeaders(),
-    },
-    body: JSON.stringify(body),
-  });
+  let res: Response;
+  try {
+    res = await authenticatedFetch("/v1/imports/local/stream", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Omnigent-Client": getClientSurface(),
+        ...browserAgentToolsRequestHeaders(),
+      },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    // fetch rejects with a TypeError ("Failed to fetch" / "network error")
+    // when the request never got a response — report it like any other drop
+    // instead of showing the raw browser text.
+    if (!(e instanceof TypeError)) throw e;
+    return {
+      imported: 0,
+      alreadyImported: 0,
+      failed: 0,
+      sessions: [],
+      failures: [],
+      skipped: 0,
+      skippedSessions: [],
+      total: null,
+      complete: false,
+      error: streamInterruptedError(0),
+    };
+  }
   // Older server without the streaming endpoint: fall back to the buffered
   // import so a newer client still works against it.
   if (res.status === 404) {
@@ -785,11 +991,25 @@ export async function importLocalSessions(
 
   const sessions: ImportedSessionRef[] = [];
   const failures: ImportFailureRef[] = [];
-  let imported = 0;
-  let alreadyImported = 0;
-  let failed = 0;
-  let errorMessage: string | null = null;
-  let sawDone = false;
+  const skippedEvents: ImportFailureRef[] = [];
+  // Assigned from the line handler; an object so the reads after the loop
+  // aren't narrowed to their initial nulls.
+  const stream: {
+    done: Record<string, unknown> | null;
+    // `done.failures` / `done.skipped_sessions` back up the streamed `failed` /
+    // `skipped` events for a server that sends only the terminal lists.
+    doneFailures: ImportFailureRef[];
+    doneSkipped: ImportFailureRef[];
+    error: ImportErrorInfo | null;
+    progress: ImportProgress | null;
+  } = { done: null, doneFailures: [], doneSkipped: [], error: null, progress: null };
+
+  const failureRefs = (value: unknown): ImportFailureRef[] =>
+    Array.isArray(value)
+      ? value
+          .filter((f): f is Record<string, unknown> => f !== null && typeof f === "object")
+          .map(toImportFailureRef)
+      : [];
 
   const handleLine = (line: string): void => {
     let evt: Record<string, unknown>;
@@ -807,15 +1027,21 @@ export async function importLocalSessions(
       };
       sessions.push(ref);
       onSession?.(ref);
+    } else if (evt.event === "progress") {
+      if (typeof evt.done !== "number") return;
+      const progress = { done: evt.done, total: typeof evt.total === "number" ? evt.total : null };
+      stream.progress = progress;
+      options.onProgress?.(progress);
     } else if (evt.event === "failed") {
       failures.push(toImportFailureRef(evt));
+    } else if (evt.event === "skipped") {
+      skippedEvents.push(toImportFailureRef(evt));
     } else if (evt.event === "done") {
-      sawDone = true;
-      imported = typeof evt.imported === "number" ? evt.imported : sessions.length;
-      alreadyImported = typeof evt.already_imported === "number" ? evt.already_imported : 0;
-      failed = typeof evt.failed === "number" ? evt.failed : failures.length;
+      stream.done = evt;
+      stream.doneFailures = failureRefs(evt.failures);
+      stream.doneSkipped = failureRefs(evt.skipped_sessions);
     } else if (evt.event === "error") {
-      errorMessage = typeof evt.message === "string" ? evt.message : "Import failed. Try again.";
+      stream.error = importErrorFromEvent(evt);
     }
   };
 
@@ -824,11 +1050,18 @@ export async function importLocalSessions(
   let buf = "";
   try {
     for (;;) {
-      // Sequential by design: each read waits for the next NDJSON chunk.
-      // eslint-disable-next-line no-await-in-loop
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true });
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        // Sequential by design: each read waits for the next NDJSON chunk.
+        // eslint-disable-next-line no-await-in-loop
+        chunk = await reader.read();
+      } catch {
+        // The body broke mid-read (network drop, proxy cut, tab sleep). What
+        // arrived is kept below; a missing `done` then reads as `stream_interrupted`.
+        break;
+      }
+      if (chunk.done) break;
+      buf += decoder.decode(chunk.value, { stream: true });
       let idx = buf.indexOf("\n");
       while (idx !== -1) {
         const line = buf.slice(0, idx).trim();
@@ -837,29 +1070,48 @@ export async function importLocalSessions(
         idx = buf.indexOf("\n");
       }
     }
-    const tail = buf.trim();
+    // A last line without its newline is parsed too: a complete object survives a
+    // read error, and a line cut mid-JSON fails to parse and is dropped.
+    const tail = (buf + decoder.decode()).trim();
     if (tail) handleLine(tail);
   } finally {
     reader.cancel().catch(() => {});
   }
 
-  if (errorMessage !== null) throw new Error(errorMessage);
-  // No `done` tally arrived. A by-ID import that delivered its one session did finish;
-  // otherwise fail with what landed rather than report "Imported 0" beside listed sessions.
-  if (!sawDone) {
-    if (sessionId !== undefined) {
-      if (sessions.length === 1) {
-        return { imported: 1, alreadyImported: 0, failed: 0, sessions, failures };
-      }
-      throw new Error("The import stopped before it could finish. Try importing it again.");
-    }
-    const n = sessions.length;
-    throw new Error(
-      `The import stopped before it could finish. ${n} ${n === 1 ? "session was" : "sessions were"} ` +
-        "imported. Import again to pick up the rest.",
-    );
-  }
-  return { imported, alreadyImported, failed, sessions, failures };
+  const { done, progress } = stream;
+  const listedFailures = failures.length > 0 ? failures : stream.doneFailures;
+  const listedSkipped = skippedEvents.length > 0 ? skippedEvents : stream.doneSkipped;
+  // The server always ends with `done` (even after `error`), so a body without
+  // it was cut off. A server `error` that arrived first is the better reason.
+  // A by-ID import that delivered its one session did finish, even without `done`.
+  const byIdFinished = sessionId !== undefined && sessions.length === 1;
+  const error =
+    stream.error ??
+    (done === null && !byIdFinished
+      ? streamInterruptedError(
+          Math.max(
+            progress?.done ?? 0,
+            sessions.length + listedFailures.length + listedSkipped.length,
+          ),
+        )
+      : null);
+  const num = (value: unknown, fallback: number): number =>
+    typeof value === "number" ? value : fallback;
+  return {
+    imported: num(done?.imported, sessions.length),
+    alreadyImported: num(done?.already_imported, 0),
+    ...separateSkipped(
+      num(done?.failed, listedFailures.length),
+      listedFailures,
+      num(done?.skipped, listedSkipped.length),
+      listedSkipped,
+    ),
+    sessions,
+    total: typeof done?.total === "number" ? done.total : (progress?.total ?? null),
+    // An older server's `done` has no `complete`; then only an error marks it partial.
+    complete: error === null && (typeof done?.complete === "boolean" ? done.complete : true),
+    error,
+  };
 }
 
 /**
@@ -888,26 +1140,28 @@ async function importLocalSessionsBuffered(
     already_imported: number;
     failed: number;
     sessions: { session_id: string; title: string | null }[];
-    failures?: {
-      external_session_id: string | null;
-      source: string | null;
-      reason: string;
-    }[];
+    failures?: Record<string, unknown>[];
+    skipped?: number;
+    skipped_sessions?: Record<string, unknown>[];
   }>(res);
   const sessions = wire.sessions.map((s) => ({ id: s.session_id, title: s.title }));
   for (const s of sessions) onSession?.(s);
+  const skippedSessions = (wire.skipped_sessions ?? []).map(toImportFailureRef);
   return {
     imported: wire.imported,
     alreadyImported: wire.already_imported,
-    failed: wire.failed,
-    sessions,
     // Absent from a server predating failure detail (only a count); default to
     // none so the caller can still render the tally.
-    failures: (wire.failures ?? []).map((f) => ({
-      externalSessionId: f.external_session_id,
-      source: f.source,
-      reason: f.reason,
-    })),
+    ...separateSkipped(
+      wire.failed,
+      (wire.failures ?? []).map(toImportFailureRef),
+      wire.skipped ?? skippedSessions.length,
+      skippedSessions,
+    ),
+    sessions,
+    total: null,
+    complete: true,
+    error: null,
   };
 }
 
@@ -1111,6 +1365,7 @@ export async function forkSession(
   }
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sourceId)}/fork`, {
     method: "POST",
+    retryRateLimited: true,
     headers: {
       "Content-Type": "application/json",
       "X-Omnigent-Client": getClientSurface(),
@@ -1266,12 +1521,16 @@ export async function rewindSession(
  * branch may belong to a previous host and must not be required to send.
  *
  * @param sourceId - The parent conversation to fork, e.g. "conv_abc123".
+ * @param settings - Model and effort picks for the side chat's first turn.
+ * @param options.upToResponseId - Copy the parent's transcript only up to and including
+ *   this response, e.g. "resp_abc123"; omitted, the whole transcript is copied.
  * @returns The new side-chat session id.
  * @throws Error when the source is disconnected or the fork / runner launch fails.
  */
 export async function createSideChat(
   sourceId: string,
   settings?: SideChatModelSettings,
+  options: { upToResponseId?: string } = {},
 ): Promise<{ childSessionId: string }> {
   let source = await getSession(sourceId);
   if (
@@ -1292,6 +1551,7 @@ export async function createSideChat(
     title: "Side chat",
     sideChat: true,
     config: settings,
+    upToResponseId: options.upToResponseId,
   });
   if (runnerId) {
     await updateSession(fork.id, { runnerId });
@@ -1399,12 +1659,28 @@ export async function launchRunner(
  */
 export async function launchManagedHost(
   sessionId: string,
-  sandbox: { provider: string | null; workspace: string | null; hostId?: string },
+  sandbox: {
+    provider: string | null;
+    workspace: string | null;
+    hostId?: string;
+    profileId?: string;
+    profileRevision?: string;
+  },
 ): Promise<Session> {
-  const body: { sandbox_provider?: string; workspace?: string; host_id?: string } = {};
+  const body: {
+    sandbox_provider?: string;
+    workspace?: string;
+    host_id?: string;
+    sandbox_profile_id?: string;
+    sandbox_profile_revision?: string;
+  } = {};
   if (sandbox.provider !== null) body.sandbox_provider = sandbox.provider;
   if (sandbox.workspace !== null) body.workspace = sandbox.workspace;
   if (sandbox.hostId !== undefined) body.host_id = sandbox.hostId;
+  if (sandbox.profileId !== undefined) body.sandbox_profile_id = sandbox.profileId;
+  if (sandbox.profileRevision !== undefined) {
+    body.sandbox_profile_revision = sandbox.profileRevision;
+  }
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/managed-host`,
     {
@@ -1430,6 +1706,10 @@ export async function launchManagedHost(
  * `silent: true` persists without forwarding a live command into a native
  * harness. Use it only for persistence-only updates, such as detaching a
  * runner while clearing its model override.
+ *
+ * A change a rate limiter refuses (429) is sent again once the limit allows, like
+ * other user writes. A newer change of any of the same settings supersedes one still
+ * waiting, which then rejects with a superseded-write error (`isSupersededWrite`).
  */
 export async function updateSession(
   sessionId: string,
@@ -1499,6 +1779,9 @@ export async function updateSession(
     // (e.g. the pinned flag on unpin — see PATCH /v1/sessions handler).
     body.labels = updates.labels;
   }
+  // A newer change of any of these settings supersedes this one while it waits out a
+  // rate limit: its late retry would otherwise land after the newer pick and undo it.
+  const replaces = Object.keys(body).map((field) => `session:${sessionId}:setting:${field}`);
   if (updates.silent) {
     body.silent = true;
   }
@@ -1506,6 +1789,8 @@ export async function updateSession(
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
+    retryRateLimited: true,
+    replaces,
   });
   return sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res));
 }
@@ -1689,6 +1974,115 @@ export async function getSessionUsage(
   };
 }
 
+/** How an attachment reaches the model: sent inline, saved to disk, or not delivered. */
+export type ContextAttachmentDelivery = "inline" | "workspace" | "missing";
+
+export interface ContextBreakdownAttachment {
+  fileId: string | null;
+  filename: string | null;
+  contentType: string | null;
+  bytes: number | null;
+  delivery: ContextAttachmentDelivery;
+  /** Estimated tokens; null when the type has no reliable estimate or it is not inline. */
+  estimatedTokens: number | null;
+}
+
+export type ContextCategoryKind =
+  "system_prompt" | "skills" | "tools" | "attachments" | "history" | "message" | "other" | "free";
+
+/** Whether a figure is the provider's report, a size-based estimate, or absent. */
+export type ContextCategorySource = "measured" | "estimated" | "unknown";
+
+/** One row of the breakdown, resolved by the server. */
+export interface ContextBreakdownCategory {
+  kind: ContextCategoryKind;
+  /** Null when the row has no figure. */
+  tokens: number | null;
+  source: ContextCategorySource;
+  /** Who produced the row: the server from stored content, or the runner from its request. */
+  origin: "runner" | "server";
+  /** Items the row covers, e.g. attachments; null when a count does not apply. */
+  count: number | null;
+  detail: string | null;
+}
+
+/** What fills a session's context window: the measured total and the rows it splits into. */
+export interface SessionContextBreakdown {
+  /** The provider-reported usage read with this breakdown; null before any report. */
+  measured: { totalTokens: number; contextWindow: number | null } | null;
+  /** Rows in display order, including the remainder and free space. */
+  categories: ContextBreakdownCategory[];
+  /** The itemized estimates add up to more than the measured total. */
+  estimatesExceedMeasured: boolean;
+  attachments: ContextBreakdownAttachment[];
+  /** Ratio behind the text estimates, e.g. 4. */
+  bytesPerToken: number;
+}
+
+interface ContextBreakdownAttachmentWire {
+  file_id?: string | null;
+  filename?: string | null;
+  content_type?: string | null;
+  bytes?: number | null;
+  delivery: ContextAttachmentDelivery;
+  estimated_tokens?: number | null;
+}
+
+interface ContextBreakdownCategoryWire {
+  kind: ContextCategoryKind;
+  tokens?: number | null;
+  source: ContextCategorySource;
+  origin?: "runner" | "server";
+  count?: number | null;
+  detail?: string | null;
+}
+
+interface SessionContextBreakdownWire {
+  measured?: { total_tokens: number; context_window?: number | null } | null;
+  categories?: ContextBreakdownCategoryWire[];
+  estimates_exceed_measured?: boolean;
+  attachments?: ContextBreakdownAttachmentWire[];
+  bytes_per_token?: number;
+}
+
+/** Fetch what fills a session's context window (system prompt, tools, attachments, history). */
+export async function getSessionContextBreakdown(
+  sessionId: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<SessionContextBreakdown> {
+  const res = await authenticatedFetch(
+    `/v1/sessions/${encodeURIComponent(sessionId)}/context-breakdown`,
+    { signal: options.signal },
+  );
+  const wire = await readJsonOrThrow<SessionContextBreakdownWire>(res);
+  return {
+    measured: wire.measured
+      ? {
+          totalTokens: wire.measured.total_tokens,
+          contextWindow: wire.measured.context_window ?? null,
+        }
+      : null,
+    categories: (wire.categories ?? []).map((category) => ({
+      kind: category.kind,
+      tokens: category.tokens ?? null,
+      source: category.source,
+      origin: category.origin ?? "server",
+      count: category.count ?? null,
+      detail: category.detail ?? null,
+    })),
+    estimatesExceedMeasured: wire.estimates_exceed_measured ?? false,
+    attachments: (wire.attachments ?? []).map((attachment) => ({
+      fileId: attachment.file_id ?? null,
+      filename: attachment.filename ?? null,
+      contentType: attachment.content_type ?? null,
+      bytes: attachment.bytes ?? null,
+      delivery: attachment.delivery,
+      estimatedTokens: attachment.estimated_tokens ?? null,
+    })),
+    bytesPerToken: wire.bytes_per_token ?? 4,
+  };
+}
+
 /** One page of a session's committed items, in chronological order. */
 export interface SessionItemsPage {
   /** Items oldest-to-newest, ready to feed `itemsToBlocks`. */
@@ -1827,10 +2221,15 @@ function isNestedSessionItem(item: SessionItem): item is NestedSessionItem {
 
 /** The server's ErrorCode.HOST_OFFLINE: a held send whose host is offline. */
 export const HOST_OFFLINE_CODE = "host_offline";
+/** The server's ErrorCode.SANDBOX_STARTING: a held send that waited out its sandbox's launch. */
+export const SANDBOX_STARTING_CODE = "sandbox_starting";
 /** A request answered by a sign-in page instead of the API. */
 export const SIGN_IN_EXPIRED_CODE = "sign_in_expired";
 
-/** Tells the server this client resends a message once its offline host reconnects. */
+/**
+ * Tells the server this client keeps a refused send (host offline, sandbox starting) and
+ * resends it.
+ */
 const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 
 /**
@@ -1843,10 +2242,18 @@ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 export async function postEvent(
   sessionId: string,
   event: SessionEventInput,
-  opts?: { holdWhenHostOffline?: boolean },
+  opts?: {
+    holdWhenHostOffline?: boolean;
+    /** Off where the caller resends a rate-limited event itself. */
+    retryRateLimited?: boolean;
+    /** Stops the request, including a rate-limit resend still waiting. */
+    signal?: AbortSignal;
+  },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
+    retryRateLimited: opts?.retryRateLimited,
+    signal: opts?.signal,
     headers: {
       "Content-Type": "application/json",
       ...backgroundSessionTitlesRequestHeaders(),
@@ -1915,11 +2322,26 @@ export function openSessionStream(
  * stream — clients can mark the bubble interrupted from either.
  * Native side chats include their observed response id to target the exact turn.
  */
-export function interrupt(sessionId: string, responseId?: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
-    type: "interrupt",
-    data: responseId ? { response_id: responseId } : {},
-  });
+export function interrupt(
+  sessionId: string,
+  responseId?: string,
+  opts?: { signal?: AbortSignal },
+): Promise<PostEventResponse> {
+  return postEvent(
+    sessionId,
+    { type: "interrupt", data: responseId ? { response_id: responseId } : {} },
+    // A main-chat interrupt names no turn: replayed after a rate limit, it could stop a turn
+    // the user started meanwhile. Its caller resends it only while that turn lasts.
+    { retryRateLimited: false, signal: opts?.signal },
+  );
+}
+
+/**
+ * Move a running Claude Code native task (such as a shell command) to the background, as
+ * Ctrl+B does in its terminal. The turn continues while the task keeps running.
+ */
+export function runInBackground(sessionId: string): Promise<PostEventResponse> {
+  return postEvent(sessionId, { type: "run_in_background", data: {} });
 }
 
 /**
@@ -1930,7 +2352,8 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  * of exiting from inside tmux, but driven from the web UI.
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "stop_session", data: {} });
+  // Names no process: replayed after a rate limit, it could stop one started since.
+  return postEvent(sessionId, { type: "stop_session", data: {} }, { retryRateLimited: false });
 }
 
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */
@@ -1948,7 +2371,8 @@ export function sendUserMessage(
 
 /** Reconnect or relaunch the existing runner without replaying user input. */
 export function retrySession(sessionId: string): Promise<PostEventResponse> {
-  return postEvent(sessionId, { type: "retry_session", data: {} });
+  // Replayed after a rate limit, it could restart work the user has moved past.
+  return postEvent(sessionId, { type: "retry_session", data: {} }, { retryRateLimited: false });
 }
 
 // Multiple error cards can describe the same failed turn.
@@ -1998,6 +2422,7 @@ export async function approve(
       `${encodeURIComponent(elicitationId)}/resolve`,
     {
       method: "POST",
+      retryRateLimited: true,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(result),
     },

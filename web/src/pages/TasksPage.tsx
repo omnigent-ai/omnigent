@@ -13,6 +13,7 @@
  * endpoint.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ClockIcon,
@@ -35,6 +36,7 @@ import {
 } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { showToast } from "@/components/ui/toast";
+import { showActionFailed } from "@/lib/actionFailedToast";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
@@ -44,7 +46,7 @@ import { AUTOMATION_TEMPLATES } from "@/components/scheduled/automationTemplates
 import { SESSION_LINK_ID_PLACEHOLDER } from "@/components/scheduled/triggerTemplates";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useNavigate, useRebasePath, useSearchParams } from "@/lib/routing";
+import { useNavigate, useRebasePath, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   useCloneScheduledTask,
@@ -55,6 +57,7 @@ import {
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
 import { useNow } from "@/hooks/useNow";
+import { isRestrictedFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
   automationShareDisabledReason,
@@ -65,6 +68,7 @@ import {
   cloneCreatedMessage,
   cloneFailedMessage,
   ScheduledTaskApiError,
+  factoryWatcherTarget,
   type ScheduledTask,
 } from "@/lib/scheduledTasksApi";
 import { nextRunAtMs } from "@/lib/scheduleText";
@@ -131,12 +135,12 @@ function filterAndSortTasks(
 }
 
 export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }) {
+  useDocumentTitle("Automations");
   const newTaskButtonRef = useRef<HTMLButtonElement>(null);
   const introButtonRef = useRef<HTMLButtonElement>(null);
   // The guide shows once by itself; each click on the info button reopens it.
   const [introOpens, setIntroOpens] = useState(0);
   const [pointerTabInteraction, setPointerTabInteraction] = useState(false);
-  const { data: tasks, isLoading, isError, refetch } = useScheduledTasks();
   const { trackClick, trackValueChange } = useOmnigentAnalytics();
   // A single shared, slowly-ticking clock for the whole list. Passing it down to
   // each row (rather than each row owning a timer) keeps the relative next-run
@@ -157,9 +161,16 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   const [shareOpen, setShareOpen] = useState(false);
   const viewerId = useViewerId();
   const [templateId, setTemplateId] = useState<string | null>(null);
+  // A link (from a space, say) that opens New automation filled in.
+  const [linkedDraft, setLinkedDraft] = useState<{
+    name: string;
+    prompt: string;
+    schedule?: string;
+  } | null>(null);
   const selectedTemplate = AUTOMATION_TEMPLATES.find((template) => template.id === templateId);
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   const info = useServerInfo();
   const sharedListAvailable = sharedAutomationsListed(info);
   const requestedViewParam = searchParams.get("view");
@@ -173,6 +184,15 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   useOmnigentPageView(
     view === "templates" ? "tasks.templates" : view === "shared" ? "tasks.shared" : "tasks",
   );
+  const {
+    data: tasks,
+    isLoading,
+    isError,
+    refetch,
+  } = useScheduledTasks({
+    active: view === "yours",
+    loadIfMissing: introOpens > 0,
+  });
   const sharedQuery = useSharedScheduledTasks(sharedListAvailable && view === "shared");
   const requestedView = useRef<string>(view);
   useEffect(() => {
@@ -196,7 +216,25 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
       : "Automation templates are not available on this server. You can still create an automation from scratch.";
   const sessionLink = getShareableSessionLink(SESSION_LINK_ID_PLACEHOLDER, rebasePath);
 
+  // `?new=1&name=…&prompt=…&schedule=<RRULE>` opens New automation filled in, for review.
+  useEffect(() => {
+    if (searchParams.get("new") !== "1") return;
+    setLinkedDraft({
+      name: searchParams.get("name") ?? "",
+      prompt: searchParams.get("prompt") ?? "",
+      schedule: searchParams.get("schedule") ?? undefined,
+    });
+    setTemplateId(null);
+    setEditingTask(null);
+    setManualOpen(true);
+    // Consume the link once, so closing the dialog doesn't reopen it.
+    const remaining = new URLSearchParams(searchParams);
+    for (const key of ["new", "name", "prompt", "schedule"]) remaining.delete(key);
+    replaceSearchParams(remaining);
+  }, [searchParams, replaceSearchParams]);
+
   function openManual() {
+    setLinkedDraft(null);
     setTemplateId(null);
     setEditingTask(null);
     setManualOpen(true);
@@ -204,6 +242,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
 
   function openFromTemplate(id: string) {
     trackClick(`tasks.template.${id}`, "button");
+    setLinkedDraft(null);
     setTemplateId(id);
     setEditingTask(null);
     setManualOpen(true);
@@ -228,6 +267,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   function handleManualOpenChange(next: boolean) {
     setManualOpen(next);
     if (!next) {
+      setLinkedDraft(null);
       setTemplateId(null);
       setEditingTask(null);
     }
@@ -279,32 +319,64 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             ? cloneMutation.variables?.id
             : undefined;
 
+  // Recheck binding ownership before intercepting an ordinary menu or palette action.
+  function withWatcherCheck(task: ScheduledTask, ordinaryAction: () => void) {
+    if (
+      (info === "loading" || isFeatureEnabled(info, "factory")) &&
+      factoryWatcherTarget(task.prompt)
+    ) {
+      const openWatcher = () => navigate(`/tasks/${encodeURIComponent(task.id)}`);
+      if (info === "loading") {
+        openWatcher();
+        return;
+      }
+      void isRestrictedFactoryWatcher(task).then(
+        (restricted) => (restricted ? openWatcher() : ordinaryAction()),
+        openWatcher,
+      );
+      return;
+    }
+    ordinaryAction();
+  }
+
   function handlePauseToggle(task: ScheduledTask) {
-    updateMutation.mutate({
-      id: task.id,
-      input: { state: task.state === "paused" ? "active" : "paused" },
-    });
+    const resume = task.state === "paused";
+    withWatcherCheck(task, () =>
+      updateMutation.mutate(
+        { id: task.id, input: { state: resume ? "active" : "paused" } },
+        {
+          onError: (err) =>
+            showActionFailed(resume ? "resume the automation" : "pause the automation", err),
+        },
+      ),
+    );
   }
 
   function handleDelete(task: ScheduledTask) {
-    deleteMutation.mutate(task.id);
+    withWatcherCheck(task, () =>
+      deleteMutation.mutate(task.id, {
+        onError: (err) => showActionFailed("delete the automation", err),
+      }),
+    );
   }
 
   function handleRunNow(task: ScheduledTask) {
-    runNowMutation.mutate(task.id, {
-      onSuccess: () => {
-        showToast(
-          "Run triggered, it will start shortly. Open automation details to check run history.",
-        );
-      },
-      onError: (err) => {
-        if (err instanceof ScheduledTaskApiError && err.status === 409) {
-          showToast("This run is already in progress");
-        } else {
-          showToast("Couldn't start the run");
-        }
-      },
-    });
+    withWatcherCheck(task, () =>
+      runNowMutation.mutate(task.id, {
+        onSuccess: () => {
+          showToast(
+            "Run triggered, it will start shortly. Open automation details to check run history.",
+          );
+        },
+        onError: (err) => {
+          if (err instanceof ScheduledTaskApiError && err.status === 409) {
+            showToast("This run is already in progress");
+          } else {
+            showToast("Couldn't start the run");
+          }
+        },
+      }),
+    );
   }
 
   const cloneAvailable = info !== "loading" && info.scheduled_task_clone === true;
@@ -323,9 +395,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handleEdit(task: ScheduledTask) {
-    setTemplateId(null);
-    setEditingTask(task);
-    setManualOpen(true);
+    withWatcherCheck(task, () => {
+      setTemplateId(null);
+      setEditingTask(task);
+      setManualOpen(true);
+    });
   }
 
   function handleShare(task: ScheduledTask) {
@@ -354,8 +428,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
     <CreateScheduledTaskDialog
       open={manualOpen}
       onOpenChange={handleManualOpenChange}
-      initialName={selectedTemplate?.prefill.name}
-      initialPrompt={selectedTemplate?.prefill.prompt}
+      initialName={linkedDraft?.name ?? selectedTemplate?.prefill.name}
+      initialPrompt={linkedDraft?.prompt ?? selectedTemplate?.prefill.prompt}
+      initialSchedule={linkedDraft?.schedule}
       initialTrigger={selectedTemplate?.trigger}
       initialTemplateId={selectedTemplate?.id}
       sessionLink={sessionLink}

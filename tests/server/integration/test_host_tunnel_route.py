@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import pytest
@@ -19,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine, now_epoch
+from omnigent.errors import WrongReplicaError
 from omnigent.host.frames import (
     CAP_MCP_TOOLS,
     CAP_SKILL_CONTENT,
@@ -56,18 +60,20 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     parse_sandbox_config,
 )
+from omnigent.server.routes._host_launch import host_absent_error
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.server.routes.mcp_tools import create_mcp_tools_router
 from omnigent.server.routes.skill_content import create_skill_content_router
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import HostStore, host_is_live
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, wait_for_tunnel_registration
 
-pytestmark = pytest.mark.asyncio
-
 _HOST_ID = "1444b179a19322377dcc75cf7fcd1bd2"
 _TUNNEL_PATH = f"/v1/hosts/{_HOST_ID}/tunnel"
+# Connect-to-first-output hang guard. The route resolves auth and host state off-thread
+# before accept, so a stalled CI worker can outlast a 1s guard; scaled 4x on CI.
+_HANDSHAKE_BUDGET_S = 5.0
 
 
 def _websocket_scope(
@@ -108,7 +114,7 @@ async def _connect_route(
     """
     communicator = ApplicationCommunicator(app, _websocket_scope(path))
     await communicator.send_input({"type": "websocket.connect"})
-    accepted = await communicator.receive_output(timeout=budget(1.0))
+    accepted = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert accepted["type"] == "websocket.accept", f"Expected {path} to accept; got {accepted!r}"
     return communicator
 
@@ -180,6 +186,50 @@ async def _send_hello_and_wait(
         },
     )
     await wait_for_tunnel_registration(communicator, registry, host_id)
+
+
+async def test_connected_log_line_reports_the_host_process_age(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connect line reports the host's process age, the hello wait and registration time."""
+    caplog.set_level(logging.INFO, logger="omnigent.server.routes.host_tunnel")
+    app, registry, store = host_app
+    upsert_on_connect = store.upsert_on_connect
+
+    def slow_upsert(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.05)
+        return upsert_on_connect(*args, **kwargs)
+
+    monkeypatch.setattr(store, "upsert_on_connect", slow_upsert)
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    # The host is slow to say hello, then the server is slow to register it.
+    await asyncio.sleep(0.1)
+    hello = {**json.loads(_make_hello()), "process_age_ms": 850}
+    await comm.send_input({"type": "websocket.receive", "text": json.dumps(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    try:
+        (connected,) = [
+            record
+            for record in caplog.records
+            if getattr(record, "event_name", None) == "host_tunnel"
+            and record.attributes.get("phase") == "connected"
+        ]
+        assert connected.attributes["process_age_ms"] == 850
+        assert "process_age_ms=850" in connected.getMessage()
+        # Each delay lands in its own number, so a slow connect names its side.
+        hello_wait_ms = connected.attributes["hello_wait_ms"]
+        registration_ms = connected.attributes["registration_ms"]
+        assert hello_wait_ms >= 100
+        assert registration_ms >= 50
+        assert (
+            f"hello_wait_ms={hello_wait_ms}, registration_ms={registration_ms})"
+            in connected.getMessage()
+        )
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
 
 
 async def _receive_ping_and_pong(communicator: ApplicationCommunicator) -> PingFrame:
@@ -256,10 +306,18 @@ async def _wait_updated_at_at_least(
     return await asyncio.wait_for(_poll(), timeout=budget(timeout_s))
 
 
+@pytest.mark.parametrize(
+    ("hooked_cadence_s", "window_s", "fixed_window_s"),
+    [(None, None, None), (120.0, 1.0, None), (120.0, 360.0, 0.75)],
+    ids=["pings", "hooked-120s-cadence", "hooked-120s-cadence-wide-window"],
+)
 async def test_host_tunnel_ping_loop_persists_heartbeat(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    hooked_cadence_s: float | None,
+    window_s: float | None,
+    fixed_window_s: float | None,
 ) -> None:
     """
     Verify the ping loop refreshes the host's last-seen in the DB.
@@ -274,17 +332,35 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     heartbeats rapidly and never declares the host dead during the test
     (otherwise ``set_offline`` would also bump ``updated_at`` and we
     couldn't attribute the advance to the heartbeat). We then age the row
-    into the past and assert the heartbeat drags it back while the host
-    stays ``online``.
+    past the liveness TTL and assert the heartbeat drags it back while the
+    host stays ``online``.
+
+    A hooked 120 s cadence would sleep past the liveness window, so the ping
+    loop pings at half the window instead (shrunk to 1 s here, as the ping
+    interval is in the other case), and each ping writes the row. Other
+    replicas then still see the host as live and send a client to the replica
+    that holds it.
+
+    A configured window wider than the fixed one doesn't stretch the cadence:
+    managed-host recovery and the other fixed-window checks would read the host
+    as offline. Pings stay at most the fixed window minus one default ping
+    apart, scaled here to 0.75 s - 0.25 s, against a 360 s configured window.
     """
     import omnigent.server.routes.host_tunnel as tunnel_mod
 
-    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
+    # The hooked cases scale the default ping so the floor stays below their
+    # half-second ceiling.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02 if hooked_cadence_s is None else 0.25)
+    if fixed_window_s is not None:
+        monkeypatch.setattr(tunnel_mod, "HOST_LIVENESS_TTL_S", fixed_window_s)
     # Never trip the ping-timeout path so the only writer of updated_at
     # during the test is the heartbeat (not set_offline).
     monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 100_000)
 
     app, registry, store = host_app
+    if hooked_cadence_s is not None:
+        app.state.host_ping_interval_s = lambda: hooked_cadence_s
+        app.state.host_liveness_ttl_s = lambda: window_s
     comm = await _connect_route(app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
 
@@ -296,6 +372,8 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
             update(SqlHost).where(SqlHost.host_id == _HOST_ID).values(updated_at=stale)
         )
         session.commit()
+    aged = store.get_host(_HOST_ID)
+    assert aged is not None and not host_is_live(aged)
 
     # The ping loop should heartbeat within a couple of intervals,
     # dragging updated_at back to ~now while status stays online.
@@ -305,6 +383,9 @@ async def test_host_tunnel_ping_loop_persists_heartbeat(
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "online", "heartbeat must not change status"
+    assert host_is_live(host)
+    # A replica without the tunnel re-addresses the client instead of reporting offline.
+    assert isinstance(host_absent_error(host, sharded=True), WrongReplicaError)
 
     # Clean up the live tunnel so the loop stops.
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
@@ -433,7 +514,8 @@ async def test_host_tunnel_slow_heartbeat_does_not_delay_ping_or_offline_cleanup
     if managed:
         comm = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, token))
         await comm.send_input({"type": "websocket.connect"})
-        assert (await comm.receive_output(timeout=budget(1.0)))["type"] == "websocket.accept"
+        accepted = await comm.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
+        assert accepted["type"] == "websocket.accept"
     else:
         comm = await _connect_route(app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
@@ -477,6 +559,7 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     wall_clock_step: float,
 ) -> None:
     import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
     from omnigent.server import host_registry
 
     monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.02)
@@ -484,21 +567,45 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
     caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
     app, registry, store = host_app
 
+    loop = asyncio.get_running_loop()
+    heartbeat_failed = asyncio.Event()
+
     def fail_heartbeat(_host_id: str) -> None:
+        loop.call_soon_threadsafe(heartbeat_failed.set)
         raise RuntimeError("temporary store failure")
 
     monkeypatch.setattr(store, "heartbeat", fail_heartbeat)
-    comm = await _connect_route(app, _TUNNEL_PATH)
-    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    # Freeze the clock so the silence starts after one ping and the failed heartbeat,
+    # however slowly the test runs.
+    monotonic_now = time.monotonic()
+    wall_clock_offset = 0.0
     shifted_clock = SimpleNamespace(
-        time=lambda: time.time() + wall_clock_step, monotonic=time.monotonic
+        time=lambda: time.time() + wall_clock_offset, monotonic=lambda: monotonic_now
     )
     monkeypatch.setattr(tunnel_mod, "time", shifted_clock)
     monkeypatch.setattr(host_registry, "time", shifted_clock)
+    # This case models a responsive local loop. Separate diagnostics tests cover local stalls.
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-silent")
+    wall_clock_offset = wall_clock_step
+    silence_started = False
     try:
+        # This wait only catches a hang while the simulated silence closes the connection.
         async with asyncio.timeout(budget(2.0)):
             while True:
                 message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not silence_started
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    # Start the silence only after the heartbeat write has failed.
+                    await heartbeat_failed.wait()
+                    monotonic_now += (
+                        tunnel_mod.PING_INTERVAL_S * tunnel_mod.PING_MISS_THRESHOLD + 0.001
+                    )
+                    silence_started = True
                 if message["type"] == "websocket.close":
                     assert message["code"] == 4003
                     assert message["reason"] == "ping timeout"
@@ -533,6 +640,404 @@ async def test_host_tunnel_failed_heartbeat_still_times_out_silent_host(
         assert end["close_requested_code"] == 4003
         assert end["close_requested_reason"] == "ping timeout"
         assert end["close_code"] is None  # No peer close event reached ASGI.
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+def _raise_runtime_error() -> float:
+    raise RuntimeError("configuration unavailable")
+
+
+@pytest.mark.parametrize(
+    ("hook", "expected"),
+    [
+        (None, 30.0),
+        (lambda: "40", 40.0),
+        # The hook can only slow pings.
+        (lambda: 7, 30.0),
+        (lambda: 0, 30.0),
+        (lambda: math.nan, 30.0),
+        # Finite, but its three-interval silence window would overflow.
+        (lambda: 1e308, 30.0),
+        (_raise_runtime_error, 30.0),
+    ],
+    ids=[
+        "unset",
+        "numeric-string",
+        "below-the-default",
+        "zero",
+        "nan",
+        "too-large-to-sum",
+        "raises",
+    ],
+)
+def test_host_ping_interval_hook_falls_back_on_invalid_values(
+    hook: Callable[[], Any] | None, expected: float
+) -> None:
+    from omnigent.server.routes.host_tunnel import host_ping_interval_s
+
+    state = SimpleNamespace() if hook is None else SimpleNamespace(host_ping_interval_s=hook)
+    assert host_ping_interval_s(state) == expected
+
+
+@pytest.mark.parametrize(
+    ("hook_s", "window", "expected"),
+    [
+        # Under the ceiling, the hook's own cadence.
+        (40.0, None, 40.0),
+        # Above half the 90 s window: every 45 s, so each row is rewritten twice a window.
+        (50.0, None, 45.0),
+        (120.0, None, 45.0),
+        # Exactly at half a 120 s window.
+        (60.0, lambda: 120.0, 60.0),
+        # Half a 100 s window, inside the fixed-window cap.
+        (120.0, lambda: 100.0, 50.0),
+        # A wider window stops at the fixed 90 s window less one default ping (60 s).
+        (60.0, lambda: 180.0, 60.0),
+        (120.0, lambda: 360.0, 60.0),
+        # The floor applies last: a window under twice the default still pings at it.
+        (120.0, lambda: 10.0, 30.0),
+        # A bad window hook uses the 90 s default rather than stopping the pings.
+        (120.0, _raise_runtime_error, 45.0),
+        (120.0, lambda: 0, 45.0),
+        (120.0, lambda: 10**400, 45.0),
+    ],
+    ids=[
+        "under-the-ceiling",
+        "50s-default-window",
+        "120s-default-window",
+        "half-a-120s-window",
+        "half-a-100s-window",
+        "60s-180s-window",
+        "fixed-window-cap",
+        "floor-last",
+        "window-raises",
+        "window-zero",
+        "window-too-large-for-a-float",
+    ],
+)
+def test_host_ping_interval_is_at_most_half_the_window_inside_the_fixed_window(
+    hook_s: float, window: Callable[[], Any] | None, expected: float
+) -> None:
+    from omnigent.server.routes.host_tunnel import host_ping_interval_s
+
+    state = SimpleNamespace(host_ping_interval_s=lambda: hook_s)
+    if window is not None:
+        state.host_liveness_ttl_s = window
+    assert host_ping_interval_s(state) == expected
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [None, lambda: 30.0, lambda: 7.0, lambda: math.nan],
+    ids=["unset", "the-default", "below-the-default", "nan"],
+)
+def test_host_ping_interval_reads_no_window_at_the_default_cadence(
+    hook: Callable[[], Any] | None,
+) -> None:
+    """At the default cadence the ceiling has nothing to cap, so the window isn't read."""
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, host_ping_interval_s
+
+    reads: list[None] = []
+
+    def window() -> float:
+        reads.append(None)
+        return 10.0
+
+    state = SimpleNamespace(host_liveness_ttl_s=window)
+    if hook is not None:
+        state.host_ping_interval_s = hook
+    assert host_ping_interval_s(state) == PING_INTERVAL_S
+    assert reads == []
+
+
+async def test_host_tunnel_ping_cadence_follows_a_window_change_made_mid_sleep(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A window changed while a ping sleeps sets the next tick's cadence, with no
+    reconnect: narrowing it shortens the next sleep and widening it lengthens it."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    app, registry, _store = host_app
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
+    # A frozen clock: the host never reads as silent, so the ticks go on.
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    window_s = 2.0
+    # Each ping-loop tick's read, so the test can change the window while it sleeps.
+    tick_reads: asyncio.Queue[None] = asyncio.Queue()
+
+    def ping_interval_s() -> float:
+        task = asyncio.current_task()
+        if task is not None and task.get_name() == f"host-ping:{_HOST_ID}":
+            tick_reads.put_nowait(None)
+        return 120.0
+
+    app.state.host_ping_interval_s = ping_interval_s
+    app.state.host_liveness_ttl_s = lambda: window_s
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-window")
+    try:
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+
+        def tick_cadence_s() -> float:
+            return conn.diagnostics.settings["app_ping_interval_s"]
+
+        async with asyncio.timeout(budget(5.0)):
+            # The first tick sleeps half the 2 s window.
+            await tick_reads.get()
+            assert tick_cadence_s() == 1.0
+            window_s = 1.0
+            await tick_reads.get()
+            # The sleep in flight ran out at 1 s; the next one is half the new window.
+            assert tick_cadence_s() == 0.5
+            window_s = 2.0
+            await tick_reads.get()
+            assert tick_cadence_s() == 1.0
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+def test_ping_silence_window_keeps_90s_at_the_default_cadence() -> None:
+    from omnigent.server.routes.host_tunnel import PING_INTERVAL_S, _PingSilenceWindow
+
+    window = _PingSilenceWindow(PING_INTERVAL_S)
+    # Exact, not approximate: with no hook the host gets the same 90 s that three
+    # default intervals did before cadence changes phased in, at connect and on
+    # every tick.
+    assert window.window_s == 90.0
+    assert window.gap_s == 30.0
+    assert [window.next_tick(PING_INTERVAL_S) for _ in range(5)] == [90.0] * 5
+    assert window.gap_s == 30.0
+
+
+@pytest.mark.parametrize(
+    ("connect_interval_s", "intervals_s", "windows_s", "gaps_s"),
+    [
+        # A cut keeps room for the pongs of the pings sent at the old cadence. The
+        # gap waits one tick for the pong to the last old-cadence ping.
+        (
+            120.0,
+            [120.0, 30.0, 30.0, 30.0],
+            [360.0, 270.0, 180.0, 90.0],
+            [120.0, 120.0, 30.0, 30.0],
+        ),
+        # A cut before the first ping phases in the same way.
+        (120.0, [30.0, 30.0, 30.0], [270.0, 180.0, 90.0], [120.0, 30.0, 30.0]),
+        # A raise widens the window only as the slower pings go out; the gap widens
+        # with the first slower sleep.
+        (
+            30.0,
+            [30.0, 120.0, 120.0, 120.0],
+            [90.0, 180.0, 270.0, 360.0],
+            [30.0, 120.0, 120.0, 120.0],
+        ),
+    ],
+    ids=["cut-120s-to-30s", "cut-before-the-first-ping", "raise-30s-to-120s"],
+)
+def test_ping_silence_window_phases_in_a_cadence_change(
+    connect_interval_s: float,
+    intervals_s: list[float],
+    windows_s: list[float],
+    gaps_s: list[float],
+) -> None:
+    from omnigent.server.routes.host_tunnel import _PingSilenceWindow
+
+    window = _PingSilenceWindow(connect_interval_s)
+    assert window.gap_s == connect_interval_s
+    ticks = [(window.next_tick(interval_s), window.gap_s) for interval_s in intervals_s]
+    assert ticks == list(zip(windows_s, gaps_s, strict=True))
+
+
+async def test_host_tunnel_ping_hook_drives_cadence_and_timeout(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
+    caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
+    app, registry, _store = host_app
+    app.state.host_ping_interval_s = lambda: 0.02
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-hooked")
+    silence_started = False
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not silence_started
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    # Silent for longer than the hooked window (3 x 0.02 s).
+                    monotonic_now += 0.061
+                    silence_started = True
+                if message["type"] == "websocket.close":
+                    assert message["code"] == 4003
+                    assert message["reason"] == "ping timeout"
+                    break
+        await comm.wait(timeout=budget(2.0))
+        (timeout,) = [
+            r.attributes
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "host_ping_timeout"
+        ]
+        # The timeout reports the cadence the hook set, not the module default.
+        assert timeout["app_ping_interval_s"] == 0.02
+        assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_ping_timeout_phases_in_a_shorter_cadence(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A host that may still answer a ping sent at the old cadence is not closed."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
+    monkeypatch.setattr(tunnel_mod, "PING_MISS_THRESHOLD", 3)
+    caplog.set_level(logging.INFO, logger=tunnel_mod.__name__)
+    app, registry, _store = host_app
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    cut = False
+    ticks_after_cut = 0
+
+    def ping_interval_s() -> float:
+        # Once connected, only the ping loop calls this, once at the start of each tick.
+        nonlocal monotonic_now, ticks_after_cut
+        if not cut:
+            return 0.04
+        ticks_after_cut += 1
+        if ticks_after_cut == 1:
+            # Silent for longer than three new intervals (0.03 s), but not since the
+            # ping three ticks back (0.04 + 0.04 + 0.01 s), whose pong may still come.
+            monotonic_now += 0.07
+        return 0.01
+
+    app.state.host_ping_interval_s = ping_interval_s
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-cut")
+    try:
+        async with asyncio.timeout(budget(2.0)):
+            while True:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if (
+                    not cut
+                    and message["type"] == "websocket.send"
+                    and isinstance(decode_frame(message["text"]), PingFrame)
+                ):
+                    cut = True
+                if message["type"] == "websocket.close":
+                    assert message["code"] == 4003
+                    assert message["reason"] == "ping timeout"
+                    break
+        await comm.wait(timeout=budget(2.0))
+        # The first tick at the new cadence kept the host; the next one, whose window
+        # holds only one old interval (0.04 + 0.01 + 0.01 s), closed it.
+        assert ticks_after_cut == 2
+        (timeout,) = [
+            r.attributes
+            for r in caplog.records
+            if getattr(r, "event_name", None) == "host_ping_timeout"
+        ]
+        assert timeout["app_ping_interval_s"] == 0.01
+        assert timeout["app_silence_timeout_s"] == pytest.approx(0.06)
+        assert timeout["silent_s"] == pytest.approx(0.07)
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(2.0))
+
+
+async def test_host_tunnel_publishes_its_ping_gap_each_tick(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The connect seeds the connection's ping gap and each tick publishes it, so the
+    gap follows a cut once the pong to the last old ping is due."""
+    import omnigent.server.routes.host_tunnel as tunnel_mod
+    from omnigent.runner.transports.ws_tunnel import diagnostics
+    from omnigent.server import host_registry
+
+    app, registry, _store = host_app
+    # The hook can't ping faster than the module default, so the test lowers it too.
+    monkeypatch.setattr(tunnel_mod, "PING_INTERVAL_S", 0.01)
+    # A frozen clock: the host never reads as silent, so the ticks go on.
+    monotonic_now = time.monotonic()
+    frozen_clock = SimpleNamespace(time=time.time, monotonic=lambda: monotonic_now)
+    monkeypatch.setattr(tunnel_mod, "time", frozen_clock)
+    monkeypatch.setattr(host_registry, "time", frozen_clock)
+    monkeypatch.setattr(diagnostics, "_SAMPLE_INTERVAL_S", float("inf"))
+    cut = False
+    # The gap each ping-loop tick finds as it reads the cadence: the one the connect
+    # seeded, then the one the tick before it published. The connect's own reads come
+    # before the seed, so only the ping loop's are kept.
+    first_tick_gap_s: list[float | None] = []
+    gaps_s: list[float | None] = []
+
+    def ping_interval_s() -> float:
+        task = asyncio.current_task()
+        if task is None or task.get_name() != f"host-ping:{_HOST_ID}":
+            return 0.01 if cut else 0.04
+        conn = registry.get(_HOST_ID)
+        gap_s = None if conn is None else conn.ping_gap_s
+        if not first_tick_gap_s:
+            first_tick_gap_s.append(gap_s)
+        if not cut:
+            return 0.04
+        gaps_s.append(gap_s)
+        return 0.01
+
+    app.state.host_ping_interval_s = ping_interval_s
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await _send_hello_and_wait(comm, registry, connection_id="host-gap")
+    try:
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert conn.ping_gap_s == 0.04
+        async with asyncio.timeout(budget(2.0)):
+            while len(gaps_s) < 3:
+                message = await comm.receive_output(timeout=budget(2.0))
+                if message["type"] == "websocket.send" and isinstance(
+                    decode_frame(message["text"]), PingFrame
+                ):
+                    cut = True
+        assert first_tick_gap_s == [0.04]
+        # The first 0.01 s tick keeps 0.04 s, since the pong to the 0.04 s-paced ping
+        # sent before it may still come; the next tick publishes the new cadence.
+        assert gaps_s[:3] == [0.04, 0.04, 0.01]
     finally:
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))
@@ -649,11 +1154,32 @@ async def test_host_replacement_names_retirement_without_inventing_close_code(
         await asyncio.gather(old.future, return_exceptions=True)
 
 
+@pytest.mark.parametrize(
+    ("ping_interval_s", "ping_interval_after_connect_s", "incumbent_silent_s", "window_s"),
+    [
+        (None, None, 0.0, 90.0),
+        # An idle host only answers pings, so with 60 s pings (and a 180 s
+        # liveness window to allow them) it can be silent past the default
+        # 90 s window while the ping loop still treats it as live.
+        (60.0, None, 91.0, 180.0),
+        # Until its ping loop moves to the new cadence, the host may still be
+        # waiting for its next 60 s ping.
+        (60.0, 30.0, 100.0, 180.0),
+    ],
+    ids=["default-cadence", "hooked-60s-cadence", "cut-60s-to-30s-after-connect"],
+)
 async def test_older_duplicate_host_cannot_replace_live_newer_host(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
+    ping_interval_s: float | None,
+    ping_interval_after_connect_s: float | None,
+    incumbent_silent_s: float,
+    window_s: float,
 ) -> None:
     """A forgotten older daemon sharing the host id must not take over launches."""
     app, registry, store = host_app
+    if ping_interval_s is not None:
+        app.state.host_ping_interval_s = lambda: ping_interval_s
+        app.state.host_liveness_ttl_s = lambda: 180.0
     current = await _connect_route(app, _TUNNEL_PATH)
     stale = await _connect_route(app, _TUNNEL_PATH)
     try:
@@ -664,6 +1190,12 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
             connection_id="current-host-socket",
             version="0.24.0",
         )
+        incumbent = registry.get(_HOST_ID)
+        assert incumbent is not None
+        assert incumbent.liveness_window_s == window_s
+        if ping_interval_after_connect_s is not None:
+            app.state.host_ping_interval_s = lambda: ping_interval_after_connect_s
+        incumbent.last_frame_monotonic -= incumbent_silent_s
         await stale.send_input(
             {
                 "type": "websocket.receive",
@@ -713,6 +1245,7 @@ async def test_older_duplicate_host_cannot_replace_live_newer_host(
         ("diagnostics_failure", "scope"),
         ("diagnostics_blocked", "scope"),
         ("callback_blocked", "scope"),
+        ("cleanup_blocked", "scope"),
     ],
 )
 async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
@@ -729,6 +1262,7 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     app = FastAPI()
     entered = asyncio.Event()
     cleanup_completed = asyncio.Event()
+    receive_cancelled = asyncio.Event()
     real_monitoring = TunnelDiagnostics.monitoring
 
     @contextlib.asynccontextmanager
@@ -769,10 +1303,13 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
 
         # Hold only the persistence boundary; registration and reads remain real.
         monkeypatch.setattr(store, "set_offline", interrupted_offline)
-    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked"}:
+    if offline_result in {"blocked", "diagnostics_blocked", "callback_blocked", "cleanup_blocked"}:
         monkeypatch.setattr(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
+    else:
+        # The blocked cases check deadlines; other cases let shielded cleanup finish.
+        monkeypatch.setattr(host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", math.inf)
     if offline_result == "blocked":
         # Reconnects within one timestamp tick still need protection from a stale write.
         frozen_time = now_epoch()
@@ -799,9 +1336,19 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
     cancel_scopes: list[anyio.CancelScope] = []
 
     async def cancellable_app(scope, receive, send):
+        async def slow_receive():
+            try:
+                return await receive()
+            except asyncio.CancelledError:
+                receive_cancelled.set()
+                await asyncio.Event().wait()
+                raise
+
         with anyio.CancelScope() as cancel_scope:
             cancel_scopes.append(cancel_scope)
-            await app(scope, receive, send)
+            await app(
+                scope, slow_receive if offline_result == "cleanup_blocked" else receive, send
+            )
 
     comm = await _connect_route(cancellable_app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
@@ -826,8 +1373,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         else:
             # ASGI middleware can keep cancelling at every await during teardown.
             cancel_scopes[0].cancel()
+        # This wait catches a hang even when the cleanup scopes have no deadline.
         done, _ = await asyncio.wait({comm.future}, timeout=budget(2.0))
-        assert done
+        assert done, "Host tunnel cleanup did not finish within the outer wait"
         if cancellation == "task":
             with pytest.raises(asyncio.CancelledError):
                 comm.future.result()
@@ -837,6 +1385,9 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
         assert disconnected == [_HOST_ID]
         assert all(task.done() for task in helpers)
         assert registry.get(_HOST_ID) is None
+        if offline_result == "cleanup_blocked":
+            assert receive_cancelled.is_set()
+            assert "Timed out cleaning up host" in caplog.text
         persisted = HostStore(db_uri).get_host(_HOST_ID)
         assert persisted is not None
         assert persisted.status == (
@@ -904,7 +1455,7 @@ async def test_host_tunnel_upgrade_advertises_server_capabilities(
     app, _registry, _store = host_app
     communicator = ApplicationCommunicator(app, _websocket_scope(_TUNNEL_PATH))
     await communicator.send_input({"type": "websocket.connect"})
-    accepted = await communicator.receive_output(timeout=budget(1.0))
+    accepted = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
 
     assert accepted["type"] == "websocket.accept"
     headers = dict(accepted.get("headers") or [])
@@ -1004,6 +1555,28 @@ async def test_host_tunnel_reports_registration_failure(
     assert registry.get(_HOST_ID) is None
 
 
+async def test_host_tunnel_rejects_duplicate_name_without_retry(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    app, registry, store = host_app
+    store.upsert_on_connect("a" * 32, "desk", "local")
+    store.upsert_on_connect(_HOST_ID, "laptop", "local")
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello("desk")})
+
+    sent = await comm.receive_output(timeout=budget(1.0))
+    error = decode_host_frame(sent["text"])
+    assert isinstance(error, HostConnectionErrorFrame)
+    assert error.stage == "registration"
+    assert error.retryable is False
+    assert "already used by another host" in error.error
+    close = await comm.receive_output(timeout=budget(1.0))
+    assert close["type"] == "websocket.close"
+    assert close["code"] == 4009
+    assert registry.get(_HOST_ID) is None
+    assert store.get_host(_HOST_ID).name == "laptop"
+
+
 async def test_registry_failure_marks_persisted_host_offline(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
@@ -1015,9 +1588,12 @@ async def test_registry_failure_marks_persisted_host_offline(
         raise RuntimeError("registry unavailable")
 
     monkeypatch.setattr(registry, "register", _fail_register)
+    # Wait until the route accepts the socket before queueing the hello frame.
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
 
+    # Wait for registration and cleanup, then check for a missing error frame.
+    await comm.wait(timeout=budget(5.0))
     sent = await comm.receive_output(timeout=budget(1.0))
     error = decode_host_frame(sent["text"])
     assert error == HostConnectionErrorFrame(
@@ -1025,7 +1601,6 @@ async def test_registry_failure_marks_persisted_host_offline(
         error="registry unavailable",
         retryable=True,
     )
-    await _wait_offline(store, _HOST_ID)
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "offline"
@@ -1577,7 +2152,7 @@ async def test_cross_owner_refused_with_409_before_accept(db_uri: str) -> None:
     comm = ApplicationCommunicator(app, scope)
     await comm.send_input({"type": "websocket.connect"})
 
-    start = await comm.receive_output(timeout=budget(1.0))
+    start = await comm.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert start["type"] == "websocket.http.response.start"
     assert start["status"] == 409
     body = await comm.receive_output(timeout=budget(1.0))
@@ -1607,7 +2182,7 @@ async def test_cross_owner_refused_with_close_when_no_denial_extension(db_uri: s
     comm = ApplicationCommunicator(app, _websocket_scope(_TUNNEL_PATH))
     await comm.send_input({"type": "websocket.connect"})
 
-    closed = await comm.receive_output(timeout=budget(1.0))
+    closed = await comm.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert closed["type"] == "websocket.close"
     assert closed["code"] == 4009
     assert registry.get(_HOST_ID) is None
@@ -1652,7 +2227,7 @@ async def test_malformed_host_id_refused_with_400_before_accept(
     comm = ApplicationCommunicator(app, scope)
     await comm.send_input({"type": "websocket.connect"})
 
-    start = await comm.receive_output(timeout=budget(1.0))
+    start = await comm.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert start["type"] == "websocket.http.response.start"
     assert start["status"] == 400
     body = await comm.receive_output(timeout=budget(1.0))
@@ -1669,7 +2244,7 @@ async def test_malformed_host_id_refused_with_close_when_no_denial_extension(
     comm = ApplicationCommunicator(app, _websocket_scope("/v1/hosts/not-a-uuid/tunnel"))
     await comm.send_input({"type": "websocket.connect"})
 
-    closed = await comm.receive_output(timeout=budget(1.0))
+    closed = await comm.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert closed["type"] == "websocket.close"
     assert closed["code"] == 4009
     assert registry.get("not-a-uuid") is None
@@ -1736,7 +2311,7 @@ async def test_managed_token_authenticates_as_record_owner(
 
     communicator = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, "tunnel-token-ok"))
     await communicator.send_input({"type": "websocket.connect"})
-    accepted = await communicator.receive_output(timeout=budget(1.0))
+    accepted = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert accepted["type"] == "websocket.accept"
 
     await _send_hello_and_wait(communicator, registry, name=f"managed-{_HOST_ID}")
@@ -1871,7 +2446,8 @@ async def test_managed_heartbeat_renews_token_for_reconnect(
     _register_managed(store, host_id=_HOST_ID, token=token)
     communicator = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, token))
     await communicator.send_input({"type": "websocket.connect"})
-    assert (await communicator.receive_output(timeout=budget(1.0)))["type"] == "websocket.accept"
+    accepted = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
+    assert accepted["type"] == "websocket.accept"
     await _send_hello_and_wait(communicator, registry)
     try:
         # Advance past every expiry the initial connection could have issued.
@@ -1899,7 +2475,7 @@ async def test_managed_heartbeat_renews_token_for_reconnect(
 
     reconnected = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, token))
     await reconnected.send_input({"type": "websocket.connect"})
-    response = await reconnected.receive_output(timeout=budget(1.0))
+    response = await reconnected.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     if not should_renew:
         assert response["type"] == "websocket.close"
         assert response["code"] == 4004
@@ -1925,7 +2501,7 @@ async def test_managed_token_is_revalidated_after_websocket_accept(
 
     communicator = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, "tunnel-token-race"))
     await communicator.send_input({"type": "websocket.connect"})
-    accepted = await communicator.receive_output(timeout=budget(1.0))
+    accepted = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert accepted["type"] == "websocket.accept"
 
     assert store.detach_stale_managed_sandbox(
@@ -1985,7 +2561,7 @@ async def test_invalid_managed_token_refused_before_accept(
 
     communicator = ApplicationCommunicator(app, _managed_scope(_TUNNEL_PATH, presented_token))
     await communicator.send_input({"type": "websocket.connect"})
-    closed = await communicator.receive_output(timeout=budget(1.0))
+    closed = await communicator.receive_output(timeout=budget(_HANDSHAKE_BUDGET_S))
     assert closed["type"] == "websocket.close"
     assert closed["code"] == 4004
     # Nothing registered on this replica, and the target host never

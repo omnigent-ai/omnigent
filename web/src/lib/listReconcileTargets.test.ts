@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { Conversation } from "@/hooks/useConversations";
@@ -50,7 +51,7 @@ function folder(name: string, ids: string[], archived = false) {
 const projects = projectNamesResolver([
   { id: "proj_a", name: "Alpha" },
   { id: "proj_b", name: "Beta" },
-  { id: null, name: "Legacy" },
+  { id: "Legacy", name: "Legacy" },
 ]);
 
 function targets(
@@ -71,11 +72,9 @@ function targets(
 }
 
 describe("projectNamesResolver", () => {
-  it("dual-reads project_id and the legacy label, and flags unknown ids", () => {
+  it("resolves first-class project ids and flags unknown ids", () => {
     expect(projects(conv("a", { project_id: "proj_a" }))).toEqual(new Set(["Alpha"]));
-    expect(projects(conv("a", { labels: { omni_project: "Legacy" } }))).toEqual(
-      new Set(["Legacy"]),
-    );
+    expect(projects(conv("a", { project_id: "Legacy", labels: {} }))).toEqual(new Set(["Legacy"]));
     expect(projects(conv("a"))).toEqual(new Set());
     expect(projects(conv("a", { project_id: "proj_new" }))).toBeNull();
   });
