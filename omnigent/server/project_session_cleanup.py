@@ -106,10 +106,14 @@ async def restore_unlaunched_receipt(
     conversation_store: ConversationStore,
     voided: ClearedRunnerReceiptVoid | None,
     admitted: Collection[str],
+    *,
+    bind_refused: bool = False,
 ) -> None:
     """Undo a refused attempt's void unless one of its launches passed admission."""
     if voided is not None and voided.conversation.id not in admitted:
-        await asyncio.to_thread(conversation_store.restore_cleared_runner_receipt, voided)
+        await asyncio.to_thread(
+            conversation_store.restore_cleared_runner_receipt, voided, bind_refused=bind_refused
+        )
 
 
 # This prefix is already protected from client writes by older replicas.

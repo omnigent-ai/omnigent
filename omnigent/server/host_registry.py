@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 from cachetools import TTLCache
 
@@ -69,6 +69,9 @@ from omnigent.server.feature_flags import (
     active_harnesses,
     factory_enabled,
 )
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
 
 _logger = logging.getLogger(__name__)
 
@@ -827,7 +830,11 @@ class HostRegistry:
             tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
         ] = {}
         self.launch_authorizer: (
-            Callable[[str, str, str | None, str | None, bool, str | None], None] | None
+            Callable[
+                [str, str, str | None, str | None, bool, str | None],
+                ClearedRunnerReceiptVoid | None,
+            ]
+            | None
         ) = None
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
@@ -1210,10 +1217,14 @@ class HostRegistry:
         *,
         allow_unbound: bool = False,
         transfer_from_host_id: str | None = None,
-    ) -> None:
-        """Reauthorize immediately before a new runner binding is created."""
+    ) -> ClearedRunnerReceiptVoid | None:
+        """Reauthorize immediately before a new runner binding is created.
+
+        :returns: The receipt void admission wrote; the caller restores it if its bind is refused.
+        """
+        voided = None
         if self.launch_authorizer is not None:
-            await asyncio.to_thread(
+            voided = await asyncio.to_thread(
                 self.launch_authorizer,
                 conn.host_id,
                 session_id,
@@ -1224,6 +1235,7 @@ class HostRegistry:
             )
         if (admitted := _admitted_launch_sessions.get()) is not None:
             admitted.add(session_id)
+        return voided
 
     def send_text(self, conn: HostConnection, data: str) -> None:
         """Enqueue a text frame for sending to the host.

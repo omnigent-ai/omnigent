@@ -211,6 +211,7 @@ from omnigent.server.project_cleanup_walks import (
     descendant_walks,
     require_cleanup_collection_size,
 )
+from omnigent.server.project_session_cleanup import restore_unlaunched_receipt
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -475,6 +476,7 @@ if TYPE_CHECKING:
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.server.runner_session_init import RunnerSessionInitializer
     from omnigent.session_recovery import SessionRecovery
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
 
 
 def _codex_plan_mode_enabled(mode: str) -> bool:
@@ -7813,6 +7815,7 @@ async def _launch_runner_on_host_impl(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     original_project_id: str | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7841,6 +7844,8 @@ async def _launch_runner_on_host_impl(
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
     :param original_project_id: Preserve the launch's filing identity through refreshes.
+    :param request_void: The receipt void of the request that started this launch; a bind
+        refused before any launch frame restores it with the launch's own.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7900,6 +7905,7 @@ async def _launch_runner_on_host_impl(
             recovery=recovery,
             recovery_allowed=recovery_allowed,
             original_project_id=conv.project_id or original_project_id,
+            request_void=request_void,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7968,6 +7974,7 @@ async def _launch_runner_on_host_locked(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     original_project_id: str | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7980,7 +7987,7 @@ async def _launch_runner_on_host_locked(
     if is_move_claim(conv.runner_id) and not replace_move_claim:
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
-    await host_registry.admit_launch(host_conn, conv.id)
+    voided = await host_registry.admit_launch(host_conn, conv.id)
     if recovery is not None and (
         recovery_allowed is None
         or not await asyncio.to_thread(recovery_allowed)
@@ -8022,6 +8029,10 @@ async def _launch_runner_on_host_locked(
             ),
         )
     except ValueError:
+        # Refused before any launch frame, so neither this attempt's void nor its
+        # request's launched anything.
+        for void in (voided, request_void):
+            await restore_unlaunched_receipt(conversation_store, void, (), bind_refused=True)
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="session_binding_changed",

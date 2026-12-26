@@ -90,7 +90,10 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
-from omnigent.server.project_session_cleanup import runner_binding_options
+from omnigent.server.project_session_cleanup import (
+    restore_unlaunched_receipt,
+    runner_binding_options,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1541,7 +1544,7 @@ def create_hosts_router(
                 getattr(request.app.state, "factory", None), target.conv
             )
             try:
-                await host_registry.admit_launch(
+                voided = await host_registry.admit_launch(
                     conn,
                     body.session_id,
                     allow_unbound=True,
@@ -1558,6 +1561,8 @@ def create_hosts_router(
                 **binding_options,
             )
             if not bound:
+                # Refused before any launch frame, so this attempt's void launched nothing.
+                await restore_unlaunched_receipt(conversation_store, voided, (), bind_refused=True)
                 await _rollback_worktree()
                 raise HTTPException(
                     status_code=400,
@@ -1622,6 +1627,9 @@ def create_hosts_router(
                             **binding_options,
                         )
                     except ValueError as exc:
+                        await restore_unlaunched_receipt(
+                            conversation_store, voided, (), bind_refused=True
+                        )
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
                 else:
                     await asyncio.to_thread(

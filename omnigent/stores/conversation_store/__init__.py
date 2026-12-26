@@ -2772,9 +2772,15 @@ class ConversationStore(ABC):
             raise NotImplementedError
         return None
 
-    def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
-        """Withdraw a refused attempt's token; ``True`` once the receipt is live again."""
-        del voided
+    def restore_cleared_runner_receipt(
+        self, voided: ClearedRunnerReceiptVoid, *, bind_refused: bool = False
+    ) -> bool:
+        """Withdraw a refused attempt's token; ``True`` once the receipt is live again.
+
+        :param bind_refused: The attempt's bind was refused before any launch frame, so
+            the restore also applies once cleanup archived or unfiled the session.
+        """
+        del voided, bind_refused
         return False
 
     @abstractmethod

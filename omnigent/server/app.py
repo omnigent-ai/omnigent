@@ -255,6 +255,7 @@ from omnigent.stores import (
 )
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
+    ClearedRunnerReceiptVoid,
     ConversationNotFoundError,
     SessionActivity,
     SessionConnectivity,
@@ -4023,8 +4024,8 @@ def create_app(
         transfer_from_host_id: str | None,
         *,
         require_host: Callable[[], None] | None = None,
-    ) -> None:
-        """Authorize the launch and validate its host against the saved agent."""
+    ) -> ClearedRunnerReceiptVoid | None:
+        """Authorize the launch and validate its host; returns its receipt void, if any."""
         if host_store is not None:
             host_store.admit_launch(
                 host_id,
@@ -4050,11 +4051,12 @@ def create_app(
         if require_host is not None:
             require_host()
         # Voided last, so a refused admission leaves the receipt untouched.
-        if conv is not None:
-            try:
-                conversation_store.invalidate_cleared_runner_receipt(conv)
-            except ValueError as exc:
-                raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
+        if conv is None:
+            return None
+        try:
+            return conversation_store.invalidate_cleared_runner_receipt(conv)
+        except ValueError as exc:
+            raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
 
     host_registry.launch_authorizer = _admit_host_launch
     app.state.agent_store = agent_store
@@ -4452,7 +4454,7 @@ def create_app(
             generation: str | None,
             allow_unbound: bool = False,
             transfer_from_host_id: str | None = None,
-        ) -> None:
+        ) -> ClearedRunnerReceiptVoid | None:
             def require_profiled_host() -> None:
                 host = host_store.get_host(host_id)
                 sandbox_profiles.require_session_host(
@@ -4464,7 +4466,7 @@ def create_app(
                     host=host,
                 )
 
-            _admit_host_launch(
+            return _admit_host_launch(
                 host_id,
                 session_id,
                 owner,

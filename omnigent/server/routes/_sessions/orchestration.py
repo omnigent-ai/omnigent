@@ -7691,6 +7691,7 @@ async def _maybe_relaunch_managed_sandbox(
                     host_store=host_store,
                     app_state=app_state,
                     provider=host.sandbox_provider,
+                    voided=voided,
                     keyed_wake=keyed_wake,
                     # A wake no request started skips a running sandbox whose host is live
                     # elsewhere, unless the row may read online only through a tunnel this
@@ -7759,6 +7760,7 @@ async def _maybe_relaunch_managed_sandbox(
                     host_store=host_store,
                     app_state=app_state,
                     provider=host.sandbox_provider,
+                    voided=voided,
                     keyed_wake=(
                         _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
                     ),
@@ -8732,6 +8734,7 @@ def _kick_managed_wake(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8752,6 +8755,7 @@ def _kick_managed_wake(
         provider=provider,
         keyed_wake=keyed_wake,
         skip_if_running=skip_if_running,
+        voided=voided,
     )
 
 
@@ -8767,6 +8771,7 @@ def _kick_managed_wake_impl(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8791,6 +8796,7 @@ def _kick_managed_wake_impl(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
+    :param voided: The kicking request's receipt void, handed to the wake's runner launch.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8828,8 +8834,11 @@ def _kick_managed_wake_impl(
             skip_if_running=skip_if_running,
             # Factory's stale-launch check needs the filing the wake started from.
             original_project_id=(
-                conv.project_id if factory is not None and factory.may_be_enabled() else None
+                conv.project_id
+                if conv.project_id is not None and factory is not None and factory.may_be_enabled()
+                else None
             ),
+            voided=voided,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8852,6 +8861,7 @@ async def _run_managed_wake(
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
     original_project_id: str | None = None,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8891,6 +8901,8 @@ async def _run_managed_wake(
         host is live elsewhere (see :func:`resume_managed_host`).
     :param original_project_id: The project the session was filed in when the wake was
         kicked, kept through the launch's re-read; ``None`` while Factory is off.
+    :param voided: The kicking request's receipt void; a launch bind refused before any
+        frame restores it, since nothing launched.
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -9063,6 +9075,7 @@ async def _run_managed_wake(
                 host_registry,
                 host_conn,
                 **({"original_project_id": original_project_id} if original_project_id else {}),
+                **({"request_void": voided} if voided is not None else {}),
             )
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"

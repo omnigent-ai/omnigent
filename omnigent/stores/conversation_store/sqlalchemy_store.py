@@ -9109,12 +9109,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise ValueError("The session binding or archive state changed; retry the request")
         return ClearedRunnerReceiptVoid(conversation, token, stored)
 
-    def restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
+    def restore_cleared_runner_receipt(
+        self, voided: ClearedRunnerReceiptVoid, *, bind_refused: bool = False
+    ) -> bool:
         enabled = self.cleared_runner_receipts_enabled
         if enabled is None or not enabled(voided.conversation):
             return False
         try:
-            return self._restore_cleared_runner_receipt(voided)
+            return self._restore_cleared_runner_receipt(voided, bind_refused=bind_refused)
         except Exception:
             _logger.warning(
                 "Could not restore cleared-runner receipt for session %s",
@@ -9123,8 +9125,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return False
 
-    def _restore_cleared_runner_receipt(self, voided: ClearedRunnerReceiptVoid) -> bool:
+    def _restore_cleared_runner_receipt(
+        self, voided: ClearedRunnerReceiptVoid, *, bind_refused: bool = False
+    ) -> bool:
         expected = voided.conversation
+        # A refused bind launched nothing, so an archive or unfile since keeps the claim.
+        projects = (expected.project_id, None) if bind_refused else (expected.project_id,)
 
         def write(metadata: Session) -> bool:
             meta = metadata.get(
@@ -9132,19 +9138,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 (current_workspace_id(), expected.id),
                 with_for_update=True,
             )
-            # A bind, move or unfile since the void voids any claim the receipt made.
-            if meta is None or (
-                meta.host_id,
-                meta.runner_id,
-                meta.project_id,
-                meta.workspace,
-                meta.git_branch,
-            ) != (
-                expected.host_id,
-                None,
-                expected.project_id,
-                expected.workspace,
-                expected.git_branch,
+            # Any bind or move since the void voids the claim the receipt made.
+            if (
+                meta is None
+                or meta.project_id not in projects
+                or (meta.host_id, meta.runner_id, meta.workspace, meta.git_branch)
+                != (expected.host_id, None, expected.workspace, expected.git_branch)
             ):
                 return False
             with self._profile_label_session(
@@ -9153,7 +9152,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row = labels.get(
                     SqlConversation, (current_workspace_id(), expected.id), with_for_update=True
                 )
-                if row is None or row.archived:
+                if row is None or (row.archived and not bind_refused):
                     return False
                 pending, live = voided_receipt_claims(
                     _fetch_labels(
@@ -9745,7 +9744,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         except ValueError:
             # Refused under the row locks before binding, so no launch used this void.
             if own_void is not None:
-                self.restore_cleared_runner_receipt(own_void)
+                self.restore_cleared_runner_receipt(own_void, bind_refused=True)
             raise
         with self._conv_session("replace_runner_id") as ap_sess:
             ap_row = ap_sess.get(SqlConversation, (current_workspace_id(), conversation_id))

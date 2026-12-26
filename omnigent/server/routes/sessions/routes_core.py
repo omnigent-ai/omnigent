@@ -178,6 +178,7 @@ from omnigent.server.project_session_cleanup import (
     project_cleanup_available,
     project_fence_options,
     project_requires_session_cleanup,
+    restore_unlaunched_receipt,
     runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -2073,7 +2074,7 @@ def register_core_routes(
         binding_options = await runner_binding_options(
             getattr(request.app.state, "factory", None), target.conv
         )
-        await host_registry.admit_launch(conn, session_id)
+        voided = await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
@@ -2084,6 +2085,8 @@ def register_core_routes(
             **binding_options,
         )
         if not bound:
+            # Refused before any launch frame, so this attempt's void launched nothing.
+            await restore_unlaunched_receipt(conversation_store, voided, (), bind_refused=True)
             raise OmnigentError(
                 f"Session {session_id!r} already has a runner bound",
                 code=ErrorCode.CONFLICT,

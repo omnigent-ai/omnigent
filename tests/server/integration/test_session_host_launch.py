@@ -37,6 +37,7 @@ from fastapi import FastAPI
 from omnigent.cli_invocation import cli_invocation
 from omnigent.entities import Conversation, MessageData, NewConversationItem
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.connect import HostProcess
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -66,6 +67,7 @@ from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.scheduled_context import scheduled_run_scope
 from omnigent.server.app import create_app
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection
 from omnigent.server.routes._host_launch import (
@@ -89,6 +91,7 @@ from tests.server.helpers import websocket_scope as _websocket_scope
 pytestmark = pytest.mark.asyncio
 
 _HOST_ID = "c2d81b1a6812ae1cf32221c5a2a70ba0"
+_WAKE_HOST_ID = "5f0c3e9a7b2d4c6e8a1b3d5f7092e4c6"
 _WORKSPACE = "/work/repo"
 _RUNNER_NOT_AVAILABLE = (
     "The runner for this session is not available — it may have failed to start. "
@@ -551,6 +554,11 @@ async def _answer_runner_status_then_wait_for_launch(
         "host-archived",
         "host-admission-archived",
         "inline-admission-archived",
+        "inline-cleanup-race",
+        "host-cleanup-race",
+        "relaunch-cleanup-race",
+        "wake-cleanup-race",
+        "host-unfile-race",
         "inline-flip",
         "host-flip",
         "receipt-write-failed",
@@ -572,6 +580,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
     tmp_path: Path,
     binding: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The same live host receives evidence-enabled launches only while Factory is on."""
     factory_on = False
@@ -580,6 +589,33 @@ async def test_inline_launch_binds_runner_and_returns_host(
         db_uri, f"sqlite:///{tmp_path / 'history.db'}" if split else None
     )
     binding = binding.removeprefix("split-")
+    wake = binding.startswith("wake-")
+    woken: list[ApplicationCommunicator] = []
+    options: dict[str, Any] = {}
+    if wake:
+        from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+        from tests.server.helpers import FakeSandboxLauncher
+
+        loop = asyncio.get_running_loop()
+
+        def reconnect(invocation: Any) -> None:
+            # The resumed sandbox's host dials back over the real tunnel.
+            connected = _connect_host(app, invocation.host_id, name=invocation.host_name)
+            woken.append(asyncio.run_coroutine_threadsafe(connected, loop).result(budget(10)))
+
+        launcher = FakeSandboxLauncher(on_host_start=reconnect, can_resume=True)
+        options["sandbox_config"] = ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://managed.example.test",
+                launcher_factory=lambda: launcher,
+                token_ttl_s=3600,
+                provider=launcher.provider,
+            )
+        )
+        # The refused bind leaves no runner to wait for.
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.2
+        )
 
     class LiveFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
@@ -598,6 +634,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
         feature_flags=LiveFlags(),
         project_store=projects,
         conversation_store=store,
+        **options,
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -730,10 +767,20 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 await comm.wait()
                 return
             if not binding.startswith("inline-"):
+                if wake:
+                    app.state.host_store.register_managed_host(
+                        host_id=_WAKE_HOST_ID,
+                        name="dormant",
+                        user_id=RESERVED_USER_LOCAL,
+                        token="tok-dormant",
+                        provider=launcher.provider,
+                        sandbox_id="sb-dormant",
+                        token_expires_at=2**31 - 1,
+                    )
                 created = store.create_conversation(
                     agent_id=agent["id"],
                     project_id=project_id,
-                    host_id=_HOST_ID,
+                    host_id=_WAKE_HOST_ID if wake else _HOST_ID,
                     workspace=_WORKSPACE,
                 )
                 assert has_cleared_runner_receipt(created) is factory_on
@@ -992,6 +1039,113 @@ async def test_inline_launch_binds_runner_and_returns_host(
                         await responder
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
+                return
+            if binding.endswith(("-cleanup-race", "-unfile-race")):
+                from omnigent.server.routes.sessions import _launch_runner_on_host
+
+                loop = asyncio.get_running_loop()
+                unfile = binding.endswith("-unfile-race")
+                prepared, voided = threading.Event(), threading.Event()
+                cleanups: list[Any] = []
+
+                def detach() -> Any:
+                    return asyncio.run_coroutine_threadsafe(
+                        client.patch(
+                            f"/v1/sessions/{created.id}", json={"archived": True, "project_id": ""}
+                        )
+                        if unfile
+                        else client.post(f"/v1/projects/{project_id}/sessions:cleanup"),
+                        loop,
+                    )
+
+                def cleanup_across_launch(_connection, _cursor, _statement, *_args):
+                    operation = current_query_name() or ""
+                    first = "change_cleared_runner_receipt" if wake else "admit_runner_launch"
+                    if not cleanups and not unfile and operation.endswith(first):
+                        # Cleanup passes preflight on the live receipt, then waits to archive.
+                        cleanups.append(detach())
+                        assert prepared.wait(budget(10))
+                    elif operation.endswith("archive_project_member") and not prepared.is_set():
+                        prepared.set()
+                        assert voided.wait(budget(10))
+                    elif (
+                        (prepared.is_set() or unfile)
+                        and not voided.is_set()
+                        and operation.endswith(("set_runner_id", "replace_runner_id"))
+                    ):
+                        # Admission's void has committed; the session leaves before the bind.
+                        voided.set()
+                        if unfile:
+                            cleanups.append(detach())
+                        cleanups[0].result(timeout=budget(30))
+
+                responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+                sa.event.listen(store._engine, "before_cursor_execute", cleanup_across_launch)
+                try:
+                    if wake:
+                        from omnigent.server.routes import sessions as sessions_module
+
+                        # The wake voids the receipt, resumes the host, then launches on it.
+                        with pytest.raises(OmnigentError) as refused:
+                            await sessions_module._maybe_relaunch_managed_sandbox(
+                                session_id=created.id,
+                                conv=store.get_conversation(created.id),
+                                app_state=app.state,
+                                conversation_store=store,
+                            )
+                        outcome: object = refused.value.code
+                        (host_tunnel,) = woken
+                        assert not await _expect_no_launch(host_tunnel, budget_s=0.2)
+                    elif binding.startswith("relaunch-"):
+                        registry = app.state.host_registry
+                        attempt = await _launch_runner_on_host(
+                            created, store, registry, registry.get(_HOST_ID)
+                        )
+                        outcome = attempt.error_code
+                    else:
+                        url, body = (
+                            (f"/v1/hosts/{_HOST_ID}/runners", {"session_id": created.id})
+                            if binding.startswith("host-")
+                            else ("/v1/sessions", {"agent_id": agent["id"], "host_id": _HOST_ID})
+                        )
+                        if binding.startswith("inline-"):
+                            body["project_id"] = project_id
+                        body["workspace"] = _WORKSPACE
+                        outcome = (await client.post(url, json=body)).status_code
+                    expected = {
+                        "inline": 409,
+                        "host": 400,
+                        "relaunch": "session_binding_changed",
+                        "wake": ErrorCode.RUNNER_UNAVAILABLE,
+                    }
+                    assert outcome == expected[binding.split("-")[0]]
+                    assert voided.is_set()
+                    assert cleanups[0].result().status_code == (200 if unfile else 409)
+                    if unfile:
+                        session_id = created.id
+                    else:
+                        (session_id,) = store.list_project_conversation_ids_page(project_id)
+                    current = store.get_conversation(session_id)
+                    assert current.archived and current.runner_id is None
+                    assert current.project_id == (None if unfile else project_id)
+                    # No launch frame went out, so the refused bind put the live receipt back.
+                    assert has_cleared_runner_receipt(current) and not responder.done()
+                    cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                    assert cleaned.status_code == 200, cleaned.text
+                    deleted = await client.delete(
+                        f"/v1/projects/{project_id}", params={"require_session_cleanup": "true"}
+                    )
+                    assert deleted.status_code == 200, deleted.text
+                finally:
+                    sa.event.remove(store._engine, "before_cursor_execute", cleanup_across_launch)
+                    responder.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await responder
+                    # The no-launch check's receive timeout already ends the woken tunnel.
+                    for tunnel in (comm, *woken):
+                        if not tunnel.future.done():
+                            await tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+                            await tunnel.wait()
                 return
             loop = asyncio.get_running_loop()
             raced = False
