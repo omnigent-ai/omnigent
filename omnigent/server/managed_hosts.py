@@ -214,6 +214,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from functools import partial
@@ -820,6 +821,52 @@ def unattended_relaunch_backoff_s(failures: int) -> float:
     return float(
         min(UNATTENDED_RELAUNCH_BACKOFF_BASE_S * 2**exponent, UNATTENDED_RELAUNCH_BACKOFF_CAP_S)
     )
+
+
+@dataclass
+class FiringHostRow:
+    """The host row a timer firing read to choose its route, reusable until a wake starts."""
+
+    host_id: str | None
+    host: Any
+    valid: bool = True
+
+
+_FIRING_HOST_ROW: ContextVar[FiringHostRow | None] = ContextVar("firing_host_row", default=None)
+
+
+@contextmanager
+def firing_host_row_scope(host_id: str | None, host: Any) -> Iterator[None]:
+    """Let the firing's wake decisions reuse *host*, the row its route read, until a wake starts.
+
+    A ``None`` *host* sets nothing, so those reads stay fresh.
+    """
+    if host is None:
+        yield
+        return
+    token = _FIRING_HOST_ROW.set(FiringHostRow(host_id, host))
+    try:
+        yield
+    finally:
+        _FIRING_HOST_ROW.reset(token)
+
+
+def end_firing_host_row_reuse() -> None:
+    """Stop reusing the firing's routed host row; call before a wake or relaunch starts."""
+    routed = _FIRING_HOST_ROW.get()
+    if routed is not None:
+        routed.valid = False
+
+
+async def read_host_row(host_store: Any, host_id: str) -> Any:
+    """Read a host row, or reuse the row this firing's route read for *host_id*.
+
+    Outside a timer firing, and once its wake has started, this reads the store.
+    """
+    routed = _FIRING_HOST_ROW.get()
+    if routed is not None and routed.valid and routed.host_id == host_id:
+        return routed.host
+    return await asyncio.to_thread(host_store.get_host, host_id)
 
 
 class ManagedLaunchTracker:

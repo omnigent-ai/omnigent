@@ -3651,6 +3651,76 @@ async def test_a_live_unkeyed_sandboxs_timer_fires_where_its_tunnel_is(
     assert handed_back.next_run_at - claimed.task.next_run_at in range(delay, delay + 3)
 
 
+async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_the_wake(
+    store, monkeypatch
+) -> None:
+    """The route and the first wake decision share one host-row read, through the real dispatch."""
+    import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server import managed_hosts
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    session = _timer_session(host_id=_SANDBOX_HOST_ID, labels={})
+    session.inference_snapshot = None
+    sessions = _ExistingConversationStore(session)
+    from tests.server.helpers import FakeSandboxLauncher
+
+    launcher = FakeSandboxLauncher(can_resume=True)
+    sandbox_config = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://test.example.com",
+            launcher_factory=lambda: launcher,
+            token_ttl_s=3600,
+            provider="modal",
+        )
+    )
+    hosts = FakeHostStore(
+        {
+            _SANDBOX_HOST_ID: _FakeHost(
+                _SANDBOX_HOST_ID, "local", sandbox_provider="modal", sandbox_id="sandbox-1"
+            )
+        }
+    )
+    # No tunnel: the sandbox is offline, so there is none to register.
+    registry = None
+    tracker = ManagedLaunchTracker()
+    resumed: list[str] = []
+
+    async def refuse_resume(host_id: str, *_: Any, **__: Any) -> None:
+        # The provider boundary: the wake starts, and the provider refuses it.
+        resumed.append(host_id)
+        raise RuntimeError("provider refused the resume")
+
+    monkeypatch.setattr(managed_hosts, "resume_managed_host", refuse_resume)
+    from omnigent.server.routes import sessions as session_routes
+
+    # The input policies need a running runtime; none applies to this wake.
+    monkeypatch.setattr(session_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    app_state = SimpleNamespace(
+        host_store=hosts,
+        host_registry=registry,
+        tunnel_registry=None,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+        agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
+        sandbox_profiles=None,
+    )
+    deps = _timer_deps(
+        store,
+        conversation_store=sessions,
+        host_store=hosts,
+        host_registry=registry,
+        sandbox_config=sandbox_config,
+        managed_launches=tracker,
+        app_state=app_state,
+    )
+    # No launch_dispatch: the real reuse dispatch runs the wake ladder.
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+    assert resumed == [_SANDBOX_HOST_ID]
+    assert hosts.reads == 1
+
+
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
 async def test_a_cancel_stops_a_timer_firing_handed_to_another_host(
     store, caplog, cancelled
