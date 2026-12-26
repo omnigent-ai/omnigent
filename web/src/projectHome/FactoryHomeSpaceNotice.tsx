@@ -13,6 +13,8 @@ import {
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 import type { Space } from "@/spaces/api/spaceApi";
+import { useSpaces } from "@/spaces/ui/spaceQueries";
+import { homeSpaceCandidates } from "./FactoryHomeSpaceDialog";
 
 /** A conflict over the Home space names the current one; other 409s are shown inline. */
 function homeSpaceTaken(error: unknown): boolean {
@@ -59,12 +61,14 @@ export function FactoryHomeSpaceNotice({
     onSuccess: showSettings,
   });
   const busy = save.isPending || dismiss.isPending;
+  // The picker's list, read only while the notice shows; it offers another only if one exists.
+  const others = homeSpaceCandidates(useSpaces().data).some((other) => other.id !== space.id);
   return (
     <div className="mx-4 mb-3">
       <Alert
         role="note"
         aria-label="Home space"
-        className="flex flex-wrap items-center gap-3 *:[svg]:translate-y-0"
+        className="flex flex-wrap items-center gap-3 border-warning/50 bg-warning/10 *:[svg]:translate-y-0 *:[svg]:text-[#8f5c0a] dark:*:[svg]:text-warning"
       >
         <HouseIcon aria-hidden className="size-4 shrink-0" />
         <AlertDescription className="min-w-0 flex-1 font-medium text-foreground">
@@ -74,9 +78,11 @@ export function FactoryHomeSpaceNotice({
           {save.isPending && <Spinner className="size-4" aria-label="Saving Home space" />}
           Set as Home
         </Button>
-        <Button variant="outline" size="sm" disabled={busy} onClick={onChoose}>
-          Choose…
-        </Button>
+        {others && (
+          <Button variant="outline" size="sm" disabled={busy} onClick={onChoose}>
+            Choose another
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="icon-sm"

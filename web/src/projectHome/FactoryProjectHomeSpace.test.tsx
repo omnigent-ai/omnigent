@@ -376,6 +376,7 @@ describe("Factory Home Space", () => {
     const spaceReads = (server: ReturnType<typeof stubServer>) =>
       server.requests.filter((r) => r.method === "GET" && r.path.startsWith("/v1/spaces"));
     const SUGGESTED = `/v1/spaces/overview_1`;
+    const LIST = "/v1/spaces";
 
     it.each([
       { scenario: "suggested", shown: true, read: true },
@@ -401,15 +402,15 @@ describe("Factory Home Space", () => {
         const { client } = renderWithProviders(board(), { spaces: scenario !== "spaces off" });
         await screen.findByTestId("factory-ticket-board");
         await settleQueries(client);
-        // At most one lookup of the suggested Space, and never the Space list.
-        expect(spaceReads(server).map((r) => r.path)).toEqual(read ? [SUGGESTED] : []);
+        // One lookup of the suggested Space, then the picker's list once the notice shows.
+        expect(spaceReads(server).map((r) => r.path)).toEqual(read ? [SUGGESTED, LIST] : []);
         if (shown) {
           const notice = await screen.findByRole("note", { name: "Home space" });
           expect(notice).toHaveTextContent(
             "Project Overview is ready for this project's Home tab.",
           );
-          // Choose… opens the existing picker.
-          fireEvent.click(within(notice).getByRole("button", { name: "Choose…" }));
+          // Choose another opens the existing picker.
+          fireEvent.click(within(notice).getByRole("button", { name: "Choose another" }));
           const dialog = await screen.findByTestId("factory-home-space-dialog");
           expect(await within(dialog).findAllByRole("radio")).toHaveLength(2);
           expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
@@ -502,6 +503,23 @@ describe("Factory Home Space", () => {
       expect(server.homeSpaceId).toBe("ops_2");
     });
 
+    it("offers Choose another only when the picker has another Space", async () => {
+      stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+        spaces: [
+          makeSpace("overview_1", "Project Overview"),
+          makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
+        ],
+      });
+      const { client } = renderWithProviders(board());
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      await settleQueries(client);
+      expect(within(notice).getByRole("button", { name: "Set as Home" })).toBeInTheDocument();
+      expect(within(notice).queryByRole("button", { name: /Choose/ })).not.toBeInTheDocument();
+    });
+
     it("hides the notice when a refetch finds the suggested Space gone", async () => {
       const server = stubServer({
         homeSpaceId: null,
@@ -515,7 +533,7 @@ describe("Factory Home Space", () => {
       await waitFor(() =>
         expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
       );
-      expect(spaceReads(server).map((r) => r.path)).toEqual([SUGGESTED, SUGGESTED]);
+      expect(spaceReads(server).filter((r) => r.path === SUGGESTED)).toHaveLength(2);
     });
 
     it.each([

@@ -151,11 +151,12 @@ While no Home space is linked and the Lead has recorded a suggested Home Space
 board lanes when Spaces and the Factory beta are on, once neither the mandate notice nor the team
 setup prompt shows and the roster shows setup done with none queued or sent from this page, if
 the Space still exists, is theirs and isn't a template.
-It offers **Set as Home** (sends `require_no_home_space`, so it links only if Home is still empty;
-servers from before this check refuse it and nothing is linked) and **Choose…**, which opens the same picker. **✕** saves
+It is highlighted like the mandate notice and offers **Set as Home** (sends `require_no_home_space`, so it links only if Home is still empty;
+servers from before this check refuse it and nothing is linked) and, when the picker has another
+non-template Space, **Choose another**, which opens the same picker. **✕** saves
 `home_space_suggestion_dismissed` on the project, which can't be cleared, so no later suggestion
-shows; the ⋯ menu still links one. The board reads one Space for it and no Space list, and hides the notice once that read finds
-the Space gone; older servers send no suggestion.
+shows; the ⋯ menu still links one. The board reads the suggested Space, and once the notice shows, the picker's own Space list; it
+hides the notice once the Space read finds it gone; older servers send no suggestion.
 Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
