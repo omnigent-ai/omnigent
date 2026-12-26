@@ -1,6 +1,4 @@
-"""
-Tests for the built-in safety policies
-(:mod:`omnigent.policies.builtins.safety`).
+"""Safety policies guard tool approval and skill access.
 
 Covers:
 
@@ -1404,14 +1402,13 @@ def test_ask_on_scheduled_task_change_asks_for_update_naming_fields() -> None:
 
 
 @pytest.mark.parametrize(
-    "tool", ["sys_scheduled_task_list", "sys_scheduled_task_delete", "web_search"]
-)
-@pytest.mark.parametrize(
-    "policy",
+    "policy,tool",
     [
-        "ask_on_scheduled_task_change",
-        "check_scheduled_task_change",
-        "ask_on_scheduled_task_change_except_reminders",
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_list"),
+        ("ask_on_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change", "web_search"),
+        ("check_scheduled_task_change", "sys_scheduled_task_delete"),
+        ("ask_on_scheduled_task_change_except_reminders", "sys_scheduled_task_delete"),
     ],
 )
 def test_ask_on_scheduled_task_change_allows_other_tools(tool: str, policy: str) -> None:

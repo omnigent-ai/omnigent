@@ -237,6 +237,12 @@ export interface ServerInfo {
   /** Public permission ceiling; older servers support Read only. */
   public_sharing_max_level?: "read" | "edit";
   /**
+   * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
+   * the Share modal's "Commenter" option; the server rejects the grant when
+   * off. Fails closed to ``false`` — a missing field means an older server.
+   */
+  comment_sharing_enabled: boolean;
+  /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
    * footer. ``null`` only when the probe failed (the OFF sentinel) — a
@@ -505,6 +511,12 @@ export interface ServerInfo {
    */
   inbox_mark_all_read?: boolean;
   /**
+   * The same batch call takes ``dismiss: true`` and closes open (unread or
+   * read) items with the ``not_now`` resolution, atomically open-only; absent
+   * on older servers (off).
+   */
+  inbox_dismiss_all?: boolean;
+  /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
    */
@@ -677,6 +689,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sharing_mode: "on",
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
+  comment_sharing_enabled: false,
   server_version: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
@@ -955,6 +968,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         // Fail open: only an explicit false disables the public toggle.
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        comment_sharing_enabled: data.comment_sharing_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
@@ -1036,6 +1050,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
+        inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,

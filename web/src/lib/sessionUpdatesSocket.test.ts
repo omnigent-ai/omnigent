@@ -307,6 +307,15 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     }
   });
 
+  it("advertises the comment permission level in the socket URL", () => {
+    // Browsers can't set WebSocket headers; without this the server reports
+    // commenters as read in snapshot/changed frames.
+    sessionUpdatesSocket.start();
+    const url = new URL(latestWs().url);
+    expect(url.pathname.endsWith("/v1/sessions/updates")).toBe(true);
+    expect(url.searchParams.get("omnigent_permission_levels")).toBe("comment");
+  });
+
   it("forces a reconnect after the watchdog window of total silence", () => {
     sessionUpdatesSocket.start();
     const ws = latestWs();
@@ -1052,6 +1061,124 @@ describe("sharing the updates socket between tabs", () => {
     const otherHost = await namesFor("csrf=token-one", "host_b");
     expect(otherHost).not.toEqual(first);
   });
+
+  /**
+   * One browser's tabs: a Web Lock has one holder at a time and queues the
+   * rest, and a BroadcastChannel message reaches the browser's other channels
+   * of the same name. Replaces stubBrowser's stand-ins, which never grant.
+   */
+  function shareBrowserBetweenTabs(): void {
+    const held = new Set<string>();
+    const queues = new Map<string, (() => void)[]>();
+    const grantNext = (name: string) => {
+      if (held.has(name)) return;
+      const next = queues.get(name)?.shift();
+      if (next === undefined) return;
+      held.add(name);
+      next();
+    };
+    vi.stubGlobal("navigator", {
+      locks: {
+        request: (name: string, options: { signal?: AbortSignal }, callback: () => unknown) =>
+          new Promise<void>((resolve, reject) => {
+            const run = () => {
+              void Promise.resolve(callback()).then(() => {
+                held.delete(name);
+                grantNext(name);
+                resolve();
+              });
+            };
+            options.signal?.addEventListener("abort", () => {
+              const queue = queues.get(name) ?? [];
+              if (!queue.includes(run)) return;
+              queue.splice(queue.indexOf(run), 1);
+              reject(new DOMException("aborted", "AbortError"));
+            });
+            queues.set(name, [...(queues.get(name) ?? []), run]);
+            grantNext(name);
+          }),
+        query: async () => ({ held: [...held].map((name) => ({ name, mode: "exclusive" })) }),
+      },
+    });
+    type Listener = ((event: { data: unknown }) => void) | null;
+    const channels = new Set<{ name: string; onmessage: Listener }>();
+    vi.stubGlobal(
+      "BroadcastChannel",
+      class {
+        onmessage: Listener = null;
+        readonly name: string;
+        constructor(name: string) {
+          this.name = name;
+          channels.add(this);
+        }
+        postMessage(message: unknown): void {
+          for (const channel of channels) {
+            if (channel !== this && channel.name === this.name) {
+              channel.onmessage?.({ data: structuredClone(message) });
+            }
+          }
+        }
+        close(): void {
+          channels.delete(this);
+        }
+      },
+    );
+  }
+
+  /** A tab still on an older build, whose socket doesn't ask for the comment level. */
+  async function loadOlderTab() {
+    vi.resetModules();
+    const host = await import("./host");
+    host.setOmnigentHostConfig({
+      resolveWebSocketUrl: (path) => {
+        const url = new URL(path, `ws://${window.location.host}`);
+        url.searchParams.delete("omnigent_permission_levels");
+        return url.toString();
+      },
+    });
+    return import("./sessionUpdatesSocket");
+  }
+
+  it.each([
+    ["the tab asking for the comment level leads", ["current", "older"]],
+    ["the older tab leads", ["older", "current"]],
+  ] as const)(
+    "never shares a socket with a tab that doesn't ask for the comment level: %s",
+    async (_case, order) => {
+      stubBrowser(true);
+      shareBrowserBetweenTabs();
+      releaseIdentity();
+      /** Opens a tab on the given build, watching a session of its own. */
+      async function openTab(build: "current" | "older") {
+        const { sessionUpdatesSocket: socket } =
+          build === "current" ? await loadTab() : await loadOlderTab();
+        socket.setWatched([`sess_${build}`]);
+        socket.start();
+        const ws = latestWs();
+        ws.open();
+        await settle();
+        return { build, socket, ws };
+      }
+      // The second tab starts once the first has settled into its group.
+      const tabs = [await openTab(order[0]), await openTab(order[1])];
+
+      // Each tab dialed its own socket, and only the current one asks for the level.
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      for (const { build, socket, ws } of tabs) {
+        const levels = new URL(ws.url).searchParams.get("omnigent_permission_levels");
+        expect(levels).toBe(build === "current" ? "comment" : null);
+        // The other tab's session never reached this socket, which is still this tab's.
+        const other = build === "current" ? "sess_older" : "sess_current";
+        const watched = ws.sent.flatMap(
+          (frame) => (frame as { session_ids?: string[] }).session_ids ?? [],
+        );
+        expect(watched).toContain(`sess_${build}`);
+        expect(watched).not.toContain(other);
+        expect(ws.closeCount).toBe(0);
+        socket.stop();
+      }
+    },
+  );
 });
 
 describe("sessionUpdatesSocket after many opens that never connect", () => {

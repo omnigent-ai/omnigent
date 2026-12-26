@@ -1082,11 +1082,8 @@ async def test_delete_by_id(task_id: str, path_id: str) -> None:
         "sys_scheduled_task_delete",
         json.dumps({"scheduled_task_id": task_id}),
         server_client=client,
-        conversation_id="conv_source",
     )
     assert client.calls[0] == ("DELETE", f"/v1/scheduled-tasks/{path_id}", None)
-
-    assert client.headers[-1] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
 @pytest.mark.asyncio

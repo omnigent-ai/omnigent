@@ -178,12 +178,14 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import log_activity
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
+    level_rank,
     local_single_user_enabled,
 )
 from omnigent.server.background_session_titles import (
@@ -1736,7 +1738,7 @@ def _build_session_list_item(
     assert conv.agent_id is not None
     level = _permission_level_from_grants(user_id, grants, user_is_admin)
     if project_level is not None:
-        level = project_level if level is None else max(level, project_level)
+        level = project_level if level is None else max(level, project_level, key=level_rank)
     owner = _owner_from_grants(grants) if permissions_enabled else None
     # Owner-only, and the public link doesn't count: deployments can make every
     # new session public by default, which would mark every row.
@@ -7099,8 +7101,10 @@ async def _maybe_relaunch_managed_sandbox(
     conversation_store: ConversationStore,
     request: Any = None,
     keyed_wake: bool | None = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
+    held_local_tunnel: bool = False,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7132,9 +7136,17 @@ async def _maybe_relaunch_managed_sandbox(
     :param request: The client request that triggered the wake, or ``None``.
     :param keyed_wake: Whether the woken host routes by its own id, when a caller
         already decided it; ``None`` decides it from *conv* and *request*.
+    :param request_driven: Whether a client request started this wake, when a
+        caller already decided it; ``None`` decides it from *request*. A wake no
+        request started leaves a running sandbox alone while its host is live elsewhere.
+        A request that joins such a wake starts its own, which resumes the sandbox, if
+        that wake left it alone and this replica still has no tunnel to it.
     :param unattended: Whether no user is waiting on this wake, e.g. an
         automation run. Such a caller joins an in-flight launch but does not
         start one while the session's recent failures are backing off.
+    :param held_local_tunnel: Whether the caller found a tunnel to the host on this
+        replica before deciding to wake it. Its heartbeats can keep the row online, so even
+        a wake no request started then resumes a running sandbox.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7198,6 +7210,12 @@ async def _maybe_relaunch_managed_sandbox(
                 app_state=app_state,
                 provider=host.sandbox_provider,
                 keyed_wake=keyed_wake,
+                # A wake no request started skips a running sandbox whose host is live elsewhere,
+                # unless the row may read online only through a tunnel this replica held.
+                skip_if_running=not (
+                    held_local_tunnel
+                    or (isinstance(request, Request) if request_driven is None else request_driven)
+                ),
             )
         else:
             _kick_managed_relaunch(
@@ -7216,6 +7234,40 @@ async def _maybe_relaunch_managed_sandbox(
         await _await_settled_managed_launch(
             launch, conv, conversation_store, timeout_s=launch_wait_s
         )
+    local_host_registry = getattr(app_state, "host_registry", None)
+    if (
+        launch is not None
+        and launch.left_running_host
+        and (isinstance(request, Request) if request_driven is None else request_driven)
+        and local_host_registry is not None
+        and local_host_registry.get(conv.host_id) is None
+    ):
+        # This request joined a wake no request started, which left the running sandbox
+        # alone, and still has no tunnel to it here: start the wake it would have started.
+        with tracker.watch(session_id) as watch:
+            await _raise_if_managed_wake_misses_host_tunnel(
+                conv=conv, host=host, request=request, app_state=app_state
+            )
+            launch = watch.joinable()
+        if launch is None:
+            _kick_managed_wake(
+                session_id=session_id,
+                conv=conv,
+                sandbox_config=sandbox_config,
+                tracker=tracker,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                app_state=app_state,
+                provider=host.sandbox_provider,
+                keyed_wake=(
+                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                ),
+            )
+            launch = tracker.get(session_id)
+        if launch is not None:
+            await _await_settled_managed_launch(
+                launch, conv, conversation_store, timeout_s=launch_wait_s
+            )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -7231,7 +7283,6 @@ async def _maybe_relaunch_managed_sandbox(
     # nothing to re-address — no host binding, no registry wired (single replica,
     # nothing can misroute), the tunnel IS here, or the host is dead everywhere
     # rather than merely elsewhere.
-    local_host_registry = getattr(app_state, "host_registry", None)
     if (
         conv.host_id is not None
         and local_host_registry is not None
@@ -7410,6 +7461,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     app_state: Any,
     conversation_store: ConversationStore,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
 ) -> bool:
@@ -7432,6 +7484,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     :param app_state: ``request.app.state`` — supplies stores and registries.
     :param conversation_store: Store holding the session row.
     :param request: The client request that triggered the wake, or ``None``.
+    :param request_driven: Whether a client request started this wake, when a caller
+        already decided it; see :func:`_maybe_relaunch_managed_sandbox`.
     :param unattended: Whether no user is waiting on the wake; see
         :func:`_maybe_relaunch_managed_sandbox`.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
@@ -7511,8 +7565,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         app_state=app_state,
         conversation_store=conversation_store,
         keyed_wake=_managed_wake_is_keyed(conv, request),
+        request_driven=isinstance(request, Request) if request_driven is None else request_driven,
         unattended=unattended,
         launch_wait_s=launch_wait_s,
+        # A tunnel found above kept the row online, even if its teardown has removed it since.
+        held_local_tunnel=host_conn is not None,
     )
 
 
@@ -7525,6 +7582,7 @@ async def ensure_runner_connected(
     runner_router: RunnerRouter | None,
     raise_host_refusal: bool = False,
     request: Any = None,
+    request_driven: bool | None = None,
     unattended: bool = False,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
@@ -7570,6 +7628,8 @@ async def ensure_runner_connected(
     :param request: The client's HTTP request, or ``None`` for server-internal
         callers. A request's routing key guards any wake (see
         :func:`_raise_if_managed_wake_misses_host_tunnel`).
+    :param request_driven: Whether a client request started any wake, for a caller
+        that has one but passes no *request*; ``None`` decides it from *request*.
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
@@ -7607,6 +7667,7 @@ async def ensure_runner_connected(
         app_state=app_state,
         conversation_store=conversation_store,
         request=request,
+        request_driven=request_driven,
         unattended=unattended,
     ):
         conv = await _reread()
@@ -7709,6 +7770,7 @@ async def ensure_runner_connected(
             app_state=app_state,
             conversation_store=conversation_store,
             request=request,
+            request_driven=request_driven,
             unattended=unattended,
         ):
             conv = await _reread()
@@ -7855,6 +7917,8 @@ async def _recover_side_chat_runner_via_source(
             source_client = await _get_runner_client(source_id, runner_router, conversation=source)
         reuse_existing = source_client is not None
         if not reuse_existing:
+            # Passing *request* would apply its routing key to the source's wake; a client
+            # request still marks the wake request-driven.
             source_client, source = await ensure_runner_connected(
                 session_id=source_id,
                 conv=source,
@@ -7862,6 +7926,7 @@ async def _recover_side_chat_runner_via_source(
                 conversation_store=conversation_store,
                 runner_router=runner_router,
                 raise_host_refusal=raise_host_refusal,
+                request_driven=isinstance(request, Request),
             )
         if source_client is None or source.runner_id is None:
             return None, side_chat
@@ -8122,6 +8187,7 @@ def _kick_managed_wake(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8141,6 +8207,7 @@ def _kick_managed_wake(
         app_state=app_state,
         provider=provider,
         keyed_wake=keyed_wake,
+        skip_if_running=skip_if_running,
     )
 
 
@@ -8155,6 +8222,7 @@ def _kick_managed_wake_impl(
     app_state: Any,
     provider: str | None = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8177,6 +8245,8 @@ def _kick_managed_wake_impl(
         which the seeded launch status names.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8210,6 +8280,7 @@ def _kick_managed_wake_impl(
             agent_id=conv.agent_id,
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
+            skip_if_running=skip_if_running,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8230,6 +8301,7 @@ async def _run_managed_wake(
     agent_id: str | None = None,
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
+    skip_if_running: bool = False,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8265,6 +8337,8 @@ async def _run_managed_wake(
         classifier, or ``None`` to leave it unstamped.
     :param keyed_wake: Whether the woken host routes by its own id (see
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
+    :param skip_if_running: Whether the resume leaves a running sandbox alone while its
+        host is live elsewhere (see :func:`resume_managed_host`).
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -8340,6 +8414,7 @@ async def _run_managed_wake(
                 session_id=session_id,
                 repos=repos,
                 force=True,
+                skip_if_running=skip_if_running,
                 on_stage=_on_stage,
                 agent_name=agent_name,
                 slice_key_enabled=(
@@ -12493,6 +12568,13 @@ async def _relay_runner_stream_once(
     # Wall-clock time when the current turn's response.in_progress arrived,
     # used to compute per-turn latency in TurnEndEvent.
     _turn_start_s: float | None = None
+    # When that turn's first text delta arrived, and how many tool calls it made.
+    _turn_first_token_s: float | None = None
+    _turn_tool_calls = 0
+    # The ended turn's latency, time to first token and tool calls, set at its end.
+    _latency_ms: float | None = None
+    _first_token_ms: float | None = None
+    _tool_calls: int | None = None
     _logger.info(
         "Relay: connecting to runner GET /stream for session=%s",
         session_id,
@@ -12864,6 +12946,8 @@ async def _relay_runner_stream_once(
                     # events so persisted items share one id.
                     if evt_type == "response.in_progress":
                         _turn_start_s = time.monotonic()
+                        _turn_first_token_s = None
+                        _turn_tool_calls = 0
                         pending_subagent_return_id = None
                         resp_obj = event.get("response", {})
                         _rid = resp_obj.get("id")
@@ -12890,6 +12974,12 @@ async def _relay_runner_stream_once(
                                 _session_response_opener_cache[session_id] = (_rid, opener_item_id)
                         _model = resp_obj.get("model")
                         failure_agent_name = _model if isinstance(_model, str) and _model else None
+                    elif (
+                        evt_type == "response.output_text.delta"
+                        and _turn_start_s is not None
+                        and _turn_first_token_s is None
+                    ):
+                        _turn_first_token_s = time.monotonic()
                     # A late tool output keeps the response id of its own call.
                     _persist_rid = conversation_events.item_response_id(event)
 
@@ -13139,9 +13229,16 @@ async def _relay_runner_stream_once(
                             ),
                         )
                         _latency_ms: float | None = None
+                        _first_token_ms: float | None = None
+                        _tool_calls: int | None = None
                         if _turn_start_s is not None:
                             _latency_ms = (time.monotonic() - _turn_start_s) * 1000
+                            _tool_calls = _turn_tool_calls
+                            if _turn_first_token_s is not None:
+                                _first_token_ms = (_turn_first_token_s - _turn_start_s) * 1000
                         _turn_start_s = None
+                        _turn_first_token_s = None
+                        _turn_tool_calls = 0
                         _response = event.get("response")
                         _resp_usage = (
                             _response.get("usage") or {} if isinstance(_response, dict) else {}
@@ -13289,6 +13386,23 @@ async def _relay_runner_stream_once(
                         ):
                             _session_response_opener_cache.pop(session_id, None)
                         conversation_events.response_id = None
+                        log_activity(
+                            "session.turn_ended",
+                            session_id=session_id,
+                            body=event,
+                            response_id=turn_response_id,
+                            latency_ms=_latency_ms,
+                            first_token_ms=_first_token_ms,
+                            tool_calls=_tool_calls,
+                        )
+                    if (
+                        _turn_start_s is not None
+                        and evt_type == "response.output_item.done"
+                        and isinstance(event.get("item"), dict)
+                        and event["item"].get("type") == "function_call"
+                        and event["item"].get("status") == "completed"
+                    ):
+                        _turn_tool_calls += 1
 
                     # Patch the live event's response_id for
                     # function_call_output items whose call_id maps
@@ -15886,6 +16000,7 @@ async def _create_session_from_existing_agent(
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
         validate_create_harness_readiness,
+        validate_sandbox_profile_harness,
     )
 
     runtime_host_id = body.host_id
@@ -15928,6 +16043,7 @@ async def _create_session_from_existing_agent(
         require_spec_keeps_approval(
             approval_spec, "an identity's session", harness_override=selected_harness
         )
+    validate_sandbox_profile_harness(harness=selected_harness, sandbox_profile=sandbox_profile)
     await validate_create_harness_readiness(
         harness=selected_harness,
         host_id=body.host_id,
