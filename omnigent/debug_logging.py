@@ -307,6 +307,11 @@ def current_user_id_scope(user_id: str | None) -> Iterator[None]:
         _user_id_var.reset(token)
 
 
+def request_user_id() -> str | None:
+    """Return the user bound to the current request, without the process-owner fallback."""
+    return _user_id_var.get()
+
+
 def current_user_id() -> str | None:
     """Best-available user attribution the sink stamps when a record has no explicit user_id.
 
