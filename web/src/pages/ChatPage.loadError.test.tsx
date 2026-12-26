@@ -35,6 +35,14 @@ describe("ConversationLoadError", () => {
 
   it.each([
     ["a server error", new ApiError("server restarting", 503, null)],
+    [
+      "a cancelled backing call",
+      new ApiError(
+        "The backing service cancelled the call; please retry.",
+        499,
+        "upstream_cancelled",
+      ),
+    ],
     ["a dropped connection", new TypeError("Failed to fetch")],
   ])("offers to load the session again after %s", (_case, error) => {
     renderError(error);

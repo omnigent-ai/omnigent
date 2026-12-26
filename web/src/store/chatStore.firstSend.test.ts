@@ -665,12 +665,12 @@ describe("chatStore — send (first-send ordering)", () => {
 
     /**
      * Answer the session's next `request` GETs with `statuses` (`"hang"` never
-     * answers), and open its streams on sinks the test writes to. Returns both
-     * requests' GETs.
+     * answers; a bare status has an empty body), and open its streams on sinks
+     * the test writes to. Returns both requests' GETs.
      */
     function failSnapshots(
       id: string,
-      statuses: (number | "hang")[],
+      statuses: (number | "hang" | { status: number; body: unknown })[],
       request: "metadata" | "items" = "metadata",
     ): { gets: Record<"metadata" | "items", string[]>; streams: StreamSink[] } {
       const gets = { metadata: [] as string[], items: [] as string[] };
@@ -696,7 +696,10 @@ describe("chatStore — send (first-send ordering)", () => {
           gets[requested].push(url);
           const status = requested === request ? statuses.shift() : undefined;
           if (status === "hang") return new Promise<Response>(() => {});
-          if (status !== undefined) return mockResponse({}, { ok: false, status });
+          if (typeof status === "number") return mockResponse({}, { ok: false, status });
+          if (status !== undefined) {
+            return mockResponse(status.body, { ok: false, status: status.status });
+          }
         }
         return defaultFetchHandler(input, init);
       });
@@ -711,6 +714,12 @@ describe("chatStore — send (first-send ordering)", () => {
     it.each([
       ["a failed", "metadata", 503, 0],
       ["a failed", "items", 503, 0],
+      [
+        "an upstream-cancelled",
+        "metadata",
+        { status: 499, body: { error: { code: "upstream_cancelled", message: "cancelled" } } },
+        0,
+      ],
       ["an unanswered", "metadata", "hang", SESSION_READ_TIMEOUT_MS],
       ["an unanswered", "items", "hang", SESSION_READ_TIMEOUT_MS],
     ] as const)("retries %s %s request on its own", async (_label, request, answer, waitMs) => {
