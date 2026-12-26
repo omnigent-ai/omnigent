@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -73,7 +74,7 @@ from omnigent.inner.native_attachments import attachment_cache_dir, materialize_
 from omnigent.runner import create_runner_app
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from tests._helpers.native_bridge import isolate_native_bridge_roots
-from tests.runner.conftest import _runner_client
+from tests.runner.conftest import _FakeProcessManager, _runner_client, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
 
 # One resolver per native family — the session_id-keyed dir each harness leaves
@@ -113,6 +114,49 @@ async def client(app: FastAPI) -> AsyncIterator[httpx.AsyncClient]:
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
         yield c
+
+
+async def test_delete_session_releases_pre_handoff_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _ScriptedHarnessClient([])
+    manager = _FakeProcessManager(harness)
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def get_client(conversation_id: str, harness: str, env: Any = None) -> Any:
+        entered.set()
+        await gate.wait()
+        raise AssertionError("stream should remain parked")
+
+    monkeypatch.setattr(manager, "get_client", get_client)
+    app = create_runner_app(process_manager=manager, server_client=NullServerClient())
+    handoffs = inspect.getclosurevars(app.state.begin_turn_slot).nonlocals["_turn_handoff_state"]
+    session_id = f"conv_{uuid.uuid4().hex}"
+    async with _runner_client(app) as client:
+        stream = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/events?stream=true",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "harness": "openai-agents",
+                    "content": [{"type": "input_text", "text": "hello"}],
+                },
+            )
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert handoffs[session_id] == (app.state.turn_bind_epoch[session_id], False)
+            assert app.state.active_turns[session_id] is None
+            response = await client.delete(f"/v1/sessions/{session_id}")
+            assert response.status_code == 200
+            assert session_id not in app.state.turn_bind_epoch
+            assert session_id not in handoffs
+        finally:
+            stream.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await stream
 
 
 async def test_delete_session_removes_native_bridge_dir(
