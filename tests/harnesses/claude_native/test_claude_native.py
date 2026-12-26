@@ -11666,6 +11666,50 @@ def test_claude_transcript_records_preserve_hidden_user_context(
     assert "isMeta" not in user_records[1]
 
 
+def test_claude_transcript_records_keep_shell_commands(tmp_path: Path) -> None:
+    """A cold resume keeps what the user ran with ``!`` and what it printed."""
+    from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
+
+    contents = [
+        "<bash-input>git status --short</bash-input>",
+        "<bash-stdout> M settings.py</bash-stdout><bash-stderr>warning: CRLF</bash-stderr>",
+        "Commit the file shown above",
+    ]
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": f"rec_{index}",
+                    "message": {"role": "user", "content": content},
+                }
+            )
+            + "\n"
+            for index, content in enumerate(contents)
+        ),
+        encoding="utf-8",
+    )
+    _, _, items = read_transcript_items_since(transcript_path, 0, agent_name="claude-native-ui")
+
+    records = claude_native._claude_transcript_records_from_session_items(
+        [{"id": item.source_id, "type": item.item_type, **item.data} for item in items],
+        session_id="conv_test",
+        external_session_id="02857840-6362-408f-b41f-309e396ed7c6",
+        cwd=tmp_path,
+        bridge_dir=tmp_path / "bridge",
+    )
+
+    assert [record["message"] for record in records] == [
+        {"role": "user", "content": content} for content in contents
+    ]
+    assert [record["parentUuid"] for record in records] == [
+        None,
+        records[0]["uuid"],
+        records[1]["uuid"],
+    ]
+
+
 def test_claude_transcript_records_handles_compaction_item() -> None:
     """Compaction items replace prior records with compacted_messages."""
     items: list[dict[str, Any]] = [

@@ -7014,6 +7014,17 @@ def _claude_transcript_record_from_session_item(
         extra["toolUseResult"] = _tool_use_result_for_content(
             output, content_blocks, rehydrated.dropped_oversized_image
         )
+    elif item_type == "terminal_command":
+        # Claude keeps a typed ``!cmd`` and its output as user context in this markup.
+        if item.get("kind") == "input":
+            content = f"<bash-input>{item.get('input') or ''}</bash-input>"
+        else:
+            content = (
+                f"<bash-stdout>{item.get('stdout') or ''}</bash-stdout>"
+                f"<bash-stderr>{item.get('stderr') or ''}</bash-stderr>"
+            )
+        record_type = "user"
+        message = {"role": "user", "content": content}
     else:
         return None
     return {
