@@ -13,7 +13,12 @@
 # alternates.
 set -euo pipefail
 
-DEST="${OMNIGENT_DICTATION_MODEL_ROOT:-$HOME/.omnigent/models/dictation}"
+DATA_DIR="${OMNIGENT_DATA_DIR:-$HOME/.omnigent}"
+# The server expands a literal ~ in OMNIGENT_DATA_DIR, so do the same here.
+case "$DATA_DIR" in
+  "~" | "~/"*) DATA_DIR="$HOME${DATA_DIR#"~"}" ;;
+esac
+DEST="${OMNIGENT_DICTATION_MODEL_ROOT:-$DATA_DIR/models/dictation}"
 ASR_TARBALL="sherpa-onnx-nemotron-speech-streaming-en-0.6b-560ms-int8-2026-04-25"
 PUNCT_TARBALL="sherpa-onnx-online-punct-en-2024-08-06"
 ASR_GH="https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models"

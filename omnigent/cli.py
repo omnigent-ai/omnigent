@@ -765,7 +765,17 @@ _ConfigValue: TypeAlias = (
     str | int | float | bool | list["_ConfigValue"] | dict[str, "_ConfigValue"] | None
 )
 
-_GLOBAL_AGENTS_DIR: Path = Path.home() / ".omnigent" / "agents"
+
+def _global_agents_dir() -> Path:
+    """Return the user-level agents directory.
+
+    Honors ``OMNIGENT_DATA_DIR`` at call time; else ``~/.omnigent/agents``.
+
+    :returns: The user-level agents directory path.
+    """
+    return data_dir() / "agents"
+
+
 _INTERNAL_BETA_DEFAULT_AGENT_NAME: str = "databricks_coding_agent.yaml"
 _INTERNAL_BETA_BUNDLED_AGENTS: tuple[str, ...] = (
     "databricks_coding_agent.yaml",
@@ -1296,7 +1306,7 @@ def _materialize_bundled_example(name: str) -> Path:
         ``"databricks_coding_agent.yaml"``).
     :returns: Absolute path to the materialized agent YAML.
     """
-    agent_path = _GLOBAL_AGENTS_DIR / name
+    agent_path = _global_agents_dir() / name
     if agent_path.exists():
         return agent_path
 
