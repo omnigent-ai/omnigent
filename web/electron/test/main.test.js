@@ -3115,7 +3115,11 @@ describe("managed server preference wiring", () => {
   it("preserves a managed path while still expanding bare workspace roots", () => {
     assert.match(
       liveCode,
-      /function resolveConnectTarget\(url, options\)[\s\S]{0,160}expandDatabricksWorkspaceUrl\(managedTarget \?\? normalizeUrl\(url\), options\)/,
+      /function connectBaseUrl\(url\)[\s\S]{0,160}managedServerUrls\(\)\.find\(\(candidate\) => candidate === url\) \?\? normalizeUrl\(url\)/,
+    );
+    assert.match(
+      liveCode,
+      /function resolveConnectTarget\(url, options\)[\s\S]{0,160}expandDatabricksWorkspaceUrl\(connectBaseUrl\(url\), options\)/,
     );
     assert.match(
       liveCode,
@@ -5757,7 +5761,7 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
     assert.deepEqual(h.calls.loadFile, []);
   });
 
-  it("reopens the mounted page after a Cancel, then Connect while offline", async (t) => {
+  it("reopens the failed page under its mount after a Cancel, then Connect while offline", async (t) => {
     let online = false;
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => {
@@ -5791,7 +5795,7 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
     assert.equal(h.overlay.hint, "Check your network connection.");
     online = true;
     await until(() => h.calls.loadURL.length === 1, "the reconnect");
-    assert.deepEqual(h.calls.loadURL, [[workspace]]);
+    assert.deepEqual(h.calls.loadURL, [[page]]);
     assert.equal(h.overlay.hint, null);
   });
 
@@ -5966,21 +5970,54 @@ describe("Databricks reconnect overlay (src/main.js)", () => {
     });
   }
 
-  it("does not retry credential failures", async (t) => {
-    const h = browserHarness(t, [25], {
-      ensureSession: async () => {
-        throw Object.assign(new Error("expired with no refresh token"), {
-          errorCode: "NO_REFRESH_TOKEN",
-        });
+  // The stored sign-in can't renew silently; Connect signs in again in the browser.
+  function expiredSignIn() {
+    const network = createWorkspaceNetwork(origin, {
+      oauth: {
+        getValidStoredToken: async () => {
+          throw Object.assign(new Error("expired with no refresh token"), {
+            errorCode: "NO_REFRESH_TOKEN",
+          });
+        },
+        runInteractiveLogin: async () => {
+          network.browserSignIns++;
+          return { tokens: { access_token: "token" }, issuerOrigin: origin };
+        },
       },
     });
-    await assert.rejects(h.api.loadServerUrl(h.win, workspace));
+    return network;
+  }
+
+  it("does not retry credential failures, then Connect reopens the page", async (t) => {
+    const network = expiredSignIn();
+    const h = browserHarness(t, [25], { network });
+    h.api.registerIpc();
+    await assert.rejects(h.api.loadServerUrl(h.win, workspace, undefined, { loadUrl: page }));
     await wait(50);
     assert.equal(h.calls.auth.length, 1);
     assert.deepEqual(setupParams(h), {
       error: "Session expired. Connect to sign in again.",
       url: workspace,
     });
+    await h.ipc.get("omnigent:set-server-url")(setupEvent(h), setupParams(h).url);
+    assert.deepEqual(h.calls.loadURL, [[page]]);
+    assert.equal(network.browserSignIns, 1);
+  });
+
+  it("opens another managed mount on the host at its root after a credential failure", async (t) => {
+    const otherMount = `${origin}/apps/other`;
+    const network = expiredSignIn();
+    const h = browserHarness(t, [25], {
+      managedServers: [workspace, otherMount],
+      normalizeServer: urlHelpers.normalizeUrl,
+      network,
+    });
+    h.api.registerIpc();
+    await assert.rejects(h.api.loadServerUrl(h.win, workspace, undefined, { loadUrl: page }));
+    await wait(50);
+    await h.ipc.get("omnigent:set-server-url")(setupEvent(h), otherMount);
+    assert.deepEqual(h.calls.loadURL, [[otherMount]]);
+    assert.equal(network.browserSignIns, 1);
   });
 
   it("goes straight to setup for other windows and non-network errors", async (t) => {
@@ -6168,7 +6205,7 @@ describe("VPN drop and reconnect against faked workspace responses (src/main.js)
     assert.deepEqual(h.overlay.shows, [""]);
   });
 
-  it("keeps retrying when Connect is clicked off the VPN, then reconnects", async (t) => {
+  it("keeps retrying when Connect is clicked off the VPN, then reopens the page", async (t) => {
     const { h, network } = await connected(t, [30, 30, 30]);
     h.api.registerIpc();
     network.verdict = "blocked";
@@ -6198,7 +6235,7 @@ describe("VPN drop and reconnect against faked workspace responses (src/main.js)
 
     network.verdict = "allow";
     await until(() => h.calls.loadURL.length === 2, "the reconnect");
-    assert.deepEqual(h.calls.loadURL.at(-1), [workspace]);
+    assert.deepEqual(h.calls.loadURL.at(-1), [`${workspace}/c/123`]);
     assert.equal(h.api.windows.get(h.win).origin, origin);
     assert.equal(h.overlay.hint, null);
     await wait(80);
@@ -6265,6 +6302,134 @@ describe("VPN drop and reconnect against faked workspace responses (src/main.js)
     assert.equal(h.overlay.hint, null);
     assert.equal(network.browserSignIns, 0);
   });
+
+  // [Connect target (null: the pre-filled server), page loaded, window server,
+  //  browser sign-ins, which mount probes find the account host's UI mount]
+  for (const [label, connectTo, landing, windowServer, signIns, mountFound] of [
+    ["the linked account host", null, `${workspace}/c/conv_1`, workspace, 1, () => true],
+    [
+      "the linked account host without its mount",
+      null,
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      () => false,
+    ],
+    [
+      "the linked account host once Connect finds its mount",
+      null,
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      (probe) => probe > 1,
+    ],
+    [
+      "the linked account host typed differently",
+      "https://Accounts.Cloud.Databricks.com",
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      () => true,
+    ],
+    [
+      "the linked account host from the recent servers",
+      "recent",
+      `${workspace}/c/conv_1`,
+      workspace,
+      1,
+      () => true,
+    ],
+    [
+      "a workspace on the account host",
+      "https://accounts.cloud.databricks.com/omnigent?o=123",
+      workspace,
+      workspace,
+      1,
+      () => true,
+    ],
+    [
+      "another server",
+      "https://server.example/",
+      "https://server.example/",
+      "https://server.example/",
+      0,
+      () => true,
+    ],
+  ]) {
+    it(`opens Connect to ${label} after an account-host deep link needs sign-in`, async (t) => {
+      const accountOrigin = "https://accounts.cloud.databricks.com";
+      const network = createWorkspaceNetwork(origin, {
+        oauth: {
+          // Tokens are stored per workspace, never under the account origin.
+          getValidStoredToken: async () => {
+            throw Object.assign(new Error("no stored token"), { errorCode: "NO_STORED_TOKEN" });
+          },
+          runInteractiveLogin: async () => {
+            network.browserSignIns++;
+            return { tokens: { access_token: "token" }, issuerOrigin: accountOrigin };
+          },
+        },
+        account: {
+          parseAccountFromToken: () => ({ accountOrigin, accountId: "account" }),
+          listRunningWorkspaces: async () => [
+            { workspaceId: "123", fqdn: new URL(origin).hostname },
+          ],
+        },
+      });
+      let probes = 0;
+      const originalFetch = globalThis.fetch;
+      // Mount discovery's probe: the account host answers as Databricks once its mount is found.
+      globalThis.fetch = async (url, options) =>
+        options?.method === "HEAD"
+          ? {
+              headers: new Headers(
+                new URL(url).origin === accountOrigin && mountFound(++probes)
+                  ? { server: "databricks" }
+                  : {},
+              ),
+            }
+          : originalFetch(url, options);
+      t.after(() => {
+        globalThis.fetch = originalFetch;
+      });
+      const h = loadNavigationHarness({
+        serverUrl: workspace,
+        databricksMode: "browser",
+        network,
+        deepLinks: require("../src/deepLink"),
+        normalizeServer: urlHelpers.normalizeUrl,
+        expandWorkspace: urlHelpers.expandDatabricksWorkspaceUrl,
+      });
+      t.after(h.cleanup);
+      h.api.registerIpc();
+      if (connectTo === "recent") {
+        fs.writeFileSync(
+          h.settingsPath,
+          JSON.stringify({ recent_servers: [`${accountOrigin}/omnigent`] }),
+        );
+      }
+      h.electron.dialog.showMessageBox = async () => ({ response: 1 }); // Open
+      await h.api.handleDeepLink("omnigent://accounts.cloud.databricks.com/c/conv_1");
+      await until(() => h.calls.loadFile.length === 1, "the sign-in fallback");
+      const { url } = shown(h);
+      assert.equal(url, mountFound(1) ? `${accountOrigin}/omnigent` : accountOrigin);
+      const setup = { sender: h.webContents, senderFrame: { url: `file://${h.api.SETUP_PAGE}` } };
+      // The v2 selector preselects the first recent server.
+      const target =
+        connectTo === "recent"
+          ? (await h.ipc.get("omnigent:get-recent-servers")(setup))[0]
+          : (connectTo ?? url);
+      const connecting = h.ipc.get("omnigent:set-server-url")(setup, target);
+      if (signIns && !new URL(target).searchParams.has("o")) {
+        await until(() => h.pickers.length === 1, "the workspace picker");
+        h.ipc.get("workspacePicker:choose")({ sender: h.pickers[0].webContents }, "123");
+      }
+      await connecting;
+      assert.deepEqual(h.calls.loadURL, [[landing]]);
+      assert.equal(h.api.windows.get(h.win).serverUrl, windowServer);
+      assert.equal(network.browserSignIns, signIns);
+    });
+  }
 
   it("does not retry an account URL whose workspace listing failed", async (t) => {
     const accountUrl = "https://spog.cloud.databricks.com/";

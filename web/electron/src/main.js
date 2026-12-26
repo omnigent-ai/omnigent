@@ -321,9 +321,11 @@ function onboardingMockSearch() {
  * (seen in dev when BOTH the server and the Vite dev server are down). Letting
  * the failing load settle first makes the fallback land every time.
  */
-function loadSetupPage(win, search = "") {
+function loadSetupPage(win, search = "", setupReturn = null) {
   cancelReconnect(win);
   abortConnectionAttempt(win);
+  const windowState = windows.get(win);
+  if (windowState) windowState.setupReturn = setupReturn;
   // Fold in the dev-only onboarding mock (env-driven); caller params win on
   // conflict. No-op in packaged builds / when the mock is off.
   const mock = onboardingMockSearch();
@@ -1252,14 +1254,14 @@ function cancelReconnect(win) {
   reconnectOverlay.hide(win);
 }
 
-/** Return to setup with a pre-filled server and an optional error message. */
-function showConnectFailure(win, url, message) {
+/** Return to setup with a pre-filled server, an optional error, and a route to reopen. */
+function showConnectFailure(win, url, message, routePath) {
   const params = new URLSearchParams({ url });
   if (message) params.set("error", message);
   else params.set("step", "server");
   if (windows.get(win)?.ephemeral) params.set("ephemeral", "1");
   pinWindow(win, null); // back on the setup page → no trusted origin
-  void loadSetupPage(win, params.toString());
+  void loadSetupPage(win, params.toString(), routePath ? { serverUrl: url, routePath } : null);
 }
 
 /** Cancel on the overlay: stop reconnecting and show the final message. */
@@ -1272,7 +1274,12 @@ function stopReconnect(win) {
   });
   // An in-flight attempt may have re-pinned the window; hold it for setup again.
   databricksAuth?.rejectConnection(win);
-  showConnectFailure(win, state.serverUrl, state.finalMessage);
+  showConnectFailure(
+    win,
+    state.serverUrl,
+    state.finalMessage,
+    serverRoutePath(state.serverUrl, state.returnUrl),
+  );
 }
 
 /**
@@ -1453,7 +1460,10 @@ function showDatabricksAuthRequired(
       blocked,
       interactive,
     });
-  if (!retrying) showConnectFailure(win, serverUrl, message);
+  if (!retrying) {
+    const routePath = failedReturnUrl && serverRoutePath(failedUrl, failedReturnUrl);
+    showConnectFailure(win, serverUrl, message, routePath);
+  }
 }
 
 function getDatabricksAuth() {
@@ -1656,6 +1666,8 @@ function applyDockIcon() {
  *   desktopCommands.js); absent until a supporting web bundle reports.
  * @property {string | null} [shownConversationId] The conversation this window's
  *   page reported it has loaded; absent or null until it does.
+ * @property {{ serverUrl: string, routePath: string } | null} [setupReturn] The
+ *   in-app route a Connect to the setup page's pre-filled server reopens.
  *
  * @type {Map<BrowserWindow, WindowState>}
  */
@@ -2432,17 +2444,27 @@ function missingHostCliErrorParts(serverUrl) {
 }
 
 /**
- * The server URL a setup-page connect targets: a managed choice exactly as
- * configured (it may name a workspace mount), else normalized; workspace roots
- * then expand to their mount. Throws on an invalid URL.
+ * The server a setup-page connect starts from: a managed choice exactly as
+ * configured (it may name a workspace mount), else normalized. Throws on an
+ * invalid URL.
+ *
+ * @param {string} url
+ * @returns {string}
+ */
+function connectBaseUrl(url) {
+  return managedServerUrls().find((candidate) => candidate === url) ?? normalizeUrl(url);
+}
+
+/**
+ * The server URL a setup-page connect targets: its connectBaseUrl, with
+ * workspace roots expanded to their mount.
  *
  * @param {string} url
  * @param {{ signal?: AbortSignal }} [options]
  * @returns {Promise<string>}
  */
 function resolveConnectTarget(url, options) {
-  const managedTarget = managedServerUrls().find((candidate) => candidate === url);
-  return expandDatabricksWorkspaceUrl(managedTarget ?? normalizeUrl(url), options);
+  return expandDatabricksWorkspaceUrl(connectBaseUrl(url), options);
 }
 
 /**
@@ -2796,13 +2818,28 @@ function hardenOauthPopup(child) {
  * slash, append the path. The SPA's react-router basename then matches
  * ``${mount}/c/:id``. Shared by createWindow (cold open) and loadServerUrl
  * (re-pointing an existing window) so the mount-aware join is in one place.
+ * A bare workspace root's pages live under its UI mount.
  *
  * @param {string} serverUrl A normalized server URL (origin or origin+mount).
  * @param {string} routePath An absolute in-app path beginning with ``/``.
  * @returns {string}
  */
 function resolveServerPath(serverUrl, routePath) {
-  return serverUrl.replace(/\/+$/, "") + (routePath.startsWith("/") ? routePath : "/" + routePath);
+  const base = (databricksWorkspaceUiUrl(serverUrl) ?? serverUrl).replace(/\/+$/, "");
+  return base + (routePath.startsWith("/") ? routePath : "/" + routePath);
+}
+
+/** ``url``'s in-app route on ``serverUrl`` (see resolveServerPath), or null. */
+function serverRoutePath(serverUrl, url) {
+  // Try the UI mount first: a bare root's prefix would also match mounted URLs.
+  for (const base of [databricksWorkspaceUiUrl(serverUrl), serverUrl]) {
+    const prefix = base?.replace(/\/+$/, "");
+    if (prefix && `${url}/`.startsWith(`${prefix}/`)) {
+      const route = url.slice(prefix.length);
+      return route.length > 1 ? route : null;
+    }
+  }
+  return null;
 }
 
 /**
@@ -2897,8 +2934,9 @@ async function loadServerUrl(
         }
         assertCurrent();
         if (resolvedOrigin !== entered.origin) {
+          const route = serverRoutePath(serverUrl, target);
           serverUrl = databricksWorkspaceUiUrl(resolvedOrigin);
-          target = serverUrl;
+          target = route ? resolveServerPath(serverUrl, route) : serverUrl;
           pinWindow(win, resolvedOrigin, attempt);
           setWindowServerUrl(win, serverUrl);
           const settings = loadSettings();
@@ -5259,7 +5297,12 @@ function registerIpc() {
         settings.server_url = target;
         saveSettings(settings);
       }
-      const resolvedServerUrl = await loadServerUrl(win, target, undefined, {
+      const setupReturn = windows.get(win)?.setupReturn;
+      const routePath =
+        setupReturn && connectBaseUrl(setupReturn.serverUrl) === connectBaseUrl(url)
+          ? setupReturn.routePath
+          : undefined;
+      const resolvedServerUrl = await loadServerUrl(win, target, routePath, {
         interactive: true,
         attempt,
       });
