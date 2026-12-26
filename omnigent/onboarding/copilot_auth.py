@@ -35,6 +35,7 @@ import importlib.util
 import subprocess
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.models.model_catalog import model_family_token
 from omnigent.onboarding.extra_install import extra_install_command
 from omnigent.onboarding.provider_config import (
     ANTHROPIC_FAMILY,
@@ -407,6 +408,36 @@ def copilot_selected_provider(config: dict[str, object] | None = None) -> Provid
             code=ErrorCode.INVALID_INPUT,
         )
     return entry
+
+
+def copilot_compatible_family_name(provider: ProviderEntry, model: str | None) -> str | None:
+    """Return the family of *provider* that Copilot calls for *model*.
+
+    A Claude model uses the ``anthropic`` family and any other model the
+    ``openai`` one. A provider with only one of the two serves every model
+    through it, as an OpenAI-compatible gateway does for Claude ids. A family
+    that defines the model as an alias, or has a default when no model is set,
+    is preferred. Launch and readiness both select through this.
+
+    :param provider: A key, gateway or local provider.
+    :param model: The launch model, or ``None`` for the provider's default.
+    :returns: ``"anthropic"`` or ``"openai"``, or ``None`` when the provider
+        has neither family.
+    """
+    is_claude = model is not None and model_family_token(model) == "claude"
+    candidates = (
+        (ANTHROPIC_FAMILY, OPENAI_FAMILY) if is_claude else (OPENAI_FAMILY, ANTHROPIC_FAMILY)
+    )
+    configured = [name for name in candidates if name in provider.families]
+
+    def names_no_model(family_name: str) -> bool:
+        raw_family = provider.families[family_name]
+        if model is None:
+            return raw_family.default_model is None
+        return raw_family.resolve_model_tier(model) == model
+
+    configured.sort(key=names_no_model)
+    return configured[0] if configured else None
 
 
 def copilot_backend_settings(

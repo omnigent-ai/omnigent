@@ -12654,7 +12654,9 @@ def _build_spawn_env_from_spec(
     # readout but the turn still uses the provider/catalog default.
     if model_override and env is not None:
         model_key = _HARNESS_MODEL_ENV_KEY.get(harness)
-        if model_key is not None:
+        # The Copilot builder already applied the override, resolved against the
+        # selected provider's model aliases.
+        if model_key is not None and harness != "copilot":
             env[model_key] = model_override
 
     # Routing visibility: log the resolved gateway target so operators can

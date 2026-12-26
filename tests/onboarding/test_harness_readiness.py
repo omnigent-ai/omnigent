@@ -717,11 +717,23 @@ def test_copilot_ready_via_default_databricks_provider(
     assert configured_harness_map()["copilot"] is True
 
 
-@pytest.mark.parametrize(("provider_name", "ready"), [("router", True), ("gone", False)])
+@pytest.mark.parametrize(
+    ("provider_name", "key_set", "ready"),
+    [("router", True, True), ("router", False, False), ("gone", True, False)],
+    ids=["usable", "unresolved-credential", "missing-provider"],
+)
 def test_copilot_ready_via_selected_compatible_provider(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider_name: str, ready: bool
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    provider_name: str,
+    key_set: bool,
+    ready: bool,
 ) -> None:
-    """copilot.backend: provider is ready only when it names a usable provider."""
+    """copilot.backend: provider is ready only when its provider can launch.
+
+    The provider must exist and its credential must resolve locally; a
+    reference to an unset key is a first-turn auth failure, not a credential.
+    """
     _all_clis_installed(monkeypatch)
     (tmp_path / "config.yaml").write_text(
         yaml.safe_dump(
@@ -739,6 +751,10 @@ def test_copilot_ready_via_selected_compatible_provider(
             }
         )
     )
+    if key_set:
+        monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    else:
+        monkeypatch.delenv("ROUTER_KEY", raising=False)
     # A GitHub token does not make up for a selected provider that cannot launch.
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
     assert configured_harness_map()["copilot"] is ready

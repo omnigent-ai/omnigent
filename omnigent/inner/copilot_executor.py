@@ -476,7 +476,6 @@ class _CopilotSessionState:
     # resumes with, and when the current bearer was minted (monotonic seconds).
     session_options: dict[str, Any] = field(default_factory=dict)  # type: ignore[explicit-any]
     token_minted_at: float | None = None
-    # The provider config the session was created or last resumed with.
     provider_config: dict[str, object] | None = None
     # call_id -> tool name, populated on TOOL_EXECUTION_START so the matching
     # TOOL_EXECUTION_COMPLETE (which carries only the id) can name its tool.
@@ -856,8 +855,9 @@ class CopilotExecutor(Executor):
         if self._gateway is not None and requested_model:
             model: str | None = _gateway_wire_model(requested_model)
         elif self._provider is not None:
-            # The provider's own model id, not a Copilot catalog id.
-            model = requested_model
+            # The spawn env resolved this launch's model against the provider's
+            # aliases; a raw per-turn value would bypass them. Not a Copilot catalog id.
+            model = self._model_override or requested_model
         else:
             model = _resolve_model(requested_model)
         reasoning_effort = _resolve_reasoning_effort(config)

@@ -4726,6 +4726,40 @@ def test_copilot_menu_selects_databricks_profile_and_shows_it(
     assert status is not None and "Copilot now uses Databricks" in status
 
 
+def test_copilot_menu_and_overview_flag_a_selected_provider_without_a_credential(
+    isolated_config, monkeypatch
+) -> None:
+    """A selected provider whose key does not resolve is shown as unusable, not ready."""
+    from rich.text import Text
+
+    monkeypatch.delenv("ROUTER_KEY", raising=False)
+    monkeypatch.setattr("omnigent.onboarding.copilot_auth.copilot_sdk_installed", lambda: True)
+    (isolated_config / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "router": {
+                        "kind": "gateway",
+                        "openai": {
+                            "base_url": "https://llm.example.com/v1",
+                            "api_key_ref": "env:ROUTER_KEY",
+                        },
+                    }
+                },
+                "copilot": {"backend": "provider", "provider": "router"},
+            }
+        )
+    )
+    header, _rows, status = _drive_copilot_menu(monkeypatch, [])[0]
+    assert header == "Copilot — selected provider is not usable"
+    assert status is not None and "router" in status
+    options, selectable, *_ = _capture_setup_overview(monkeypatch)
+    row = Text.from_markup(options[_overview_row_names(options, selectable).index("Copilot")])
+    assert "Provider not usable" in row.plain and "Provider · router" not in row.plain
+    monkeypatch.setenv("ROUTER_KEY", "fixture-key")
+    assert _drive_copilot_menu(monkeypatch, [])[0][0] == "Copilot — using provider router"
+
+
 def test_copilot_menu_databricks_choice_notes_stored_token_is_unused(
     isolated_config, monkeypatch
 ) -> None:

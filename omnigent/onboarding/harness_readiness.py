@@ -311,9 +311,10 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # A selected provider is what launches, so a GitHub token can't stand in for it.
         if copilot_backend() == COPILOT_BACKEND_PROVIDER:
             try:
-                return copilot_selected_provider() is not None
+                selected = copilot_selected_provider()
             except OmnigentError:
                 return False
+            return selected is not None and copilot_provider_locally_credentialed(selected)
         if copilot_github_token_configured() or any(
             os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS
         ):
@@ -451,6 +452,24 @@ def _provider_entry_locally_credentialed(
                 type(exc).__name__,
             )
     return False
+
+
+def copilot_provider_locally_credentialed(provider: ProviderEntry) -> bool:
+    """Whether Copilot's launch could resolve *provider*'s credential on this host.
+
+    Checks the family :func:`~omnigent.onboarding.copilot_auth.copilot_compatible_family_name`
+    selects for a launch with no model set; readiness is host-wide and cannot know a
+    given agent's model. No authentication command or network call runs.
+
+    :param provider: The key, gateway or local provider Copilot is pointed at.
+    :returns: ``True`` when that family's credential resolves locally.
+    """
+    from omnigent.onboarding.copilot_auth import copilot_compatible_family_name
+
+    family = copilot_compatible_family_name(provider, None)
+    return family is not None and _provider_entry_locally_credentialed(
+        provider, family, _SDK_UNUSABLE_PROVIDER_KINDS
+    )
 
 
 def _family_provider_configured(harness: str) -> bool:

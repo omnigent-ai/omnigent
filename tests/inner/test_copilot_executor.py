@@ -16,6 +16,7 @@ import asyncio
 import inspect
 import json
 import os
+import shlex
 import sys
 import types
 from pathlib import Path
@@ -1676,21 +1677,49 @@ async def test_compatible_provider_resumes_only_when_the_bearer_changes(
     key_file = tmp_path / "key"
     key_file.write_text("fixture-key-1")
     provider = CopilotProviderConfig(
-        type="openai", base_url="https://llm.example.com/v1", auth_command=f"cat {key_file}"
+        type="openai",
+        base_url="https://llm.example.com/v1",
+        auth_command=f"cat {shlex.quote(str(key_file))}",
     )
     ex = CopilotExecutor(model="gpt-5-5", provider=provider)
-    _ = [e async for e in ex.run_turn([_user("first")], [], "SYS")]
+
+    async def reply(text: str) -> str | None:
+        events = [e async for e in ex.run_turn([_user(text)], [], "SYS")]
+        assert not [e for e in events if isinstance(e, ExecutorError)]
+        [turn] = [e for e in events if isinstance(e, TurnComplete)]
+        return turn.response
+
+    assert await reply("first") == "one"
     session_state = ex._session_states["conv1"]
+    session_id = session_state.session.session_id
     # Same key after the interval: no resume.
     session_state.token_minted_at -= provider.refresh_interval_s + 1
-    _ = [e async for e in ex.run_turn([_user("second")], [], "SYS")]
+    assert await reply("second") == "two"
     assert state["resume_calls"] == []
     # Rotated key after the interval: resume with the new bearer.
     key_file.write_text("fixture-key-2")
     session_state.token_minted_at -= provider.refresh_interval_s + 1
-    _ = [e async for e in ex.run_turn([_user("third")], [], "SYS")]
-    [(_, resume_kwargs)] = state["resume_calls"]
+    assert await reply("third") == "three"
+    [(resumed_id, resume_kwargs)] = state["resume_calls"]
     assert resume_kwargs["provider"]["bearer_token"] == "fixture-key-2"
+    # The conversation continues on the same SDK session identity.
+    assert resumed_id == session_id
+    assert len(state["create_kwargs"]) == 1
+    await ex.close()
+
+
+@pytest.mark.asyncio
+async def test_compatible_provider_keeps_its_launch_model_over_a_per_turn_alias(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The launch model is already resolved against the provider's aliases."""
+    state = _install_fake_copilot(monkeypatch, [[_ev("ASSISTANT_MESSAGE", content="ok")]])
+    provider = CopilotProviderConfig(
+        type="anthropic", base_url="https://llm.example.com", auth_command="printf fixture-key"
+    )
+    ex = CopilotExecutor(model="claude-sonnet-4-6", provider=provider)
+    _ = [e async for e in ex.run_turn([_user("hi")], [], "SYS", ExecutorConfig(model="sonnet"))]
+    assert state["create_kwargs"][0]["model"] == "claude-sonnet-4-6"
     await ex.close()
 
 

@@ -465,22 +465,13 @@ _ROUTER = {
 }
 
 
-def test_selected_provider_none_unless_provider_backend(tmp_path: Path) -> None:
-    (tmp_path / "config.yaml").write_text(
-        yaml.safe_dump({"providers": {"router": _ROUTER}, "copilot": {"provider": "router"}})
-    )
-    assert copilot_auth.copilot_selected_provider() is None
-
-
 def test_selected_provider_returns_named_compatible_provider(tmp_path: Path) -> None:
-    (tmp_path / "config.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "providers": {"router": _ROUTER},
-                "copilot": {"backend": "provider", "provider": "router"},
-            }
-        )
-    )
+    config = {"providers": {"router": _ROUTER}, "copilot": {"provider": "router"}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+    # A stray provider name selects nothing until the provider backend is chosen.
+    assert copilot_auth.copilot_selected_provider() is None
+    config["copilot"]["backend"] = "provider"
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
     assert copilot_auth.copilot_backend() == copilot_auth.COPILOT_BACKEND_PROVIDER
     entry = copilot_auth.copilot_selected_provider()
     assert entry is not None and entry.name == "router"
