@@ -43,18 +43,24 @@ import { useSession } from "@/hooks/useSession";
 interface MapStore<V> {
   get: () => Map<string, V>;
   set: (next: Map<string, V>) => void;
+  prime: (next: Map<string, V>) => void;
   subscribe: (listener: () => void) => () => void;
 }
 
 function createMapStore<V>(initial: Map<string, V>): MapStore<V> {
   let current = initial;
+  let published = initial;
   const listeners = new Set<() => void>();
   return {
     get: () => current,
     set: (next) => {
-      if (next === current) return;
       current = next;
+      if (next === published) return;
+      published = next;
       for (const listener of listeners) listener();
+    },
+    prime: (next) => {
+      current = next;
     },
     subscribe: (listener) => {
       listeners.add(listener);
@@ -65,6 +71,7 @@ function createMapStore<V>(initial: Map<string, V>): MapStore<V> {
 
 function usePublishedMap<V>(map: Map<string, V>): MapStore<V> {
   const [store] = useState(() => createMapStore(map));
+  store.prime(map);
   useLayoutEffect(() => store.set(map), [store, map]);
   return store;
 }

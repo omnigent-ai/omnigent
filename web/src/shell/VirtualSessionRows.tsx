@@ -71,12 +71,14 @@ function useListScrollMargin(
     setMargin((previous) => (Math.abs(previous - next) < 0.5 ? previous : next));
   }, [listRef, scroller]);
   useLayoutEffect(measure, [measure, items]);
+  const measureRef = useRef(measure);
+  measureRef.current = measure;
   const pendingFrame = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (pendingFrame.current !== null) return;
     pendingFrame.current = requestAnimationFrame(() => {
       pendingFrame.current = null;
-      measure();
+      measureRef.current();
     });
   });
   useEffect(
