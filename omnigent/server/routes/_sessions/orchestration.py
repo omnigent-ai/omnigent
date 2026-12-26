@@ -2695,8 +2695,9 @@ def _persist_native_cumulative_usage(
       the daily rollup — that uses the authoritative ``total_cost_usd``.
     - ``cumulative_input_tokens`` / ``cumulative_output_tokens`` — total session
       tokens, e.g. codex-native's ``tokenUsage.total``. When
-      ``cumulative_cost_usd`` is absent, cost is computed from these via
-      :func:`fetch_model_pricing`.
+      ``cumulative_cost_usd`` is absent, each report's token growth is priced
+      at the active model's rate (:func:`fetch_model_pricing`) and added to
+      the persisted cost.
     - ``cumulative_cache_read_input_tokens`` — the cached portion *included
       in* ``cumulative_input_tokens`` (e.g. codex-native's
       ``tokenUsage.total.cachedInputTokens``). Split out of the input total
@@ -2851,16 +2852,18 @@ def _persist_native_cumulative_usage(
                 provider_entry=provider_entry,
             )
             if pricing is not None:
-                # SET (cumulative) — price the running token totals.
-                # ``current`` carries the cache-read split when the harness
-                # reports it (codex-native does), so compute_llm_cost prices
-                # cache reads at their own rate; it falls back to the input
-                # rate for cache tokens when the catalog omits a cache price
-                # (e.g. ``databricks-*`` entries today).
-                # Monotonic, like the explicit-cost branch: token totals are
-                # also client-SET, so a lowered token report can't drop the
-                # priced cost below the persisted figure.
-                current["total_cost_usd"] = max(old_cost, compute_llm_cost(current, pricing))
+                # Price only this report's token growth at the active model's
+                # rate, so a mid-session model switch neither reprices earlier
+                # tokens nor stalls at the old high-water mark. ``current``
+                # carries the cache-read split when the harness reports it
+                # (codex-native does), so cache reads keep their own rate.
+                # Clamping each delta at 0 keeps the cost monotonic: a lowered
+                # token report adds nothing.
+                growth = {
+                    key: max(0, int(current.get(key, 0) or 0) - old_tokens[key])
+                    for key in _MODEL_TOKEN_KEYS
+                }
+                current["total_cost_usd"] = old_cost + compute_llm_cost(growth, pricing)
 
     # ADD this report's growth (new - old) to the active model, not the whole
     # cumulative total, so per-model buckets sum to the flat total across model
