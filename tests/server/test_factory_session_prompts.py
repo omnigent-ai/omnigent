@@ -13,7 +13,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from functools import partial
 
@@ -792,6 +792,82 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
         release.set()
         await task
         stack.close()
+
+
+@pytest.mark.parametrize("signal", ["missing", "completed"])
+async def test_human_claim_without_a_pending_release_fails_promptly(
+    client_for,  # noqa: F811
+    db_uri,
+    signal,
+    record_property,
+):
+    """A handoff without a pending release signal must refuse instead of churning workers."""
+    board = await _board(client_for, db_uri)
+    args, future = _park(board)
+    sid, eid = board.target, args["elicitation_id"]
+    client = client_for("")
+    holder = pending_elicitations.claim_answer(sid, eid)
+    assert holder.__enter__()
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+
+    class HandoffExecutor(ThreadPoolExecutor):
+        def __init__(self):
+            super().__init__(max_workers=4)
+            self.hops = 0
+
+        def submit(self, fn, /, *args, **kwargs):
+            self.hops += 1
+            context = copy_context()
+            operation = fn.args[0] if isinstance(fn, partial) else fn
+
+            def run():
+                nonlocal holder
+                if operation is not pending_elicitations.answer_claim_release:
+                    return fn(*args, **kwargs)
+                # Move the real holder across the signal read, exposing either handoff gap.
+                if signal == "missing":
+                    holder.__exit__(None, None, None)
+                try:
+                    return fn(*args, **kwargs)
+                finally:
+                    if signal == "completed":
+                        holder.__exit__(None, None, None)
+                    holder = pending_elicitations.claim_answer(sid, eid)
+                    assert holder.__enter__()
+
+            return super().submit(context.run, run)
+
+    executor = HandoffExecutor()
+    loop.set_default_executor(executor)
+    started = time.monotonic()
+    try:
+        response = await client.post(
+            f"/v1/sessions/{sid}/elicitations/{eid}/resolve",
+            headers=HEADERS,
+            json={"action": "accept"},
+        )
+        elapsed = time.monotonic() - started
+        hops = executor.hops
+    finally:
+        loop.set_default_executor(previous_executor)
+        executor.shutdown(wait=True)
+        holder.__exit__(None, None, None)
+    record_property("thread_hops", hops)
+    record_property("response_seconds", elapsed)
+    assert response.status_code == 409, response.text
+    assert response.headers["Retry-After"] == "2"
+    assert response.json()["error"]["code"] == "parent_answer_in_flight"
+    assert hops <= 16, hops
+    assert not future.done()
+    retried = await client.post(
+        f"/v1/sessions/{sid}/elicitations/{eid}/resolve",
+        headers=HEADERS,
+        json={"action": "decline"},
+    )
+    assert retried.status_code == 202, retried.text
+    assert (await future).action == "decline"
+    assert not pending_elicitations._answer_claims
 
 
 async def test_cancelled_human_wait_preserves_the_holder_and_other_waiters(client_for, db_uri):  # noqa: F811
