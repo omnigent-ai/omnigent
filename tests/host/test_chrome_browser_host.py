@@ -40,6 +40,7 @@ from omnigent.host.chrome_browser_host import (
     save_profile_setup,
     saved_profile_setup,
 )
+from omnigent.host.chrome_profile_setup import setup_chrome_command
 from omnigent.host.daemon_lifecycle import HostDaemonRecord, write_daemon_record
 from omnigent.process_logging import DATA_DIR_ENV_VAR
 from omnigent.runner import chrome_browser as chrome_browser_module
@@ -720,6 +721,16 @@ def test_chrome_renders_at_the_densest_viewer_scale(tmp_path: Path) -> None:
     command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
     # Headless Chrome screencasts at its launch scale; viewers only scale frames down.
     assert "--force-device-scale-factor=2" in command
+
+
+def test_host_chrome_keeps_its_profile_key_out_of_the_os_keychain(tmp_path: Path) -> None:
+    headless = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
+    setup = setup_chrome_command(
+        "chrome", profile_dir=tmp_path, profile_directory=None, start_url="https://x.test/"
+    )
+    # Both commands open the same profile, so they must encrypt it with the same key store.
+    for command in (headless, setup):
+        assert {"--use-mock-keychain", "--password-store=basic"} <= set(command)
 
 
 def _signed_in_profile(data_dir: Path) -> ChromeBrowserHost:

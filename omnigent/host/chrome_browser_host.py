@@ -80,6 +80,12 @@ _RESTART_BACKOFF_S: Final[tuple[float, ...]] = (1.0, 2.0, 5.0, 15.0, 30.0, 60.0)
 _STABLE_RUN_S: Final[float] = 60.0
 _LOG_TAIL_CHARS: Final[int] = 600
 _WINDOW_SIZE: Final[str] = "1280,800"
+# Encrypt the profile with Chrome's fixed fallback key, not one in the macOS Keychain or a Linux
+# keyring, which ask for the user's password. Every Chrome on the profile must use the same store.
+PROFILE_KEY_STORE_SWITCHES: Final[tuple[str, ...]] = (
+    "--use-mock-keychain",
+    "--password-store=basic",
+)
 # Files Chrome keeps in the user-data folder while a process holds the profile.
 _SINGLETON_FILES: Final[tuple[str, ...]] = ("SingletonLock", "SingletonSocket", "SingletonCookie")
 
@@ -233,6 +239,7 @@ def chrome_command(
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        *PROFILE_KEY_STORE_SWITCHES,
         "--mute-audio",
         # Each session streams its own window; headless Chrome stops painting covered ones.
         "--disable-backgrounding-occluded-windows",
