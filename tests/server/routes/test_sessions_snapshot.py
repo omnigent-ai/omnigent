@@ -35,6 +35,7 @@ from omnigent.server.routes.sessions import (
 )
 from omnigent.server.schemas import SessionResponse
 from omnigent.spec.types import AgentSpec, ExecutorSpec
+from omnigent.stores.conversation_store import ConversationStore
 from tests.budgets import budget
 
 
@@ -126,6 +127,8 @@ class _ConversationStore:
         single childless conversation is synthesized per id — preserving the
         original single-session snapshot tests, which have no spawn tree.
     """
+
+    create_background_task = ConversationStore.create_background_task
 
     def __init__(
         self,

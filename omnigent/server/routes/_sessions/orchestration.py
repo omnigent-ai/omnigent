@@ -1053,8 +1053,13 @@ def _schedule_deferred_elicitation_clear(
             )
 
     clear_coroutine = _clear_after_grace()
+    spawn = (
+        conversation_store.create_background_task
+        if conversation_store is not None
+        else asyncio.create_task
+    )
     try:
-        task = asyncio.create_task(clear_coroutine)
+        task = spawn(clear_coroutine)
     except BaseException:
         clear_coroutine.close()
         raise
@@ -1565,7 +1570,7 @@ def _spawn_archive_stop(
             host_session_recoverer=host_session_recoverer,
         )
 
-    task = asyncio.create_task(_stop_after_grace())
+    task = conversation_store.create_background_task(_stop_after_grace())
     _pending_archive_stops[session_id] = task
     _detached_stop_tasks.add(task)
 
@@ -3093,14 +3098,14 @@ async def _persist_external_session_usage(
         )
 
     # A busy tree's flushes share one bounded-rate roll-up, keyed by workspace too
-    # since tree ids repeat across workspaces. A request-scoped store can supply
-    # ``create_background_task`` to keep that scope for the deferred roll-up.
+    # since tree ids repeat across workspaces. The store starts the deferred
+    # roll-up, so a store scoped to its request can keep that scope.
     ran_now = await _SUBTREE_USAGE_ROLLUPS.run_or_defer(
         f"{current_workspace_id()}:{root_conversation_id or session_id}",
         session_id,
         publish_now_watched,
         publish_batch,
-        getattr(conversation_store, "create_background_task", None),
+        conversation_store.create_background_task,
     )
     if not ran_now and (raw_tokens is not None or raw_window is not None):
         _publish_session_context(session_id, raw_tokens, raw_window)
@@ -4270,7 +4275,7 @@ async def _persist_external_conversation_item(
 
     :returns: Store-assigned conversation item id.
     """
-    task = asyncio.ensure_future(
+    task = conversation_store.create_background_task(
         _persist_external_conversation_item_serialized(
             session_id,
             conv,
@@ -8154,7 +8159,7 @@ def _kick_managed_relaunch(
             session_id,
             extra={"session_id": session_id},
         )
-    relaunch_task = asyncio.create_task(
+    relaunch_task = conversation_store.create_background_task(
         _run_managed_launch(
             session_id=session_id,
             owner=host.user_id,
@@ -8266,7 +8271,7 @@ def _kick_managed_wake_impl(
             session_id,
             extra={"session_id": session_id},
         )
-    wake_task = asyncio.create_task(
+    wake_task = conversation_store.create_background_task(
         _run_managed_wake(
             session_id=session_id,
             conv=conv,
@@ -18404,7 +18409,12 @@ async def _fetch_model_options(
                 if host_id is not None:
                     await _load_model_options_from_host(session_id, host_id, "pi-native")
 
-            task = asyncio.create_task(_load_pi_host_options())
+            spawn = (
+                conversation_store.create_background_task
+                if conversation_store is not None
+                else asyncio.create_task
+            )
+            task = spawn(_load_pi_host_options())
             _model_options_inflight[session_id] = task
 
             def _clear_pi_host_options_inflight(done: asyncio.Task[None]) -> None:

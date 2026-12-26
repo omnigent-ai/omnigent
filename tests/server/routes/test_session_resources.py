@@ -60,6 +60,7 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
+    ConversationStore,
     DeliveryClaim,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -82,6 +83,7 @@ class _ConversationStore:
     """
 
     saved_message_delivery_enabled: Callable[[], bool] | None = None
+    create_background_task = ConversationStore.create_background_task
 
     def __init__(self) -> None:
         """

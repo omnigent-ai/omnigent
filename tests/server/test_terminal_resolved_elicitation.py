@@ -28,13 +28,14 @@ cleared per test below.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import json
 import logging
 import warnings
 from collections.abc import Coroutine, Iterator
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -49,6 +50,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 SESSION = "conv_test"
@@ -99,6 +101,28 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
         loop.set_task_factory(original_factory)
         for coroutine in rejected:
             coroutine.close()
+
+
+async def test_deferred_clear_starts_through_the_store() -> None:
+    """With a store, the deferred clear starts through the store."""
+    started: list[asyncio.Task[None]] = []
+
+    class _TaskStartingStore:
+        def create_background_task(
+            self, coroutine: Coroutine[Any, Any, None], *, name: str | None = None
+        ) -> asyncio.Task[None]:
+            task = asyncio.create_task(coroutine, name=name)
+            started.append(task)
+            return task
+
+    sessions_route._schedule_deferred_elicitation_clear(
+        SESSION, "e_store", cast(ConversationStore, _TaskStartingStore())
+    )
+    [task] = started
+    assert task in sessions_route._deferred_elicitation_clear_tasks
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
 
 
 @pytest.fixture(autouse=True)

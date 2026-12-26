@@ -60,6 +60,7 @@ retain configuration, fault injection and behavioral assertions.
 | Codex home with rollouts, `history_base` lineage and thread store | `CodexRollout`, `write_codex_thread_store` in [codex_rollout.py](codex_rollout.py) | [Codex import history](../e2e/test_host_import_codex_history_e2e.py) |
 | Instructions and cycles every thread of another process (e.g. a server) retires around a callable, via `perf_event_open`, with the reason when it can't count | `count_process`, `instruction_counting_unavailable` in [instruction_count.py](instruction_count.py) | [Host startup scan CPU](../e2e/test_host_startup_scan_server_cpu_e2e.py) |
 | Real SQL conversation store that declines optional direct spawn-tree reads (full-row fallback) | `FullRowsStore` in [conversation_store.py](conversation_store.py) | [Usage paging](../runtime/policies/test_builder.py), [deleted usage cursor](../server/integration/test_sessions_deleted_cursor_truncation_e2e.py) |
+| Record the background tasks the server starts through a conversation store | `record_background_tasks` in [conversation_store.py](conversation_store.py) | [Archive stop after a launch](../server/test_managed_sandbox_stop_on_archive.py) |
 
 ## Session inputs stay explicit
 

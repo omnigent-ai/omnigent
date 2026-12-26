@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Coroutine
+from typing import Any, cast
 
 import pytest
 
 from omnigent.server.routes.sessions import routes_core
+from omnigent.stores.conversation_store import ConversationStore
 from tests._helpers.polling import poll_until_async
 
 
@@ -52,3 +55,25 @@ async def test_failure_of_work_outliving_its_request_is_logged(
     assert record.getMessage() == "create-session failed after its request was cancelled"
     assert record.exc_info is not None
     assert isinstance(record.exc_info[1], RuntimeError)
+
+
+async def test_a_given_store_starts_the_work() -> None:
+    """With a store, the work starts through it, and its result still reaches the request."""
+    started: list[str | None] = []
+
+    class _TaskStartingStore:
+        def create_background_task(
+            self, coroutine: Coroutine[Any, Any, str], *, name: str | None = None
+        ) -> asyncio.Task[str]:
+            started.append(name)
+            return asyncio.create_task(coroutine, name=name)
+
+    async def work() -> str:
+        return "moved"
+
+    result = await routes_core._finish_despite_cancellation(
+        work(),
+        name="continue-conv_1",
+        store=cast(ConversationStore, _TaskStartingStore()),
+    )
+    assert (result, started) == ("moved", ["continue-conv_1"])

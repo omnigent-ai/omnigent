@@ -12,7 +12,7 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -183,6 +183,11 @@ class _StubAgentStore:
         if self._error:
             raise RuntimeError("simulated agent-store failure")
         return self._agents.get(agent_id)
+
+
+def _task_starting_store() -> SimpleNamespace:
+    """Conversation-store stand-in that only starts background work, as a plain task."""
+    return SimpleNamespace(create_background_task=asyncio.create_task)
 
 
 # ── parse_sandbox_config ────────────────────────────────────
@@ -7003,7 +7008,7 @@ async def test_kick_managed_relaunch_defers_the_classifier_to_the_launch_task(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7055,7 +7060,7 @@ async def test_relaunch_claim_and_launch_task_are_one_synchronous_step(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=_StubAgentStore()),
     )
@@ -7088,7 +7093,7 @@ async def test_kick_managed_relaunch_without_agent_store_threads_none(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(),
     )
@@ -7261,7 +7266,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7297,7 +7302,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     shared = {
         "sandbox_config": SimpleNamespace(configs=()),
-        "conversation_store": SimpleNamespace(),
+        "conversation_store": _task_starting_store(),
         "host_store": SimpleNamespace(),
         "app_state": SimpleNamespace(agent_store=_StubAgentStore()),
     }
@@ -7321,6 +7326,52 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
         ("conv_relaunch", "provisioning", "arclet"),
         ("conv_wake", "provisioning", "arclet"),
     ]
+
+
+async def test_relaunch_and_wake_start_their_launch_through_the_store(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A relaunch and a wake start their launch task through the conversation store."""
+    from omnigent.server.routes._sessions import orchestration
+
+    async def _noop(**kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "_run_managed_launch", _noop)
+    monkeypatch.setattr(orchestration, "_run_managed_wake", _noop)
+    started: list[asyncio.Task[None]] = []
+
+    def _start(
+        coroutine: Coroutine[Any, Any, None], *, name: str | None = None
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(coroutine, name=name)
+        started.append(task)
+        return task
+
+    shared = {
+        "sandbox_config": SimpleNamespace(configs=()),
+        "conversation_store": SimpleNamespace(create_background_task=_start),
+        "host_store": SimpleNamespace(),
+        "app_state": SimpleNamespace(agent_store=_StubAgentStore()),
+    }
+    before = set(orchestration._managed_launch_tasks)
+    orchestration._kick_managed_relaunch(
+        session_id="conv_relaunch",
+        conv=SimpleNamespace(labels={}, host_id="host_1", agent_id=None),
+        host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
+        tracker=ManagedLaunchTracker(),
+        **shared,
+    )
+    orchestration._kick_managed_wake_impl(
+        session_id="conv_wake",
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        tracker=ManagedLaunchTracker(),
+        **shared,
+    )
+    launched = set(orchestration._managed_launch_tasks) - before
+    assert len(started) == 2
+    assert launched == set(started)
+    await asyncio.gather(*launched)
 
 
 def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -> None:
@@ -7667,7 +7718,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
             )
             for _ in range(2)
         )
@@ -7727,7 +7778,7 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
                 unattended=unattended,
             )
         finally:

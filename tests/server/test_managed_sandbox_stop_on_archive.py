@@ -35,6 +35,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.conversation_store import record_background_tasks
 from tests.budgets import budget
 from tests.server.helpers import FakeSandboxLauncher, HostStartInvocation
 
@@ -491,10 +492,11 @@ def no_undo_grace(monkeypatch):
 
 
 async def test_a_session_archived_while_provisioning_stops_once_its_host_binds(
-    db_uri, no_undo_grace
+    db_uri, no_undo_grace, monkeypatch
 ):
     host_store = HostStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
+    started = record_background_tasks(conversations, monkeypatch)
     fake = _registering_launcher(host_store)
     # The archive's own teardown already ran and found no host on the row.
     conv = conversations.create_conversation()
@@ -504,7 +506,9 @@ async def test_a_session_archived_while_provisioning_stops_once_its_host_binds(
 
     bound = conversations.get_conversation(conv.id)
     assert bound.host_id is not None
-    await orchestration._pending_archive_stops[conv.id]
+    stop = orchestration._pending_archive_stops[conv.id]
+    assert started == [stop], "the store starts the deferred stop"
+    await stop
     assert fake.stopped == [host_store.get_host(bound.host_id).sandbox_id]
     assert fake.terminated == []
 
