@@ -80,6 +80,8 @@ Env vars read at startup:
   (in addition to ``~/.codex/skills/``). Bundle skills win on
   name conflicts. Unset for agents without a bundled-skill
   directory.
+- ``HARNESS_CODEX_PERMISSIONS``: JSON-encoded ``thread/start`` approval and
+  sandbox params. Codex asks for approval as they say. Unset, it never asks.
 - ``HARNESS_CODEX_AGENT_NAME``: Agent display name. Reserved
   for future use (e.g. namespacing bundled skills).
 """
@@ -129,6 +131,7 @@ _ENV_RETRY_POLICY = "HARNESS_CODEX_RETRY_POLICY"
 _ENV_SKILLS_FILTER = "HARNESS_CODEX_SKILLS_FILTER"
 _ENV_SKILLS_DIR = "HARNESS_CODEX_SKILLS_DIR"
 _ENV_BUNDLE_DIR = "HARNESS_CODEX_BUNDLE_DIR"
+_ENV_PERMISSIONS = "HARNESS_CODEX_PERMISSIONS"
 _ENV_AGENT_NAME = "HARNESS_CODEX_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_CODEX_GATEWAY_BASE_URL"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_CODEX_GATEWAY_AUTH_COMMAND"
@@ -393,6 +396,9 @@ def _build_codex_executor() -> Executor:
         if (raw_skills_dir := os.environ.get(_ENV_SKILLS_DIR))
         else None,
         signer_launch_config=signer_launch_config,
+        permissions=json.loads(raw_permissions)
+        if (raw_permissions := os.environ.get(_ENV_PERMISSIONS))
+        else None,
     )
 
 

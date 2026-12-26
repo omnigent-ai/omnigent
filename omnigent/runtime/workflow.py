@@ -56,6 +56,7 @@ from omnigent.llms import Client as LLMClient
 from omnigent.models.model_catalog import model_family_token, resolve_catalog_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.models.model_resolver import ModelResolutionError
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.onboarding.ambient import claude_managed_gateway
 from omnigent.onboarding.databricks_config import (
     get_workspace_url_for_profile,
@@ -1814,6 +1815,13 @@ def _build_codex_spawn_env(
         env["HARNESS_CODEX_CWD"] = str(cwd)
     if workdir is not None:
         env["HARNESS_CODEX_BUNDLE_DIR"] = str(workdir)
+    mode_args = PERMISSION_LAUNCH_ARGS["codex-native"].get(
+        str(spec.executor.config.get("permission_mode"))
+    )
+    if mode_args is not None:
+        from omnigent.harnesses.codex_native.app_server import codex_permission_params
+
+        env["HARNESS_CODEX_PERMISSIONS"] = json.dumps(codex_permission_params(mode_args))
     os_env_payload = _serialize_os_env(spec.os_env)
     if os_env_payload is not None:
         env["HARNESS_CODEX_OS_ENV"] = os_env_payload

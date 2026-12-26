@@ -32,9 +32,12 @@ from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 from omnigent.inner.codex_executor import (
+    SANDBOX_RANK,
+    UNCONTAINED_POLICY_SANDBOXES,
     CodexElicitationHandler,
     CodexExecutor,
     _CodexAppServerSession,
+    narrower_sandbox,
 )
 from omnigent.inner.executor import ExecutorConfig, ExecutorEvent, Message, ToolSpec
 from omnigent.onboarding.genie_app_server import GENIE_PATH_ENV, find_genie_cli
@@ -57,10 +60,6 @@ _GENIE_THREAD_START_SETTINGS: dict[str, dict[str, str]] = {
     },
     "full-access": {"sandbox": "danger-full-access", "approvalPolicy": "never"},
 }
-
-# The agent's own sandbox policies that Omnigent runs uncontained. An approved escalation
-# would leave one of these, so a mode under one asks nothing.
-_UNCONTAINED_POLICY_SANDBOXES = frozenset({"read-only", "workspace-write"})
 
 # Provenance stamps: Codex's approval requests are relayed under Genie's own names.
 _CODEX_POLICY_PREFIX = "codex_native_"
@@ -89,16 +88,6 @@ _GENIE_AUTH_SELECTOR_ENV = ("DATABRICKS_CONFIG_FILE", "DATABRICKS_AUTH_STORAGE")
 
 
 _AUTO_REVIEW_CHECK_TIMEOUT_S = 10.0
-
-
-_SANDBOX_RANK = {"read-only": 0, "workspace-write": 1, "danger-full-access": 2}
-
-
-def _narrower_sandbox(mode_sandbox: str, policy_sandbox: str) -> str:
-    """The stricter of a mode's sandbox and the agent's own sandbox policy."""
-    if _SANDBOX_RANK.get(policy_sandbox, 0) < _SANDBOX_RANK.get(mode_sandbox, 0):
-        return policy_sandbox
-    return mode_sandbox
 
 
 async def _check_auto_review(session: _CodexAppServerSession) -> bool:
@@ -212,9 +201,9 @@ def _within_admin_policy(
     sandboxes = allowed.get("sandbox")
     sandbox = settings.get("sandbox")
     if sandboxes is not None and sandbox is not None and sandbox not in sandboxes:
-        rank = _SANDBOX_RANK.get(sandbox, 0)
-        narrower = [m for m in sandboxes if _SANDBOX_RANK.get(m, rank) < rank]
-        widest = max(narrower, key=_SANDBOX_RANK.__getitem__, default="read-only")
+        rank = SANDBOX_RANK.get(sandbox, 0)
+        narrower = [m for m in sandboxes if SANDBOX_RANK.get(m, rank) < rank]
+        widest = max(narrower, key=SANDBOX_RANK.__getitem__, default="read-only")
         logger.warning(
             "genie: the admin policy doesn't allow sandbox %r; using %r", sandbox, widest
         )
@@ -265,8 +254,6 @@ class GenieExecutor(CodexExecutor):
         for name in _GENIE_AUTH_SELECTOR_ENV:
             if value := os.environ.get(name):
                 self._env[name] = value
-        # Installed by ExecutorAdapter; forwards an approval card to the web UI.
-        self._form_elicitation_handler: CodexElicitationHandler | None = None
         if permission_mode not in _GENIE_THREAD_START_SETTINGS:
             raise ValueError(
                 f"unknown genie permission mode {permission_mode!r}; "
@@ -303,8 +290,8 @@ class GenieExecutor(CodexExecutor):
         self._declines_approvals = False
         settings = dict(self._permission_settings)
         policy_sandbox = session.policy_sandbox
-        if policy_sandbox is not None and policy_sandbox in _UNCONTAINED_POLICY_SANDBOXES:
-            settings["sandbox"] = _narrower_sandbox(settings["sandbox"], policy_sandbox)
+        if policy_sandbox is not None and policy_sandbox in UNCONTAINED_POLICY_SANDBOXES:
+            settings["sandbox"] = narrower_sandbox(settings["sandbox"], policy_sandbox)
             settings["approvalPolicy"] = "never"
             settings.pop("approvalsReviewer", None)
         if settings.get("approvalsReviewer") == "auto_review" and not await _auto_review_available(
@@ -367,13 +354,10 @@ class GenieExecutor(CodexExecutor):
         self, elicitation_id: str, params: ElicitationRequestParams
     ) -> ElicitationResult:
         """Show one genie approval request in the web UI; decline when nobody can answer it."""
-        handler = self._form_elicitation_handler
-        if handler is None:
-            return ElicitationResult(action="decline")
         if self._declines_approvals:
             logger.info("genie: declined an approval in an unattended session with no reviewer")
             return ElicitationResult(action="decline")
-        return await handler(elicitation_id, _genie_provenance(params))
+        return await super()._relay_approval(elicitation_id, _genie_provenance(params))
 
     async def run_turn(
         self,
