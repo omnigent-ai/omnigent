@@ -1820,7 +1820,7 @@ export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySe
 export async function setHomeSpace(
   projectId: string,
   spaceId: string | null,
-  expectedHomeSpaceId?: string | null,
+  expectedHomeSpaceId?: string,
 ): Promise<FactorySettings> {
   const path = projectPath(projectId, "/factory/settings");
   const res = await authenticatedFetch(path, {
@@ -1833,14 +1833,32 @@ export async function setHomeSpace(
       ...(expectedHomeSpaceId === undefined ? {} : { expected_home_space_id: expectedHomeSpaceId }),
     }),
   });
-  if (expectedHomeSpaceId !== undefined && (await refusesExpectedHomeSpace(res))) {
-    return setHomeSpace(projectId, spaceId);
+  if (
+    spaceId === null &&
+    expectedHomeSpaceId !== undefined &&
+    (await refusesExpectedHomeSpace(res))
+  ) {
+    return setHomeSpace(projectId, null);
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return normalizeFactoryResponse((await res.json()) as FactorySettings);
 }
 
-/** Older servers reject the conditional link or unlink field before applying any changes. */
+/**
+ * Link *spaceId* as Home only while none is linked (the owner, in person). A server that can't
+ * check that refuses the request, and it isn't retried, so an existing Home is never replaced.
+ */
+export function linkHomeSpaceIfEmpty(projectId: string, spaceId: string): Promise<FactorySettings> {
+  return send(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { home_space_id: spaceId, require_no_home_space: true },
+    false,
+    { retryRateLimited: true, replaces: `factory-project:${projectId}:home_space` },
+  );
+}
+
+/** Older servers reject the conditional unlink field before applying any changes. */
 async function refusesExpectedHomeSpace(res: Response): Promise<boolean> {
   if (res.status !== 422) return false;
   const body = (await res

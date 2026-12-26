@@ -12,8 +12,10 @@ import { factoryKeys, setHomeSpace } from "@/lib/factoryApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
+import { spaceKey } from "@/spaces/ui/spaceQueries";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { suggestableHomeSpace } from "./FactoryHomeSpaceNotice";
 import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
@@ -118,6 +120,7 @@ function stubServer({
   betaAvailable = true,
   omitHomeSpaceField = false,
   refusesExpectedHomeSpace = false,
+  refusesRequireNoHomeSpace = false,
   spaces = [
     makeSpace("overview_1", "Project Overview"),
     makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
@@ -140,6 +143,7 @@ function stubServer({
   betaAvailable?: boolean;
   omitHomeSpaceField?: boolean;
   refusesExpectedHomeSpace?: boolean;
+  refusesRequireNoHomeSpace?: boolean;
   spaces?: Space[];
   missingSpaceIds?: Set<string>;
 }) {
@@ -209,8 +213,15 @@ function stubServer({
         const patch = body as {
           home_space_id?: string | null;
           expected_home_space_id?: string | null;
+          require_no_home_space?: boolean;
           home_space_suggestion_dismissed?: boolean;
         };
+        if (refusesRequireNoHomeSpace && "require_no_home_space" in patch) {
+          return Response.json(
+            { detail: [{ type: "extra_forbidden", loc: ["body", "require_no_home_space"] }] },
+            { status: 422 },
+          );
+        }
         if (refusesExpectedHomeSpace && "expected_home_space_id" in patch) {
           return Response.json(
             { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
@@ -218,8 +229,9 @@ function stubServer({
           );
         }
         if (
-          patch.expected_home_space_id !== undefined &&
-          patch.expected_home_space_id !== state.homeSpaceId
+          (patch.expected_home_space_id !== undefined &&
+            patch.expected_home_space_id !== state.homeSpaceId) ||
+          (patch.require_no_home_space === true && state.homeSpaceId !== null)
         ) {
           return Response.json(
             {
@@ -370,19 +382,10 @@ describe("Factory Home Space", () => {
       { scenario: "spaces off", shown: false, read: false },
       { scenario: "beta off", shown: false, read: false },
       { scenario: "old server", shown: false, read: false },
-      { scenario: "deleted", shown: false, read: true },
-      { scenario: "template", shown: false, read: true },
-      { scenario: "someone else's", shown: false, read: true },
     ])(
       "offers the recorded suggestion only when eligible ($scenario)",
       async ({ scenario, shown, read }) => {
         ownership.owned = scenario !== "viewer";
-        const overrides: Partial<Space> =
-          scenario === "template"
-            ? { share_mode: "template" }
-            : scenario === "someone else's"
-              ? { owner_id: "other@example.com" }
-              : {};
         const server = stubServer({
           homeSpaceId: scenario === "linked" ? "ops_2" : null,
           mandate: "Ship the board.",
@@ -390,11 +393,6 @@ describe("Factory Home Space", () => {
           omitHomeSpaceField: scenario === "old server",
           suggestionId: scenario === "no suggestion" ? null : "overview_1",
           suggestionDismissed: scenario === "dismissed",
-          spaces: [
-            makeSpace("overview_1", "Project Overview", overrides),
-            makeSpace("ops_2", "Ops Board"),
-          ],
-          missingSpaceIds: new Set(scenario === "deleted" ? ["overview_1"] : []),
         });
         const { client } = renderWithProviders(board(), { spaces: scenario !== "spaces off" });
         await screen.findByTestId("factory-ticket-board");
@@ -406,14 +404,18 @@ describe("Factory Home Space", () => {
           expect(notice).toHaveTextContent(
             "Project Overview is ready for this project's Home tab.",
           );
-          expect(within(notice).getByRole("button", { name: "Choose…" })).toBeInTheDocument();
+          // Choose… opens the existing picker.
+          fireEvent.click(within(notice).getByRole("button", { name: "Choose…" }));
+          const dialog = await screen.findByTestId("factory-home-space-dialog");
+          expect(await within(dialog).findAllByRole("radio")).toHaveLength(2);
+          expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
         } else {
           expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
         }
       },
     );
 
-    it.each(["linked", "conflict", "old server"] as const)(
+    it.each(["linked", "conflict"] as const)(
       "links the suggested Space in one click (%s)",
       async (scenario) => {
         const spaces = [makeSpace("overview_1", "Project Overview")];
@@ -422,7 +424,6 @@ describe("Factory Home Space", () => {
           mandate: "Ship the board.",
           spaces,
           suggestionId: "overview_1",
-          refusesExpectedHomeSpace: scenario === "old server",
         });
         renderWithProviders(
           <>
@@ -442,12 +443,9 @@ describe("Factory Home Space", () => {
         await waitFor(() =>
           expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
         );
-        const conditional = { home_space_id: "overview_1", expected_home_space_id: null };
-        expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual(
-          scenario === "old server"
-            ? [conditional, { home_space_id: "overview_1" }]
-            : [conditional],
-        );
+        expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+          { home_space_id: "overview_1", require_no_home_space: true },
+        ]);
         await waitFor(() =>
           expect(
             server.requests.filter((r) => r.path === `${PROJECT}/factory`).length,
@@ -479,6 +477,53 @@ describe("Factory Home Space", () => {
       },
     );
 
+    it("never replaces a Home space through a server that can't check it's empty", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+        refusesRequireNoHomeSpace: true,
+      });
+      renderWithProviders(board());
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      // Another tab links a Space before the click reaches an older replica.
+      server.homeSpaceId = "ops_2";
+      fireEvent.click(within(notice).getByRole("button", { name: "Set as Home" }));
+      expect(await within(notice).findByRole("alert")).toHaveTextContent(
+        "Couldn’t set the Home space",
+      );
+      expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+        { home_space_id: "overview_1", require_no_home_space: true },
+      ]);
+      expect(server.homeSpaceId).toBe("ops_2");
+    });
+
+    it("hides the notice when a refetch finds the suggested Space gone", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+      });
+      const { client } = renderWithProviders(board());
+      await screen.findByRole("note", { name: "Home space" });
+      server.spaceStatusOverride = 404;
+      await act(() => client.refetchQueries({ queryKey: spaceKey("overview_1") }));
+      await waitFor(() =>
+        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
+      );
+      expect(spaceReads(server).map((r) => r.path)).toEqual([SUGGESTED, SUGGESTED]);
+    });
+
+    it.each([
+      { scenario: "template", overrides: { share_mode: "template" }, offered: false },
+      { scenario: "someone else's", overrides: { owner_id: "other@example.com" }, offered: false },
+      { scenario: "theirs", overrides: {}, offered: true },
+    ] as const)("offers only a Space the owner can link ($scenario)", ({ overrides, offered }) => {
+      const space = makeSpace("overview_1", "Project Overview", overrides);
+      expect(suggestableHomeSpace(space)).toBe(offered ? space : null);
+      expect(suggestableHomeSpace(undefined)).toBeNull();
+    });
+
     it("shows a 409 that isn't about the Home space inline and keeps the notice", async () => {
       const server = stubServer({
         homeSpaceId: null,
@@ -502,16 +547,6 @@ describe("Factory Home Space", () => {
         screen.queryByText("The Home space was already set. Showing the current Home space."),
       ).not.toBeInTheDocument();
       expect(screen.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
-    });
-
-    it("opens the existing picker from Choose…", async () => {
-      stubServer({ homeSpaceId: null, mandate: "Ship the board.", suggestionId: "overview_1" });
-      renderWithProviders(board());
-      const notice = await screen.findByRole("note", { name: "Home space" });
-      fireEvent.click(within(notice).getByRole("button", { name: "Choose…" }));
-      const dialog = await screen.findByTestId("factory-home-space-dialog");
-      expect(await within(dialog).findAllByRole("radio")).toHaveLength(2);
-      expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
     });
 
     it("keeps a dismissal on the server, past a reload and a later suggestion", async () => {

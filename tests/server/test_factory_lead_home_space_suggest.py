@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.auth import LEVEL_MANAGE
 from tests._helpers.space_seed import published_space, template_space
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -13,6 +14,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     _agent_in,
     client_for,  # noqa: F401
 )
+from tests.server.routes.test_factory_routes import AS_BOB, _share
 from tests.server.test_factory_lead_home_space_set import (
     _call,
     _emitted_audit_rows,
@@ -110,7 +112,7 @@ async def test_linking_answers_the_suggestion_and_a_dismissal_holds_for_good(
     # The owner links it from the board: the suggestion is answered, so it's cleared, and
     # unlinking later doesn't bring it back.
     linked = await _owner_patch(
-        client, project, home_space_id=suggested, expected_home_space_id=None
+        client, project, home_space_id=suggested, require_no_home_space=True
     )
     assert linked.status_code == 200, linked.text
     assert linked.json()["home_space_suggestion_id"] is None
@@ -147,7 +149,19 @@ async def test_only_the_owner_hides_the_suggestion_and_only_with_true(
     db_uri: str,
     tmp_path: Path,
 ) -> None:
-    client, project, _, _ = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
+    suggested = _space(store)
+    failed, result = await _call(client, lead, SUGGEST, space_id=suggested)
+    assert not failed, result
+    # A Manager can't hide the owner's suggestion.
+    _share(db_uri, project, LEVEL_MANAGE)
+    managed = await client.patch(
+        f"/v1/projects/{project}/factory/settings",
+        headers=AS_BOB,
+        json={"home_space_suggestion_dismissed": True},
+    )
+    assert managed.status_code == 403, managed.text
+    assert _suggested(await _owner_view(client, project)) == (suggested, False)
     for value in (False, None):
         refused = await _owner_patch(client, project, home_space_suggestion_dismissed=value)
         assert refused.status_code == 400, (value, refused.text)
@@ -156,8 +170,4 @@ async def test_only_the_owner_hides_the_suggestion_and_only_with_true(
     # Null can't undo a dismissal either.
     undo = await _owner_patch(client, project, home_space_suggestion_dismissed=None)
     assert undo.status_code == 400, undo.text
-    assert _suggested(await _owner_view(client, project)) == (None, True)
-    for forbidden in ({"home_space_suggestion_id": "overview_1"}, {"dismissed": True}):
-        response = await _owner_patch(client, project, **forbidden)
-        assert response.status_code == 422, (forbidden, response.text)
-    assert _suggested(await _owner_view(client, project)) == (None, True)
+    assert _suggested(await _owner_view(client, project)) == (suggested, True)

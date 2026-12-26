@@ -117,7 +117,7 @@ import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { useSpace, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { isSpaceUnavailable, useSpace, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
@@ -983,7 +983,12 @@ function FactoryProjectHome({
     settings.data.home_space_suggestion_dismissed !== true
       ? (settings.data.home_space_suggestion_id ?? null)
       : null;
-  const suggestedHomeSpace = suggestableHomeSpace(useSpace(homeSpaceSuggestionId).data);
+  const suggestedSpace = useSpace(homeSpaceSuggestionId);
+  // A refetch that finds the Space gone keeps its old data, so the error decides.
+  const suggestedHomeSpace =
+    suggestedSpace.isError && isSpaceUnavailable(suggestedSpace.error)
+      ? null
+      : suggestableHomeSpace(suggestedSpace.data);
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,

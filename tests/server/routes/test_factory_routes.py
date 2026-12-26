@@ -1080,8 +1080,8 @@ async def test_the_mandate_takes_a_manager_in_person_and_board_readers_the_owner
         ("ops_2", None, {"expected_home_space_id": "overview_1"}, 409, "ops_2"),
         (None, None, {"expected_home_space_id": "overview_1"}, 409, None),
         ("overview_1", None, {}, 200, None),
-        (None, "overview_1", {"expected_home_space_id": None}, 200, "overview_1"),
-        ("ops_2", "overview_1", {"expected_home_space_id": None}, 409, "ops_2"),
+        (None, "overview_1", {"require_no_home_space": True}, 200, "overview_1"),
+        ("ops_2", "overview_1", {"require_no_home_space": True}, 409, "ops_2"),
     ],
 )
 async def test_home_space_write_compares_the_expected_id(
@@ -1089,7 +1089,7 @@ async def test_home_space_write_compares_the_expected_id(
     db_uri: str,
     current_id: str | None,
     target_id: str | None,
-    expectation: dict[str, str | None],
+    expectation: dict[str, str | bool | None],
     status: int,
     remaining_id: str | None,
 ) -> None:

@@ -7,7 +7,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   dismissHomeSpaceSuggestion,
   factoryKeys,
-  setHomeSpace,
+  linkHomeSpaceIfEmpty,
   writeErrorMessage,
   type FactorySettings,
 } from "@/lib/factoryApi";
@@ -45,7 +45,7 @@ export function FactoryHomeSpaceNotice({
     void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
   };
   const save = useMutation({
-    mutationFn: () => setHomeSpace(projectId, space.id, null),
+    mutationFn: () => linkHomeSpaceIfEmpty(projectId, space.id),
     onSuccess: showSettings,
     onError: (error) => {
       if (homeSpaceTaken(error)) {

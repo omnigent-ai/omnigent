@@ -103,6 +103,8 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     expected_home_space_id: str | None = Field(default=None, max_length=64)
+    # Link only while no Home space is set. Older servers refuse the field, so they never link.
+    require_no_home_space: StrictBool | None = None
     # Only true is accepted; the settings store refuses false and null.
     home_space_suggestion_dismissed: StrictBool | None = None
     work_rules: WorkRules | KindEdit | None = None
@@ -357,16 +359,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
-        require_no_home_space = (
-            "expected_home_space_id" in changes
-            and changes["expected_home_space_id"] is None
-            and changes.get("home_space_id") is not None
-        )
+        require_no_home_space = changes.pop("require_no_home_space", None) is True
         expected_home_space_id = changes.pop("expected_home_space_id", None)
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
-        if not changes and expected_home_space_id is None:
+        if not changes and expected_home_space_id is None and not require_no_home_space:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
         def check_manager(project: Project, session: Session) -> None:
