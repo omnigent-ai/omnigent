@@ -44,7 +44,7 @@ from omnigent.server.project_session_cleanup import (
     apply_project_family_cleanup,
     preflight_project_family_archive,
     project_cleanup_available,
-    project_uses_factory,
+    project_requires_session_cleanup,
     require_cleanup_family_size,
     require_family_in_project,
     verify_missing_project_members,
@@ -667,7 +667,7 @@ def create_projects_router(
                     and project is not None
                     and "factory" in project.config
                 )
-                live_cleanup = project is not None and project_uses_factory(
+                live_cleanup = project is not None and project_requires_session_cleanup(
                     project, getattr(request.app.state, "factory", None)
                 )
                 if require_session_cleanup:

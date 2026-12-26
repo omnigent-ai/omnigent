@@ -107,6 +107,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
+    PROJECT_SESSION_CLEANUP_STARTED,
     factory_config_enabled,
 )
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
@@ -830,8 +831,14 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, ["enabled"], actor_user_id, None)
             config = decode_config(row.config)
             # Flip the plain flag on the stored form, so cleanup needs no key call.
-            if factory_enabled(config):
-                config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
+            settings = dict(config.get(FACTORY_CONFIG_KEY, {}))
+            if (
+                factory_enabled(config)
+                or settings.get(PROJECT_SESSION_CLEANUP_STARTED) is not True
+            ):
+                settings[PROJECT_SESSION_CLEANUP_STARTED] = True
+                settings["enabled"] = False
+                config[FACTORY_CONFIG_KEY] = settings
                 row.config = encode_config(config, seal=False, enforce_limit=False)
                 row.updated_at = now_epoch()
             return project_entity(row)

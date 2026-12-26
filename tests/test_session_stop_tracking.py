@@ -260,7 +260,18 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
     )
     host = HostProcess.__new__(HostProcess)
     host._runners = {} if stop_kind == "abandoned" else {"runner": handle}
-    host._session_stops = SessionStopTracking()
+    require_joined_completion = False
+    joined_completion_checks = 0
+
+    def stop_clock() -> float:
+        nonlocal joined_completion_checks
+        if require_joined_completion:
+            stops = host._pending_runner_stops.get("runner", ())
+            assert all(stop.done() for stop in stops)
+            joined_completion_checks += bool(stops)
+        return asyncio.get_running_loop().time()
+
+    host._session_stops = SessionStopTracking(timer=stop_clock)
     if stop_kind != "abandoned" and launch_evidence:
         host._session_stops.started("session", "runner")
     host._maintenance_janitor = None
@@ -498,6 +509,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 return shielded
 
             async def deliver():
+                nonlocal require_joined_completion
                 result = await shielded
                 # Teardown has returned; hold its join until the real watcher observes exit.
                 assert not handle.exit_observed_during_stop
@@ -513,6 +525,7 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                         stop_evidence=True,
                     )
                     host._session_stops.started("replacement", "runner")
+                require_joined_completion = outcome == "join_exit" and stop_kind == "ordinary"
                 return result
 
             return asyncio.create_task(deliver())
@@ -596,6 +609,8 @@ async def test_stop_outcomes_preserve_main_with_only_confirmed_evidence(
                 result = None
             else:
                 result = await task
+    if stop_kind == "ordinary" and outcome == "join_exit":
+        assert joined_completion_checks > 0
     if stop_kind == "ordinary" and outcome != "error":
         assert result == HostStopRunnerResultFrame(
             request_id="stop",

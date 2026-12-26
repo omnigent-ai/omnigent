@@ -44,6 +44,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.stages import default_stages, project_stages
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
+from omnigent.stores.project_store import PROJECT_SESSION_CLEANUP_STARTED
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_EDIT,
@@ -1303,6 +1304,12 @@ def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
                 assert project is not None
                 assert factory_settings(project.config)["mandate"] == "Warm reads stay local."
         assert cipher.decrypts == 1
+        with workspace_scope(1):
+            settings.disable_for_cleanup(project_id, actor_user_id=OWNER)
+            settings.update(project_id, actor_user_id=OWNER, changes={"mandate": "Updated"})
+            project = projects.get(project_id, user_id=OWNER)
+            assert project is not None
+            assert project.config["factory"][PROJECT_SESSION_CLEANUP_STARTED] is True
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()

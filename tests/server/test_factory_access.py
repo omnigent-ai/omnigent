@@ -701,10 +701,23 @@ async def test_factory_project_session_cleanup_and_delete(
                 disabled = projects.get(project_id, user_id=ALICE)
                 assert disabled is not None and disabled.config["factory"]["enabled"] is False
                 if cleanup_case == "tickets":
+                    app.state.factory.settings.update(
+                        project_id, actor_user_id=ALICE, changes={"mandate": "Example"}
+                    )
                     await _file(client, session_id, project_id)
                     sessions.update_conversation(session_id, archived=False)
                     permissions.grant(BOB, session_id, LEVEL_OWNER)
                     permissions.revoke(ALICE, session_id)
+                    async with _client(app) as fresh_client:
+                        summaries = await fresh_client.get(
+                            "/v1/sessions/projects", headers=AS_ALICE
+                        )
+                        summary = next(p for p in summaries.json() if p["id"] == project_id)
+                        assert summary.get("project_sessions_cleanup") is True
+                        refused = await fresh_client.delete(delete_url, headers=AS_ALICE)
+                        assert refused.status_code == 409, refused.text
+                        assert refused.json()["error"]["cleanup_code"] == "members_remaining"
+                        assert projects.get(project_id, user_id=ALICE) is not None
                     refused = await client.delete(delete_url, headers=AS_ALICE, params=strict)
                     assert refused.status_code == 409, refused.text
                     assert refused.json()["error"]["cleanup_code"] == "members_remaining"
@@ -1272,7 +1285,9 @@ async def test_project_cleanup_recovers_missing_family_history(
                     assert "administrator" not in error["message"]
                 if history in {"unknown", "host_gone"}:
                     repair_url = f"/v1/sessions/{root.id}"
-                    repair = {"archived": True, "project_id": ""}
+                    repair: dict[str, Any] = {"archived": True, "project_id": ""}
+                    if history == "host_gone":
+                        repair["labels"] = {"omni_project": ""}
                     permissions.grant(BOB, root.id, LEVEL_EDIT)
                     refused = await client.patch(repair_url, headers=AS_BOB, json=repair)
                     assert refused.status_code == 404, refused.text
@@ -1288,6 +1303,12 @@ async def test_project_cleanup_recovers_missing_family_history(
                         repair_url, headers=AS_ALICE, json={**repair, "title": "Example"}
                     )
                     assert refused.status_code == 404, refused.text
+                    refused = await client.patch(
+                        repair_url,
+                        headers=AS_ALICE,
+                        json={**repair, "labels": {"omni_project": "", "other": ""}},
+                    )
+                    assert refused.status_code == 404, refused.text
                     assert sessions.get_session_family_placements(root.id) == expected_placements
                     if history == "unknown":
                         app.state.permission_store.set_admin(ALICE, True)
@@ -1295,14 +1316,63 @@ async def test_project_cleanup_recovers_missing_family_history(
                         f"/v1/sessions/{sibling.id}", headers=AS_ALICE, json={"archived": True}
                     )
                     assert archived.status_code == 200, archived.text
-                    repaired = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                    added = None
+                    joining = False
+
+                    def join_before_repair_lock(_connection, _cursor, _statement, *_args):
+                        nonlocal added, joining
+                        if not joining and (current_query_name() or "").endswith(
+                            "move_session_family"
+                        ):
+                            joining = True
+                            added = sessions.create_conversation(
+                                agent_id=AGENT_ID, project_id=project_id
+                            )
+                            sessions.update_conversation(sibling.id, archived=False)
+                            sessions.add_new_sibling(
+                                sibling.id, added.id, user_id=ALICE, move_existing=True
+                            )
+                            sessions.update_conversation(sibling.id, archived=True)
+                            sessions.update_conversation(added.id, archived=True)
+
+                    if history == "unknown":
+                        sa.event.listen(
+                            sessions._engine, "before_cursor_execute", join_before_repair_lock
+                        )
+                        try:
+                            refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                            assert refused.status_code == 409, refused.text
+                            assert added is not None
+                            expected_placements[added.id] = project_id
+                            assert (
+                                sessions.get_session_family_placements(root.id)
+                                == expected_placements
+                            )
+                        finally:
+                            sa.event.remove(
+                                sessions._engine, "before_cursor_execute", join_before_repair_lock
+                            )
+                        permissions.grant(ALICE, added.id, LEVEL_OWNER)
+                    with _statements(db_uri) as repair_statements:
+                        repaired = await client.patch(repair_url, headers=AS_ALICE, json=repair)
                     assert repaired.status_code == 200, repaired.text
-                    assert repaired.json() == {"id": root.id, "archived": True, "project_id": None}
+                    snapshot = repaired.json()
+                    assert snapshot["id"] == root.id and snapshot["archived"] is True
+                    assert snapshot["project_id"] is None and snapshot["status"] == "idle"
+                    assert snapshot["items"] == [] and snapshot["agent_id"] == ""
+                    assert snapshot["created_at"] == 0
+                    assert (
+                        sum(
+                            (name or "").endswith("list_permissions_for_sessions")
+                            and statement.lstrip().startswith("SELECT")
+                            for name, statement in repair_statements
+                        )
+                        == 1
+                    )
                     assert sessions.get_conversation(root.id) is None
-                    assert sessions.get_session_family_placements(root.id) == {
-                        root.id: None,
-                        sibling.id: None,
-                    }
+                    assert sessions.get_session_family_placements(root.id) == dict.fromkeys(
+                        expected_placements
+                    )
                     completed = await client.post(cleanup_url, headers=AS_ALICE)
                     assert completed.status_code == 200 and completed.json()["remaining"] is False
                     return
@@ -2201,12 +2271,21 @@ async def test_cleanup_shared_runner_uses_owner_stop_receipt(
         other.state.factory.close()
 
 
-def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
-    runtime_init: None, db_uri: str
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_status", ["stopped", "unknown"])
+async def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
+    runtime_init: None, db_uri: str, tmp_path: Path, old_status: str
 ) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.project_cleanup_walks import CleanupAncestry, cleanup_walk_scope
     from omnigent.server.project_session_cleanup import (
         _STOP_RECEIPT_LABEL,
         _stop_receipt_value,
+        cleanup_descendant_stop_confirmed,
+        query_session_stop_status,
         runner_stop_receipt_host,
     )
 
@@ -2227,6 +2306,7 @@ def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
         parent, {_STOP_RECEIPT_LABEL: _stop_receipt_value(parent, host_id, runner_id)}
     )
     assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) == host_id
+
     with get_or_create_engine(db_uri).begin() as db:
         db.execute(
             sa.update(SqlConversationMetadata)
@@ -2234,6 +2314,12 @@ def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
             .values(runner_id="c" * 32)
         )
     assert runner_stop_receipt_host(stores.get_conversation(child.id), stores) == host_id
+    retained_child = stores.get_conversation(child.id)
+    assert retained_child is not None
+    with cleanup_walk_scope():
+        assert await cleanup_descendant_stop_confirmed(
+            retained_child, stores, None, CleanupAncestry(stores, {child.id: retained_child})
+        )
     with get_or_create_engine(db_uri).begin() as db:
         db.execute(
             sa.update(SqlConversationMetadata)
@@ -2256,6 +2342,91 @@ def test_cleanup_stop_receipt_binds_owning_ancestor_and_runner(
     stores.replace_runner_id(parent, runner_id)
     stores.set_host_id(parent, "d" * 32, workspace="/tmp/demo")
     assert runner_stop_receipt_host(side_chat, stores) is None
+
+    stores.set_host_id(parent, host_id, workspace="/tmp/demo")
+    stores.replace_runner_id(parent, "c" * 32)
+    stores.replace_runner_id(child.id, runner_id)
+    app, _ = _app(db_uri, tmp_path, "factory")
+    probes = []
+    connection = app.state.host_registry.register(
+        host_id,
+        SimpleNamespace(),
+        HostHelloFrame(
+            version="test",
+            frame_protocol_version=1,
+            name="example",
+            capabilities=["session_stop_status"],
+        ),
+        ALICE,
+    )
+
+    async def answer_host():
+        while (outbound := await connection.outbound_queue.get()) is not None:
+            frame = json.loads(outbound.data)
+            probes.append(frame)
+            if frame["kind"] == "host.stop_runner":
+                assert frame["runner_id"] == "c" * 32
+                connection.pending_stops[frame["request_id"]].set_result(
+                    {"status": "stopped", "exit_confirmed": True}
+                )
+            elif frame["kind"] == "host.runner_status":
+                connection.pending_runner_status[frame["request_id"]].set_result(
+                    {"status": "unknown" if frame["runner_id"] == runner_id else "dead"}
+                )
+            else:
+                assert frame["kind"] == "host.session_stop_status"
+                connection.pending_session_stop_status[frame["request_id"]].set_result(
+                    {
+                        **frame,
+                        "status": old_status if frame["runner_id"] == runner_id else "stopped",
+                    }
+                )
+
+    peer = asyncio.create_task(answer_host())
+    try:
+        async with _client(app) as client:
+            unfiled_child = stores.get_conversation(child.id)
+            assert unfiled_child is not None
+            assert (
+                await query_session_stop_status(unfiled_child, stores, app.state.host_registry)
+                is None
+            )
+            assert not probes
+            created = await client.post("/v1/projects", headers=AS_ALICE, json={"name": "Board"})
+            project_id = created.json()["id"]
+            _set_opt_in(db_uri, project_id, enabled=True)
+            assert stores.set_conversation_project(parent, project_id)
+            cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
+            response = await client.post(cleanup_url, headers=AS_ALICE)
+            if old_status == "unknown":
+                assert response.status_code == 409, response.text
+                error = response.json()["error"]
+                assert error["cleanup_code"] == "runner_exit_evidence_unavailable"
+                assert error["session_id"] == child.id and error["retryable"] is False
+                retained = stores.get_conversation(parent)
+                assert retained is not None and retained.project_id == project_id
+                SqlAlchemyPermissionStore(db_uri).grant(ALICE, child.id, LEVEL_OWNER)
+                repaired = await client.patch(
+                    f"/v1/sessions/{child.id}", headers=AS_ALICE, json={"runner_id": ""}
+                )
+                assert repaired.status_code == 200, repaired.text
+                response = await client.post(cleanup_url, headers=AS_ALICE)
+            assert response.status_code == 200 and response.json()["remaining"] is False, (
+                response.text
+            )
+            detached_parent = stores.get_conversation(parent)
+            detached_child = stores.get_conversation(child.id)
+            assert detached_parent is not None and detached_parent.project_id is None
+            assert detached_parent.archived
+            assert detached_child is not None and detached_child.project_id is None
+            assert any(
+                frame.get("session_id") == parent and frame["runner_id"] == runner_id
+                for frame in probes
+            )
+    finally:
+        peer.cancel()
+        await asyncio.gather(peer, return_exceptions=True)
+        app.state.factory.close()
 
 
 @pytest.mark.asyncio

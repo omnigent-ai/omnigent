@@ -135,6 +135,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     AuthProvider,
+    effective_admin,
     level_satisfies,
 )
 from omnigent.server.background_session_titles import (
@@ -3609,7 +3610,7 @@ def register_core_routes(
                         user_id=user_id,
                     )
                 uses_factory = factory_project_resolver(
-                    getattr(request.app.state, "factory", None)
+                    getattr(request.app.state, "factory", None), include_cleanup=True
                 )
                 for proj in projects:
                     icon = proj.config.get("icon")
@@ -5716,6 +5717,12 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
+        missing_history_repair = (
+            body.model_fields_set - {"labels"} == {"archived", "project_id"}
+            and body.archived is True
+            and body.project_id == ""
+            and (not body.labels or body.labels == {RETIRED_PROJECT_LABEL_KEY: ""})
+        )
         try:
             pre_write_conv = await _require_access(
                 user_id,
@@ -5728,9 +5735,7 @@ def register_core_routes(
             if pre_write_conv is None and permission_store is not None:
                 factory = getattr(request.app.state, "factory", None)
                 if (
-                    body.model_fields_set == {"archived", "project_id"}
-                    and body.archived is True
-                    and body.project_id == ""
+                    missing_history_repair
                     and factory is not None
                     and factory.may_be_enabled()
                     and factory.enabled_for(user_id)
@@ -5741,9 +5746,7 @@ def register_core_routes(
             factory = getattr(request.app.state, "factory", None)
             if (
                 error.code != ErrorCode.NOT_FOUND
-                or body.model_fields_set != {"archived", "project_id"}
-                or body.archived is not True
-                or body.project_id != ""
+                or not missing_history_repair
                 or agent_scope_enabled(request)
                 or factory is None
                 or not factory.may_be_enabled()
@@ -5756,7 +5759,7 @@ def register_core_routes(
             level = await asyncio.to_thread(
                 permission_store.get_permission_level, user_id, session_id
             )
-            if not level_satisfies(level, LEVEL_OWNER):
+            if user_id is None or not level_satisfies(level, LEVEL_OWNER):
                 raise error
             if (
                 await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -5770,21 +5773,39 @@ def register_core_routes(
             project = await asyncio.to_thread(factory.project, project_id) if project_id else None
             if project is None or not project_uses_factory(project, factory):
                 raise error
-            for member_id in placements:
-                member_level = await asyncio.to_thread(
-                    permission_store.get_permission_level, user_id, member_id
-                )
-                if not level_satisfies(member_level, LEVEL_OWNER):
-                    raise error
+            grants = await asyncio.to_thread(
+                permission_store.list_for_sessions, list(placements), user_id=user_id
+            )
+            if any(
+                not any(level_satisfies(grant.level, LEVEL_OWNER) for grant in grants[member_id])
+                for member_id in placements
+            ) and not effective_admin(await asyncio.to_thread(permission_store.is_admin, user_id)):
+                raise error
             if not await asyncio.to_thread(
                 conversation_store.set_conversation_project,
                 session_id,
                 None,
                 expected_project_id=project_id,
                 require_archived=True,
+                expected_member_ids=frozenset(placements),
             ):
                 raise error
-            return JSONResponse({"id": session_id, "archived": True, "project_id": None})
+            # Missing history has no agent or timestamps; return empty sentinels, not a new row.
+            return _build_session_response(
+                Conversation(
+                    id=session_id,
+                    root_conversation_id=session_id,
+                    created_at=0,
+                    updated_at=0,
+                    agent_id="",
+                    archived=True,
+                ),
+                [],
+                "idle",
+                permission_level=level,
+                harness=None,
+                viewer_id=user_id,
+            )
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id

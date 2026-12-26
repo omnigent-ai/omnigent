@@ -2462,6 +2462,7 @@ class ConversationStore(ABC):
         expected_project_id: str | None = None,
         require_archived: bool = False,
         expected_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
+        expected_member_ids: frozenset[str] | None = None,
         fence_project: ProjectFence = False,
     ) -> bool:
         """
@@ -2475,6 +2476,7 @@ class ConversationStore(ABC):
         :param expected_project_id: Required source project for every updated member.
         :param require_archived: Detach only if every member remains archived through commit.
         :param expected_runner_bindings: Runner and host generations whose stops were verified.
+        :param expected_member_ids: Require the authorized family membership under its lock.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """

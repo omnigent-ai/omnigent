@@ -1407,8 +1407,8 @@ async def test_shared_boundary_owner_controls_private_cursor(
 
 @pytest.mark.parametrize(
     ("order", "root_enabled"),
-    [("asc", True), ("desc", True), ("asc", False)],
-    ids=["asc-root_on", "desc-root_on", "asc-root_off"],
+    [("asc", True), ("desc", True), ("asc", False), ("desc", False)],
+    ids=["asc-root_on", "desc-root_on", "asc-root_off", "desc-root_off"],
 )
 async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     multi_user_app: FastAPI,

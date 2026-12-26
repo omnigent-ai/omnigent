@@ -4633,6 +4633,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_project_id: str | None = None,
         require_archived: bool = False,
         expected_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
+        expected_member_ids: frozenset[str] | None = None,
         fence_project: ProjectFence = False,
     ) -> bool:
         """
@@ -4646,6 +4647,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param expected_project_id: Required source project for every updated member.
         :param require_archived: Detach only if every member remains archived through commit.
         :param expected_runner_bindings: Runner and host generations whose stops were verified.
+        :param expected_member_ids: Require the authorized family membership under its lock.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
             conversation has no matching metadata row. A changed family raises a conflict.
         """
@@ -4752,6 +4754,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                 if require_archived:
+                    if expected_member_ids is not None and expected_member_ids != {
+                        conversation_id
+                    }:
+                        raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
                     with self._profile_label_session(
                         session, operation="unfile_archived_session"
                     ) as conversations:
@@ -4790,6 +4796,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 require_project_for_filing(session, project_id, fence_project=fence_project)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
+            if expected_member_ids is not None and expected_member_ids != set(ids):
+                raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
             with self._profile_label_session(
                 session, operation="move_session_family"
             ) as labels_session:

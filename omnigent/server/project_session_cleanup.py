@@ -43,7 +43,11 @@ from omnigent.stores.conversation_store import (
     ConversationStore,
     ProjectFenceOptions,
 )
-from omnigent.stores.project_store import factory_config_enabled
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    PROJECT_SESSION_CLEANUP_STARTED,
+    factory_config_enabled,
+)
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_KEYS
 
 if TYPE_CHECKING:
@@ -255,15 +259,17 @@ async def cleanup_descendant_stop_confirmed(
         label_keys=STOP_EVIDENCE_LABEL_KEYS,
         ancestry=ancestry,
     )
-    if (
-        owner is None
-        or owner.host_id is None
-        or not owner.runner_id
-        or (target.runner_id is not None and owner.runner_id != target.runner_id)
-    ):
+    if owner is None or owner.host_id is None or not owner.runner_id:
+        if target.runner_id and target.host_id is None and target.parent_conversation_id:
+            raise _retained_runner_exit_unavailable(target)
         return False
+    evidence_runner_id = target.runner_id or owner.runner_id
+    retained_generation = evidence_runner_id != owner.runner_id
     receipt_host = await asyncio.to_thread(
-        runner_stop_receipt_host, owner, conversation_store, ancestry=ancestry
+        runner_stop_receipt_host,
+        target if target.runner_id is not None else owner,
+        conversation_store,
+        ancestry=ancestry,
     )
     connection = registry.get(owner.host_id) if registry is not None else None
     if target.runner_id is not None and receipt_host is not None and connection is None:
@@ -273,14 +279,16 @@ async def cleanup_descendant_stop_confirmed(
         budget = current_cleanup_budget()
         assert budget is not None
         budget.take(1)
-        if await _query_host_runner_status(connection, registry, owner.runner_id) == "dead":
+        if await _query_host_runner_status(connection, registry, evidence_runner_id) == "dead":
             return registry.get(owner.host_id) is connection
+    elif retained_generation:
+        raise _retained_runner_exit_unavailable(target, owner.host_id)
     return (
         await query_session_stop_status(
             owner if target.runner_id is None else target,
             conversation_store,
             registry,
-            target_session_id=target.id,
+            target_session_id=owner.id if retained_generation else target.id,
             ancestry=ancestry,
         )
         == "stopped"
@@ -327,6 +335,24 @@ class HostUpgradeRequired(OmnigentError):
 
 class RunnerExitEvidenceUnavailable(OmnigentError):
     """A rejected stop left no exit evidence for this runner generation."""
+
+
+def _retained_runner_exit_unavailable(
+    member: Conversation, host_id: str | None = None
+) -> RunnerExitEvidenceUnavailable:
+    return RunnerExitEvidenceUnavailable(
+        f"Session '{member.id}' retains runner '{member.runner_id}' without confirmed "
+        "exit evidence; its owner can clear this stale binding with PATCH "
+        f'/v1/sessions/{member.id} (runner_id=""), then retry project cleanup.',
+        code=ErrorCode.CONFLICT,
+        fields={
+            "cleanup_code": "runner_exit_evidence_unavailable",
+            "session_id": member.id,
+            "host_id": host_id,
+            "runner_id": member.runner_id,
+            "retryable": False,
+        },
+    )
 
 
 async def _query_host_session_stop_status(
@@ -399,12 +425,19 @@ async def query_session_stop_status(
         label_keys=ROUTING_LABEL_KEYS,
         ancestry=ancestry,
     )
-    if owner is None or owner.runner_id != member.runner_id or owner.host_id is None:
+    if owner is None or owner.host_id is None:
         return None
+    retained_generation = owner.runner_id != member.runner_id
+    budget = current_cleanup_budget()
+    if retained_generation and budget is None:
+        return None
+    if retained_generation and target_session_id is None:
+        session_id = owner.id
     connection = registry.get(owner.host_id)
     if connection is None or connection.host_id != owner.host_id:
+        if retained_generation:
+            raise _retained_runner_exit_unavailable(member, owner.host_id)
         return None
-    budget = current_cleanup_budget()
     try:
         status = await _query_host_session_stop_status(
             connection, registry, session_id, member.runner_id
@@ -459,8 +492,10 @@ async def query_session_stop_status(
             and current.runner_id == member.runner_id
             and current_owner is not None
             and (current_owner.id, current_owner.host_id, current_owner.runner_id)
-            == (owner.id, owner.host_id, member.runner_id)
+            == (owner.id, owner.host_id, owner.runner_id)
         ):
+            if retained_generation and status == "unknown":
+                raise _retained_runner_exit_unavailable(member, owner.host_id)
             if require_exit_evidence and status == "unknown":
                 raise RunnerExitEvidenceUnavailable(
                     f"Session '{member.id}' has no confirmed runner exit evidence on "
@@ -872,14 +907,22 @@ async def apply_project_family_cleanup(
     return remote_host_ids
 
 
-def factory_project_resolver(factory: FactoryRuntime | None) -> Callable[[Project], bool]:
+def factory_project_resolver(
+    factory: FactoryRuntime | None, *, include_cleanup: bool = False
+) -> Callable[[Project], bool]:
     """Resolve Factory lazily, caching deployment and owner flags for one request."""
     may_be_enabled: bool | None = None
     enabled_owners: dict[str | None, bool] = {}
 
     def uses_factory(project: Project) -> bool:
         nonlocal may_be_enabled
-        if not factory_config_enabled(project.config) or factory is None:
+        settings = project.config.get(FACTORY_CONFIG_KEY)
+        cleanup_started = (
+            include_cleanup
+            and isinstance(settings, dict)
+            and settings.get(PROJECT_SESSION_CLEANUP_STARTED) is True
+        )
+        if not (factory_config_enabled(project.config) or cleanup_started) or factory is None:
             return False
         if may_be_enabled is None:
             may_be_enabled = factory.may_be_enabled()
@@ -887,7 +930,7 @@ def factory_project_resolver(factory: FactoryRuntime | None) -> Callable[[Projec
             return False
         if project.user_id not in enabled_owners:
             enabled_owners[project.user_id] = factory.enabled_for(project.user_id)
-        return enabled_owners[project.user_id]
+        return enabled_owners[project.user_id] and (not include_cleanup or factory.tables_ready())
 
     return uses_factory
 
@@ -906,3 +949,8 @@ def project_cleanup_available(project: Project, factory: FactoryRuntime | None) 
 def project_uses_factory(project: Project, factory: FactoryRuntime | None) -> bool:
     """Honor the owner's live flag and the project's plain Factory setting."""
     return factory_project_resolver(factory)(project)
+
+
+def project_requires_session_cleanup(project: Project, factory: FactoryRuntime | None) -> bool:
+    """Preserve strict deletion after the ticket step disables Factory work."""
+    return factory_project_resolver(factory, include_cleanup=True)(project)
