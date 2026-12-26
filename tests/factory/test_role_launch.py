@@ -102,6 +102,9 @@ def test_native_default_is_explicit_or_refused(harness: str) -> None:
         ("devin-native", "smart"),
         ("pi-native", "ask"),
         ("antigravity-native", "request-review"),
+        ("antigravity-native", "plan"),
+        ("antigravity-native", "accept-edits"),
+        ("antigravity-native", "auto"),
     ],
 )
 def test_stored_safe_modes_round_trip(harness: str, mode: str) -> None:

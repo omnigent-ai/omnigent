@@ -74,10 +74,10 @@ def test_harness_without_modes_is_refused(harness: str | None) -> None:
         ("claude-native", "acceptEdits", "claude-native", "acceptEdits"),
         ("codex-native", "ask-for-approval", "codex-native", "ask-for-approval"),
         ("codex-native", "ask-for-approval", "antigravity-native", "request-review"),
+        ("claude-native", "auto", "antigravity-native", "auto"),
         # No mode of the child's harness has the same meaning.
         ("claude-native", "acceptEdits", "codex-native", None),
         ("codex-native", "ask-for-approval", "claude-native", None),
-        ("claude-native", "auto", "antigravity-native", None),
         ("claude-native", "auto", "claude-sdk", None),
         ("claude-native", "auto", None, None),
         # A child starts at its own default rather than a parent's.

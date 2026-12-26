@@ -13,6 +13,10 @@ def claude_sdk_permission_mode(env: Mapping[str, str]) -> str:
 # Any explicit agent choice, including yolo: false, suppresses automatic defaults.
 SPEC_PERMISSION_MODE_KEYS = ("permission_mode", "yolo", "exec_mode")
 
+# agy's session-only settings override a saved toolPermission, so a saved always-proceed
+# can't approve the commands an agy --mode asks about.
+_AGY_TOOLS_ASK = '{"toolPermission":"request-review"}'
+
 # Keep these mappings aligned with the web permission constants in
 # claudePermissionMode.ts and nativeHarnessModes.ts.
 PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
@@ -62,6 +66,9 @@ PERMISSION_LAUNCH_ARGS: dict[str, dict[str, list[str]]] = {
             '{"agentMode":"","toolPermission":"request-review"}',
         ],
         "skip": ["--dangerously-skip-permissions"],
+        "plan": ["--mode", "plan", "--settings", _AGY_TOOLS_ASK],
+        "accept-edits": ["--mode", "accept-edits", "--settings", _AGY_TOOLS_ASK],
+        "auto": ["--mode", "auto", "--settings", _AGY_TOOLS_ASK],
     },
     # Genie is headless: the runner reads this token and starts Genie's thread with the
     # matching sandbox and approval settings (see genie_session_permission_mode).
@@ -222,6 +229,9 @@ PERMISSION_MODE_CONCEPTS: dict[str, dict[str, str]] = {
         "default": "manual",
         "request-review": "manual",
         "skip": "full-access",
+        "plan": "read-only",
+        "accept-edits": "edit-automatic",
+        "auto": "automatic",
     },
     "genie": {
         "ask-for-approval": "manual",

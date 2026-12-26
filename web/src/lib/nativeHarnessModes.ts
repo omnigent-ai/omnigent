@@ -49,6 +49,9 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     default: "manual",
     "request-review": "manual",
     skip: "full-access",
+    plan: "read-only",
+    "accept-edits": "edit-automatic",
+    auto: "automatic",
   },
   genie: {
     "ask-for-approval": "manual",
@@ -96,6 +99,30 @@ const AGY_NATIVE_HARNESS_DEFAULT_MODE: NativeHarnessMode = {
   description: "Auto, or your saved agy mode",
   args: [],
 };
+
+// The agy modes a Factory role offers besides Ask every time. Each pins agy's mode and keeps
+// Tool Permission at request-review, which otherwise follows the user's saved settings.
+// Keep aligned with PERMISSION_LAUNCH_ARGS in permission_modes.py.
+export const AGY_NATIVE_ROLE_ONLY_MODES: NativeHarnessMode[] = [
+  {
+    value: "plan",
+    label: "Plan",
+    description: "Researches and plans first; asks before each edit and command",
+    args: ["--mode", "plan", "--settings", '{"toolPermission":"request-review"}'],
+  },
+  {
+    value: "accept-edits",
+    label: "Accept edits",
+    description: "Edits workspace files without asking; asks before each command",
+    args: ["--mode", "accept-edits", "--settings", '{"toolPermission":"request-review"}'],
+  },
+  {
+    value: "auto",
+    label: "Auto",
+    description: "Runs edits and sandboxed commands; agy’s reviewer or you approve the rest",
+    args: ["--mode", "auto", "--settings", '{"toolPermission":"request-review"}'],
+  },
+];
 
 // Antigravity (agy) permission toggle. Without a mode flag agy starts in Auto or the
 // user's saved mode, so "Ask every time" pins Request review with session-only
