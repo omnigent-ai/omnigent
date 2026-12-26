@@ -1965,8 +1965,9 @@ _AGY_FOOTER_ROWS = 2
 # agy's prompt row drawn without rules; a numbered ``> 1. Yes`` row is a menu's cursor.
 _AGY_UNFRAMED_PROMPT_RE = re.compile(r"^>(?!\s*\d+\.\s)")
 # agy 1.6 draws its mode hint on the prompt row of a fresh composer that has no draft, e.g.
-# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these exact
-# texts are the empty composer; any other text after the ``>`` is a draft.
+# ``> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)``. Only these
+# texts, whole or cut with ``...`` by a narrow pane, are the empty composer; any other text
+# after the ``>`` is a draft. agy wraps a long draft instead of cutting it.
 _AGY_MODE_PLACEHOLDERS = frozenset(
     {
         "Plan mode: research & plan only (shift+tab to cycle)",
@@ -3026,6 +3027,14 @@ def _draft_in_input_region(
     return any(_needle_matches_candidates(n, candidates) for n in needles)
 
 
+def _is_agy_mode_placeholder(text: str) -> bool:
+    """Whether *text* is one of agy's mode hints, whole or cut to fit a narrow pane."""
+    shown = text.removesuffix("...")
+    if shown == text:
+        return text in _AGY_MODE_PLACEHOLDERS
+    return " mode:" in shown and any(hint.startswith(shown) for hint in _AGY_MODE_PLACEHOLDERS)
+
+
 def _agy_draft_candidate_lines(region: str) -> list[str]:
     """Return composer lines that can represent editable draft text.
 
@@ -3044,7 +3053,7 @@ def _agy_draft_candidate_lines(region: str) -> list[str]:
             continue
         if line.startswith(">"):
             draft = line[1:].strip()
-            if draft and draft not in _AGY_MODE_PLACEHOLDERS:
+            if draft and not _is_agy_mode_placeholder(draft):
                 candidates.append(draft)
             continue
         if _AGY_IDLE_MARKER in line or _agy_turn_running(line):
