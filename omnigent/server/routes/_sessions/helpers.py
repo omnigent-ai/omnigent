@@ -12164,6 +12164,7 @@ async def _remove_session_worktree_best_effort(
     exclude_conversation_id: str | None = None,
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
+    runner_router: RunnerRouter | None = None,
 ) -> None:
     """
     Best-effort removal of a session's git worktree.
@@ -12197,9 +12198,12 @@ async def _remove_session_worktree_best_effort(
     :param expected_root_fingerprint: Recorded root identity; absent legacy sessions
         may only remove their exact stored workspace.
     :param fail_if_unavailable: When ``True``, raise ``CONFLICT`` if the
-        host cannot be reached to run git. Create-rollback leaves this
-        ``False`` so a failed create still surfaces its original error.
+        host cannot be reached to run git, or ``WRONG_REPLICA`` if it is live
+        on another replica. Create-rollback leaves this ``False`` so a failed
+        create still surfaces its original error.
+    :param runner_router: Classifies an absent host as live on another replica.
     """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.routes._host_worktree import (
         WorktreeHostUnavailableError,
         WorktreeProxyError,
@@ -12256,6 +12260,12 @@ async def _remove_session_worktree_best_effort(
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         if fail_if_unavailable:
+            if (
+                _deployment_is_sharded()
+                and runner_router is not None
+                and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
+            ):
+                raise WrongReplicaError("host is on another replica", host_id=host_id)
             raise OmnigentError(
                 _DELETE_WORKTREE_OFFLINE_MESSAGE,
                 code=ErrorCode.CONFLICT,
