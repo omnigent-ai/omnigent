@@ -69,14 +69,17 @@ function writeResponseObserver(scratch) {
   return observer;
 }
 
-/** POST the request the agent's browser_navigate tool makes, relayed to the desktop. */
-async function requestAgentNavigation(serverUrl, sessionId, url) {
-  const response = await fetch(`${serverUrl}/v1/sessions/${sessionId}/browser/action_request`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ action: "navigate", args: { url } }),
-    signal: AbortSignal.timeout(30_000),
-  });
+/** POST the request the agent's browser_navigate tool makes, as the session's runner. */
+async function requestAgentNavigation(backend, sessionId, url) {
+  const response = await fetch(
+    `${backend.serverUrl}/v1/sessions/${sessionId}/browser/action_request`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...backend.runnerHeaders },
+      body: JSON.stringify({ action: "navigate", args: { url } }),
+      signal: AbortSignal.timeout(30_000),
+    },
+  );
   assert.equal(response.ok, true);
   return response.json();
 }
@@ -598,8 +601,7 @@ it(
           }, previewUrl),
         "address-bar loopback preview",
       );
-      const action = (sessionId) =>
-        requestAgentNavigation(backend.serverUrl, sessionId, previewUrl);
+      const action = (sessionId) => requestAgentNavigation(backend, sessionId, previewUrl);
       assert.equal((await action(backend.sessionId)).ok, true);
       const content = await electronApp.evaluate(async (_electron, sessionId) => {
         const entry = global.omnigentTestBrowserRegistries[0].get(sessionId);
@@ -914,11 +916,7 @@ it(
       await hold(3000);
 
       mark("CUJ-3 agent navigation");
-      const agent = await requestAgentNavigation(
-        backend.serverUrl,
-        backend.sessionId,
-        devUrl("agent"),
-      );
+      const agent = await requestAgentNavigation(backend, backend.sessionId, devUrl("agent"));
       assert.equal(agent.ok, true, JSON.stringify(agent));
       await expectDevPage(devUrl("agent"), "agent *.localhost preview");
       await hold(3000);
@@ -943,7 +941,7 @@ it(
       const proxyRules = `http://127.0.0.1:${proxyFixture.address().port}`;
       await setViewProxy({ proxyRules });
       const bypassed = await requestAgentNavigation(
-        backend.serverUrl,
+        backend,
         backend.sessionId,
         devUrl("system-proxy"),
       );
@@ -961,7 +959,7 @@ it(
       );
       await setViewProxy({ proxyRules, proxyBypassRules: "<-loopback>" });
       const forced = await requestAgentNavigation(
-        backend.serverUrl,
+        backend,
         backend.sessionId,
         devUrl("forced-proxy"),
       );
@@ -988,7 +986,7 @@ it(
       await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
       const denied = await eventually(async () => {
         const result = await requestAgentNavigation(
-          backend.serverUrl,
+          backend,
           backend.otherSessionId,
           devUrl("remote-agent"),
         );

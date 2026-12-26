@@ -468,6 +468,7 @@ trusts whatever value reaches it.
 | `OMNIGENT_BUILTIN_AGENT_DIRS` | unset | Colon-separated paths (in-container) to extra always-available built-in agents, seeded once at startup. See [Extra built-in agents](#extra-built-in-agents). |
 | `OMNIGENT_SEEDED_AGENTS` | unset (keep all) | Comma-separated allowlist of packaged built-in agent names to keep. Empty value keeps none. Never filters `OMNIGENT_BUILTIN_AGENT_DIRS` agents. See [Trimming the packaged built-in agents](#trimming-the-packaged-built-in-agents). |
 | `OMNIGENT_HIDE_COST` | unset (show cost) | `1` reports sessions as unpriced in the session view (agent-info popover, per-model breakdown): token counts stay, USD cost is hidden. For deployments where neither the model catalog nor the harness cost is authoritative. Cost-budget policies still enforce against the recorded cost, and the `omnigent usage` / `/v1/usage` spend report is unchanged. |
+| `OMNIGENT_BROWSER_BRIDGE_AUTHORITY_ENFORCED` | unset (off) | `1` lets only a session's bound runner request embedded-browser actions, and only the session owner claim and resolve them; other callers get 403. While off, those callers are logged and counted in the `omnigent.browser_bridge.unauthorized_callers` metric (`enforced=false`) and their requests go on as before. Read on each request. |
 | `PYPI_INDEX_URL` | `https://pypi.org/simple` | Build-time PyPI index — override only behind a corporate proxy. |
 
 `DATABASE_URL` and `ARTIFACT_DIR` are computed by compose and

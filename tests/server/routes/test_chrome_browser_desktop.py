@@ -532,14 +532,10 @@ async def test_a_session_created_with_a_copied_binding_is_not_bound(
 @pytest.mark.parametrize(
     ("headers", "eligible"),
     [
-        pytest.param(_OWNER, True, id="owner-without-runner-token"),
         pytest.param({**_EDITOR, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, True, id="editor"),
         pytest.param({**_ADMIN, RUNNER_TUNNEL_TOKEN_HEADER: _RUNNER_TOKEN}, True, id="admin"),
-        pytest.param(
-            {**_OWNER, RUNNER_TUNNEL_TOKEN_HEADER: _OTHER_RUNNER_TOKEN},
-            True,
-            id="another-runner",
-        ),
+        # Callers without the bound runner's token are refused before the stamp is read; see
+        # tests/server/routes/test_routes_browser_bridge_authority.py.
         # The session's own runner, without a stamp of exactly true.
         *[
             pytest.param(_RUNNER, stamp, id=f"runner-stamp-{stamp!r}")
@@ -1198,10 +1194,10 @@ async def test_a_refused_bound_device_ends_the_head_start(
 
 
 @pytest.mark.parametrize(
-    ("bind", "headers"),
+    ("bind", "headers", "eligible"),
     [
-        pytest.param(True, _OWNER, id="not-eligible"),
-        pytest.param(False, _RUNNER, id="eligible-unbound"),
+        pytest.param(True, _RUNNER, None, id="not-eligible"),
+        pytest.param(False, _RUNNER, True, id="eligible-unbound"),
     ],
 )
 @pytest.mark.parametrize("body", [None, {"executor": "embedded"}])
@@ -1211,12 +1207,13 @@ async def test_other_actions_keep_todays_embedded_claim(
     monkeypatch: pytest.MonkeyPatch,
     bind: bool,
     headers: dict[str, str],
+    eligible: Any,
     body: dict[str, Any] | None,
 ) -> None:
     monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S", 5.0)
     if bind:
         await _bind(auth_client, session_id, "device-1")
-    request_task, event = await _park(auth_client, session_id, headers=headers)
+    request_task, event = await _park(auth_client, session_id, headers=headers, eligible=eligible)
     try:
         assert event is not None
         started = time.monotonic()

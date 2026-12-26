@@ -256,7 +256,7 @@ for (const trustSource of trustSources) {
         const agentAction = (sessionId, action, args = {}) =>
           fetch(`${backend.serverUrl}/v1/sessions/${sessionId}/browser/action_request`, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...backend.runnerHeaders },
             body: JSON.stringify({ action, args }),
             signal: AbortSignal.timeout(30_000),
           }).then((response) => response.json());
