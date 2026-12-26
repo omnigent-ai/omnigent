@@ -159,7 +159,7 @@ def test_pi_harnesses_declare_the_pi_effort_family() -> None:
     for harness in ("pi", "pi-native"):
         assert caps[harness].effort is EffortFamily.PI, harness
         assert caps[harness].as_dict()["effort"] == "pi", harness
-    assert PI_EFFORTS == EFFORT_VALUES
+    assert frozenset(EFFORT_VALUES - {"persistent"}) == PI_EFFORTS
 
 
 def test_optional_bench_capabilities_default_to_unknown() -> None:
