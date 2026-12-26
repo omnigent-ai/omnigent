@@ -107,7 +107,8 @@ export type FeatureKey =
   | "comparison_patch_diffs"
   | "github_read_budget"
   | "inbox_subagent_read_only"
-  | "main_session";
+  | "main_session"
+  | "host_stats";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -769,6 +770,11 @@ export function isFeatureEnabled(info: ServerInfo | "loading", feature: FeatureK
 /** Read the server's polling policy without adding another capability request. */
 export function reducedUiPollingEnabled(): boolean {
   return isFeatureEnabled(getCachedServerInfo() ?? "loading", "reduced_ui_polling");
+}
+
+/** Whether hosts report CPU, memory and network stats, read from the cached server info. */
+export function hostStatsEnabled(): boolean {
+  return isFeatureEnabled(getCachedServerInfo() ?? "loading", "host_stats");
 }
 
 /** Whether a listed comparison's diffs come from the host's patch, read at each file load. */
