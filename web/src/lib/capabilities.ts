@@ -387,6 +387,8 @@ export interface ServerInfo {
   request_managed_sandbox_host_id?: boolean;
   /** True when sandbox forks accept an explicit `workspaces` list; absent on older servers. */
   session_fork_workspaces?: boolean;
+  /** A fork accepts an ACP `permission_mode`; older servers reject the field. */
+  session_fork_permission_mode?: boolean;
   /**
    * True when ``POST /v1/sessions/{id}/managed-host`` can move a session onto
    * a new sandbox. Gates Switch host's sandbox rows: an older server lacks the
@@ -717,6 +719,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   scheduled_task_sandbox_workspaces: false,
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
+  session_fork_permission_mode: false,
   move_to_managed_sandbox: false,
   managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
@@ -1014,6 +1017,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sandbox_workspaces: data.scheduled_task_sandbox_workspaces === true,
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
+        session_fork_permission_mode: data.session_fork_permission_mode === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
         managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,

@@ -74,7 +74,7 @@ Canonical `executor.harness` ids:
 | OpenCode | — | `opencode-native` |
 | Goose | `goose` | `goose-native` |
 | Kiro | — | `kiro-native` |
-| Antigravity | `antigravity` | `antigravity-native` |
+| Antigravity | `antigravity`, `antigravity-acp` | `antigravity-native` |
 | GitHub Copilot | `copilot` | — |
 | Devin | — | `devin-native` |
 | Qwen Code | `qwen` | `qwen-native` |
@@ -126,6 +126,12 @@ Gemini-native and has no OpenAI-compatible gateway / Databricks path.
 For the native `omni agy` CLI, use the separate
 [native agy gateway guide](native-agy-gateways.md), which covers native Gemini
 gateways and Databricks profiles configured through `omni setup`.
+
+`harness: antigravity-acp` (alias `agy-acp`) drives the `agy` CLI over ACP
+(`agy acp`, agy 1.5.2 or newer) in the chat view, without its terminal UI. It
+uses the native agy credential from `omni setup`, or agy's own Google sign-in
+(`agy acp --login`), and forwards `model` (an agy model id such as
+`gemini-4-neon-high`).
 
 ```yaml
 executor:

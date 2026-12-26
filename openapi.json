@@ -9578,6 +9578,11 @@
             "title": "Session Fork Continuation",
             "type": "boolean"
           },
+          "session_fork_permission_mode": {
+            "default": true,
+            "title": "Session Fork Permission Mode",
+            "type": "boolean"
+          },
           "session_fork_workspaces": {
             "default": true,
             "title": "Session Fork Workspaces",
@@ -11545,6 +11550,18 @@
             ],
             "description": "Per-session LLM model override to apply to the fork, e.g. `\"claude-opus-4-7\"`. **Omitting** the field inherits the source's model (same as today, within the same provider family); an explicit value overrides it, and a clear alias (`\"default\"`, `\"off\"`, `\"reset\"`) resets the fork to the bound agent's default. Validated against a conservative model-id charset. Set by the web fork dialog's model picker.",
             "title": "Model Override"
+          },
+          "permission_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The ACP permission mode for a fork onto an ACP harness, e.g. `\"acceptEdits\"`. The source's mode is always dropped on a fork, so this is the only way a fork gets one; `None` leaves the agent's own mode. Only a person's own fork may pick a mode that skips approval. Rejected for a target that isn't an ACP harness.",
+            "title": "Permission Mode"
           },
           "reasoning_effort": {
             "anyOf": [

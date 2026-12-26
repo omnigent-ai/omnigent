@@ -7,6 +7,7 @@ shape using minimal real-type stubs — no MagicMock.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import uuid
 from typing import Any
@@ -2109,6 +2110,48 @@ async def test_fork_codex_bypass_rejected_on_non_codex_target(
 
     assert resp.status_code == 400, f"got {resp.status_code}: {resp.text}"
     assert conv_store.fork_calls == [], "no fork should happen on an invalid bypass opt-in"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness_override", "mode", "from_agent", "status"),
+    [
+        ("antigravity-acp", "acceptEdits", False, 201),
+        ("antigravity-acp", "bypassPermissions", False, 201),
+        ("antigravity-acp", "bypassPermissions", True, 400),
+        (None, "acceptEdits", False, 400),
+    ],
+)
+async def test_fork_permission_mode_sets_the_acp_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    harness_override: str | None,
+    mode: str,
+    from_agent: bool,
+    status: int,
+) -> None:
+    """The dialog's ACP mode becomes the fork's, as a person's create may choose it.
+
+    An agent may not pick a mode that skips approval, and a non-ACP target takes none.
+    """
+    conv = dataclasses.replace(_make_conversation(), harness_override=harness_override)
+    conv_store = _ConversationStore(conversations={"e9f8f58523cec9a57d3bdf93be543e8c": conv})
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.get_agent_cache",
+        lambda: _StubAgentCache({"087b7cb7ac30abf4debfaa578d052ec6": "claude_sdk"}),
+    )
+    client = TestClient(_build_app(conv_store))
+
+    resp = client.post(
+        "/v1/sessions/e9f8f58523cec9a57d3bdf93be543e8c/fork",
+        json={"permission_mode": mode},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: "local-token"} if from_agent else {},
+    )
+
+    assert resp.status_code == status, resp.text
+    if status == 201:
+        assert conv_store.fork_calls[0]["extra_labels"]["omnigent.acp.permission_mode"] == mode
+    else:
+        assert conv_store.fork_calls == []
 
 
 @pytest.mark.asyncio

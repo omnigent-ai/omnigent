@@ -7304,6 +7304,39 @@ def register_core_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
             extra_labels[_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY] = "1"
+        # The source's ACP mode is dropped above, so the dialog's pick is the fork's only one.
+        if body.permission_mode is not None:
+            from omnigent.native.permission_modes import (
+                ACP_PERMISSION_MODE_LABEL_KEY,
+                ACP_PERMISSION_MODES,
+                created_session_launch_args,
+            )
+
+            fork_target = dataclasses.replace(
+                source,
+                agent_id=base_agent.id,
+                sub_agent_name=source.sub_agent_name if continue_source else None,
+                harness_override=source.harness_override if copy_model_settings else None,
+            )
+            acp_harness = continuation_harness or await asyncio.to_thread(
+                _resolve_harness, fork_target, agent_store=agent_store, agent_cache=agent_cache
+            )
+            if acp_harness not in ACP_PERMISSION_MODES:
+                raise OmnigentError(
+                    "permission_mode is only valid for an ACP fork target",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            # As on a create, only a person's own new session may skip approval.
+            person_fork = (
+                not request_from_agent(request) and not continue_source and not approval_required
+            )
+            try:
+                created_session_launch_args(
+                    acp_harness, body.permission_mode, person_top_level=person_fork
+                )
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            extra_labels[ACP_PERMISSION_MODE_LABEL_KEY] = body.permission_mode
         # The dialog's Claude mode pick becomes the fork's recorded mode, so a
         # later bind to another host, which keeps only that mode, keeps the pick.
         if (

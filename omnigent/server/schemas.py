@@ -3238,6 +3238,11 @@ class SessionForkRequest(_SandboxProfileSelection):
         stamps ``omnigent.codex_native.bypass_sandbox`` on the fork; ``False``
         / omitted leaves the fork in Codex's normal approval/sandbox stance.
         Only meaningful for a codex-native target; ignored otherwise.
+    :param permission_mode: The ACP permission mode for a fork onto an ACP
+        harness, e.g. ``"acceptEdits"``. The source's mode is always dropped
+        on a fork, so this is the only way a fork gets one; ``None`` leaves
+        the agent's own mode. Only a person's own fork may pick a mode that
+        skips approval. Rejected for a target that isn't an ACP harness.
     :param host_type: How the fork's host is obtained — ``"external"``
         (the default: the caller binds one afterwards, via
         ``POST /v1/hosts/{host_id}/runners`` from the web dialog or
@@ -3287,6 +3292,7 @@ class SessionForkRequest(_SandboxProfileSelection):
     reasoning_effort: str | None = None
     terminal_launch_args: list[str] | None = None
     codex_bypass_sandbox: bool = False
+    permission_mode: str | None = None
     host_type: Literal["external", "managed"] = "external"
     sandbox_provider: str | None = None
     host_id: str | None = None

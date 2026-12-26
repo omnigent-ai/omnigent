@@ -12517,6 +12517,63 @@ def _inherited_parent_permission_launch_args(
         return None
 
 
+# Plan stays with the parent, as it does for native children.
+_INHERITED_ACP_PERMISSION_MODES = frozenset({"default", "acceptEdits", "bypassPermissions"})
+
+
+def _inherited_parent_acp_permission_mode(
+    parent: Conversation | None,
+    harness: str | None,
+    *,
+    child_host_id: str | None,
+    shares_parent_runner: bool,
+    conversation_store: ConversationStore,
+    factory_active: Callable[[], bool],
+) -> str | None:
+    """
+    The ACP mode a sub-agent starts in: its Claude Code or ACP parent's exact mode.
+
+    A mode that skips approval passes only to a child on the parent's host, as a native
+    creator's does, and never in a Factory-active project. The caller keeps a child spec's
+    own mode.
+
+    :param parent: The child's parent session, or ``None``.
+    :param harness: The child's canonical harness, e.g. ``"antigravity-acp"``.
+    :param child_host_id: The host the create names, or ``None`` to follow the runner.
+    :param shares_parent_runner: Whether the child runs on the parent's runner.
+    :param conversation_store: Store used to find the parent's host.
+    :param factory_active: Whether the child's project has Factory active; called only
+        for a mode that skips approval.
+    :returns: The mode, e.g. ``"acceptEdits"``, or ``None`` to keep the agent default.
+    """
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        ACP_PERMISSION_MODES,
+        APPROVAL_SKIPPING_PERMISSION_MODES,
+    )
+    from omnigent.runner.routing import routing_host_id
+    from omnigent.server.scheduled.harness_settings import session_permission_mode
+
+    if parent is None or harness not in ACP_PERMISSION_MODES:
+        return None
+    native_agent = _native_coding_agent_for_session(parent)
+    if native_agent is not None and native_agent.harness == _CLAUDE_NATIVE_HARNESS:
+        mode = session_permission_mode(parent, _CLAUDE_NATIVE_HARNESS)
+    else:
+        mode = parent.labels.get(ACP_PERMISSION_MODE_LABEL_KEY)
+    if mode not in _INHERITED_ACP_PERMISSION_MODES or mode not in ACP_PERMISSION_MODES[harness]:
+        return None
+    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        on_parent_host = (
+            shares_parent_runner
+            if child_host_id is None
+            else child_host_id == routing_host_id(parent, conversation_store)
+        )
+        if not on_parent_host or factory_active():
+            return None
+    return mode
+
+
 def _native_subagent_wrapper_labels_from_spec(sub_spec: AgentSpec) -> dict[str, str]:
     """
     Resolve terminal-first wrapper labels from an already-loaded sub-spec.
@@ -12678,6 +12735,16 @@ def _reject_server_reserved_label_seed(
         raise OmnigentError(
             "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
         )
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+    if ACP_PERMISSION_MODE_LABEL_KEY in labels:
+        if not at_creation:
+            # Only create sets it, from the validated permission_mode.
+            raise OmnigentError(
+                "An ACP session's permission mode is set when it is created",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        del labels[ACP_PERMISSION_MODE_LABEL_KEY]
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
@@ -14693,6 +14760,7 @@ __all__ = [
     "_host_model_options_via_registry",
     "_if_none_match_matches",
     "_inheritable_parent_runner_id",
+    "_inherited_parent_acp_permission_mode",
     "_inherited_parent_permission_launch_args",
     "_invalidate_runner_backed_snapshot_state",
     "_is_acp_executor_harness",
