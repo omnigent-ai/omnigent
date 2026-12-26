@@ -14,8 +14,9 @@ This module owns:
 * :class:`ZygoteRunnerProc` — a minimal stand-in for ``subprocess.Popen`` that
   ``_RunnerHandle`` and the daemon's watch/stop/cleanup paths use unchanged. The
   daemon is NOT the forked runner's OS parent, so ``poll``/``returncode``/
-  ``wait`` round-trip to the zygote (the real parent) for exit status, while
-  ``terminate``/``kill`` signal the captured process identity directly.
+  ``wait`` get exit status from the zygote (the real parent), asking it only
+  once the kernel reports the runner gone, while ``terminate``/``kill`` signal
+  the captured process identity directly.
 
 This code runs on any POSIX host (the gate is ``IS_POSIX``); the copy-on-write
 *savings* are Linux-specific, but the fork/protocol path executes on macOS too.
@@ -36,12 +37,14 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 from typing import BinaryIO
 
 import psutil
 
 from omnigent.inner import _proc
+from omnigent.inner._exit_notify import ExitNotifier
 from omnigent.process_logging import child_logging_popen_kwargs
 from omnigent.runner._zygote import ZYGOTE_CONTROL_FD_ENV_VAR
 
@@ -68,8 +71,8 @@ class ZygoteRunnerProc:
 
     Implements only the surface the daemon uses on a runner handle: ``pid``,
     ``poll()``, ``returncode``, ``wait()``, ``terminate()``, ``kill()``, ``stop()``. Exit
-    status comes from the zygote (the real parent); signals use the captured
-    process identity.
+    status comes from the zygote (the real parent), asked once the runner has
+    exited; signals use the captured process identity.
 
     :param pid: The forked runner's process id.
     :param manager: The owning :class:`ZygoteManager`, used to poll exit status.
@@ -86,6 +89,13 @@ class ZygoteRunnerProc:
         )
         self.returncode: int | None = None
         self._poll_lock = threading.Lock()
+        # Lets poll() answer "still running" without the control lock launches
+        # need. Trusted only after a zygote poll confirms the pid is still this
+        # runner (armed first, so a reused pid can never be what it watches).
+        self._exit = ExitNotifier.open(pid)
+        self._exit_confirmed = False
+        if self._exit is not None:
+            weakref.finalize(self, self._exit.close)
         try:
             self._process: psutil.Process | None = psutil.Process(pid)
         except psutil.NoSuchProcess:
@@ -95,15 +105,24 @@ class ZygoteRunnerProc:
         """Return the exit code if the runner has exited, else ``None``.
 
         Caches the first observed exit code in :attr:`returncode`, matching
-        ``subprocess.Popen.poll`` semantics the daemon relies on.
+        ``subprocess.Popen.poll`` semantics the daemon relies on. While the
+        kernel's exit notification says the runner is alive, answers locally;
+        the zygote (the runner's real parent) is asked once the runner is gone.
         """
         # Publish a consumed exit status before another poll can replace it.
         with self._poll_lock:
             if self.returncode is not None:
                 return self.returncode
+            notifier = self._exit
+            if notifier is not None and self._exit_confirmed and not notifier.exited():
+                return None
             code = self._manager.poll(self.pid, zygote_generation=self._zygote_generation)
             if code is not None:
                 self.returncode = code
+                if notifier is not None:
+                    notifier.close()
+            else:
+                self._exit_confirmed = True
             return self.returncode
 
     def wait(self, timeout: float | None = None) -> int:
