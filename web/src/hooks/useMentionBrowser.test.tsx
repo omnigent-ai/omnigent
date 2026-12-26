@@ -1,6 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type {
   ComposerInputEvent,
   ComposerKeyboardEvent,
@@ -17,7 +17,7 @@ import {
   setSessionMentions,
 } from "@/lib/sessionDrafts";
 import type { MentionState, SessionMention, TaggedMentions } from "@/lib/composerMentions";
-import { useMentionBrowser } from "./useMentionBrowser";
+import { type MentionBrowserParams, useMentionBrowser } from "./useMentionBrowser";
 
 const childId = "conv_hook_child";
 const readme = { path: "readme.md", isDir: false, token: "@readme.md" };
@@ -585,7 +585,10 @@ describe("pasted chips", () => {
   });
 
   /** The hook on one live input, whose text is the draft. */
-  function renderOnInput(input: FakeComposerSurface) {
+  function renderOnInput(
+    input: FakeComposerSurface,
+    chipFiles?: MentionBrowserParams["chipFiles"],
+  ) {
     onTestFinished(() => {
       input.unregister();
       input.element.remove();
@@ -599,6 +602,7 @@ describe("pasted chips", () => {
         setText: () => {},
         textareaRef: { current: input },
         segments: [input.value],
+        chipFiles,
       }),
     );
   }
@@ -638,6 +642,28 @@ describe("pasted chips", () => {
     expect(result.current.mentionedAttachments).toEqual([]);
     expect(result.current.ownedChipTokens()).toEqual([]);
     expect(input.value).toBe("@a.png  ");
+  });
+
+  it("releases a deleted chip's file from the tray, and reclaims it when undo restores the chip", () => {
+    const input = createFakeComposerSurface("");
+    const chipFiles = { release: vi.fn(), reclaim: vi.fn() };
+    const { result, rerender } = renderOnInput(input, chipFiles);
+    let out: { placed: File[]; refused: File[] } | undefined;
+    act(() => void (out = result.current.attachPastedFiles([png("a.png")], input, [])));
+    const [a] = out!.placed;
+    const edit = (value: string, historyDirection?: "undo") => {
+      input.value = value;
+      act(() => result.current.noteTextChange({ currentTarget: input, historyDirection }));
+      rerender();
+    };
+
+    edit("");
+    expect(chipFiles.release).toHaveBeenCalledExactlyOnceWith([a]);
+    expect(result.current.mentionTokens).toEqual([]);
+
+    edit("@a.png ", "undo");
+    expect(chipFiles.reclaim).toHaveBeenCalledExactlyOnceWith([a]);
+    expect(result.current.mentionTokens).toEqual(["@a.png"]);
   });
 
   it("drops the chips on a reset, even in the paste's own tick, and leaves the text", () => {

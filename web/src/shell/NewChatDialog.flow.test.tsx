@@ -2714,6 +2714,44 @@ describe("NewChatLandingScreen create flow", () => {
     );
   });
 
+  it("drops a pasted file from the tray and the first message when Backspace deletes its chip", async () => {
+    resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
+    onTestFinished(() => resetCodeMirrorComposerLoadForTests());
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ id: "conv_new" }),
+    } as unknown as Response);
+    renderLanding([], { features: { chat_composer_codemirror: true } });
+    await waitFor(() =>
+      expect(document.querySelector('[data-composer-engine="codemirror"]')).not.toBeNull(),
+    );
+    await waitForWorkspaceSeed();
+    const input = screen.getByTestId("new-chat-landing-input");
+    const shot = new File([new Uint8Array(10)], "shot.png", { type: "image/png" });
+    fireEvent.paste(input, {
+      clipboardData: {
+        items: [{ kind: "file", type: "image/png", getAsFile: () => shot }],
+        getData: () => "",
+      },
+    });
+    act(() => insertComposerText(composerTargetOf(input)!, "Look ", 0, 0));
+    expect(screen.getByAltText("shot.png")).toBeInTheDocument();
+
+    const chipEnd = "Look @shot.png".length;
+    act(() => composerTargetOf(input)!.setSelectionRange(chipEnd, chipEnd));
+    fireEvent.keyDown(input, { key: "Backspace" });
+    expect(screen.queryByTestId("composer-mention-token")).toBeNull();
+    expect(screen.queryByAltText("shot.png")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
+    await waitFor(() =>
+      expect(setPendingInitialPromptMock).toHaveBeenCalledWith(
+        "conv_new",
+        expect.objectContaining({ files: [] }),
+      ),
+    );
+  });
+
   it("keeps one file per pasted chip when creation fails with the launcher still mounted", async () => {
     resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule);
     onTestFinished(() => resetCodeMirrorComposerLoadForTests());
