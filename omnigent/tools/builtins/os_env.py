@@ -34,9 +34,14 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from typing import Any
 
-from omnigent.inner.os_env import _DEFAULT_READ_LIMIT, OSEnvironment
+from omnigent.inner.os_env import (
+    _DEFAULT_READ_LIMIT,
+    _DEFAULT_READ_MAX_TEXT_BYTES,
+    OSEnvironment,
+)
 from omnigent.tools.base import Tool, ToolContext
 from omnigent.util.json_serialization import json_dumps_transport_safe
 
@@ -65,6 +70,13 @@ _OS_READ_SCHEMA: dict[str, Any] = {
         "limit": {
             "type": "integer",
             "description": "Maximum number of lines to return.",
+        },
+        "byte_offset": {
+            "type": "integer",
+            "description": (
+                "0-based byte position to resume a text read from. Pass the "
+                "next_byte_offset of a capped result; use instead of offset."
+            ),
         },
     },
     "required": ["path"],
@@ -208,7 +220,14 @@ class SysOsReadTool(_OSEnvBackedTool):
     @classmethod
     def description(cls) -> str:
         """:returns: Description shown to the LLM."""
-        return "Read a text file from the OS environment."
+        return (
+            "Read a text file from the OS environment. Returns up to "
+            f"{_DEFAULT_READ_LIMIT} lines (offset/limit page by line) and at most "
+            f"{_DEFAULT_READ_MAX_TEXT_BYTES} bytes per call. When "
+            "the byte cap cuts a read short, the result has truncated=true, a note, "
+            "and next_byte_offset; continue with byte_offset=<next_byte_offset> "
+            "(or offset=<next_offset> when given) to read on without gaps or repeats."
+        )
 
     @classmethod
     def get_schema(cls) -> dict[str, Any]:
@@ -232,18 +251,27 @@ class SysOsReadTool(_OSEnvBackedTool):
         :param kwargs: Parsed args; ``path`` is required.
         :returns: OpResult from the OSEnvironment.
         """
-        return dict(
-            await self._os_env.read(
-                path=kwargs["path"],
-                offset=kwargs.get("offset", 1),
-                # Unspecified limit → agent-tool default (2 000 lines).
-                # None is now "unlimited" in _read_impl, so we must be explicit.
-                # Use is-None check (not `or`) so that invalid values like 0 are
-                # forwarded to os_env.read for validation rather than silently
-                # replaced with the default.
-                limit=(lv if (lv := kwargs.get("limit")) is not None else _DEFAULT_READ_LIMIT),
-            )
+        return await read_for_agent(self._os_env, kwargs)
+
+
+async def read_for_agent(os_env: OSEnvironment, args: Mapping[str, Any]) -> dict[str, Any]:
+    """Run ``sys_os_read``; shared by the tool and the runner dispatch.
+
+    :param os_env: The agent's OS environment.
+    :param args: The model's arguments; ``path`` is required.
+    :returns: The read OpResult, byte-capped for text.
+    """
+    return dict(
+        await os_env.read(
+            path=args["path"],
+            offset=args.get("offset", 1),
+            # Unspecified limit → agent-tool default (2 000 lines). Use an
+            # is-None check so invalid values like 0 reach validation.
+            limit=(lv if (lv := args.get("limit")) is not None else _DEFAULT_READ_LIMIT),
+            byte_offset=args.get("byte_offset"),
+            max_text_bytes=_DEFAULT_READ_MAX_TEXT_BYTES,
         )
+    )
 
 
 class SysOsWriteTool(_OSEnvBackedTool):

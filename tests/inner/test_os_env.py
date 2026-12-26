@@ -506,6 +506,169 @@ def test_read_impl_text_byte_cap_preserves_utf8(
     assert result["truncated"] is truncated
 
 
+def _read_all_by_byte_cap(path: Path, cap: int, limit: int = 2_000) -> tuple[str, int]:
+    """Follow each capped result's resume hint until the file is exhausted.
+
+    :returns: The concatenated content and the number of reads it took.
+    """
+    pieces: list[str] = []
+    request: dict[str, int] = {"offset": 1}
+    for reads in range(1, 10_000):
+        result = _read_impl(path, limit=limit, max_text_bytes=cap, **request)
+        assert "error" not in result, result
+        assert len(result["content"].encode()) <= max(cap, 4)
+        pieces.append(result["content"])
+        if not result["truncated"]:
+            if result["offset"] + result["returned_lines"] > result["total_lines"]:
+                return "".join(pieces), reads
+            request = {"offset": result["offset"] + result["returned_lines"]}
+        elif "next_offset" in result:
+            request = {"offset": result["next_offset"]}
+        else:
+            request = {"offset": 1, "byte_offset": result["next_byte_offset"]}
+    raise AssertionError("read loop did not finish")
+
+
+@pytest.mark.parametrize(
+    ("text", "cap", "limit"),
+    [
+        pytest.param('{"k":"' + "v" * 2_500 + '"}', 1_000, 2_000, id="single-line-json"),
+        pytest.param("é😀a" * 700, 7, 2_000, id="multibyte-every-cap-offset"),
+        pytest.param("😀" * 300, 6, 2_000, id="emoji-split-at-cap"),
+        pytest.param(("x" * 50 + "\r\n") * 40, 51, 2_000, id="crlf-cut-before-lf"),
+        pytest.param("short\n" + "y" * 900 + "\nend", 100, 2, id="mixed-lines-and-limit"),
+    ],
+)
+def test_read_impl_text_cap_reads_whole_file_without_gaps_or_repeats(
+    tmp_path: Path, text: str, cap: int, limit: int
+) -> None:
+    path = tmp_path / "data.txt"
+    path.write_bytes(text.encode())
+
+    content, reads = _read_all_by_byte_cap(path, cap, limit)
+
+    assert content == text.replace("\r\n", "\n")
+    assert reads > 1
+
+
+def test_read_impl_text_cap_cuts_long_line_and_reports_byte_resume(tmp_path: Path) -> None:
+    path = tmp_path / "minified.json"
+    path.write_bytes(b"ab" + "😀".encode() + b"cd")
+
+    first = _read_impl(path, offset=1, limit=2_000, max_text_bytes=4)
+    second = _read_impl(path, offset=1, limit=2_000, byte_offset=2, max_text_bytes=4)
+
+    assert first["content"] == "ab"
+    assert first["truncated"] is True
+    assert first["next_byte_offset"] == 2
+    assert "next_offset" not in first
+    assert "byte_offset=2" in first["note"]
+    assert second["content"] == "😀"
+    assert second["next_byte_offset"] == 6
+    assert second["offset"] == 1
+
+
+def test_read_impl_text_cap_stops_on_line_boundary(tmp_path: Path) -> None:
+    path = tmp_path / "lines.txt"
+    path.write_text("one\ntwo\nthree\n")
+
+    result = _read_impl(path, offset=1, limit=2_000, max_text_bytes=9)
+
+    assert result["content"] == "one\ntwo\n"
+    assert result["next_offset"] == 3
+    assert result["next_byte_offset"] == 8
+    assert result["total_lines"] == 3
+    assert "offset=3" in result["note"]
+
+
+def test_read_impl_text_cap_does_not_change_ordinary_line_paging(tmp_path: Path) -> None:
+    path = tmp_path / "code.py"
+    path.write_text("".join(f"line {number}\r\n" for number in range(1, 11)))
+
+    capped = _read_impl(path, offset=3, limit=2, max_text_bytes=100_000)
+
+    assert capped == _read_impl(path, offset=3, limit=2)
+    assert capped == {
+        "path": str(path),
+        "content": "line 3\nline 4\n",
+        "encoding": "utf-8",
+        "offset": 3,
+        "limit": 2,
+        "returned_lines": 2,
+        "total_lines": 10,
+        "truncated": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("raw", "byte_offset", "content", "offset"),
+    [
+        pytest.param(b"", 0, "", 1, id="empty-file"),
+        pytest.param(b"ab\ncd", 5, "", 3, id="resume-at-eof"),
+        pytest.param(b"ab\ncd\n", 3, "cd\n", 2, id="resume-at-line-start"),
+        pytest.param(b"short", 0, "short", 1, id="shorter-than-cap"),
+    ],
+)
+def test_read_impl_byte_offset_edges(
+    tmp_path: Path, raw: bytes, byte_offset: int, content: str, offset: int
+) -> None:
+    path = tmp_path / "edge.txt"
+    path.write_bytes(raw)
+
+    result = _read_impl(path, 1, 2_000, byte_offset=byte_offset, max_text_bytes=100)
+
+    assert result["content"] == content
+    assert result["offset"] == offset
+    assert result["truncated"] is False
+    assert result["byte_offset"] == byte_offset
+
+
+@pytest.mark.parametrize(
+    ("byte_offset", "offset", "error"),
+    [
+        pytest.param(-1, 1, "byte_offset must be an integer >= 0", id="negative"),
+        pytest.param(True, 1, "byte_offset must be an integer >= 0", id="bool"),
+        pytest.param("3", 1, "byte_offset must be an integer >= 0", id="string"),
+        pytest.param(99, 1, "byte_offset 99 is past the end of the file (9 bytes)", id="past-eof"),
+        pytest.param(2, 1, "byte_offset 2 is inside a UTF-8 character", id="mid-character"),
+        pytest.param(6, 1, "byte_offset 6 splits a CRLF line ending", id="mid-crlf"),
+        pytest.param(0, 2, "Pass either offset or byte_offset, not both", id="with-offset"),
+    ],
+)
+def test_read_impl_rejects_invalid_byte_offsets(
+    tmp_path: Path, byte_offset: object, offset: int, error: str
+) -> None:
+    path = tmp_path / "bad.txt"
+    path.write_bytes("aé12\r\nzz".encode())
+
+    assert _read_impl(path, offset, 2_000, byte_offset=byte_offset) == {"error": error}
+
+
+def test_read_impl_byte_offset_rejects_prefix_reads(tmp_path: Path) -> None:
+    path = tmp_path / "prefix.txt"
+    path.write_text("abc")
+
+    assert _read_impl(path, 1, None, max_bytes=10, byte_offset=0) == {
+        "error": "max_bytes cannot be combined with byte_offset or max_text_bytes"
+    }
+
+
+def test_caller_process_read_resumes_by_byte_offset(tmp_path: Path) -> None:
+    """``byte_offset`` and the text cap cross the helper IPC."""
+    (tmp_path / "one-line.txt").write_text("x" * 30)
+    os_env = create_os_environment(
+        OSEnvSpec(type="caller_process", cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert os_env is not None
+    try:
+        result = asyncio.run(os_env.read("one-line.txt", byte_offset=10, max_text_bytes=15))
+    finally:
+        os_env.close()
+
+    assert result["content"] == "x" * 15
+    assert result["next_byte_offset"] == 25
+
+
 def test_read_impl_invalid_utf8_after_sniff_falls_back_to_bounded_binary(tmp_path: Path) -> None:
     """A text prefix followed by invalid UTF-8 retains the byte cap on fallback."""
     path = tmp_path / "late-binary.dat"
