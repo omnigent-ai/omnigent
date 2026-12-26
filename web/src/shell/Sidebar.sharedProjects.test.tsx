@@ -143,6 +143,10 @@ function renderSharedProjects(
     loadedSharedSessions: [] as Conversation[],
     ownedProjectSessions: [] as unknown[],
     ownedProjectCursor: null as string | null,
+    ownedProjectPages: {} as Record<
+      string,
+      { data: unknown[]; has_more: boolean; last_id: string | null }
+    >,
     identityWait: null as Promise<void> | null,
     moves: [] as { id: string; project_id: string }[],
   };
@@ -198,11 +202,11 @@ function renderSharedProjects(
         if (url.searchParams.has("project"))
           return Response.json(
             url.searchParams.get("project") === namesake.name
-              ? {
+              ? (sharing.ownedProjectPages[url.searchParams.get("after") ?? "first"] ?? {
                   ...page(sharing.ownedProjectSessions),
                   has_more: sharing.ownedProjectCursor !== null,
                   last_id: sharing.ownedProjectCursor,
-                }
+                })
               : page([]),
           );
         body = page(
@@ -368,13 +372,15 @@ it.each(["shared", "owned"] as const)(
       sharing.ownedProjectSessions = [];
     }
     await screen.findByText(mine.title);
-    await act(() => client.invalidateQueries({ queryKey: ["conversations"] }));
     const expandFolder = async () => {
       if (scope === "shared") {
+        const folder = (await screen.findByTitle(`Shared project: ${other.name}`)).closest(
+          "section",
+        )!;
         fireEvent.click(
-          await screen.findByRole("button", { name: `Expand shared project ${other.name}` }),
+          within(folder).getByRole("button", { name: `Expand shared project ${other.name}` }),
         );
-        return screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
+        return folder;
       }
       const header = await screen.findByRole("button", { name: namesake.name });
       fireEvent.click(header.querySelector("[data-section-toggle]")!);
@@ -392,10 +398,10 @@ it.each(["shared", "owned"] as const)(
     ).toEqual([]);
     const locationBeforePin = screen.getByTestId("opened-location").textContent;
     // Keyboard activation changes pins without opening the session.
-    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveFocus();
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveFocus();
     await userEvent.keyboard("{Enter}");
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -405,10 +411,10 @@ it.each(["shared", "owned"] as const)(
     fireEvent.click(reviewerTitle.closest("a")!);
     expect(screen.getByTestId("opened-location")).toHaveTextContent("/c/reviewer-session");
     // Return to the pin to verify Space after following the session link.
-    act(() => team.getByRole("button", { name: "Pin Reviewer" }).focus());
+    act(() => team.getByLabelText("Pin Reviewer", { selector: "button" }).focus());
     await userEvent.keyboard(" ");
     await waitFor(() => expect(within(folder).queryByText("Reviewer session")).toBeNull());
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
     const awaiting = roster.map((member) =>
       member.id === reviewer.id
         ? {
@@ -425,20 +431,20 @@ it.each(["shared", "owned"] as const)(
       const row = within(folder).getByText("Reviewer session").closest("li")!;
       expect(within(row).getByText("Needs response")).toBeVisible();
     });
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
     expect(within(folder).getAllByText("Reviewer session")).toHaveLength(1);
-    fireEvent.click(team.getByRole("button", { name: "Pin Writer" }));
-    expect(team.getByRole("button", { name: "Pin Writer" })).toHaveAttribute(
+    fireEvent.click(team.getByLabelText("Pin Writer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Writer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
     expect(within(folder).queryByText("Writer session")).toBeNull();
-    fireEvent.click(team.getByRole("button", { name: "Pin Reviewer" }));
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    fireEvent.click(team.getByLabelText("Pin Reviewer", { selector: "button" }));
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
-    fireEvent.click(team.getByRole("button", { name: "Pin Lead" }));
+    fireEvent.click(team.getByLabelText("Pin Lead", { selector: "button" }));
     await waitFor(() => expect(within(folder).queryByText("Lead session")).toBeNull());
     if (scope === "shared") {
       const checkCollapsedMarker = async (runningRole: ProjectIdentity) => {
@@ -480,11 +486,11 @@ it.each(["shared", "owned"] as const)(
         : (await screen.findByRole("button", { name: namesake.name })).closest("section")!;
     fireEvent.click(screen.getByText("Open pin controls", { selector: "button" }));
     team = within(screen.getByRole("list", { name: "Team members" }));
-    expect(await team.findByRole("button", { name: "Pin Lead" })).toHaveAttribute(
+    expect(await team.findByLabelText("Pin Lead", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "false",
     );
-    expect(team.getByRole("button", { name: "Pin Reviewer" })).toHaveAttribute(
+    expect(team.getByLabelText("Pin Reviewer", { selector: "button" })).toHaveAttribute(
       "aria-pressed",
       "true",
     );
@@ -1024,6 +1030,9 @@ it.each([true, false])(
     sharing.identityWait = new Promise<void>((resolve) => {
       release = resolve;
     });
+    const settingsReads = () =>
+      sharing.requests.filter((path) => path === `/v1/projects/${other.id}/factory`).length;
+    const settingsReadsBeforeExpansion = settingsReads();
     const toggle = screen.getByRole("button", { name: `Expand shared project ${other.name}` });
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(sharing.identityRequests).toEqual([]);
@@ -1043,10 +1052,12 @@ it.each([true, false])(
       const lead = await within(folder).findByRole("link", { name: /Team lead/ });
       expect(within(folder).getAllByText("Team approval")).toHaveLength(1);
       expect(lead).toHaveAttribute("href", "/c/lead");
+      expect(within(lead).getByTestId("factory-avatar")).toBeVisible();
       for (const id of ["approval", "question"]) {
         const row = within(folder).getByText(`Team ${id}`).closest("li")!;
         expect(within(row).getByText("Needs response")).toBeVisible();
         expect(within(row).getByRole("link")).toHaveAttribute("href", `/c/${id}`);
+        expect(within(row).getByTestId("factory-avatar")).toBeVisible();
         expect(row).not.toHaveAttribute("data-sibling-session");
       }
       expect(within(folder).queryByText("Team idle")).toBeNull();
@@ -1065,6 +1076,8 @@ it.each([true, false])(
     }
     const awaitingRow = within(folder).getByText("Loaded awaiting role").closest("li")!;
     expect(within(awaitingRow).getByText("Needs response")).toBeVisible();
+    expect(within(awaitingRow).getByTestId("factory-avatar")).toBeVisible();
+    expect(settingsReads()).toBe(settingsReadsBeforeExpansion);
     expect(within(awaitingRow).getByRole("link")).toHaveAttribute("href", "/c/newly-awaiting");
     expect(within(folder).queryByText("Loaded resolved role")).toBeNull();
     expect(within(folder).queryByText("Team resolved")).toBeNull();
@@ -1701,3 +1714,52 @@ it.each(["rename", "delete", "create"] as const)(
     });
   },
 );
+
+it("walks hidden role and worker pages on one folder click", async () => {
+  const { namesake, mine, sharing } = renderSharedProjects("all", true);
+  sharing.ownedFactory = true;
+  const idle = wireListRow("hidden-role", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    labels: { "omnigent.project_identity_id": "reviewer" },
+  });
+  const worker = wireListRow("hidden-worker", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    parent_session_id: idle.id,
+  });
+  sharing.ownedIdentities = [{ id: "reviewer", name: "Reviewer", active_session_id: idle.id }];
+  const first = Array.from({ length: 5 }, (_, index) =>
+    wireListRow(`visible-${index}`, {
+      project_id: namesake.id,
+      owner: mine.owner,
+      updated_at: 100 - index,
+    }),
+  );
+  const tail = wireListRow("visible-tail", {
+    project_id: namesake.id,
+    owner: mine.owner,
+    updated_at: 1,
+  });
+  sharing.ownedProjectPages = {
+    first: { data: first, has_more: true, last_id: "hidden-page" },
+    "hidden-page": { data: [idle, worker], has_more: true, last_id: "last-page" },
+    "last-page": { data: [tail], has_more: false, last_id: null },
+  };
+  await screen.findByText(mine.title);
+  act(() => {
+    client.setQueryData(factoryKeys.settings(namesake.id), { enabled: true });
+    client.setQueryData(factoryKeys.identities(namesake.id), { data: sharing.ownedIdentities });
+  });
+  const header = await screen.findByRole("button", { name: namesake.name });
+  fireEvent.click(header.querySelector("[data-section-toggle]")!);
+  const folder = within(header.closest("section")!);
+  await folder.findByText(first[4].title!);
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(0);
+  fireEvent.click(folder.getByTestId("project-show-more"));
+  await waitFor(() => expect(folder.queryByTestId("project-show-more")).toBeNull());
+  expect(sharing.sessionRequests.filter((path) => path.includes("after="))).toHaveLength(2);
+  expect(folder.queryByText(idle.title!)).toBeNull();
+  expect(folder.queryByText(worker.title!)).toBeNull();
+  expect(folder.getByText(tail.title!)).toBeVisible();
+});
