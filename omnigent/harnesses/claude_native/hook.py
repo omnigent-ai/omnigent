@@ -273,7 +273,9 @@ def record_hook_payload(
         if rotated_session_id:
             payload["omnigent_fork_rotated_to"] = rotated_session_id
     try:
-        record_hook_event(bridge_dir, payload)
+        record_hook_event(
+            bridge_dir, payload, tmux_pane=(os.environ if env is None else env).get("TMUX_PANE")
+        )
     except Exception as exc:  # noqa: BLE001 - hook must not break Claude Code.
         print(
             f"omnigent claude hook: failed to record hook: {exc}",

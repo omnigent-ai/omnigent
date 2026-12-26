@@ -671,7 +671,8 @@ def test_record_hook_event_keeps_child_identity_out_of_parent_state(
     assert count_hook_events(bridge_dir) == 1 + int(parent_started)
 
 
-def test_record_hook_event_session_start_rotates_identity(tmp_path: Path) -> None:
+@pytest.mark.parametrize("source", ["clear", "fork", "resume", "compact"])
+def test_record_hook_event_session_start_rotates_identity(tmp_path: Path, source: str) -> None:
     """
     A SessionStart announcement legitimately moves the bridge's identity.
 
@@ -696,6 +697,7 @@ def test_record_hook_event_session_start_rotates_identity(tmp_path: Path) -> Non
         bridge_dir,
         {
             "hook_event_name": "SessionStart",
+            "source": source,
             "session_id": "new-session",
             "transcript_path": str(new_transcript),
         },
@@ -704,6 +706,120 @@ def test_record_hook_event_session_start_rotates_identity(tmp_path: Path) -> Non
     assert read_transcript_path(bridge_dir) == new_transcript
     assert read_claude_session_id(bridge_dir) == "new-session"
     assert read_seen_claude_session_ids(bridge_dir) == {"old-session", "new-session"}
+
+
+def test_record_hook_event_teammate_start_keeps_main_transcript(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    main_transcript = tmp_path / "main.jsonl"
+    teammate_transcript = tmp_path / "teammate.jsonl"
+
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "main",
+            "transcript_path": str(main_transcript),
+        },
+        tmux_pane="%1",
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "teammate",
+            "transcript_path": str(teammate_transcript),
+        },
+        tmux_pane="%2",
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "main",
+            "transcript_path": str(main_transcript),
+        },
+    )
+
+    assert read_transcript_path(bridge_dir) == main_transcript
+    assert read_claude_session_id(bridge_dir) == "main"
+    assert read_seen_claude_session_ids(bridge_dir) == {"main"}
+    assert count_hook_events(bridge_dir) == 3
+
+
+def test_record_hook_event_in_pane_restart_replaces_main_transcript(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    old_transcript = tmp_path / "old.jsonl"
+    replacement_transcript = tmp_path / "replacement.jsonl"
+
+    claude_native_hook.record_hook_payload(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "old",
+            "transcript_path": str(old_transcript),
+        },
+        env={"TMUX_PANE": "%1"},
+    )
+    claude_native_hook.record_hook_payload(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "replacement",
+            "transcript_path": str(replacement_transcript),
+        },
+        env={"TMUX_PANE": "%1"},
+    )
+    claude_native_hook.record_hook_payload(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "replacement",
+            "transcript_path": str(replacement_transcript),
+        },
+        env={"TMUX_PANE": "%1"},
+    )
+
+    assert read_transcript_path(bridge_dir) == replacement_transcript
+    assert read_claude_session_id(bridge_dir) == "replacement"
+    assert read_seen_claude_session_ids(bridge_dir) == {"old", "replacement"}
+    assert count_hook_events(bridge_dir) == 3
+
+
+def test_record_hook_event_existing_pin_learns_pane_before_restart(tmp_path: Path) -> None:
+    bridge_dir = tmp_path / "bridge"
+    old_transcript = tmp_path / "old.jsonl"
+    replacement_transcript = tmp_path / "replacement.jsonl"
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "old",
+            "transcript_path": str(old_transcript),
+        },
+    )
+    record_hook_event(
+        bridge_dir,
+        {"hook_event_name": "Stop", "session_id": "old"},
+        tmux_pane="%1",
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "replacement",
+            "transcript_path": str(replacement_transcript),
+        },
+        tmux_pane="%1",
+    )
+
+    assert read_transcript_path(bridge_dir) == replacement_transcript
+    assert read_claude_session_id(bridge_dir) == "replacement"
 
 
 def test_record_hook_event_first_event_bootstraps_identity(tmp_path: Path) -> None:
@@ -18145,6 +18261,34 @@ async def test_lifecycle_hooks_record_through_the_relay_without_starting_python(
         "UserPromptSubmit",
         "PreCompact",
     ]
+
+
+@pytest.mark.asyncio
+async def test_relay_hook_preserves_main_pane_across_teammate_and_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, _ScriptedPolicyClient({}))
+    try:
+        settings = claude_native_bridge.build_hook_settings(bridge_dir)
+        command = _unmatched_hook_command(settings, "SessionStart", "/hook/claude/event")
+        for session_id, pane in (("main", "%1"), ("teammate", "%2"), ("replacement", "%1")):
+            result = await _run_hook_command(
+                command,
+                {
+                    "hook_event_name": "SessionStart",
+                    "source": "startup",
+                    "session_id": session_id,
+                    "transcript_path": str(tmp_path / f"{session_id}.jsonl"),
+                },
+                {**_TERMINAL_ENV, "TMUX_PANE": pane},
+            )
+            assert result.returncode == 0, result.stderr
+    finally:
+        relay.close()
+
+    assert read_transcript_path(bridge_dir) == tmp_path / "replacement.jsonl"
+    assert read_claude_session_id(bridge_dir) == "replacement"
+    assert read_seen_claude_session_ids(bridge_dir) == {"main", "replacement"}
 
 
 @pytest.mark.asyncio
