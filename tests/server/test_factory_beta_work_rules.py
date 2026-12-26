@@ -488,16 +488,22 @@ async def test_accept_loses_to_resolution_before_its_claim(
 
 
 @pytest.mark.asyncio
-async def test_accept_refuses_a_replaced_proposal_still_stored(
+async def test_replaced_proposal_stays_replaced_after_failed_cleanup_and_dismissal(
     make: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.factory.beta import work_rules_tools
-    from omnigent.factory.beta.proposal_order import proposal_order
+    from sqlalchemy.exc import OperationalError
 
-    monkeypatch.setattr(work_rules_tools, "_replace_proposals", lambda *_args: None)
-    app, client, project, session, first = await _pending_proposal(make)
+    app, client, project, session, older = await _pending_proposal(make)
     runtime = app.state.factory
     before = await _revision(app, project)
+    real_delete = runtime.beta.delete_doc
+
+    def fail_cleanup(project_id: str, kind: str, key: str) -> bool:
+        if key == older.key:
+            raise OperationalError("DELETE", {}, Exception("database unavailable"))
+        return real_delete(project_id, kind, key)
+
+    monkeypatch.setattr(runtime.beta, "delete_doc", fail_cleanup)
     error, output = await _tool(
         client,
         session,
@@ -512,20 +518,22 @@ async def test_accept_refuses_a_replaced_proposal_still_stored(
         },
     )
     assert not error, output
-    newer, older = sorted(
-        runtime.beta.list_docs(project, "work_rules_proposal").items,
-        key=proposal_order,
-        reverse=True,
-    )
-    assert first.key == older.key
+    monkeypatch.setattr(runtime.beta, "delete_doc", real_delete)
+    stored = {doc.key for doc in runtime.beta.list_docs(project, "work_rules_proposal").items}
+    assert older.key in stored and len(stored) == 2
+    (newer_key,) = stored - {older.key}
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
+    assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
+    assert (await client.get(f"{path}/{newer_key}")).json()["state"] == "pending"
+    assert (await client.post(f"{path}/{newer_key}/dismiss")).status_code == 200
+    assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
     response = await client.post(f"{path}/{older.key}/accept")
     assert (
         response.status_code == 409
         and "A newer proposal from the same session replaced this one" in response.text
     )
+    assert runtime.beta.list_docs(project, "work_rules_proposal").items == []
     assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
-    assert (await client.get(f"{path}/{newer.key}")).json()["state"] == "pending"
     assert await _revision(app, project) == before
 
 
@@ -552,7 +560,7 @@ async def test_oversized_loosening_does_not_save_a_proposal(make: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_real_requesters_need_manager_access_to_apply_a_tightening(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.runner.identity import token_bound_runner_id
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
@@ -583,6 +591,21 @@ async def test_real_requesters_need_manager_access_to_apply_a_tightening(
     error, output = await _tool(client, session, "work_rules_set", args)
     assert error, output
     assert await _revision(app, project) == before
+    await asyncio.to_thread(_shares, db_uri, project, LEVEL_MANAGE)
+    update = runtime.settings.update
+    revoked: list[bool] = []
+
+    def revoke_then_update(*call_args: Any, **kwargs: Any) -> Any:
+        # The grant goes after the call resolved its caller, before the locked check.
+        _shares(db_uri, project, None)
+        revoked.append(True)
+        return update(*call_args, **kwargs)
+
+    monkeypatch.setattr(runtime.settings, "update", revoke_then_update)
+    error, output = await _tool(client, session, "work_rules_set", args)
+    assert revoked and error, output
+    assert await _revision(app, project) == before
+    monkeypatch.setattr(runtime.settings, "update", update)
     await asyncio.to_thread(_shares, db_uri, project, LEVEL_MANAGE)
     error, output = await _tool(client, session, "work_rules_set", args)
     assert not error and json.loads(output)["applied"], output

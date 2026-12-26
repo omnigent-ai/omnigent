@@ -258,3 +258,32 @@ def test_importing_the_server_app_does_not_load_the_beta_package() -> None:
         cwd=Path(omnigent.__file__).parent.parent,
     )
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_a_stream_kept_as_long_as_the_longest_is_left_to_the_catch_all_purge(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream kept as long as the longest retention adds no purge step of its own."""
+    from functools import partial
+
+    from omnigent.factory.beta import kinds
+
+    longest = max(
+        beta_store.UNKNOWN_STREAM_TTL_DAYS,
+        *(stream.ttl_days for stream in kinds.EVENT_STREAMS.values()),
+    )
+    monkeypatch.setitem(kinds.EVENT_STREAMS, "long", kinds.EventStream(code=950, ttl_days=longest))
+    monkeypatch.setitem(kinds.EVENT_STREAMS, "short", kinds.EventStream(code=951, ttl_days=7))
+    assert store.append_events(project, "long", [{"v": 1}]) == 1
+    clock.now += (longest + 1) * 86_400
+    event_steps = {
+        step.args: step
+        for step in store.purge_steps()
+        if isinstance(step, partial) and step.func == store._purge_events
+    }
+    assert (950, longest) not in event_steps
+    assert (951, 7) in event_steps
+    assert event_steps[(None, longest)]() == 1

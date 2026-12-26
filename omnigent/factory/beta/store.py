@@ -2332,8 +2332,8 @@ class SqlAlchemyBetaFactoryStore:
     def purge_steps(self, after: Any = None) -> list[Callable[[], int | PurgeBatch]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
-        Expired documents first, then each registered stream's events past its TTL,
-        one stream per step, then all events past the longest retention period, then
+        Expired documents first, then each registered stream's events past a TTL shorter
+        than the longest, one stream per step, then all events past the longest, then
         abandoned worker leases. Runs across workspaces; callers must hold the global
         purge lease, which sits in ``DEFAULT_WORKSPACE_ID`` (0) so that every pod
         contends for the same one.
@@ -2351,6 +2351,8 @@ class SqlAlchemyBetaFactoryStore:
             *(
                 partial(self._purge_events, stream.code, stream.ttl_days)
                 for stream in EVENT_STREAMS.values()
+                # The catch-all step below already purges a stream kept as long as the longest.
+                if stream.ttl_days < longest
             ),
             partial(self._purge_events, None, longest),
             self._purge_worker_leases,

@@ -499,6 +499,46 @@ def test_role_kind_edits_preserve_approval_names(
     ]
 
 
+@pytest.mark.parametrize(
+    ("condition", "reasons"),
+    [
+        (_BY_KIND_LABEL, ["Removes the kind “sev”, which an approval names."]),
+        (_BY_OTHER_KIND, ["Removes the kind “sev”, which an approval names."]),
+        ({"labels": [{"key": "kind", "value": "task"}]}, []),
+    ],
+    ids=["label-gated", "excluded-label", "ungated"],
+)
+def test_removing_a_gated_kind_waits_for_the_owner(
+    condition: dict[str, object], reasons: list[str]
+) -> None:
+    """Removing a kind a label filter names, then re-adding its name, would skip the approval."""
+    from omnigent.factory.work_rules import (
+        RoleWorkRules,
+        RoleWorkRulesEdit,
+        WorkRulesNeedOwner,
+        store_work_rules,
+    )
+
+    before = WorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [{"id": "critical", "name": "sev"}, {"id": "task", "name": "Task"}],
+            "approvals": [{"id": "risk-ok", "name": "Risk approval", "when": [condition]}],
+        }
+    )
+    document = before.document()
+    document["kinds"] = [kind for kind in document["kinds"] if kind["id"] != "critical"]
+    edit = RoleWorkRules.model_validate(document)
+    settings = {"work_rules": before.document()}
+    if reasons:
+        with pytest.raises(WorkRulesNeedOwner) as caught:
+            store_work_rules(settings, RoleWorkRulesEdit(edit))
+        assert caught.value.reasons == reasons
+        assert settings["work_rules"] == before.document()
+    store_work_rules(settings, RoleWorkRulesEdit(edit, allow_loosening=bool(reasons)))
+    assert [kind["id"] for kind in settings["work_rules"]["kinds"]] == ["task"]
+
+
 def test_work_rules_changes_describes_each_kind_of_change_once() -> None:
     from omnigent.factory.work_rules import RoleWorkRules, work_rules_changes
 

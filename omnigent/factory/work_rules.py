@@ -347,7 +347,10 @@ def kind_loosenings(before: WorkRules, kinds: Collection[KindRule | RoleKind]) -
             continue
         name = old.name.strip()
         new = submitted.get(old.id)
-        if new is not None and new.name.strip() != name:
+        if new is None:
+            # A later edit could re-add the name under a new id the approval doesn't match.
+            reasons.append(f"Removes the kind “{name}”, which an approval names.")
+        elif new.name.strip() != name:
             reasons.append(
                 f"Renames the kind “{name}”, which an approval names, to “{new.name.strip()}”."
             )
