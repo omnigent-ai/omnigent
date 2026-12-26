@@ -87,6 +87,19 @@ class _FakeClient:
             False,
         )
 
+    async def search_repos(self, access_token: str, query: str) -> list[dict[str, object]]:
+        self.search_queries: list[str] = getattr(self, "search_queries", [])
+        self.search_queries.append(query)
+        return [
+            {
+                "full_name": "caffeinelabs/old-tools",
+                "clone_url": "https://github.com/caffeinelabs/old-tools.git",
+                "default_branch": "main",
+                "private": True,
+                "pushed_at": "2020-01-01T00:00:00Z",
+            }
+        ]
+
     async def list_branches(self, access_token: str, full_name: str) -> list[str]:
         self.branch_calls: list[str] = getattr(self, "branch_calls", [])
         self.branch_calls.append(full_name)
@@ -308,6 +321,46 @@ def test_repos_returns_502_on_transient_github_error(db_uri: str) -> None:
 
     client.list_repos = _boom  # type: ignore[assignment,method-assign]
     resp = tc.get("/v1/connections/github/repos", headers=_USER)
+    assert resp.status_code == 502
+
+
+def test_repo_search_unconnected_returns_false(db_uri: str) -> None:
+    tc, _store, _config, _client = _app(db_uri)
+    resp = tc.get("/v1/connections/github/repos/search?q=old", headers=_USER)
+    assert resp.status_code == 200
+    assert resp.json() == {"connected": False, "repos": []}
+
+
+def test_repo_search_forwards_query_when_connected(db_uri: str) -> None:
+    tc, store, _config, client = _app(db_uri)
+    store.upsert(
+        "alice@example.com",
+        github_login="octocat",
+        github_user_id=42,
+        tokens=GitHubTokenSet("ghu_a", "ghr_a", None, None, "repo"),
+    )
+    resp = tc.get("/v1/connections/github/repos/search?q=old", headers=_USER)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["connected"] is True
+    assert [r["full_name"] for r in body["repos"]] == ["caffeinelabs/old-tools"]
+    assert client.search_queries == ["old"]
+
+
+def test_repo_search_returns_502_on_github_error(db_uri: str) -> None:
+    tc, store, _config, client = _app(db_uri)
+    store.upsert(
+        "alice@example.com",
+        github_login="octocat",
+        github_user_id=42,
+        tokens=GitHubTokenSet("ghu_a", "ghr_a", None, None, "repo"),
+    )
+
+    async def _boom(_access_token: str, _query: str) -> list[dict[str, object]]:
+        raise httpx.ConnectError("boom")
+
+    client.search_repos = _boom  # type: ignore[assignment,method-assign]
+    resp = tc.get("/v1/connections/github/repos/search?q=old", headers=_USER)
     assert resp.status_code == 502
 
 

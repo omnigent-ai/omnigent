@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { ChevronsUpDownIcon, GitBranchIcon, LockIcon, PlusIcon, XIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -12,7 +12,13 @@ import {
 } from "@/components/ui/command";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
-import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
+import {
+  fetchGithubBranches,
+  fetchGithubRepos,
+  searchGithubRepos,
+  type GithubRepo,
+} from "@/lib/githubIntegration";
+import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   SANDBOX_WORKSPACE_LENGTH_MESSAGE,
@@ -25,6 +31,11 @@ import {
 
 const INVALID_BRANCH_MESSAGE = "Enter a valid branch name, or leave blank for the default branch.";
 
+// GitHub search allows ~30 requests a minute per user, so wait for a pause
+// and a couple of characters before asking it.
+const REPO_SEARCH_DEBOUNCE_MS = 350;
+const REPO_SEARCH_MIN_CHARS = 2;
+
 const COMBOBOX_TRIGGER_CLASS =
   "flex w-full items-center gap-2 rounded-md border border-input bg-background px-3 py-2 text-xs outline-none transition-colors hover:border-ring/60 focus-visible:border-ring";
 
@@ -32,18 +43,65 @@ function repoCloneUrl(repo: GithubRepo): string {
   return repo.clone_url ?? `https://github.com/${repo.full_name}.git`;
 }
 
+/**
+ * Repos whose ``owner/name`` contains every space-separated term of
+ * ``search`` (case-insensitive), names starting with the first term first.
+ * Plain substring matching keeps ``-dc`` from fuzzily matching ``infra-ci-…``.
+ */
+export function filterRepos(repos: GithubRepo[], search: string): GithubRepo[] {
+  // Ignore a typed ``owner/`` prefix, as the server search does.
+  const terms = (search.split("/").pop() ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (terms.length === 0) return repos;
+  const matches = repos.filter((repo) => {
+    const fullName = repo.full_name.toLowerCase();
+    return terms.every((term) => fullName.includes(term));
+  });
+  const startsWithFirstTerm = (repo: GithubRepo): boolean =>
+    (repo.full_name.split("/").pop() ?? "").toLowerCase().startsWith(terms[0]);
+  return [
+    ...matches.filter(startsWithFirstTerm),
+    ...matches.filter((repo) => !startsWithFirstTerm(repo)),
+  ];
+}
+
 function SandboxRepoCombobox({
   repos,
+  isSelectable,
   onSelect,
   testIdPrefix,
 }: {
   repos: GithubRepo[];
+  isSelectable: (repo: GithubRepo) => boolean;
   onSelect: (repo: GithubRepo) => void;
   testIdPrefix: string;
 }): ReactNode {
   const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState("");
+  const searchTerm = useDebouncedValue(search.trim(), REPO_SEARCH_DEBOUNCE_MS);
+  const searchEnabled = open && searchTerm.length >= REPO_SEARCH_MIN_CHARS;
+  const {
+    data: searchData,
+    isFetching: searching,
+    isError: searchFailed,
+  } = useQuery({
+    queryKey: ["github-repo-search", searchTerm],
+    queryFn: () => searchGithubRepos(searchTerm),
+    enabled: searchEnabled,
+    staleTime: 5 * 60_000,
+    // Keep the last results while the next term loads; filterRepos narrows them.
+    placeholderData: keepPreviousData,
+  });
+  const listed = new Set(repos.map((repo) => repo.full_name));
+  const searchResults = searchEnabled
+    ? (searchData?.repos ?? []).filter((repo) => !listed.has(repo.full_name) && isSelectable(repo))
+    : [];
+  const options = filterRepos([...repos.filter(isSelectable), ...searchResults], search);
+  const handleOpenChange = (next: boolean): void => {
+    setOpen(next);
+    if (!next) setSearch("");
+  };
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"
@@ -58,23 +116,34 @@ function SandboxRepoCombobox({
         </button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-(--radix-popover-trigger-width) min-w-72 p-0">
-        <Command className="mobile-app:[&_[data-slot=input-group]]:min-h-[44px]">
+        <Command
+          shouldFilter={false}
+          className="mobile-app:[&_[data-slot=input-group]]:min-h-[44px]"
+        >
           <CommandInput
             placeholder="Search repositories…"
             className="mobile-touch-target"
             data-testid={`${testIdPrefix}-search`}
+            value={search}
+            onValueChange={setSearch}
           />
           <CommandList>
-            <CommandEmpty>No repositories found.</CommandEmpty>
+            <CommandEmpty>
+              {searchEnabled && searching
+                ? "Searching GitHub…"
+                : searchEnabled && searchFailed
+                  ? "Couldn't search GitHub. Paste the repository URL below."
+                  : "No repositories found."}
+            </CommandEmpty>
             <CommandGroup>
-              {repos.map((repo) => (
+              {options.map((repo) => (
                 <CommandItem
                   key={repo.full_name}
                   className="mobile-touch-target"
                   value={repo.full_name}
                   onSelect={() => {
                     onSelect(repo);
-                    setOpen(false);
+                    handleOpenChange(false);
                   }}
                 >
                   <span className="truncate">{repo.full_name}</span>
@@ -266,9 +335,6 @@ export function SandboxRepositoryPicker({
   const connected = githubEnabled && data?.connected;
   const repos = connected ? data.repos : [];
   const selectedUrls = new Set(selections.map((selection) => repoIdentity(selection.url)));
-  const unselectedRepos = repos.filter(
-    (repo) => !selectedUrls.has(repoIdentity(repoCloneUrl(repo))),
-  );
   const duplicateUrl = inputUrl.trim() !== "" && selectedUrls.has(repoIdentity(inputUrl));
   const urlError = (() => {
     if (inputUrl.trim() === "") return null;
@@ -391,7 +457,8 @@ export function SandboxRepositoryPicker({
           {connected && selections.length < maxRepos && (
             <>
               <SandboxRepoCombobox
-                repos={unselectedRepos}
+                repos={repos}
+                isSelectable={(repo) => !selectedUrls.has(repoIdentity(repoCloneUrl(repo)))}
                 onSelect={(repo) => addRepo(repoCloneUrl(repo))}
                 testIdPrefix={testIdPrefix}
               />
@@ -400,8 +467,8 @@ export function SandboxRepositoryPicker({
                   className="text-xs text-muted-foreground"
                   data-testid={`${testIdPrefix}-truncated`}
                 >
-                  Showing your most recently pushed repositories. Don't see one? Paste its URL
-                  below.
+                  Showing your most recently pushed repositories. Search by name to find others, or
+                  paste a URL below.
                 </p>
               )}
               <p className="text-xs text-muted-foreground">or paste a repository URL:</p>

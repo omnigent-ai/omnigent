@@ -82,6 +82,20 @@ export async function fetchGithubRepos(): Promise<GithubRepoList> {
   return (await res.json()) as GithubRepoList;
 }
 
+/**
+ * Search repos by name across the accounts the GitHub App is installed on,
+ * so repos outside the recent-push list stay findable.
+ */
+export async function searchGithubRepos(query: string): Promise<GithubRepoList> {
+  const res = await authenticatedFetch(
+    `/v1/connections/github/repos/search?q=${encodeURIComponent(query)}`,
+  );
+  if (!res.ok) {
+    throw new Error(`GitHub repo search failed: ${res.status}`);
+  }
+  return (await res.json()) as GithubRepoList;
+}
+
 /** Shape of ``GET .../github/repos/{owner}/{repo}/branches``. */
 export interface GithubBranchList {
   /** False when the user hasn't connected GitHub (branches is then empty). */

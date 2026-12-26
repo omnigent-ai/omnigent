@@ -4,14 +4,20 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { fetchGithubBranches, fetchGithubRepos, type GithubRepo } from "@/lib/githubIntegration";
+import {
+  fetchGithubBranches,
+  fetchGithubRepos,
+  searchGithubRepos,
+  type GithubRepo,
+} from "@/lib/githubIntegration";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
-import { SandboxRepositoryPicker } from "./SandboxRepositoryPicker";
+import { SandboxRepositoryPicker, filterRepos } from "./SandboxRepositoryPicker";
 
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: vi.fn() }));
 vi.mock("@/lib/githubIntegration", () => ({
   fetchGithubBranches: vi.fn(),
   fetchGithubRepos: vi.fn(),
+  searchGithubRepos: vi.fn(),
 }));
 
 const REPOSITORIES: GithubRepo[] = ["api", "web"].map((name) => ({
@@ -69,6 +75,7 @@ describe("SandboxRepositoryPicker", () => {
       connected: true,
       branches: ["main", "dev"],
     });
+    vi.mocked(searchGithubRepos).mockResolvedValue({ connected: true, repos: [] });
   });
   afterEach(cleanup);
 
@@ -91,6 +98,51 @@ describe("SandboxRepositoryPicker", () => {
       screen.getByText("This repository is already selected. Clear this URL to continue."),
     ).toBeVisible();
     expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+  });
+
+  it("finds repositories beyond the recent list by searching GitHub", async () => {
+    const older: GithubRepo = {
+      full_name: "org/old-tools",
+      clone_url: "https://github.com/org/old-tools.git",
+      default_branch: "main",
+      private: true,
+      pushed_at: null,
+    };
+    vi.mocked(searchGithubRepos).mockResolvedValue({
+      connected: true,
+      repos: [REPOSITORIES[1], older],
+    });
+    const { onChange } = renderPicker();
+    fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+    fireEvent.change(screen.getByTestId("sandbox-repo-search"), { target: { value: "o" } });
+    fireEvent.change(screen.getByTestId("sandbox-repo-search"), { target: { value: "old" } });
+    fireEvent.click(await screen.findByRole("option", { name: /org\/old-tools/ }));
+    expect(screen.queryByRole("option", { name: /org\/web/ })).toBeNull();
+    expect(searchGithubRepos).toHaveBeenCalledExactlyOnceWith("old");
+    expect(onChange).toHaveBeenLastCalledWith([
+      { url: "https://github.com/org/old-tools.git", branch: "" },
+    ]);
+  });
+
+  it("says when the GitHub search fails instead of reporting no matches", async () => {
+    vi.mocked(searchGithubRepos).mockRejectedValue(new Error("GitHub repo search failed: 502"));
+    renderPicker();
+    fireEvent.click(await screen.findByRole("combobox", { name: "GitHub repository" }));
+    fireEvent.change(screen.getByTestId("sandbox-repo-search"), { target: { value: "old" } });
+    expect(await screen.findByText(/Couldn't search GitHub/)).toBeTruthy();
+    expect(searchGithubRepos).toHaveBeenCalledExactlyOnceWith("old");
+  });
+
+  it("matches repository names by substring rather than fuzzily", () => {
+    const repo = (name: string): GithubRepo => ({ ...REPOSITORIES[0], full_name: `org/${name}` });
+    const repos = ["infra-ci-db", "dc-tools", "infra-dc", "infra-agents"].map(repo);
+    expect(filterRepos(repos, "-dc").map((r) => r.full_name)).toEqual(["org/infra-dc"]);
+    expect(filterRepos(repos, "dc").map((r) => r.full_name)).toEqual([
+      "org/dc-tools",
+      "org/infra-dc",
+    ]);
+    expect(filterRepos(repos, "INFRA db").map((r) => r.full_name)).toEqual(["org/infra-ci-db"]);
+    expect(filterRepos(repos, "Org/infra-d").map((r) => r.full_name)).toEqual(["org/infra-dc"]);
   });
 
   it("allows a custom branch when GitHub cannot list branches and can restore the default", async () => {
