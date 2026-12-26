@@ -487,22 +487,31 @@ def _runner_last_activity(
     tunnel_activity_at: float,
     dispatch_activity_at: float | None,
     forwarder_post_at: float | None,
+    event_published_at: float | None = None,
 ) -> float:
     """Return the newest runner-activity timestamp across the activity clocks.
 
-    The tunnel clock covers server→runner request frames; the other two cover
-    outbound native-forwarder event posts (tunnel-dispatched batches and
-    direct HTTP posts), so a mirrored sub-agent that is still streaming keeps
-    an otherwise idle runner alive. A clock that never fired passes ``None``.
+    The tunnel clock covers server→runner request frames; the dispatch and
+    forwarder clocks cover outbound native-forwarder event posts
+    (tunnel-dispatched batches and direct HTTP posts), so a mirrored sub-agent
+    that is still streaming keeps an otherwise idle runner alive. The published
+    clock covers a turn's own events, so the idle window restarts when a long
+    turn ends. A clock that never fired passes ``None``.
 
     :param tunnel_activity_at: Last tunnel request-frame time (loop clock).
     :param dispatch_activity_at: Last acknowledged tunnel event-batch time.
     :param forwarder_post_at: Last native-forwarder POST round-trip time.
+    :param event_published_at: Last agent-work event the runner app published.
     :returns: The latest of the non-``None`` timestamps.
     """
     return max(
         stamp
-        for stamp in (tunnel_activity_at, dispatch_activity_at, forwarder_post_at)
+        for stamp in (
+            tunnel_activity_at,
+            dispatch_activity_at,
+            forwarder_post_at,
+            event_published_at,
+        )
         if stamp is not None
     )
 
@@ -2569,12 +2578,22 @@ async def _run_tunnel_from_env() -> None:
         nonlocal last_activity_at
         last_activity_at = loop.time()
 
+    def _last_event_published_at() -> float | None:
+        """Return when the app last published an agent-work event.
+
+        :returns: Monotonic time of the event, or ``None`` if none yet.
+        """
+        published = getattr(app.state, "last_event_published_at", None)
+        published_at = published() if callable(published) else None
+        return published_at if isinstance(published_at, float) else None
+
     def _last_activity() -> float:
         """Return the last real runner activity time.
 
         Outbound native-forwarder event posts count too, so a mirrored
         sub-agent that is still streaming holds off the idle watchdog while
-        the parent session is idle.
+        the parent session is idle. So do a turn's own events: the server may
+        send no request frames for the whole of a long turn.
 
         :returns: Monotonic timestamp from the runner event loop.
         """
@@ -2582,6 +2601,7 @@ async def _run_tunnel_from_env() -> None:
             last_activity_at,
             event_dispatcher.last_dispatch_at,
             native_forwarder_last_post_at(),
+            _last_event_published_at(),
         )
 
     def _has_active_work() -> bool:
@@ -2601,14 +2621,12 @@ async def _run_tunnel_from_env() -> None:
 
         :returns: Monotonic time of the newest progress, or ``None`` if none yet.
         """
-        published = getattr(app.state, "last_event_published_at", None)
-        published_at = published() if callable(published) else None
         stamps: list[float] = [
             stamp
             for stamp in (
                 event_dispatcher.last_dispatch_at,
                 native_forwarder_last_post_at(),
-                published_at if isinstance(published_at, float) else None,
+                _last_event_published_at(),
             )
             if stamp is not None
         ]

@@ -25,6 +25,7 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.inner.datamodel import (
@@ -3025,6 +3026,47 @@ def test_runner_last_activity_picks_the_newest_clock() -> None:
     assert _runner_last_activity(10.0, 12.5, None) == 12.5
     assert _runner_last_activity(10.0, None, 30.0) == 30.0
     assert _runner_last_activity(40.0, 12.5, 30.0) == 40.0
+    assert _runner_last_activity(10.0, 12.5, 30.0, 50.0) == 50.0
+
+
+@pytest.mark.asyncio
+async def test_idle_watchdog_counts_published_turn_events_as_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn's own events restart the idle window, without server request frames.
+
+    Drives the real tunnel entry, so it covers the clocks wired to the watchdog.
+    """
+    import omnigent.runner._entry as entry_mod
+
+    published_at = time.monotonic() + 100.0
+    app = FastAPI()
+    app.state.last_event_published_at = lambda: published_at
+    seen: list[float] = []
+
+    async def _capture_monitor(*, get_last_activity: Any, **_kwargs: object) -> None:
+        seen.append(get_last_activity())
+
+    async def _idle_tunnel(*_args: object, **_kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    native_forwarder_health.clear()
+    monkeypatch.setattr(entry_mod, "_runner_auth_factory", None)
+    monkeypatch.setattr(entry_mod, "_server_url_from_env", lambda: "http://runner.test")
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(entry_mod, "_runner_tunnel_binding_token_from_env", lambda: None)
+    monkeypatch.setattr(entry_mod, "_runner_parent_pid_from_env", lambda: None)
+    monkeypatch.setattr(entry_mod, "_load_runner_idle_timeout_s_from_config", lambda: 60.0)
+    monkeypatch.setattr(entry_mod, "_install_signal_handlers", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(entry_mod, "_run_inactivity_monitor", _capture_monitor)
+    monkeypatch.setattr(entry_mod.gc, "freeze", lambda: None)
+    monkeypatch.setattr(entry_mod, "create_app", lambda **_kwargs: app)
+    monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test-id")
+    monkeypatch.setattr("omnigent.runner.transports.ws_tunnel.serve.serve_tunnel", _idle_tunnel)
+
+    await asyncio.wait_for(entry_mod._run_tunnel_from_env(), timeout=5.0)
+
+    assert seen == [published_at]
 
 
 @pytest.mark.asyncio
