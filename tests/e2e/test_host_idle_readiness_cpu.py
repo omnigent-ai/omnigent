@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -143,3 +144,101 @@ def test_host_daemon_idle_cpu_with_expensive_path(
             )
     finally:
         shutil.rmtree(path_root, ignore_errors=True)
+
+
+# Unrelated processes started before the reaper test. Listing the host's
+# children by scanning every process costs time per process on the machine.
+_UNRELATED_PROCESS_COUNT = 3000
+
+# Children the host inherits through its launcher and never waits on itself.
+_INHERITED_CHILD_COUNT = 3
+
+# With 3000 unrelated processes, a machine-wide child scan every 2 s measured
+# ~0.033 cores; reading only the host's own children measured ~0.001.
+_MAX_IDLE_CORES_ON_A_BUSY_MACHINE = 0.012
+
+# Launcher: fork children that exit shortly, then become the host daemon.
+_INHERITING_LAUNCHER = """
+import os, sys, time
+pids = []
+for _ in range(int(sys.argv[1])):
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(8)
+        os._exit(0)
+    pids.append(pid)
+with open(sys.argv[2], "w") as pid_file:
+    pid_file.write(" ".join(map(str, pids)))
+os.execv(sys.executable, [sys.executable, "-m", "omnigent.host._daemon_entry", *sys.argv[3:]])
+"""
+
+
+def _parent_and_state(pid: int) -> tuple[int, str] | None:
+    """Return ``(ppid, state)`` from /proc, or ``None`` once *pid* is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return None
+    fields = stat[stat.rindex(")") + 2 :].split()
+    return int(fields[1]), fields[0]
+
+
+def test_host_daemon_reaps_orphans_without_scanning_every_process(
+    live_server: str,
+    http_client: httpx.Client,
+    tmp_path: Path,
+) -> None:
+    """An idle host on a busy machine still reaps its children, and stays idle.
+
+    The daemon inherits children it never waits on; once they exit, the 2 s
+    orphan sweep must reap them. Thousands of unrelated processes must not
+    make that sweep, or the idle daemon, measurably expensive.
+    """
+    pid_file = tmp_path / "inherited.pids"
+    unrelated: list[subprocess.Popen[bytes]] = []
+    try:
+        for _ in range(_UNRELATED_PROCESS_COUNT):
+            unrelated.append(
+                subprocess.Popen(
+                    ["sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL
+                )
+            )
+        with isolated_host(
+            tmp_path,
+            live_server,
+            command=[
+                sys.executable,
+                "-c",
+                _INHERITING_LAUNCHER,
+                str(_INHERITED_CHILD_COUNT),
+                str(pid_file),
+                "--server",
+                live_server,
+            ],
+            ready=lambda host: host.wait_online(http_client, timeout=90),
+        ) as host:
+            proc = host.proc
+            inherited = [int(pid) for pid in pid_file.read_text().split()]
+            deadline = time.monotonic() + 30
+            while unreaped := [
+                pid
+                for pid in inherited
+                if (found := _parent_and_state(pid)) is not None and found[0] == proc.pid
+            ]:
+                assert time.monotonic() < deadline, f"host never reaped its children {unreaped}"
+                time.sleep(0.5)
+
+            cpu_start = _cpu_seconds(proc.pid)
+            wall_start = time.monotonic()
+            time.sleep(_MEASURE_WINDOW_S)
+            cores = (_cpu_seconds(proc.pid) - cpu_start) / (time.monotonic() - wall_start)
+            assert proc.poll() is None, "host daemon died during the idle measurement window"
+            assert cores < _MAX_IDLE_CORES_ON_A_BUSY_MACHINE, (
+                f"idle host daemon used {cores:.3f} cores with {_UNRELATED_PROCESS_COUNT} "
+                "unrelated processes running; the orphan sweep scans every process."
+            )
+    finally:
+        for sleeper in unrelated:
+            sleeper.kill()
+        for sleeper in unrelated:
+            sleeper.wait()

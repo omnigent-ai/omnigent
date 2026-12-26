@@ -1,5 +1,5 @@
-// The new-tab page's recent places, and going to one: closed tabs and other open
-// tabs, each once, and a closed entry used up only when going there worked.
+// The new-tab page's recent places, and going to one: closed tabs not open again,
+// each once, and a closed entry used up only when going there worked.
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -12,12 +12,6 @@ const fileTab = (id: string, path: string): WorkspaceTab => ({
   place: { kind: "files", path },
   openedBy: "user",
 });
-const shell: WorkspaceTab = {
-  id: "S",
-  place: { kind: "terminal", key: "t1" },
-  binding: { kind: "terminal", key: "t1" },
-  openedBy: "user",
-};
 const browser: WorkspaceTab = {
   id: "W",
   place: { kind: "web" },
@@ -49,21 +43,33 @@ const identities = (store: ReturnType<typeof makeStore>) =>
 const tabIds = (store: ReturnType<typeof makeStore>) => store.tabs().map((tab) => tab.id);
 
 describe("recentPlaces", () => {
-  it("lists closed tabs newest first, then other open tabs, each place once", () => {
+  it("lists closed tabs newest first, each place once, leaving out places open in a tab", () => {
     const store = makeStore(
       [page, fileTab("A", "a.ts"), fileTab("B", "b.ts")],
-      [closedEntry(fileTab("x", "old.ts")), closedEntry(fileTab("y", "b.ts"))],
-      "A",
+      [
+        closedEntry(browser),
+        closedEntry(fileTab("w", "older.ts")),
+        closedEntry(fileTab("x", "old.ts")),
+        closedEntry(fileTab("y", "b.ts")),
+        closedEntry(fileTab("z", "older.ts")),
+      ],
     );
-    store.select("B");
-    store.select("N");
-    // Newest closed first; b.ts is closed and open, so it's listed once.
-    expect(identities(store)).toEqual(["files:b.ts", "files:old.ts", "files:a.ts"]);
+    // b.ts is closed but open again in B, the open a.ts was never closed, and the
+    // closed browser page has no identity.
+    expect(identities(store)).toEqual(["files:older.ts", "files:old.ts"]);
   });
 
-  it("leaves out the page itself, shells, new-tab pages and places without an identity", () => {
-    const store = makeStore([page, shell, browser, { ...page, id: "N2" }, fileTab("A", "a.ts")]);
-    expect(identities(store)).toEqual(["files:a.ts"]);
+  it("lists a tab once it closes, and drops it again once it's open", async () => {
+    const store = makeStore([page, fileTab("A", "a.ts"), fileTab("B", "b.ts")]);
+    expect(identities(store)).toEqual([]);
+    await store.close("A");
+    await store.close("B");
+    expect(identities(store)).toEqual(["files:b.ts", "files:a.ts"]);
+    await store.open(
+      { place: { kind: "files", path: "a.ts" } },
+      { opener: "user", disposition: "new" },
+    );
+    expect(identities(store)).toEqual(["files:b.ts"]);
   });
 
   it("is empty for a fresh session", () => {
@@ -94,13 +100,12 @@ describe("openRecent", () => {
     expect(store.snapshot().canReopen).toBe(false);
   });
 
-  it("goes to the tab its row stands for: the most recently selected of two showing it", () => {
+  it("goes to the most recently selected of two tabs showing a place picked once open again", () => {
     const store = makeStore([fileTab("A", "a.ts"), fileTab("B", "a.ts"), page], [], "A");
     store.select("B");
     store.select("N");
-    expect(store.recentPlaces("N")).toEqual([
-      expect.objectContaining({ identity: "files:a.ts", openTabId: "B" }),
-    ]);
+    // An open place isn't listed, but a row picked after it opened again still goes there.
+    expect(store.recentPlaces("N")).toEqual([]);
     expect(store.openRecent("N", "files:a.ts")).toEqual({ ok: true, tabId: "B" });
     expect(store.selectedTabId()).toBe("B");
   });
@@ -114,13 +119,6 @@ describe("openRecent", () => {
       tabId: "U",
       place: { kind: "files", path: "agent.ts" },
     });
-  });
-
-  it("lists a place that's closed and still open as its open tab", () => {
-    const store = makeStore([fileTab("A", "a.ts"), page], [closedEntry(fileTab("x", "a.ts"))]);
-    expect(store.recentPlaces("N")).toEqual([
-      { identity: "files:a.ts", place: { kind: "files", path: "a.ts" }, openTabId: "A" },
-    ]);
   });
 
   it("changes nothing when the closed place's chat is gone", () => {

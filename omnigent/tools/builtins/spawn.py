@@ -823,8 +823,9 @@ class SysSessionShareTool(Tool):
     is shared, which is the common case ("share this session with X").
     ``user_id`` is the grantee's email, or (when ``allow_public``) the
     sentinel ``"__public__"`` for link access. ``level``
-    is ``"read"`` (default), ``"edit"``, or ``"manage"``; the server
-    caps public grants at its configured maximum (read by default, optionally edit).
+    is ``"read"`` (default), ``"comment"``, or ``"edit"``; the server
+    caps public grants at its configured maximum (read by default, optionally
+    edit) and never grants public comment access.
 
     Runner-dispatched: the runner proxies ``PUT
     /v1/sessions/{id}/permissions`` using its authenticated server
@@ -858,7 +859,7 @@ class SysSessionShareTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Share a session with another user by granting them access "
-            "(level 'read' default, 'edit', or 'manage'). Omit "
+            "(level 'read' default, 'comment', or 'edit'). Omit "
             "session_id to share the calling session itself, or pass it "
             "to share another session you manage. Requires manage-level "
             "access (the session owner has it)."
@@ -902,11 +903,14 @@ class SysSessionShareTool(Tool):
                         },
                         "level": {
                             "type": "string",
-                            "enum": ["read", "edit", "manage"],
+                            "enum": ["read", "comment", "edit"],
                             "description": (
                                 "Permission level to grant. Defaults to "
-                                "'read'. Public grants are capped at "
-                                "'read' regardless of this value."
+                                "'read'. 'comment' lets the grantee read "
+                                "and leave review comments without "
+                                "editing or messaging the agent. Public "
+                                "grants are capped at 'read' regardless "
+                                "of this value."
                             ),
                         },
                         "session_id": {
@@ -1003,8 +1007,8 @@ class SysSessionCreateTool(Tool):
             "Managed creation requires a "
             "configured sandbox provider; use same_host for an existing connected host. "
             "These placements require orchestration enabled "
-            "and a sending session that is private or shared read-only, including its "
-            "side-chat source chain. "
+            "and a sending session you own, including its side-chat source chain; "
+            "sharing it does not block them. "
             "project_name files an independent session in your project with that name, "
             "or in a new one; the project's agent, workspace and git defaults don't apply. "
             "A project_name other than this session's project makes a standalone "
@@ -1181,13 +1185,13 @@ class SysSessionCreateTool(Tool):
                                 "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
                                 "'approve-for-me' (agent_id only). Modes that skip "
                                 "approval, such as 'bypassPermissions' or 'full-access', "
-                                "are refused. Omit it and a child of a Claude Code "
-                                "session starts in the closest match to that session's "
-                                "current mode, if the agent sets none; another session "
-                                "starts in your current mode when both run Claude Code or "
-                                "Codex and its agent sets none (a mode that skips approval "
-                                "only on your own host), else in "
-                                "the agent's default."
+                                "are refused. Omit it and a child of a Claude Code or "
+                                "Codex session starts in the closest match to that "
+                                "session's current mode, if the agent sets none; another "
+                                "session starts in your current mode when both run Claude "
+                                "Code or Codex and its agent sets none (a mode that skips "
+                                "approval only on your own host), else in the agent's "
+                                "default."
                             ),
                         },
                         "workflow_id": {
@@ -1864,6 +1868,76 @@ class SysSessionGetHistoryTool(Tool):
                 "title": labelled.title,
                 "items": items,
             }
+        )
+
+
+class SysSessionAnswerQuestionTool(Tool):
+    """Answer an informational question from a direct child, or pass it to the human."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_answer_question"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Answer a direct child's pending question using the elicitation_id and generation "
+            "from its child_question inbox item. Pass action=answer and content keyed by question "
+            "id (Codex) or question text (Claude), or action=pass_up and a reason to leave it for "
+            "the human. Only informational questions are eligible, for 60 seconds. Permission "
+            "and safety approvals always require the human."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {"type": "string"},
+                        "elicitation_id": {"type": "string"},
+                        "generation": {
+                            "type": "string",
+                            "description": "Copy from child_question to identify this question.",
+                        },
+                        "action": {"type": "string", "enum": ["answer", "pass_up"]},
+                        "content": {"type": "object", "additionalProperties": True},
+                        "reason": {"type": "string", "maxLength": 2000},
+                    },
+                    "required": ["conversation_id", "elicitation_id", "generation", "action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def is_async(self, arguments: str | None = None) -> bool:
+        return True
+
+    async def dispatch_async(
+        self,
+        *,
+        parent_task_id: str,
+        parent_conversation_id: str,
+        agent_id: str,
+        agent_name: str,
+        arguments: str,
+        workspace_path: str | None,
+    ) -> str:
+        from omnigent.runtime import get_conversation_store
+        from omnigent.server.child_questions import answer_child_question
+
+        args = _parse_session_args(
+            arguments,
+            required=("conversation_id", "elicitation_id", "action"),
+            tool_name=self.name(),
+        )
+        if isinstance(args, str):
+            return args
+        return json.dumps(
+            await answer_child_question(parent_conversation_id, args, get_conversation_store())
         )
 
 

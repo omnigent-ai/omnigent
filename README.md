@@ -607,6 +607,13 @@ Claude plugin MCP servers cannot be allowlisted by name, so strict mode blocks
 them. Codex plugin MCP servers are not discovered, so strict mode does not
 disable them.
 
+Claude Code sessions launched in a checkout approve that checkout's project `.mcp.json`
+servers (and the plugins in its `.claude/skills` folders) by default. To have Omnigent decline
+them instead, set `OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS=decline` in the environment of the Omnigent
+runner. A declined server is listed in a session notice, and
+`omnigent claude --approve-project-mcp NAME`, run in that checkout, approves it (repeat the flag
+per server). Unset, `approve`, or any other value keeps the default.
+
 </details>
 
 ### 3. Choose & switch models

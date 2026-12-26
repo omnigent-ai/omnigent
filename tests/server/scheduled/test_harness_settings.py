@@ -521,6 +521,32 @@ _CODEX_FULL_ACCESS = (_CODEX_ARGS["full-access"], {})
             id="bypass-off-host",
         ),
         pytest.param("codex-native", {}, None, True, None, id="mode-unknown"),
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "approve-for-me"],
+            True,
+            (["--genie-permission-mode", "approve-for-me"], {}),
+            id="genie-approve-for-me",
+        ),
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "ask-for-approval"],
+            True,
+            (["--genie-permission-mode", "ask-for-approval"], {}),
+            id="genie-ask",
+        ),
+        # Genie's Full Access is never passed on, even on the creator's host; the create asks.
+        pytest.param(
+            "genie",
+            {},
+            ["--genie-permission-mode", "full-access"],
+            True,
+            None,
+            id="genie-full-access-on-host",
+        ),
+        pytest.param("genie", {}, None, True, None, id="genie-unflagged"),
     ],
 )
 def test_session_another_session_starts_uses_the_creators_mode(
@@ -664,3 +690,27 @@ async def test_tenant_agent_with_custom_handler_is_not_loaded_for_scheduled_harn
     assert not agent.operator_authored
 
     assert await _scheduled_agent_executor(agent, real_agent_cache) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        # An unflagged session's mode isn't named, so the review stays, as before Genie had modes.
+        (None, "ask"),
+        # Approve for me's reviewer never sees Omnigent's tools: the review stays.
+        (["--genie-permission-mode", "approve-for-me"], "ask"),
+        (["--genie-permission-mode", "ask-for-approval"], "ask"),
+        # Full Access is approval-skipping, so the check gives way.
+        (["--genie-permission-mode", "full-access"], "check_updates"),
+    ],
+)
+def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
+    launch_args: list[str], expected: str
+) -> None:
+    session = SimpleNamespace(
+        parent_conversation_id=None,
+        labels={},
+        terminal_launch_args=launch_args,
+    )
+
+    assert scheduled_task_review(session, "genie") == expected
