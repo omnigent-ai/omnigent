@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -780,6 +782,29 @@ def test_connect_sets_host_name_before_connecting() -> None:
     name_entry = next(entry for entry in launcher.log if entry.startswith("run:python3"))
     foreground_entry = next(entry for entry in launcher.log if entry.startswith("foreground:"))
     assert launcher.log.index(name_entry) < launcher.log.index(foreground_entry)
+
+
+def test_set_host_name_keeps_an_ip_shaped_name_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A name chosen at bootstrap never follows the sandbox's hostname, even one shaped like it."""
+    from omnigent.host import identity as identity_module
+
+    launcher = _FakeLauncher()
+    bootstrap_mod.set_sandbox_host_name(launcher, "sb-1", "ip-10-0-0-5")
+    argv = shlex.split(launcher.run_commands[0])
+    assert argv[0] == "python3"
+    subprocess.run(
+        [sys.executable, *argv[1:]], check=True, env={**os.environ, "HOME": str(tmp_path)}
+    )
+    monkeypatch.delenv("OMNIGENT_HOST_ID", raising=False)
+    monkeypatch.delenv("OMNIGENT_HOST_NAME", raising=False)
+    monkeypatch.setattr(identity_module.socket, "gethostname", lambda: "ip-10-0-0-6")
+
+    identity = identity_module.load_or_create_host_identity(tmp_path / ".omnigent" / "config.yaml")
+
+    assert identity.name == "ip-10-0-0-5"
+    assert identity.refreshed_name is None
 
 
 def test_connect_raises_on_nonzero_exit() -> None:

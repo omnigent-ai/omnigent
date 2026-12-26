@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import click
 import httpx
 import pytest
+import yaml
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosedError, InvalidStatus, InvalidURI
 from websockets.frames import Close
@@ -98,6 +99,7 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRegisteredFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -5392,6 +5394,70 @@ async def test_incomplete_startup_discovery_is_reused_across_reconnects(
     assert hello.configured_harnesses == {"codex-native": True}
     assert hello.gateway_inference is None
     assert gateway_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("registered_name", "saved_host"),
+    [
+        pytest.param(
+            "ip-10-90-37-46",
+            {"name": "ip-10-90-37-46", "name_from_hostname": "ip-10-90-37-46"},
+            id="renamed",
+        ),
+        pytest.param("ip-10-90-45-193", {"name": "ip-10-90-45-193"}, id="name-kept"),
+    ],
+)
+async def test_host_adopts_its_current_hostname_once_the_server_registers_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    registered_name: str,
+    saved_host: dict[str, str],
+) -> None:
+    """The hello asks for the current hostname; only the server's confirmation saves it."""
+    renamed = registered_name == "ip-10-90-37-46"
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump({"host": {"host_id": "a" * 32, "name": "ip-10-90-45-193"}})
+    )
+    host = HostProcess(
+        identity=HostIdentity(
+            host_id="a" * 32, name="ip-10-90-45-193", refreshed_name="ip-10-90-37-46"
+        ),
+        server_url="http://localhost:8000",
+        config_path=config_path,
+    )
+    for probe in ("_probe_configured_harnesses", "_probe_gateway_inference"):
+        monkeypatch.setattr(host, probe, lambda *, startup: asyncio.sleep(0, result=None))
+    first = _FakeTunnel()
+    with pytest.raises(ConnectionError, match="test disconnect"):
+        await host._serve_frames(first)  # type: ignore[arg-type]
+    hello = decode_host_frame(first.sent[0])
+    assert isinstance(hello, HostHelloFrame)
+    assert (hello.name, hello.refreshed_name) == ("ip-10-90-45-193", "ip-10-90-37-46")
+
+    # Holding the lock stands in for a Chrome setting save already rewriting config.yaml.
+    async with host._host_config_save_lock:
+        dispatch = asyncio.create_task(
+            host._dispatch_host_frame(None, HostRegisteredFrame(name=registered_name))  # type: ignore[arg-type]
+        )
+        done, _ = await asyncio.wait({dispatch}, timeout=budget(0.5))
+        assert (dispatch in done) is not renamed
+        assert yaml.safe_load(config_path.read_text())["host"] == {
+            "host_id": "a" * 32,
+            "name": "ip-10-90-45-193",
+        }
+    await dispatch
+
+    assert yaml.safe_load(config_path.read_text())["host"] == {"host_id": "a" * 32, **saved_host}
+    assert ("Renamed this host to 'ip-10-90-37-46'" in capsys.readouterr().out) is renamed
+    second = _FakeTunnel()
+    with pytest.raises(ConnectionError, match="test disconnect"):
+        await host._serve_frames(second)  # type: ignore[arg-type]
+    reconnect = decode_host_frame(second.sent[0])
+    assert isinstance(reconnect, HostHelloFrame)
+    assert (reconnect.name, reconnect.refreshed_name) == (registered_name, None)
+    _cleanup_host(host)
 
 
 @pytest.mark.parametrize(

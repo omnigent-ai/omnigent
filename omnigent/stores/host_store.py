@@ -96,13 +96,13 @@ class HostNameConflictError(ValueError):
     """
 
 
-def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: str) -> None:
-    """Refuse a write that would violate ``uq_hosts_workspace_user_id_name``.
+# Length of the ``hosts.name`` column.
+_HOST_NAME_MAX_CHARS = 64
 
-    The unique key covers tombstoned rows too, so a deleted managed host can
-    block a name until its provider cleanup finishes.
-    """
-    holder = session.execute(
+
+def _name_holder(session: Session, *, host_id: str, user_id: str, name: str) -> SqlHost | None:
+    """Return another row of *user_id* holding *name*, including a tombstone."""
+    return session.execute(
         select(SqlHost)
         .prefix_with("/*+ MAX_EXECUTION_TIME(1000) */", dialect="mysql")
         .with_hint(SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql")
@@ -114,6 +114,15 @@ def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: s
         )
         .limit(1)
     ).scalar_one_or_none()
+
+
+def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: str) -> None:
+    """Refuse a write that would violate ``uq_hosts_workspace_user_id_name``.
+
+    The unique key covers tombstoned rows too, so a deleted managed host can
+    block a name until its provider cleanup finishes.
+    """
+    holder = _name_holder(session, host_id=host_id, user_id=user_id, name=name)
     if holder is None:
         return
     if holder.deleted_at is not None:
@@ -125,6 +134,31 @@ def _raise_if_name_held(session: Session, *, host_id: str, user_id: str, name: s
         f"host name {name!r} is already used by another host of this user "
         f"(host_id {holder.host_id!r}); rename one of the two hosts in its config.yaml"
     )
+
+
+def _available_refreshed_name(
+    session: Session, *, host_id: str, user_id: str, refreshed_name: str | None
+) -> str | None:
+    """Return the host's current hostname unless it is too long or another host holds it."""
+    if (
+        not refreshed_name
+        or len(refreshed_name) > _HOST_NAME_MAX_CHARS
+        or _name_holder(session, host_id=host_id, user_id=user_id, name=refreshed_name) is not None
+    ):
+        return None
+    return refreshed_name
+
+
+def _apply_refreshed_name(session: Session, row: SqlHost, refreshed_name: str | None) -> None:
+    """Rename *row* to the host's current hostname unless another host holds it.
+
+    A refused rename keeps the registered name, so the host still connects.
+    """
+    available = _available_refreshed_name(
+        session, host_id=row.host_id, user_id=row.user_id, refreshed_name=refreshed_name
+    )
+    if available is not None:
+        row.name = available
 
 
 @dataclass
@@ -415,6 +449,7 @@ class HostStore:
         allow_host_id_reown: bool = False,
         configured_harnesses: dict[str, HarnessAvailability] | None = None,
         managed_token: str | None = None,
+        refreshed_name: str | None = None,
     ) -> Host:
         """
         Register or update a host on WebSocket connect.
@@ -457,6 +492,10 @@ class HostStore:
         :param managed_token: Raw launch token for a managed host. When set,
             registration atomically revalidates the current credential instead
             of performing the external-host upsert path.
+        :param refreshed_name: The host's current hostname when *name* was
+            generated from an earlier one, e.g. ``"ip-10-90-37-46"``. The host
+            is renamed to it unless another host of the user holds it. Ignored
+            for managed hosts.
         :returns: The upserted :class:`Host`.
         """
         now = now_epoch()
@@ -510,13 +549,18 @@ class HostStore:
                         params={"host_id": host_id, "user_id": user_id},
                         orig=Exception("UNIQUE constraint failed: hosts.host_id"),
                     )
-                # Known host_id (same user_id, or reown opted in): update
-                # user_id/name in case they changed, then refresh status and timestamp.
-                if row.user_id != user_id or row.name != name:
-                    _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
+                # Known host_id (same user_id, or reown opted in). The current hostname wins
+                # over the config name, which stays stale if the host missed a rename reply.
+                registered_name = _available_refreshed_name(
+                    session, host_id=host_id, user_id=user_id, refreshed_name=refreshed_name
+                )
+                if registered_name is None:
+                    registered_name = name
+                    if row.user_id != user_id or row.name != name:
+                        _raise_if_name_held(session, host_id=host_id, user_id=user_id, name=name)
                 row.user_id = user_id
                 row.account_generation = generation
-                row.name = name
+                row.name = registered_name
                 row.status = encode_host_status("online")
                 row.updated_at = now
                 row.configured_harnesses = harnesses_json
@@ -560,6 +604,7 @@ class HostStore:
                     now,
                     harnesses_json,
                 )
+                _apply_refreshed_name(session, row, refreshed_name)
                 return _row_to_host(row)
 
             # No live holder remains, so only a tombstone can hold the name.
@@ -577,6 +622,7 @@ class HostStore:
                 configured_harnesses=harnesses_json,
             )
             session.add(row)
+            _apply_refreshed_name(session, row, refreshed_name)
             return _row_to_host(row)
 
         try:

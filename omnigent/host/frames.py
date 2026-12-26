@@ -358,6 +358,7 @@ class HostFrameKind(str, Enum):
     IMPORT_LOCAL_PROGRESS = "host.import_local_progress"
     IMPORT_LOCAL_CANCEL = "host.import_local_cancel"
     IMPORT_LOCAL_PROGRESS_STOP = "host.import_local_progress_stop"
+    REGISTERED = "host.registered"
     CHROME_PROFILE_SETUP_SETTINGS = "host.chrome_profile_setup_settings"
     CHROME_PROFILE_SETUP = "host.chrome_profile_setup"
     CHROME_PROFILE_SETUP_RESULT = "host.chrome_profile_setup_result"
@@ -422,6 +423,10 @@ class HostHelloFrame:
         ``workspace_socket``; never logged.
     :param process_age_ms: Age of the host process at its first hello, e.g.
         ``850``. ``None`` on a reconnect, or from an older host.
+    :param refreshed_name: The machine's current hostname when ``name`` was
+        generated from an earlier one, e.g. ``"ip-10-90-37-46"``. The server
+        renames the host when no other host holds that name and replies with
+        :class:`HostRegisteredFrame`. ``None`` otherwise, or from an older host.
     """
 
     version: str
@@ -441,6 +446,7 @@ class HostHelloFrame:
     recover_interrupted_sessions: bool = False
     workspace_file_mentions: dict[str, bool] | None = None
     process_age_ms: int | None = None
+    refreshed_name: str | None = None
 
 
 @dataclass
@@ -1881,6 +1887,19 @@ class HostImportLocalCancelFrame:
 
 
 @dataclass
+class HostRegisteredFrame:
+    """Server → host, on connect: the name the host is registered under.
+
+    Sent only in reply to a hello carrying ``refreshed_name``, so the host saves
+    the refreshed name only once the server has accepted it.
+
+    :param name: The registered host name, e.g. ``"ip-10-90-37-46"``.
+    """
+
+    name: str
+
+
+@dataclass
 class HostChromeProfileSetupSettingsFrame:
     """Server → host, once on connect: the deployment's Chrome browser profile setup.
 
@@ -2204,6 +2223,7 @@ HostFrame = (
     | HostImportLocalProgressFrame
     | HostImportLocalProgressStopFrame
     | HostImportLocalCancelFrame
+    | HostRegisteredFrame
     | HostChromeProfileSetupSettingsFrame
     | HostChromeProfileSetupFrame
     | HostChromeProfileSetupResultFrame
@@ -2322,6 +2342,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **(
                     {"process_age_ms": frame.process_age_ms}
                     if frame.process_age_ms is not None
+                    else {}
+                ),
+                **(
+                    {"refreshed_name": frame.refreshed_name}
+                    if frame.refreshed_name is not None
                     else {}
                 ),
             }
@@ -3078,6 +3103,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "request_id": frame.request_id,
             }
         )
+    if isinstance(frame, HostRegisteredFrame):
+        return _encode_payload({"kind": HostFrameKind.REGISTERED.value, "name": frame.name})
     if isinstance(frame, HostChromeProfileSetupSettingsFrame):
         return _encode_payload(
             {
@@ -3792,6 +3819,8 @@ def _decode_known_host_frame(
             return HostImportLocalCancelFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.IMPORT_LOCAL_PROGRESS_STOP:
             return HostImportLocalProgressStopFrame(request_id=_required_str(msg, "request_id"))
+        case HostFrameKind.REGISTERED:
+            return HostRegisteredFrame(name=_required_str(msg, "name"))
         case HostFrameKind.CHROME_PROFILE_SETUP_SETTINGS:
             profile_setup = msg.get("profile_setup")
             if not isinstance(profile_setup, dict):
@@ -3945,6 +3974,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
         # Diagnostic only: a malformed value must not refuse the host.
         process_age_ms=age if type(age := msg.get("process_age_ms")) is int else None,
+        refreshed_name=_optional_nullable_str(msg, "refreshed_name"),
     )
 
 

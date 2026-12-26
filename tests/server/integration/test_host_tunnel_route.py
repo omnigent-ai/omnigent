@@ -38,6 +38,7 @@ from omnigent.host.frames import (
     HostMcpToolsFrame,
     HostMcpToolsResultFrame,
     HostPluginsResultFrame,
+    HostRegisteredFrame,
     HostSkillContentFrame,
     HostSkillContentResultFrame,
     decode_host_frame,
@@ -1575,6 +1576,46 @@ async def test_host_tunnel_rejects_duplicate_name_without_retry(
     assert close["code"] == 4009
     assert registry.get(_HOST_ID) is None
     assert store.get_host(_HOST_ID).name == "laptop"
+
+
+@pytest.mark.parametrize(
+    ("name_before", "other_host_name", "registered_name"),
+    [
+        ("ip-10-90-45-193", None, "ip-10-90-37-46"),
+        ("ip-10-90-45-193", "ip-10-90-37-46", "ip-10-90-45-193"),
+        ("ip-10-90-37-46", "ip-10-90-45-193", "ip-10-90-37-46"),
+    ],
+    ids=["renamed", "name-held", "rename-reply-lost"],
+)
+async def test_host_tunnel_replies_with_the_name_a_refreshed_host_registered_under(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    name_before: str,
+    other_host_name: str | None,
+    registered_name: str,
+) -> None:
+    app, registry, store = host_app
+    other_host_id = "a" * 32
+    store.upsert_on_connect(_HOST_ID, name_before, "local")
+    if other_host_name is not None:
+        store.upsert_on_connect(other_host_id, other_host_name, "local")
+    hello = HostHelloFrame(
+        version="0.1.0-test",
+        frame_protocol_version=1,
+        name="ip-10-90-45-193",
+        refreshed_name="ip-10-90-37-46",
+    )
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(hello)})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    try:
+        sent = await comm.receive_output(timeout=budget(2.0))
+        assert decode_host_frame(sent["text"]) == HostRegisteredFrame(name=registered_name)
+        assert store.get_host(_HOST_ID).name == registered_name
+        if other_host_name is not None:
+            assert store.get_host(other_host_id).name == other_host_name
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
 
 
 async def test_registry_failure_marks_persisted_host_offline(

@@ -154,6 +154,7 @@ from omnigent.host.frames import (
     HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRegisteredFrame,
     HostRemoveWorktreeFrame,
     HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
@@ -188,7 +189,11 @@ from omnigent.host.git_worktree import (
     list_worktrees,
     remove_worktree,
 )
-from omnigent.host.identity import HostIdentity, load_or_create_host_identity
+from omnigent.host.identity import (
+    HostIdentity,
+    load_or_create_host_identity,
+    record_registered_host_name,
+)
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
@@ -7095,6 +7100,7 @@ class HostProcess:
             workspace_file_mentions=self._workspace_file_mentions,
             # First hello only: a reconnect's age says nothing about startup.
             process_age_ms=None if self._hello_sent else _proc.process_age_ms(),
+            refreshed_name=self._identity.refreshed_name,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -7440,6 +7446,28 @@ class HostProcess:
                     ),
                 )
 
+    async def _handle_registered(self, frame: HostRegisteredFrame) -> None:
+        """Adopt and save the current hostname once the server registers this host under it."""
+        identity = self._identity
+        if identity.refreshed_name is None:
+            return
+        if frame.name != identity.refreshed_name:
+            # The server kept the old name; don't ask again until this host restarts.
+            self._identity = HostIdentity(host_id=identity.host_id, name=identity.name)
+            return
+        async with self._host_config_save_lock:
+            try:
+                await asyncio.to_thread(
+                    record_registered_host_name,
+                    frame.name,
+                    loaded_name=identity.name,
+                    path=self._config_path,
+                )
+            except (OSError, yaml.YAMLError) as exc:
+                _logger.warning("Could not save host name %r to config.yaml: %s", frame.name, exc)
+        self._identity = HostIdentity(host_id=identity.host_id, name=frame.name)
+        _print_host_status(f"Renamed this host to {frame.name!r}, its current hostname.")
+
     async def _handle_raw_message(
         self, ws: websockets.asyncio.client.ClientConnection, raw: str
     ) -> None:
@@ -7590,6 +7618,8 @@ class HostProcess:
                 ws,
                 self._encode_frame(await self._handle_probe_harness_accounts(frame)),
             )
+        elif isinstance(frame, HostRegisteredFrame):
+            await self._handle_registered(frame)
         elif isinstance(frame, HostChromeProfileSetupSettingsFrame):
             self._chrome_profile_setup_json = json.dumps(frame.profile_setup)
         elif isinstance(frame, HostChromeProfileSetupConfigFrame):
