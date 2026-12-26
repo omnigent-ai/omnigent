@@ -47,6 +47,7 @@ from typing import NotRequired, TypeAlias, TypedDict, cast
 
 from omnigent.entities.environment_filesystem import FilesystemEntry, InvalidPath
 from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.inner.os_env_upload import is_upload_staging
 from omnigent.inner.sandbox import has_unresolved_symlink
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
@@ -683,6 +684,8 @@ class WorkspaceReader:
                 continue
             entry = _describe_entry(resolved / name, name, child_rel)
             if entry is not None:
+                if entry["type"] == "file" and is_upload_staging(name):
+                    continue
                 entries.append(entry)
                 if limit is not None and len(entries) >= limit:
                     break
@@ -795,8 +798,13 @@ class WorkspaceReader:
             limit=limit,
         )
 
+        def keep_entry(path: str) -> bool:
+            # Hide upload staging files; a directory with a staging-like
+            # name is still a real directory.
+            return not is_upload_staging(path) or (self._root / path).is_dir()
+
         results, truncated = walk_search(
-            self._root, q, inc, exc, limit, budget=_SEARCH_SCAN_BUDGET
+            self._root, q, inc, exc, limit, budget=_SEARCH_SCAN_BUDGET, emit=keep_entry
         )
         if indexed is not None:
             results = merge_entries(indexed, results, limit)
@@ -851,6 +859,7 @@ class WorkspaceReader:
                 "untracked_lines": rec.get("untracked_lines"),
             }
             for rec in raw_changes
+            if not is_upload_staging(rec["path"])
         ]
         return {"object": "list", "data": data, "has_more": False}
 
