@@ -55,10 +55,8 @@ def _run_extension_scenario(
     script.write_text(
         textwrap.dedent(
             r"""
-            import { createRequire } from "module";
             import fs from "fs";
 
-            const require = createRequire(import.meta.url);
             const extensionPath = process.env.PI_NATIVE_EXTENSION_PATH;
             const configPath = process.env.OMNIGENT_PI_NATIVE_CONFIG;
             const scenario = process.env.PI_NATIVE_INTERRUPT_SCENARIO;
@@ -106,7 +104,7 @@ def _run_extension_scenario(
               sendUserMessage() {},
             };
 
-            require(extensionPath)(pi);
+            (await import(extensionPath)).default(pi);
 
             try {
               if (scenario === "idle_interrupt_then_next_turn") {
