@@ -257,6 +257,14 @@ from omnigent.util.session_lifecycle import title_without_closed_marker
 _logger = logging.getLogger(__name__)
 
 _DELETE_METADATA_BATCH_SIZE = 100
+# Bounds for owned-child deletion (comments, policies, session_permissions) behind
+# ``bounded_store_reads``: each UNION ALL probe examines <= 20 * 200 = 4,000 rows (<= 10,001)
+# and each short write transaction deletes <= 200 keys by PK (clamped for Cloudflare D1's
+# 100-bind parameter ceiling).
+_DELETE_CHILD_UNION_SESSIONS = 20
+_DELETE_CHILD_D1_UNION_SESSIONS = 16
+_DELETE_CHILD_PAGE_SIZE = 200
+_DELETE_CHILD_D1_DELETE_CHUNK = 96
 _DELETE_LABEL_BATCH_SIZE = 100
 _LABEL_KEY_BATCH_SIZE = 500
 _USAGE_METADATA_BATCH_SIZE = 500
@@ -2093,6 +2101,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.conversation_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
         )
         # Immediate session: used for read-modify-write operations that must be
         # atomic. On SQLite, ``BEGIN IMMEDIATE`` acquires the write lock before
@@ -11515,67 +11528,94 @@ class SqlAlchemyConversationStore(ConversationStore):
             batch_ids: tuple[str, ...],
             retained_tasks: dict[str, str],
             deleted_labels: dict[str, dict[str, str]],
+            *,
+            bounded: bool = False,
         ) -> list[DeletedConversation]:
-            host_ids = session.scalars(
+            workspace_id = current_workspace_id()
+            sorted_batch = sorted(batch_ids)
+            host_ids_stmt = (
                 select(SqlConversationMetadata.host_id)
                 .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(batch_ids),
+                    SqlConversationMetadata.workspace_id == workspace_id,
+                    SqlConversationMetadata.id.in_(sorted_batch),
                     SqlConversationMetadata.host_id.is_not(None),
                 )
                 .distinct()
-            ).all()
-            hosts = session.scalars(
-                select(SqlHost)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id.in_(host_ids),
+            )
+            if bounded:
+                host_ids_stmt = host_ids_stmt.with_hint(
+                    SqlConversationMetadata,
+                    "FORCE INDEX (PRIMARY)",
+                    dialect_name="mysql",
                 )
-                .order_by(SqlHost.host_id)
-                .with_for_update()
-            ).all()
-            role_ids = [deleted_id for deleted_id in batch_ids if deleted_id in deleted_labels]
-            projects = (
-                dict(
-                    session.execute(
-                        select(
-                            SqlConversationMetadata.id, SqlConversationMetadata.project_id
-                        ).where(
-                            SqlConversationMetadata.workspace_id == current_workspace_id(),
-                            SqlConversationMetadata.id.in_(role_ids),
-                        )
+            host_ids = session.scalars(host_ids_stmt).all()
+            if bounded and not host_ids:
+                hosts: Sequence[SqlHost] = ()
+            else:
+                hosts_stmt = (
+                    select(SqlHost)
+                    .where(
+                        SqlHost.workspace_id == workspace_id,
+                        SqlHost.host_id.in_(host_ids),
                     )
-                    .tuples()
-                    .all()
+                    .order_by(SqlHost.host_id)
+                    .with_for_update()
                 )
-                if role_ids
-                else {}
-            )
-            session.execute(
-                delete(SqlComment).where(
-                    SqlComment.workspace_id == current_workspace_id(),
-                    SqlComment.conversation_id.in_(batch_ids),
+                if bounded:
+                    hosts_stmt = hosts_stmt.with_hint(
+                        SqlHost,
+                        "FORCE INDEX (PRIMARY)",
+                        dialect_name="mysql",
+                    )
+                hosts = session.scalars(hosts_stmt).all()
+            role_ids = [deleted_id for deleted_id in batch_ids if deleted_id in deleted_labels]
+            if role_ids:
+                projects_stmt = select(
+                    SqlConversationMetadata.id, SqlConversationMetadata.project_id
+                ).where(
+                    SqlConversationMetadata.workspace_id == workspace_id,
+                    SqlConversationMetadata.id.in_(sorted(role_ids)),
                 )
-            )
-            session.execute(
-                delete(SqlPolicy).where(
-                    SqlPolicy.workspace_id == current_workspace_id(),
-                    # ix_policies_scope_session leads with scope; without it MySQL
-                    # cannot seek on session_id and scans the workspace's policies.
-                    SqlPolicy.scope == encode_policy_scope("session"),
-                    SqlPolicy.session_id.in_(batch_ids),
+                if bounded:
+                    projects_stmt = projects_stmt.with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (PRIMARY)",
+                        dialect_name="mysql",
+                    )
+                projects = dict(session.execute(projects_stmt).tuples().all())
+            else:
+                projects = {}
+            if not bounded:
+                session.execute(
+                    delete(SqlComment).where(
+                        SqlComment.workspace_id == workspace_id,
+                        SqlComment.conversation_id.in_(batch_ids),
+                    )
                 )
-            )
-            session.execute(
-                delete(SqlSessionPermission).where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.conversation_id.in_(batch_ids),
+                session.execute(
+                    delete(SqlPolicy).where(
+                        SqlPolicy.workspace_id == workspace_id,
+                        # ix_policies_scope_session leads with scope; without it MySQL
+                        # cannot seek on session_id and scans the workspace's policies.
+                        SqlPolicy.scope == encode_policy_scope("session"),
+                        SqlPolicy.session_id.in_(batch_ids),
+                    )
                 )
-            )
+                session.execute(
+                    delete(SqlSessionPermission).where(
+                        SqlSessionPermission.workspace_id == workspace_id,
+                        SqlSessionPermission.conversation_id.in_(batch_ids),
+                    )
+                )
             metadata_delete = delete(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id.in_(batch_ids),
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id.in_(sorted_batch),
             )
+            if bounded:
+                metadata_delete = metadata_delete.prefix_with(
+                    "/*+ INDEX(omnigent_conversation_metadata PRIMARY) */",
+                    dialect="mysql",
+                )
             if preserve_host_binding is not None:
                 metadata_delete = metadata_delete.where(
                     or_(
@@ -11590,7 +11630,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 task_id = retained_tasks.get(host.host_id)
                 if task_id is not None:
                     key = (
-                        current_workspace_id(),
+                        workspace_id,
                         "__host_lifecycle__",
                         "retained_sandbox:" + host.host_id,
                     )
@@ -11626,16 +11666,33 @@ class SqlAlchemyConversationStore(ConversationStore):
             deleted_labels: dict[str, dict[str, str]],
             deleted_conversations: list[DeletedConversation],
         ) -> None:
-            for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
+            bounded = bounded_store_reads_enabled()
+            workspace_id = current_workspace_id()
+            meta_batch_size = _DELETE_METADATA_BATCH_SIZE
+            if bounded and self._engine.dialect.name == "cloudflare_d1":
+                meta_batch_size = min(meta_batch_size, 95)
+            if bounded:
+                release_shared_read_session(self._engine)
+            for batch_ids in batched(subtree_ids, meta_batch_size):
                 deleted_conversations.extend(
                     run_write_transaction(
                         self._session_immediate,
                         "delete_conversation_metadata",
-                        lambda session, batch=batch_ids: delete_metadata(
-                            session, batch, retained_tasks, deleted_labels
+                        lambda session, batch=batch_ids, is_bounded=bounded: delete_metadata(
+                            session,
+                            batch,
+                            retained_tasks,
+                            deleted_labels,
+                            bounded=is_bounded,
                         ),
                     )
                 )
+                if bounded:
+                    # Drain owned child rows AFTER metadata deletion commits so a concurrent
+                    # child write that raced delete_metadata does not survive as an orphan.
+                    self._delete_conversation_comments_bounded(workspace_id, batch_ids)
+                    self._delete_conversation_policies_bounded(workspace_id, batch_ids)
+                    self._delete_conversation_session_permissions_bounded(workspace_id, batch_ids)
 
         def delete_all() -> list[DeletedConversation] | None:
             ap_result = run_write_transaction(
@@ -11680,6 +11737,237 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         return True
+
+    def _delete_child_bounds(self) -> tuple[bool, int, int, int]:
+        dialect = self._engine.dialect
+        dialect_name = dialect.name
+        is_sqlite_family = isinstance(dialect, SQLiteDialect) or dialect_name == "cloudflare_d1"
+        union_sessions = (
+            _DELETE_CHILD_D1_UNION_SESSIONS
+            if dialect_name == "cloudflare_d1"
+            else _DELETE_CHILD_UNION_SESSIONS
+        )
+        delete_chunk = (
+            _DELETE_CHILD_D1_DELETE_CHUNK
+            if dialect_name == "cloudflare_d1"
+            else _DELETE_CHILD_PAGE_SIZE
+        )
+        return is_sqlite_family, union_sessions, _DELETE_CHILD_PAGE_SIZE, delete_chunk
+
+    def _execute_delete_probe(
+        self,
+        query_name: str,
+        branches: Sequence[Select[Any]],
+        *,
+        is_sqlite_family: bool,
+    ) -> list[tuple[Any, int]]:
+        with self._unshared_session(query_name) as session:
+            if len(branches) == 1:
+                return [(row[0], int(row[1])) for row in session.execute(branches[0]).all()]
+            if is_sqlite_family:
+                stmt = union_all(*(select(branch.subquery()) for branch in branches))
+            else:
+                stmt = union_all(*branches)
+            return [(row[0], int(row[1])) for row in session.execute(stmt).all()]
+
+    def _delete_grouped_child_keys(
+        self,
+        query_name: str,
+        by_conv: dict[str, list[str]],
+        delete_chunk: int,
+        execute_delete: Callable[[Session, str, list[str]], Any],
+    ) -> None:
+        """Delete per-conversation keys in short transactions of at most *delete_chunk* rows."""
+        pending: list[tuple[str, list[str]]] = []
+        pending_count = 0
+
+        def _flush() -> None:
+            nonlocal pending, pending_count
+            if not pending:
+                return
+            ops = pending
+            pending = []
+            pending_count = 0
+
+            def write(session: Session, batch_ops: list[tuple[str, list[str]]] = ops) -> None:
+                for conv_id, keys in batch_ops:
+                    execute_delete(session, conv_id, keys)
+
+            run_write_transaction(self._session_immediate, query_name, write)
+
+        for conv_id in sorted(by_conv):
+            keys = sorted(set(by_conv[conv_id]))
+            idx = 0
+            while idx < len(keys):
+                space = delete_chunk - pending_count
+                take = keys[idx : idx + space]
+                pending.append((conv_id, take))
+                pending_count += len(take)
+                idx += len(take)
+                if pending_count >= delete_chunk:
+                    _flush()
+        _flush()
+
+    def _delete_conversation_comments_bounded(
+        self, workspace_id: int, batch_ids: Sequence[str]
+    ) -> None:
+        is_sqlite_family, union_sessions, page_size, delete_chunk = self._delete_child_bounds()
+        active_ids = list(dict.fromkeys(batch_ids))
+        while active_ids:
+            probe_ids = active_ids[:union_sessions]
+            remaining_ids = active_ids[union_sessions:]
+            branches = [
+                select(SqlComment.id, literal(branch_idx).label("branch_idx"))
+                .with_hint(SqlComment, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    SqlComment.workspace_id == workspace_id,
+                    SqlComment.conversation_id == conv_id,
+                )
+                .order_by(SqlComment.id)
+                .limit(page_size)
+                for branch_idx, conv_id in enumerate(probe_ids)
+            ]
+            rows = self._execute_delete_probe(
+                "delete_conversation_comments", branches, is_sqlite_family=is_sqlite_family
+            )
+            by_branch: dict[int, list[str]] = {}
+            for comment_id, branch_idx in rows:
+                by_branch.setdefault(branch_idx, []).append(comment_id)
+            if by_branch:
+                by_conv = {probe_ids[branch_idx]: ids for branch_idx, ids in by_branch.items()}
+                self._delete_grouped_child_keys(
+                    "delete_conversation_comments",
+                    by_conv,
+                    delete_chunk,
+                    lambda sess, cid, ids: sess.execute(
+                        delete(SqlComment)
+                        .prefix_with("/*+ INDEX(comments PRIMARY) */", dialect="mysql")
+                        .where(
+                            SqlComment.workspace_id == workspace_id,
+                            SqlComment.conversation_id == cid,
+                            SqlComment.id.in_(ids),
+                        )
+                    ),
+                )
+            full_ids = [
+                conv_id
+                for branch_idx, conv_id in enumerate(probe_ids)
+                if len(by_branch.get(branch_idx, ())) >= page_size
+            ]
+            active_ids = full_ids + remaining_ids
+
+    def _delete_conversation_policies_bounded(
+        self, workspace_id: int, batch_ids: Sequence[str]
+    ) -> None:
+        is_sqlite_family, union_sessions, page_size, delete_chunk = self._delete_child_bounds()
+        session_scope = encode_policy_scope("session")
+        active_ids = list(dict.fromkeys(batch_ids))
+        while active_ids:
+            probe_ids = active_ids[:union_sessions]
+            remaining_ids = active_ids[union_sessions:]
+            branches = [
+                select(SqlPolicy.id, literal(branch_idx).label("branch_idx"))
+                .with_hint(
+                    SqlPolicy,
+                    "FORCE INDEX (ix_policies_scope_session)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlPolicy.workspace_id == workspace_id,
+                    SqlPolicy.scope == session_scope,
+                    SqlPolicy.session_id == conv_id,
+                )
+                .order_by(SqlPolicy.id)
+                .limit(page_size)
+                for branch_idx, conv_id in enumerate(probe_ids)
+            ]
+            rows = self._execute_delete_probe(
+                "delete_conversation_policies", branches, is_sqlite_family=is_sqlite_family
+            )
+            branch_counts: dict[int, int] = {}
+            policy_ids: set[str] = set()
+            for policy_id, branch_idx in rows:
+                branch_counts[branch_idx] = branch_counts.get(branch_idx, 0) + 1
+                policy_ids.add(policy_id)
+            if policy_ids:
+                sorted_ids = sorted(policy_ids)
+                for start in range(0, len(sorted_ids), delete_chunk):
+                    chunk = sorted_ids[start : start + delete_chunk]
+
+                    def write(session: Session, ids: list[str] = chunk) -> None:
+                        session.execute(
+                            delete(SqlPolicy)
+                            .prefix_with("/*+ INDEX(policies PRIMARY) */", dialect="mysql")
+                            .where(
+                                SqlPolicy.workspace_id == workspace_id,
+                                SqlPolicy.scope == session_scope,
+                                SqlPolicy.id.in_(ids),
+                            )
+                        )
+
+                    run_write_transaction(
+                        self._session_immediate, "delete_conversation_policies", write
+                    )
+            full_ids = [
+                conv_id
+                for branch_idx, conv_id in enumerate(probe_ids)
+                if branch_counts.get(branch_idx, 0) >= page_size
+            ]
+            active_ids = full_ids + remaining_ids
+
+    def _delete_conversation_session_permissions_bounded(
+        self, workspace_id: int, batch_ids: Sequence[str]
+    ) -> None:
+        is_sqlite_family, union_sessions, page_size, delete_chunk = self._delete_child_bounds()
+        active_ids = list(dict.fromkeys(batch_ids))
+        while active_ids:
+            probe_ids = active_ids[:union_sessions]
+            remaining_ids = active_ids[union_sessions:]
+            branches = [
+                select(SqlSessionPermission.user_id, literal(branch_idx).label("branch_idx"))
+                .with_hint(
+                    SqlSessionPermission,
+                    "FORCE INDEX (ix_session_permissions_conversation_id)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlSessionPermission.workspace_id == workspace_id,
+                    SqlSessionPermission.conversation_id == conv_id,
+                )
+                .order_by(SqlSessionPermission.user_id)
+                .limit(page_size)
+                for branch_idx, conv_id in enumerate(probe_ids)
+            ]
+            rows = self._execute_delete_probe(
+                "delete_conversation_session_permissions",
+                branches,
+                is_sqlite_family=is_sqlite_family,
+            )
+            by_branch: dict[int, list[str]] = {}
+            for user_id, branch_idx in rows:
+                by_branch.setdefault(branch_idx, []).append(user_id)
+            if by_branch:
+                by_conv = {probe_ids[branch_idx]: uids for branch_idx, uids in by_branch.items()}
+                self._delete_grouped_child_keys(
+                    "delete_conversation_session_permissions",
+                    by_conv,
+                    delete_chunk,
+                    lambda sess, cid, uids: sess.execute(
+                        delete(SqlSessionPermission)
+                        .prefix_with("/*+ INDEX(session_permissions PRIMARY) */", dialect="mysql")
+                        .where(
+                            SqlSessionPermission.workspace_id == workspace_id,
+                            SqlSessionPermission.conversation_id == cid,
+                            SqlSessionPermission.user_id.in_(uids),
+                        )
+                    ),
+                )
+            full_ids = [
+                conv_id
+                for branch_idx, conv_id in enumerate(probe_ids)
+                if len(by_branch.get(branch_idx, ())) >= page_size
+            ]
+            active_ids = full_ids + remaining_ids
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:
         """Delete journals in bounded transactions.
