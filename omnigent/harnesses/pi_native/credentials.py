@@ -519,21 +519,18 @@ def _pi_enabled_model_patterns(root: Path) -> list[str]:
 
 def _pi_own_login_models(root: Path) -> list[ScopableModel]:
     """Read Pi's available model inventory before applying picker curation."""
-    logged_in = set(_read_json_object(root / "auth.json"))
-    catalogs: list[tuple[str, object]] = [
-        (provider_id, payload)
-        for provider_id, payload in _read_json_object(root / "models-store.json").items()
-        if provider_id in logged_in
-    ]
+    credentialed = set(_read_json_object(root / "auth.json"))
+    catalogs = list(_read_json_object(root / "models-store.json").items())
     declared = _read_json_object(root / "models.json").get("providers")
     for provider_id, payload in declared.items() if _is_str_object_dict(declared) else ():
         api_key = payload.get("apiKey") if _is_str_object_dict(payload) else None
-        if provider_id in logged_in or (isinstance(api_key, str) and api_key):
-            # Declared models follow the cache so their names win on duplicate references.
-            catalogs.append((provider_id, payload))
+        if isinstance(api_key, str) and api_key:
+            credentialed.add(provider_id)
+        # Declared models follow the cache so their names win on duplicate references.
+        catalogs.append((provider_id, payload))
     catalog: dict[str, ScopableModel] = {}
     for provider_id, payload in catalogs:
-        if not _is_str_object_dict(payload):
+        if provider_id not in credentialed or not _is_str_object_dict(payload):
             continue
         if provider_id in _PI_MANAGED_PROVIDER_IDS:
             # pi_own_login_model_arg() strips these ids as a stale managed pick,
@@ -557,7 +554,7 @@ def _pi_own_login_models(root: Path) -> list[ScopableModel]:
 
 
 def pi_own_login_model_options(agent_dir: Path | None = None) -> list[dict[str, object]]:
-    """List logged-in and keyed custom models with Pi's enabledModels curation.
+    """List models from logged-in and keyed providers with Pi's enabledModels curation.
 
     Use the full inventory when curation is empty or unavailable.
 

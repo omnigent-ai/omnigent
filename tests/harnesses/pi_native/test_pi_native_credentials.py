@@ -4208,6 +4208,19 @@ def test_pi_own_login_options_merge_declared_models_of_a_logged_in_provider(
     ]
 
 
+def test_pi_own_login_options_use_cache_with_models_json_api_key(tmp_path: Path) -> None:
+    (tmp_path / "auth.json").write_text("{}")
+    (tmp_path / "models.json").write_text(
+        json.dumps({"providers": {"opencode-go": {"apiKey": "!cat /path/to/key"}}})
+    )
+    (tmp_path / "models-store.json").write_text(
+        json.dumps({"opencode-go": {"models": [{"id": "cached-model"}]}})
+    )
+
+    options = creds.pi_own_login_model_options(agent_dir=tmp_path)
+    assert [option["id"] for option in options] == ["opencode-go/cached-model"]
+
+
 def test_pi_own_login_options_empty_without_login(tmp_path: Path) -> None:
     """Without a login or declared custom providers nothing is drivable: empty catalog."""
     assert creds.pi_own_login_model_options(agent_dir=tmp_path) == []
