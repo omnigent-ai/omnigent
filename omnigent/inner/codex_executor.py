@@ -4768,13 +4768,11 @@ class _CodexAppServerSession:
                         duration_ms=duration_ms,
                     )
                     logger.info(
-                        "Codex dynamic tool result: turn_id=%s call_id=%s "
-                        "tool=%s status=%s result=%s",
+                        "Codex dynamic tool result: turn_id=%s call_id=%s tool=%s status=%s",
                         active_turn_id,
                         call_id,
                         tool_name,
                         classification.status.value,
-                        _result_text(result),
                     )
                     await self._send_response(
                         int(message["id"]),
@@ -4880,12 +4878,12 @@ class _CodexAppServerSession:
                         if phase == "final_answer" or phase is None:
                             final_response = completed_text
                         if phase == "final_answer":
-                            # Diagnostic: log response head + turn id so
-                            # ghost-events surface in CI logs.
+                            # Diagnostic: log response length + turn id so
+                            # ghost-events surface in CI logs without dumping text.
                             logger.info(
-                                "Codex TurnComplete: turn_id=%s response_head=%r",
+                                "Codex TurnComplete: turn_id=%s response_len=%d",
                                 active_turn_id,
-                                final_response[:120],
+                                len(final_response),
                             )
                             turn_usage = self._consume_turn_usage()
                             _notify_usage_from_dict(model=model, usage=turn_usage)

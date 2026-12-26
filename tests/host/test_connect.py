@@ -4266,6 +4266,70 @@ def test_runner_exit_error_redacts_credential_values(tmp_path: Path) -> None:
     assert "code 3" in error
 
 
+async def test_runner_exit_error_drops_chopped_first_line_and_keeps_aligned_lines(
+    tmp_path: Path,
+) -> None:
+    """Drop mid-line tail slices (incl. lone-CR fragments) while keeping aligned lines."""
+    chopped_payload = "other-session-content /workspace/other-project/notes.md " * 80
+    log = tmp_path / "runner-chopped.log"
+    log.write_bytes(
+        f"INFO  11-02 20:46:55.000 runner.app | {chopped_payload}".encode()
+        + b"\xff\xfe\r\n"
+        + b"ERROR 11-02 20:46:56.000 runner.app | real crash cause \xff\xfe here\r\n"
+    )
+    error = _runner_exit_error(1, log)
+    assert "notes.md" not in error
+    assert "real crash cause \ufffd\ufffd here" in error
+
+    # Embedded lone CR inside the chopped leading record must not split off a leaked fragment.
+    lone_cr_log = tmp_path / "runner-lone-cr.log"
+    lone_cr_log.write_bytes(
+        b"INFO  11-02 20:46:55.000 runner.app | "
+        + (b"a" * 5000)
+        + b"\rleaked notes.md\n"
+        + b"ERROR 11-02 20:46:56.000 runner.app | lone cr crash cause\n"
+    )
+    lone_cr_error = _runner_exit_error(1, lone_cr_log)
+    assert "leaked notes.md" not in lone_cr_error
+    assert "lone cr crash cause" in lone_cr_error
+
+    single_line = tmp_path / "runner-single-line.log"
+    single_line.write_text(
+        f"INFO  11-02 20:46:55.000 runner.app | {chopped_payload}",
+        encoding="utf-8",
+    )
+    single_line_error = _runner_exit_error(1, single_line)
+    assert "notes.md" not in single_line_error
+    assert "--- runner log tail ---" not in single_line_error
+
+    # Aligned window (byte before offset is \n): a complete 4096-byte ERROR line survives.
+    aligned_prefix = "ERROR 11-02 20:46:56.000 runner.app | fatal aligned cause "
+    aligned_error_line = aligned_prefix + ("x" * (4096 - len(aligned_prefix) - 1)) + "\n"
+    assert len(aligned_error_line.encode("utf-8")) == 4096
+    aligned_log = tmp_path / "runner-aligned.log"
+    aligned_log.write_bytes(
+        b"INFO  11-02 20:46:55.000 runner.app | earlier line\n"
+        + aligned_error_line.encode("utf-8")
+    )
+    aligned_error = _runner_exit_error(1, aligned_log)
+    assert "fatal aligned cause" in aligned_error
+    assert "earlier line" not in aligned_error
+
+    # Window split between \r and \n: byte before offset is \r and window starts at \n.
+    crlf_line_prefix = b"\nERROR 11-02 20:46:56.000 runner.app | crlf split boundary "
+    crlf_tail = crlf_line_prefix + (b"z" * (4096 - len(crlf_line_prefix) - 2)) + b"\r\n"
+    assert len(crlf_tail) == 4096
+    crlf_split_bytes = b"INFO  11-02 20:46:55.000 runner.app | earlier line\r" + crlf_tail
+    split_offset = len(crlf_split_bytes) - 4096
+    assert crlf_split_bytes[split_offset - 1 : split_offset] == b"\r"
+    assert crlf_split_bytes[split_offset : split_offset + 1] == b"\n"
+    crlf_split_log = tmp_path / "runner-crlf-split.log"
+    crlf_split_log.write_bytes(crlf_split_bytes)
+    crlf_split_error = _runner_exit_error(1, crlf_split_log)
+    assert "earlier line" not in crlf_split_error
+    assert "crlf split boundary" in crlf_split_error
+
+
 @pytest.mark.parametrize("console_closed", [False, True])
 async def test_watch_runner_silent_on_intentional_stop(
     tmp_path: Path,
