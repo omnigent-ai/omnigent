@@ -1,6 +1,7 @@
 """Snapshot validation and local import using real config files."""
 
 import json
+import os
 
 import pytest
 import yaml
@@ -237,6 +238,36 @@ def test_saving_without_plugin_file_keeps_existing_plugin_preferences(
         assert result.exit_code == 1 and "exceeds 12000 bytes" in result.output
     else:
         assert result.exit_code == 0, result.output
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+def test_saving_an_unreadable_config_fails_instead_of_publishing_it_empty(tmp_path, monkeypatch):
+    import omnigent.configuration_commands as commands
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    config = tmp_path / "config.yaml"
+    config.write_text("model: kept\n")
+    snapshot = ConfigurationSnapshot(
+        identity=PreferenceNamespace(authority_id="a", user_id="u", workspace_id="1"),
+        revision=1,
+        configuration=PortableConfiguration(model="old"),
+    )
+
+    uploads = []
+
+    async def request(server, operation=None):
+        if operation is not None:
+            uploads.append(operation)
+        return snapshot
+
+    monkeypatch.setattr(commands, "_request", request)
+    os.chmod(config, 0o200)
+    try:
+        result = CliRunner().invoke(cloud, ["--server", "http://local", "save", "--yes"])
+    finally:
+        os.chmod(config, 0o600)
+    assert result.exit_code == 1
+    assert uploads == []
 
 
 @pytest.mark.parametrize("userinfo", ["user", "user:password", ":password", ""])

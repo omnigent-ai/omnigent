@@ -66,7 +66,7 @@ def describe_harness_startup(harness: str) -> HarnessStartup:
     harness = canonicalize_harness(harness) or harness
     if harness not in SUPPORTED_HARNESSES:
         raise ValueError("launch settings are not reported for this harness")
-    _, overrides = resolve_harness_config(load_global_config())
+    _, overrides = resolve_harness_config(load_global_config(tolerate_unreadable=True))
     entry = overrides.get(harness, {})
     env = _build_runner_env(
         os.environ, server_url="", runner_id="", binding_token="", workspace="", parent_pid=0

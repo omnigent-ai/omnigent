@@ -6481,6 +6481,28 @@ def test_save_local_config_migrates_scalar_harness(
     assert cfg["model"] == "x"
 
 
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads anything")
+def test_save_local_config_never_overwrites_a_config_it_cannot_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A project config the process can write but not read is reported and left intact."""
+    monkeypatch.chdir(tmp_path)
+    local_path = tmp_path / ".omnigent" / "config.yaml"
+    local_path.parent.mkdir(parents=True)
+    local_path.write_text("model: kept\n", encoding="utf-8")
+    os.chmod(local_path, 0o200)
+    try:
+        with pytest.raises(PermissionError):
+            _save_local_config({"harness": "codex"})
+        result = CliRunner().invoke(cli, ["config", "set", "harness=codex"])
+    finally:
+        os.chmod(local_path, 0o600)
+    assert result.exit_code == 1
+    assert f"Could not update {local_path}: Permission denied" in result.output
+    assert local_path.read_text(encoding="utf-8") == "model: kept\n"
+
+
 def test_config_set_harness_deep_merges_preserving_overrides(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -7186,7 +7208,7 @@ def test_setup_invalid_provider_is_a_user_error_not_a_crash(
     configure_flow = Mock()
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr(sys, "argv", ["omnigent", "setup"])
-    monkeypatch.setattr(cli_module, "_load_global_config", lambda: config)
+    monkeypatch.setattr(cli_module, "_load_global_config", lambda **_: config)
     monkeypatch.setattr(cli_module, "_run_configure_harnesses_interactive", configure_flow)
     monkeypatch.setattr(crash_handler, "handle_crash", lambda exc: crashes.append(exc))
 
