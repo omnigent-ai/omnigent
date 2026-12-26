@@ -2046,6 +2046,17 @@ class SqlHost(OmnigentBase):
             "workspace_id", "user_id", "name", name="uq_hosts_workspace_user_id_name"
         ),
         Index("ix_hosts_sandbox_scan", "sandbox_id", "workspace_id", "host_id"),
+        # ``GET /v1/hosts?status=online`` pages one user's live hosts newest
+        # first: equality on the prefix, a range on ``updated_at`` (the
+        # liveness cutoff and the cursor), and ``host_id`` as the tie-break.
+        Index(
+            "ix_hosts_user_status_updated",
+            "workspace_id",
+            "user_id",
+            "status",
+            "updated_at",
+            "host_id",
+        ),
         Index(
             "ix_hosts_terminating_sandbox_scan",
             "terminating_sandbox_id",
