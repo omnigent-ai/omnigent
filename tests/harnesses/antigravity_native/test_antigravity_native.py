@@ -902,7 +902,7 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     # HOME must stay real: relocating it breaks keyring-backed auth on macOS.
     assert "HOME" not in captured_env
     # The relay config + token exist without enabledTools so agy exposes every
-    # dynamically advertised relay tool; permissions.allow auto-approves them.
+    # dynamically advertised relay tool; permissions.allow runs the unprompted ones.
     relay_config = iso_gemini / "config" / "mcp_config.json"
     payload = json.loads(relay_config.read_text(encoding="utf-8"))
     assert "enabledTools" not in payload["mcpServers"]["omnigent"]
@@ -913,7 +913,7 @@ async def test_launch_and_record_isolates_gemini_dir_and_wires_relay(
     )
     assert str(Path.cwd().resolve()) not in iso_settings.get("trustedWorkspaces", [])
     assert iso_settings["showFeedbackSurvey"] is False
-    assert "mcp(omnigent/*)" in iso_settings["permissions"]["allow"]
+    assert "mcp(omnigent/sys_session_list)" in iso_settings["permissions"]["allow"]
     assert user_settings.read_text(encoding="utf-8") == '{"model":"gemini-3-pro"}'
     warning = capsys.readouterr().err
     assert ("Warning:" in warning) is (startup_case != "authored")
