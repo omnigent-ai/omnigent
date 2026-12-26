@@ -1002,12 +1002,21 @@ describe("NewProjectButton project repositories", () => {
       shown: "Laptop",
       config: undefined,
     },
+    {
+      label: "a host comes online after a sandbox repository is typed",
+      opened: { hostId: null, hosts: [] },
+      typed: repoUrl,
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal", repository: { url: repoUrl } },
+    },
   ])(
     "starts Run on on the default target when $label",
-    async ({ opened, loaded, shown, config }) => {
+    async ({ opened, typed, loaded, shown, config }) => {
       mocks.serverInfo = projectServerInfo;
       const view = render(projectButton(opened.hostId, opened.hosts));
       fireEvent.click(screen.getByRole("button", { name: "New project" }));
+      if (typed !== undefined) typeRepository(typed);
       view.rerender(projectButton(loaded.hostId, loaded.hosts));
 
       expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent(shown);
