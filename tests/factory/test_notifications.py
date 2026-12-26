@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import uuid
+from bisect import bisect_left
 from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -9319,9 +9320,13 @@ async def test_missed_role_notice_reaches_router_once_per_hour(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("agent", [False, True], ids=["person", "agent"])
 async def test_missed_role_notice_survives_deferred_delivery(
-    board: _Board, agent: bool, notification_outcomes: Callable[..., dict[str, int]]
+    board: _Board,
+    agent: bool,
+    notification_outcomes: Callable[..., dict[str, int]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A different notifier can finish a deferred route without losing or repeating its miss."""
+    """A new notifier must restore an encrypted miss exactly once after a deferral."""
+    monkeypatch.setitem(envelope._ciphers, envelope.FACTORY_ENVELOPE_DOMAIN, _XorCipher())
     if agent:
         project, ticket, author, recipient = _legacy_review(board)
         await board.worker.run_pass()
@@ -9352,6 +9357,18 @@ async def test_missed_role_notice_survives_deferred_delivery(
     ]
     assert not board.states(project, ticket, "execution")
     assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
+    event = changes[0].events[0]
+    rows = SqlProjectTicketEvent
+    with get_or_create_engine(board.db_uri).connect() as connection:
+        stored = connection.scalar(
+            sa.select(sa.type_coerce(rows.payload, sa.LargeBinary)).where(
+                rows.workspace_id == event.workspace_id,
+                rows.project_id == project.id,
+                rows.ticket_id == ticket,
+                rows.id == event.id,
+            )
+        )
+    assert stored and stored[:2] == bytes((envelope.ENVELOPE_FORMAT, 0x01))
     board.sent.deferred.clear()
     with recorded_statements(board.db_uri, own_work_only=True) as retry:
         await notifier().run_pass()
@@ -9374,8 +9391,14 @@ async def test_missed_role_notice_survives_deferred_delivery(
     ]
 
 
-def test_frozen_route_only_accepts_its_first_matching_snapshot(board: _Board) -> None:
-    """A competing reservation cannot attach misses to a different or completed route."""
+def test_frozen_route_only_accepts_its_first_matching_snapshot(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Competing or oversized snapshots must preserve the frozen route and its receipts."""
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+
+    domain = envelope.FACTORY_ENVELOPE_DOMAIN
+    monkeypatch.setitem(envelope._ciphers, domain, _XorCipher())
     store = board.factory.tickets
     project = board.project()
     ticket = board.ticket(project)
@@ -9389,7 +9412,8 @@ def test_frozen_route_only_accepts_its_first_matching_snapshot(board: _Board) ->
         "relay": False,
         "hold": False,
     }
-    other = {**tier, "deliveries": [{"session": author, "text": "Other", "worker": True}]}
+    alternate = board.session(project)
+    other = {**tier, "deliveries": [{"session": alternate, "text": "Other", "worker": True}]}
     missed = [(qa.id, "no_taker", qa.name)]
     later = [(docs.id, "no_taker", docs.name)]
 
@@ -9435,6 +9459,35 @@ def test_frozen_route_only_accepts_its_first_matching_snapshot(board: _Board) ->
     advanced = store.notification_event(frozen)
     assert advanced and advanced.notification_state == NOTIFICATION_ROUTER_PENDING
     assert reserve(advanced, tier, missed, 0).payload == frozen.payload
+
+    # Size the fallback after compression so only the optional snapshot exceeds the limit.
+    refused = store.record_notification_route_outcomes(freeze(), tier, {lead: False})
+    assert refused
+    limit = PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+    text = random.Random(0).randbytes(limit * 2).hex()
+    notices = missed + later
+
+    def fallback(length: int) -> dict[str, Any]:
+        delivery = {"session": alternate, "text": text[:length], "worker": True}
+        return {**tier, "deliveries": [delivery]}
+
+    def size(length: int, *, with_notices: bool = True) -> int:
+        route = {"current": fallback(length), "done": {lead: False}}
+        batch: dict[str, Any] = {"immediate_route": route}
+        if with_notices:
+            batch[ticket_store.NOTICE_KEY] = notices
+        payload = {**refused.payload, ticket_store.BATCH_PAYLOAD_KEY: batch}
+        return len(envelope.seal(payload, domain=domain))
+
+    length = bisect_left(range(len(text)), limit + 1, key=size)
+    assert size(length, with_notices=False) <= limit < size(length)
+    candidate = fallback(length)
+    reserve(refused, candidate, notices, 1)
+    restored = store.notification_event(refused)
+    assert restored
+    assert restored.payload[ticket_store.BATCH_PAYLOAD_KEY] == {
+        "immediate_route": {"current": candidate, "done": {lead: False}}
+    }
 
 
 @pytest.mark.asyncio
