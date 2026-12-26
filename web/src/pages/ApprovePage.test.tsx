@@ -476,7 +476,7 @@ it.each(["success", "http error", "network error"])(
       expect(screen.getByText("Elicitation resolved")).toBeInTheDocument();
       await act(async () => {
         if (postOutcome === "network error") failSubmit(new Error("connection lost"));
-        else finishSubmit(jsonResponse({}, { ok: postOutcome === "success", status: 500 }));
+        else finishSubmit(jsonResponse({}, { status: postOutcome === "success" ? 202 : 500 }));
       });
       expect(screen.getByText("Elicitation resolved")).toBeInTheDocument();
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
@@ -531,7 +531,8 @@ it.each(
       if (retryFirst) retry();
       await act(async () => {
         if (outcome === "network error") submissions[0]!.reject(new Error("offline"));
-        else submissions[0]!.resolve(jsonResponse({}, { ok: outcome === "success", status: 500 }));
+        else
+          submissions[0]!.resolve(jsonResponse({}, { status: outcome === "success" ? 202 : 500 }));
       });
       if (!retryFirst) retry();
       await poll();

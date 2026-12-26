@@ -237,7 +237,12 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
             "tools/call",
             {"name": "session_prompt_answer", "arguments": {**args, "action": "decline"}},
         )
-        assert response.status_code in (403, 404) and not future.done()
+        assert response.status_code == 404, response.text
+        assert response.json()["error"] == {
+            "code": "not_found",
+            "message": "Conversation not found",
+        }
+        assert not future.done()
         return
     elif actor in ("other-project", "conflicting-child"):
         other = await _project(board.client, db_uri)
@@ -250,7 +255,16 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
 
         store.set_labels(board.lead[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: "0"})
     error, result = await _answer(board, args)
-    assert error, result
+    expected = {
+        "self": "The router cannot answer its own session prompts",
+        "role": "Only the project's router can answer its session prompts",
+        "side-chat": "Only the project's router can answer its session prompts",
+        "stale-router": "Only the project's router can answer its session prompts",
+        "other-project": "The target session is outside this Factory project",
+        "conflicting-child": "The target session is outside this Factory project",
+        "capped": "This session's access level can't be read, so it can't use the project's tools",
+    }
+    assert error and result == expected[actor], result
     assert not future.done()
 
 
@@ -940,6 +954,7 @@ def _plane_body(board, args):
         "cap",
         "generation",
         "owner-off",
+        "source-labels",
     ],
 )
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
@@ -948,6 +963,8 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     args, future = _park(board)
     body = _plane_body(board, args)
     store = board.app.state.factory.conversation_store
+    if change == "source-labels":
+        store.set_labels(body.source_session_id, {f"unrelated.{i}": "ignored" for i in range(256)})
     if change == "owner-off":
         from omnigent.errors import OmnigentError
         from omnigent.planes.inprocess import InProcessTurnDelivery
@@ -999,7 +1016,16 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
                 headers={PLANE_TOKEN_HEADER: TOKEN},
                 json=body.model_dump(),
             )
-    if change == "none":
+    if change == "source-labels":
+        label_reads = [
+            sql for sql in statements if sql.startswith("SELECT") and "conversation_labels" in sql
+        ]
+        normalized = [sql.replace('"', "").replace("`", "") for sql in label_reads]
+        assert normalized and all(
+            "conversation_labels.key IN (" in sql or "conversation_labels.key =" in sql
+            for sql in normalized
+        ), label_reads
+    if change in ("none", "source-labels"):
         assert response.status_code == 200 and response.json()["outcome"] == "accepted"
         assert (await future).action == "accept"
     elif change == "generation":
@@ -1669,6 +1695,8 @@ async def test_session_generations_stay_behind_factory(client_for, db_uri, featu
         ("accept", None),
         ("decline", None),
         ("cancel", None),
+        ("accept", "late-human"),
+        ("decline", "late-human"),
         ("accept", "attribution"),
         ("accept", "stash"),
         ("accept", "slow-stash"),
@@ -1778,11 +1806,54 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             )
         )
         await poll_until_async(lambda: pending_approvals.has_pending(board.target))
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+    completion_executor = None
+    if fault == "late-human":
+
+        class CompletionExecutor(ThreadPoolExecutor):
+            def submit(self, fn, /, *args, **kwargs):
+                operation = fn.args[0] if isinstance(fn, partial) else fn
+
+                def run():
+                    result = fn(*args, **kwargs)
+                    if getattr(operation, "__name__", "") == "__exit__" and not entered.is_set():
+                        # Pause after claim release, before router bookkeeping resumes.
+                        entered.set()
+                        assert release.wait(10), "completion was not released"
+                    return result
+
+                return super().submit(run)
+
+        completion_executor = CompletionExecutor(max_workers=4)
+        loop.set_default_executor(completion_executor)
     try:
         async with _tunnel(
             target_client, board.worker, lose_receipt=fault == "lost-receipt", network_fault=fault
         ):
-            if delayed:
+            if fault == "late-human":
+                task = asyncio.create_task(_answer(board, args, action))
+                try:
+                    await poll_until_async(entered.is_set)
+                    assert (await asyncio.wait_for(asyncio.shield(wait), 3)).approved is (
+                        action == "accept"
+                    )
+                    assert eid in _pending_policy_ask_writes
+                    opposite = "decline" if action == "accept" else "accept"
+                    ui = await target_client.post(
+                        f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
+                        headers=HEADERS,
+                        json={"action": opposite},
+                    )
+                    assert ui.status_code == 202 and ui.json() == {"queued": False}, ui.text
+                    assert eid in _pending_policy_ask_writes
+                    assert (store.get_conversation(root_id).session_state or {}).get(
+                        _ASK_APPROVED_KEY
+                    ) is None
+                finally:
+                    release.set()
+                    error, result = await task
+            elif delayed:
                 body = _plane_body(board, args).model_copy(
                     update={"deadline_epoch": time.time() + (10 if cancellation else 1.0)}
                 )
@@ -1857,6 +1928,9 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
             )
     finally:
         release.set()
+        if completion_executor is not None:
+            loop.set_default_executor(previous_executor)
+            completion_executor.shutdown(wait=True)
         if fault in ("attribution", "stash"):
             with engine.begin() as conn:
                 conn.exec_driver_sql("DROP TRIGGER deny_bookkeeping")
@@ -1868,6 +1942,51 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         with contextlib.suppress(asyncio.CancelledError):
             await wait
         await plane.aclose()
+
+
+@pytest.mark.parametrize("entry", ["tool", "receiver"])
+async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri, entry):  # noqa: F811
+    """Schema work is bounded on both router boundaries while human recovery stays usable."""
+    board = await _board(client_for, db_uri)
+    args, future = _park(board, "mcp")
+    prompt = pending_elicitations.lookup(args["elicitation_id"], conversation_id=board.target)[1]
+    prompt["params"]["requestedSchema"] = {
+        "type": "object",
+        "properties": {
+            "value": {"type": "array", "items": {"enum": [str(i) for i in range(10000)]}}
+        },
+    }
+    session_stream.publish(board.target, prompt)
+    args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[
+        0
+    ]["generation"]
+    content = {"value": ["9999"] * 1024}
+    if entry == "tool":
+        error, result = await _answer(board, args, "accept", content=content)
+        assert error and "schema exceeds the router validation budget" in str(result)
+    else:
+        body = _plane_body(board, args)
+        body = body.model_copy(
+            update={"answer": body.answer.model_copy(update={"content": content})}
+        )
+        private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=private), base_url="http://plane"
+        ) as client:
+            response = await client.post(
+                SESSION_PROMPT_ANSWER_PATH,
+                headers={PLANE_TOKEN_HEADER: TOKEN},
+                json=body.model_dump(),
+            )
+        assert response.status_code == 403 and "validation budget" in response.text, response.text
+    assert not future.done()
+    response = await board.client.post(
+        f"/v1/sessions/{board.target}/elicitations/{args['elicitation_id']}/resolve",
+        headers=HEADERS,
+        json={"action": "decline"},
+    )
+    assert response.status_code == 202, response.text
+    assert (await future).action == "decline"
 
 
 async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noqa: F811

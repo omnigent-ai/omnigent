@@ -12,8 +12,10 @@ the header menu), and each place is a separate entry point.
 - `competing-answers`: human submissions wait up to five seconds for another
   answer to finish, then deliver if it failed or return the existing 202 response
   if it succeeded. A claim still held at the cap returns retryable 409. The REPL
-  restores its prompt on that response. Chat, Inbox and the approval page keep the card pending when
-  another answer is being delivered, refresh the pending list, and show
+  reopens human prompts for up to three attempts, with a short delay, and stops
+  automatic answers after one conflict with a neutral note. Chat, Inbox and the
+  approval page keep the card pending when another answer is being delivered,
+  refresh the pending list, and show an in-flight delivery notice:
   “Another answer to this prompt is being delivered. Reload if it's still pending.”
   A losing UI submission cannot apply deferred policy writes. The winning
   verdict alone settles the prompt, including when Factory is off. The router's

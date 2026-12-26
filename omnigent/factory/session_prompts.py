@@ -57,6 +57,17 @@ _PERSISTENCE_FIELDS = frozenset(
         "updatedPermissions",
     }
 )
+_ANSWER_AUTHORIZATION_LABEL_KEYS = tuple(
+    sorted(
+        {
+            *LIVE_IDENTITY_LABEL_KEYS,
+            *COORDINATION_LABEL_KEYS,
+            *ROUTING_LABEL_KEYS,
+            TURN_LEVEL_CAP_LABEL,
+            FORWARDED_INPUT_CAP_LABEL,
+        }
+    )
+)
 _logger = logging.getLogger(__name__)
 
 
@@ -151,6 +162,43 @@ def prompt_answer_kind(params: dict[str, Any]) -> Literal["question", "permissio
     return "unsupported"
 
 
+def _schema_validation_is_bounded(schema: dict[str, Any], content: dict[str, Any]) -> bool:
+    """Bound traversal and comparison work before the synchronous form validator runs."""
+    remaining_nodes, remaining_text = 2048, 65536
+    branches = enum_members = 0
+    answer_weight = 1 + sum(
+        len(value) if isinstance(value, list) else 1 for value in content.values()
+    )
+    pending: list[tuple[Any, int]] = [(schema, 0)]
+    while pending:
+        current, depth = pending.pop()
+        remaining_nodes -= 1
+        if remaining_nodes < 0 or depth > 16:
+            return False
+        if isinstance(current, dict):
+            if len(current) * 2 + len(pending) > remaining_nodes:
+                return False
+            for key, value in current.items():
+                if not isinstance(key, str):
+                    return False
+                if key in ("anyOf", "oneOf", "allOf") and isinstance(value, list):
+                    branches += len(value)
+                if key in ("enum", "oneOf") and isinstance(value, list):
+                    enum_members += len(value)
+                if branches > 64 or answer_weight * (1 + branches + enum_members) > 16384:
+                    return False
+                pending.extend(((key, depth + 1), (value, depth + 1)))
+        elif isinstance(current, list):
+            if len(current) + len(pending) > remaining_nodes:
+                return False
+            pending.extend((value, depth + 1) for value in current)
+        elif isinstance(current, str):
+            remaining_text -= len(current)
+            if remaining_text < 0:
+                return False
+    return answer_weight * (1 + branches + enum_members) <= 16384
+
+
 def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> ElicitationResult:
     if answer.action != "accept":
         return ElicitationResult(action=answer.action)
@@ -162,6 +210,10 @@ def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> Elicitation
     content = {k: v for k, v in (answer.content or {}).items() if k not in _PERSISTENCE_FIELDS}
     schema = params.get("requestedSchema")
     if isinstance(schema, dict):
+        if not _schema_validation_is_bounded(schema, content):
+            raise _refusal(
+                "Question schema exceeds the router validation budget; answer it in person"
+            )
         valid = validate_content_against_schema(content, schema)
         if (content and valid is None) or (not content and schema_requires_fields(schema)):
             raise _refusal("Answer does not match the pending question's schema")
@@ -179,23 +231,12 @@ def _target(
     if sessions is None:
         raise _refusal("Session storage is unavailable")
     ancestry: dict[str, Conversation | None] = {}
-    labels = tuple(
-        sorted(
-            {
-                *LIVE_IDENTITY_LABEL_KEYS,
-                *COORDINATION_LABEL_KEYS,
-                *ROUTING_LABEL_KEYS,
-                TURN_LEVEL_CAP_LABEL,
-                FORWARDED_INPUT_CAP_LABEL,
-            }
-        )
-    )
     target = session_in_project(
         sessions,
         session_id,
         project_id,
-        target_label_keys=labels,
-        lineage_label_keys=labels,
+        target_label_keys=_ANSWER_AUTHORIZATION_LABEL_KEYS,
+        lineage_label_keys=_ANSWER_AUTHORIZATION_LABEL_KEYS,
         ancestry=ancestry,
     )
     if target is None or any(
@@ -463,7 +504,11 @@ async def _receive_prompt_answer(
         _role_ancestry(factory, project, target, ancestry, identities)
         sessions = factory.conversation_store
         source = ancestry.get(body.source_session_id) or (
-            sessions.get_conversation(body.source_session_id) if sessions else None
+            sessions.get_conversation(
+                body.source_session_id, label_keys=_ANSWER_AUTHORIZATION_LABEL_KEYS
+            )
+            if sessions
+            else None
         )
         if (
             source is None

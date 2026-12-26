@@ -3483,9 +3483,11 @@ async def _resolve_elicitation(
     try:
         # Index publication can hold this lock while copying a question on another thread.
         claimed = await to_thread_joined(enter)
+        contended = not claimed
         if not claimed and generation is None and question_claim is None:
             wait_deadline = asyncio.get_running_loop().time() + 5.0
             while not claimed:
+                require_no_parent_answer_in_flight(session_id, elicitation_id)
                 release = await to_thread_joined(
                     pending_elicitations.answer_claim_release, session_id, elicitation_id
                 )
@@ -3510,15 +3512,6 @@ async def _resolve_elicitation(
                 # A completed signal allows one final attempt, without another loop.
                 if already_released or asyncio.get_running_loop().time() >= wait_deadline:
                     break
-            if (
-                claimed
-                and await to_thread_joined(
-                    pending_elicitations.lookup, elicitation_id, conversation_id=session_id
-                )
-                is None
-            ):
-                # The holder finished this opening; do not consume its deferred writes again.
-                return "stale"
         if not claimed:
             if generation is None:
                 if question_claim is not None:
@@ -3560,6 +3553,17 @@ async def _resolve_elicitation(
                 else "stale"
             )
         if generation is None:
+            if question_claim is None and (
+                contended or elicitation_id in _pending_policy_ask_writes
+            ):
+                if (
+                    await to_thread_joined(
+                        pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+                    )
+                    is None
+                ):
+                    # Deferred writes belong to the verdict that cleared this prompt.
+                    return "stale"
             return await _resolve_elicitation_impl(
                 session_id,
                 data,
