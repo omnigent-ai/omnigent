@@ -13,6 +13,7 @@
 // all released so repeatedly opening model files can't leak GPU memory.
 
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { STLLoader } from "three/examples/jsm/loaders/STLLoader.js";
@@ -20,12 +21,15 @@ import { ThreeMFLoader } from "three/examples/jsm/loaders/3MFLoader.js";
 import { OBJLoader } from "three/examples/jsm/loaders/OBJLoader.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
+import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import {
   fetchWorkspaceFileBytes,
   type FileContentResponse,
   fileContentToBlob,
+  type WorkspaceFileDownloadProgress,
 } from "@/hooks/useFileContent";
+import { formatBytes } from "./fileStatusUtils";
 import { applyThreeMfColors } from "./threeMfColors";
 import {
   type ModelFormat,
@@ -56,17 +60,55 @@ function afterNextPaint(): Promise<void> {
   });
 }
 
+// What the loading status shows: download progress while a model past the read
+// cap streams in, then "Preparing model…" through the parse and scene build.
+type LoadState =
+  ({ phase: "downloading" } & WorkspaceFileDownloadProgress) | { phase: "processing" };
+
+function initialLoadState(data: FileContentResponse): LoadState {
+  return data.truncated
+    ? { phase: "downloading", receivedBytes: 0, totalBytes: null }
+    : { phase: "processing" };
+}
+
+function loadLabel(state: LoadState): string {
+  return state.phase === "downloading" ? "Downloading model…" : "Preparing model…";
+}
+
+function downloadDetail({ receivedBytes, totalBytes }: WorkspaceFileDownloadProgress) {
+  if (totalBytes !== null && receivedBytes <= totalBytes) {
+    const percent = Math.floor((receivedBytes / totalBytes) * 100);
+    return {
+      percent,
+      detail: `${percent}% · ${formatBytes(receivedBytes)} of ${formatBytes(totalBytes)}`,
+    };
+  }
+  return {
+    percent: null,
+    detail: receivedBytes > 0 ? `${formatBytes(receivedBytes)} received` : null,
+  };
+}
+
 // Shown over the empty canvas host from mount until the first frame renders or
 // the load fails; downloading, parsing and building a large model can take seconds.
-function ModelLoadingOverlay() {
+// Only the phase label is the live region, so download progress isn't announced per step.
+function ModelLoadingOverlay({ state }: { state: LoadState }) {
+  const { percent, detail } =
+    state.phase === "downloading" ? downloadDetail(state) : { percent: null, detail: null };
   return (
-    <div
-      role="status"
-      aria-live="polite"
-      className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui"
-    >
+    <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-background/80 p-8 text-center text-muted-foreground text-ui">
       <Spinner className="size-5" aria-hidden="true" />
-      <span>Preparing model…</span>
+      <span role="status" aria-live="polite">
+        {loadLabel(state)}
+      </span>
+      {percent !== null && (
+        <Progress
+          value={percent}
+          className="w-48 max-w-full"
+          aria-label="Model download progress"
+        />
+      )}
+      {detail && <p className="tabular-nums">{detail}</p>}
     </div>
   );
 }
@@ -374,8 +416,8 @@ export function ModelViewer({
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  // True from mount and from each new load until its first frame is drawn.
-  const [loading, setLoading] = useState(true);
+  // Set from mount and from each new load until its first frame is drawn.
+  const [loadState, setLoadState] = useState<LoadState | null>(() => initialLoadState(data));
 
   // Theme comes from the app's shared next-themes source (same hook Monaco and
   // the terminal use). `mode` is a stable "light"|"dark" string, so the theme
@@ -408,12 +450,12 @@ export function ModelViewer({
     const format = getModelFormat(path, data.content_type);
     if (!format) {
       setErrorMessage(GENERIC_MODEL_ERROR);
-      setLoading(false);
+      setLoadState(null);
       return;
     }
 
     setErrorMessage(null);
-    setLoading(true);
+    setLoadState(initialLoadState(data));
 
     let disposed = false;
     const abortController = new AbortController();
@@ -443,15 +485,28 @@ export function ModelViewer({
       if (!disposed) setErrorMessage(message);
     };
 
+    let shownProgress: number | string | null = null;
     const load = async () => {
       try {
         // The JSON envelope is sufficient for ordinary files. A truncated
         // envelope means the model crossed the server read cap, so use the
         // existing uncapped download stream instead.
         const buffer = data.truncated
-          ? await fetchWorkspaceFileBytes(conversationId, path, { signal: abortController.signal })
+          ? await fetchWorkspaceFileBytes(conversationId, path, {
+              signal: abortController.signal,
+              onProgress: (progress) => {
+                // Re-render per visible percent (or byte count when the total is unknown), not per chunk.
+                const { percent, detail } = downloadDetail(progress);
+                const shown = percent ?? detail;
+                if (disposed || shown === shownProgress) return;
+                shownProgress = shown;
+                setLoadState({ phase: "downloading", ...progress });
+              },
+            })
           : await fileContentToBlob(data).arrayBuffer();
         if (disposed) return;
+        // Commit "Preparing model…" so the frame awaited below paints it, not the download.
+        flushSync(() => setLoadState({ phase: "processing" }));
         await afterNextPaint();
         if (disposed) return;
 
@@ -507,7 +562,7 @@ export function ModelViewer({
         };
         render();
         // A stale load (unmounted or switched away) must not clear the next one's status.
-        if (!disposed) setLoading(false);
+        if (!disposed) setLoadState(null);
 
         const onResize = () => {
           const r = container.getBoundingClientRect();
@@ -545,7 +600,7 @@ export function ModelViewer({
         aria-label={`3D preview of ${filename}`}
         className="absolute inset-0 cursor-grab active:cursor-grabbing"
       />
-      {loading && !errorMessage && <ModelLoadingOverlay />}
+      {loadState && !errorMessage && <ModelLoadingOverlay state={loadState} />}
       {errorMessage && (
         <div className="absolute inset-0 flex items-center justify-center bg-background/80 p-8 text-center text-muted-foreground text-ui">
           {errorMessage}

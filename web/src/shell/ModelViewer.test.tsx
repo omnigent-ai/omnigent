@@ -1,6 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FileContentResponse } from "@/hooks/useFileContent";
+import type { FileContentResponse, WorkspaceFileDownloadProgress } from "@/hooks/useFileContent";
 
 // ── Mocks ───────────────────────────────────────────────────────────────────
 //
@@ -500,6 +501,7 @@ describe("ModelViewer error states", () => {
 
     expect(await screen.findByText(/256 MiB preview limit/)).toBeDefined();
     expect(screen.queryByText(/truncated by the server/)).toBeNull();
+    expect(screen.queryByText(/Downloading model/)).toBeNull();
   });
 
   it("explains that glTF files with relative dependencies are not previewable", async () => {
@@ -672,7 +674,7 @@ describe("ModelViewer loading state", () => {
 
     expect(screen.getByLabelText("3D preview of big.stl").querySelector("canvas")).toBeNull();
     expect(screen.queryByText(/Unable to render 3D model|preview limit/)).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
   });
 
   it("keeps the status up for the first frame, then clears it", async () => {
@@ -700,7 +702,7 @@ describe("ModelViewer loading state", () => {
     );
 
     expect(screen.getByLabelText("3D preview of next.stl").querySelector("canvas")).toBeNull();
-    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
   });
 
   it("does not let a switched-away load clear the next model's status", async () => {
@@ -732,7 +734,7 @@ describe("ModelViewer loading state", () => {
       });
     });
 
-    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
     expect(lastRenderer).toBeNull();
   });
 
@@ -808,11 +810,229 @@ describe("ModelViewer loading state", () => {
       "part.stl",
       /Unable to render 3D model/,
     ],
+    [
+      "an unsupported format",
+      () => makeData({ path: "part.xyz", content_type: "application/octet-stream" }),
+      "part.xyz",
+      /Unable to render 3D model/,
+    ],
   ])("replaces the status with the error for %s", async (_label, setup, path, message) => {
     render(<ModelViewer data={setup()} path={path} conversationId="conv_1" />);
 
     expect(await screen.findByText(message)).toBeDefined();
     expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("skips the parse when the viewer unmounts during the pre-parse paint wait", async () => {
+    frames.manual = true;
+    const { unmount } = render(
+      <ModelViewer data={makeData()} path="part.stl" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+
+    unmount();
+    await act(async () => {
+      runQueuedFrames();
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+
+    expect(parseCalls).toHaveLength(0);
+    expect(lastRenderer).toBeNull();
+  });
+});
+
+// Guards the download progress a model past the read cap shows while it streams
+// in, and the switch to "Preparing model…" before the parse.
+describe("ModelViewer download progress", () => {
+  type ProgressCallback = (progress: WorkspaceFileDownloadProgress) => void;
+
+  // Holds each uncapped download open so the test can drive its progress and finish it.
+  function holdDownloads() {
+    const downloads: { onProgress?: ProgressCallback; resolve: (buffer: ArrayBuffer) => void }[] =
+      [];
+    fetchWorkspaceFileBytesMock.mockImplementation(
+      (_conversationId: string, _path: string, options?: { onProgress?: ProgressCallback }) =>
+        new Promise<ArrayBuffer>((resolve) => {
+          downloads.push({ onProgress: options?.onProgress, resolve });
+        }),
+    );
+    return downloads;
+  }
+
+  it("shows determinate download progress when the total size is known", async () => {
+    const downloads = holdDownloads();
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+    await waitFor(() => expect(downloads).toHaveLength(1));
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 512 * 1024, totalBytes: 1024 * 1024 }));
+
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("50");
+    expect(screen.getByText("50% · 512 KB of 1.0 MB")).toBeDefined();
+    // The live region carries only the phase, so each progress step isn't announced.
+    expect(screen.getByRole("status").textContent).toBe("Downloading model…");
+  });
+
+  it("shows the progress bar from 0% through 100% of the declared size", async () => {
+    const downloads = holdDownloads();
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 0, totalBytes: 1024 * 1024 }));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("0");
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 1024 * 1024, totalBytes: 1024 * 1024 }));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("100");
+    expect(screen.getByText("100% · 1.0 MB of 1.0 MB")).toBeDefined();
+  });
+
+  it("shows indeterminate download progress when the total size is unknown", async () => {
+    const downloads = holdDownloads();
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    act(() => downloads[0].onProgress?.({ receivedBytes: 0, totalBytes: null }));
+    expect(screen.queryByText(/received/)).toBeNull();
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 2 * 1024 * 1024, totalBytes: null }));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.getByText("2.0 MB received")).toBeDefined();
+  });
+
+  it("falls back to received bytes when more arrives than the declared size", async () => {
+    const downloads = holdDownloads();
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+
+    act(() =>
+      downloads[0].onProgress?.({ receivedBytes: 2 * 1024 * 1024, totalBytes: 1024 * 1024 }),
+    );
+
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.getByText("2.0 MB received")).toBeDefined();
+  });
+
+  it("switches to the preparing status and waits for a painted frame before parsing", async () => {
+    const downloads = holdDownloads();
+    frames.manual = true;
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    act(() => downloads[0].onProgress?.({ receivedBytes: 1024, totalBytes: 1024 }));
+
+    await act(async () => downloads[0].resolve(new ArrayBuffer(8)));
+    await waitFor(() => expect(frames.queue.length).toBeGreaterThan(0));
+
+    expect(screen.getByRole("status")).toHaveTextContent("Preparing model…");
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.queryByText(/1\.0 KB/)).toBeNull();
+    expect(parseCalls).toHaveLength(0);
+
+    frames.manual = false;
+    runQueuedFrames();
+    await waitFor(() => expect(parseCalls).toContain("3mf"));
+  });
+
+  it("commits the preparing status before requesting the pre-parse frame", async () => {
+    const downloads = holdDownloads();
+    const textAtFrameRequest: string[] = [];
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      textAtFrameRequest.push(document.body.textContent ?? "");
+      frames.queue.push(callback);
+      return 1;
+    });
+    render(
+      <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+
+    await act(async () => downloads[0].resolve(new ArrayBuffer(8)));
+
+    await waitFor(() => expect(textAtFrameRequest).toHaveLength(1));
+    expect(textAtFrameRequest[0]).toContain("Preparing model…");
+    expect(textAtFrameRequest[0]).not.toContain("Downloading model…");
+  });
+
+  it("re-renders only when the visible download progress changes", async () => {
+    const downloads = holdDownloads();
+    let commits = 0;
+    render(
+      <Profiler id="viewer" onRender={() => (commits += 1)}>
+        <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />
+      </Profiler>,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    const before = commits;
+
+    // 100 chunks (512–521 KB) within one percent, each its own task as in a browser.
+    for (let i = 0; i < 100; i += 1) {
+      act(() =>
+        downloads[0].onProgress?.({ receivedBytes: 512 * 1024 + i * 100, totalBytes: 1024 * 1024 }),
+      );
+    }
+    act(() => downloads[0].onProgress?.({ receivedBytes: 768 * 1024, totalBytes: 1024 * 1024 }));
+
+    expect(commits - before).toBe(2);
+    expect(screen.getByText("75% · 768 KB of 1.0 MB")).toBeDefined();
+  });
+
+  it("re-renders only when the received byte count shown changes for an unknown size", async () => {
+    const downloads = holdDownloads();
+    let commits = 0;
+    render(
+      <Profiler id="viewer" onRender={() => (commits += 1)}>
+        <ModelViewer data={makeData({ truncated: true })} path="big.3mf" conversationId="conv_1" />
+      </Profiler>,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    const before = commits;
+
+    // 100 chunks (20 MiB to 20 MiB + 9.9 KB) that all read "20 MB received".
+    for (let i = 0; i < 100; i += 1) {
+      act(() =>
+        downloads[0].onProgress?.({ receivedBytes: 20 * 1024 * 1024 + i * 100, totalBytes: null }),
+      );
+    }
+    expect(commits - before).toBe(1);
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 21 * 1024 * 1024, totalBytes: null }));
+    expect(commits - before).toBe(2);
+    expect(screen.getByText("21 MB received")).toBeDefined();
+  });
+
+  it("ignores download progress from a switched-away load", async () => {
+    const downloads = holdDownloads();
+    const { rerender } = render(
+      <ModelViewer data={makeData({ truncated: true })} path="old.3mf" conversationId="conv_1" />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(1));
+    rerender(
+      <ModelViewer
+        data={makeData({ path: "new.stl", truncated: true })}
+        path="new.stl"
+        conversationId="conv_1"
+      />,
+    );
+    await waitFor(() => expect(downloads).toHaveLength(2));
+
+    act(() => downloads[0].onProgress?.({ receivedBytes: 3, totalBytes: 4 }));
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("Downloading model…");
+
+    act(() => downloads[1].onProgress?.({ receivedBytes: 1, totalBytes: 4 }));
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("25");
   });
 });
 
