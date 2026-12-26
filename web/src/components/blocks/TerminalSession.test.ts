@@ -6,6 +6,7 @@
 // terminal link provider delegates to — the piece that makes terminal URLs
 // open the right way — so we pin it here.
 
+import { toast } from "sonner";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -848,6 +849,150 @@ describe("TerminalSession", () => {
     );
     return { session, states, container, socket: FakeWebSocket.instances.at(-1)! };
   }
+
+  /** The binary (typed input) frames the session has sent. */
+  function binaryFrames(socket: FakeWebSocket) {
+    return socket.sent.filter((frame) => typeof frame !== "string");
+  }
+
+  it("visibly refuses disconnected typing and never replays it on open", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, socket } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("dangerous command");
+    term.input("\r");
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    expect(socket.sent).toEqual([]);
+    socket.open();
+    expect(binaryFrames(socket)).toEqual([]);
+    term.input("pwd");
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("pwd")]);
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("Delivery may be incomplete"), {
+      id: "terminal-input-uncertain",
+    });
+    term.input("new command");
+    expect(notice).toHaveBeenCalledTimes(3);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("warns again after a connection that accepted no typing closes", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, socket } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("before open");
+    expect(notice).toHaveBeenCalledOnce();
+    socket.open();
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    term.input("after close");
+    expect(notice).toHaveBeenCalledTimes(2);
+    expect(binaryFrames(socket)).toEqual([]);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("refuses a Shift+Enter typed while disconnected and sends it once open", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const { session, container, socket } = makeSession();
+    const shiftEnter = () =>
+      container.querySelector("textarea")!.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Enter",
+          shiftKey: true,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+    shiftEnter();
+    expect(notice).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    expect(socket.sent).toEqual([]);
+    socket.open();
+    shiftEnter();
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode(SHIFT_ENTER_CSI_U)]);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("shows the refusal once per connection attempt, under one shared toast id", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
+    const first = makeSession();
+    const firstTerm = (first.session as unknown as { term: Terminal }).term;
+    firstTerm.input("one");
+    firstTerm.input("two");
+    first.session.dispose();
+    const second = makeSession();
+    (second.session as unknown as { term: Terminal }).term.input("three");
+    expect(notice.mock.calls.map(([, options]) => options)).toEqual([
+      { id: "terminal-input-refused" },
+      { id: "terminal-input-refused" },
+    ]);
+    second.session.dispose();
+    notice.mockRestore();
+  });
+
+  it("warns about a write racing disconnect without replaying it", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("uncertain");
+    const { session, socket } = makeSession();
+    socket.open();
+    const send = vi.spyOn(socket, "send").mockImplementation(() => {
+      socket.readyState = FakeWebSocket.CLOSED;
+      throw new Error("socket closed during write");
+    });
+    const term = (session as unknown as { term: Terminal }).term;
+    expect(() => term.input("command\r")).not.toThrow();
+    expect(send).toHaveBeenCalledOnce();
+    expect(notice).toHaveBeenCalledWith(expect.stringContaining("Delivery may be incomplete"), {
+      id: "terminal-input-uncertain",
+    });
+    send.mockRestore();
+    socket.open();
+    expect(binaryFrames(socket)).toEqual([]);
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it.each([1000, 4404, 4405])(
+    "does not flag typed input when the terminal ends deliberately (%s)",
+    (code) => {
+      const notice = vi.spyOn(toast, "warning").mockReturnValue("ended");
+      const { session, socket } = makeSession();
+      socket.open();
+      const term = (session as unknown as { term: Terminal }).term;
+      term.input("exit\r");
+      expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("exit\r")]);
+      socket.close();
+      socket.emit("close", { code, reason: "" });
+      expect(notice).not.toHaveBeenCalled();
+      session.dispose();
+      notice.mockRestore();
+    },
+  );
+
+  it("does not flag input once output has come back after it", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("echoed");
+    const { session, socket } = makeSession();
+    socket.open();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("pwd\r");
+    const bytes = new TextEncoder().encode("pwd\r\n/home\r\n");
+    const data = new ArrayBuffer(bytes.length);
+    new Uint8Array(data).set(bytes);
+    socket.emit("message", { data });
+    socket.close();
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).not.toHaveBeenCalled();
+    session.dispose();
+    notice.mockRestore();
+  });
 
   it("reports 'connected' and sends an initial resize on socket open", () => {
     // WHY: the open handler must push a resize frame before the user sees the
