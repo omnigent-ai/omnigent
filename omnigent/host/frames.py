@@ -94,6 +94,8 @@ CAP_MCP_SERVER_ENABLED = "mcp_server_enabled"
 CAP_REFRESH_HARNESSES = "refresh_harnesses"
 CAP_HARNESS_ACCOUNTS = "harness_accounts"
 CAP_HARNESS_LOGIN = "harness_login"
+# Host answers harness-report reads and runs verified harness CLI updates.
+CAP_HARNESS_REPORT = "harness_report"
 CAP_MCP_REGISTRY = "mcp_registry"
 CAP_TCP_EGRESS = "tcp_egress"
 # The host bounds a whole worktree create by ``HostCreateWorktreeFrame.timeout_s``:
@@ -160,6 +162,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_WORKTREE_CREATE_BUDGET,
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_HARNESS_REPORT,
     CAP_CLONE_REPOSITORY,
     CAP_LONG_SESSION_MESSAGES,
     CAP_MEMORY_IMPORT_SKILL,
@@ -315,6 +318,10 @@ class HostFrameKind(str, Enum):
     INSTALL_HARNESS_RESULT = "host.install_harness_result"
     REFRESH_HARNESSES = "host.refresh_harnesses"
     REFRESH_HARNESSES_RESULT = "host.refresh_harnesses_result"
+    HARNESS_REPORT = "host.harness_report"
+    HARNESS_REPORT_RESULT = "host.harness_report_result"
+    UPDATE_HARNESS = "host.update_harness"
+    UPDATE_HARNESS_RESULT = "host.update_harness_result"
     PROBE_HARNESS_ACCOUNTS = "host.probe_harness_accounts"
     PROBE_HARNESS_ACCOUNTS_RESULT = "host.probe_harness_accounts_result"
     HARNESS_LOGIN = "host.harness_login"
@@ -1118,6 +1125,74 @@ class HostInstallHarnessResultFrame:
     configured_harnesses: dict[str, HarnessAvailability] | None = None
     harness_accounts: HarnessAccounts | None = None
     version: str | None = None
+    gateway_inference: dict[str, bool] | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostHarnessReportFrame:
+    """Server → host: read every harness's installed version, and optionally its latest.
+
+    Backs ``GET /v1/hosts/{id}/harnesses/report``. The host always reads installed
+    versions locally; it contacts a registry only when ``check_latest`` is set.
+    An older host ignores the unknown field.
+
+    :param check_latest: Look up each harness's newest published version.
+    """
+
+    request_id: str
+    check_latest: bool = False
+
+
+@dataclass
+class HostHarnessReportResultFrame:
+    """Host → server: the per-harness version report.
+
+    :param harnesses: One mapping per harness with ``harness``, ``display``,
+        ``installed_version``, ``minimum_version``, ``latest_version``,
+        ``latest_source``, ``latest_error``, ``status``, and ``can_update``.
+        ``None`` when the report could not be built.
+    """
+
+    request_id: str
+    status: str
+    harnesses: list[dict[str, Any]] | None = None
+    error: str | None = None
+
+
+@dataclass
+class HostUpdateHarnessFrame:
+    """Server → host: upgrade one harness CLI and verify the new version.
+
+    :param harness: Report identifier to update, e.g. ``"claude"``.
+    :param force: Run the update even while sessions are running on the host.
+    """
+
+    request_id: str
+    harness: str
+    force: bool = False
+
+
+@dataclass
+class HostUpdateHarnessResultFrame:
+    """Host → server: outcome of an update request.
+
+    :param status: ``"ok"`` when the version advanced, ``"noop"`` when already
+        current, ``"busy"`` when refused for running sessions, ``"unsupported"``
+        when the harness cannot be updated from the UI, or ``"failed"``.
+    :param version_before: Installed version before the run, or ``None``.
+    :param version_after: Installed version after the run, or ``None``.
+    :param running_sessions: Live runners counted when ``status`` is ``"busy"``.
+    :param configured_harnesses: Readiness map recomputed after the run.
+    """
+
+    request_id: str
+    status: str
+    version_before: str | None = None
+    version_after: str | None = None
+    running_sessions: int | None = None
+    configured_harnesses: dict[str, HarnessAvailability] | None = None
+    harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
     error: str | None = None
 
@@ -2161,6 +2236,10 @@ HostFrame = (
     | HostInstallHarnessResultFrame
     | HostRefreshHarnessesFrame
     | HostRefreshHarnessesResultFrame
+    | HostHarnessReportFrame
+    | HostHarnessReportResultFrame
+    | HostUpdateHarnessFrame
+    | HostUpdateHarnessResultFrame
     | HostProbeAccountsFrame
     | HostProbeAccountsResultFrame
     | HostHarnessLoginFrame
@@ -2599,6 +2678,48 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "version": frame.version,
+                "gateway_inference": frame.gateway_inference,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostHarnessReportFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_REPORT.value,
+                "request_id": frame.request_id,
+                "check_latest": frame.check_latest,
+            }
+        )
+    if isinstance(frame, HostHarnessReportResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.HARNESS_REPORT_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "harnesses": frame.harnesses,
+                "error": frame.error,
+            }
+        )
+    if isinstance(frame, HostUpdateHarnessFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE_HARNESS.value,
+                "request_id": frame.request_id,
+                "harness": frame.harness,
+                "force": frame.force,
+            }
+        )
+    if isinstance(frame, HostUpdateHarnessResultFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.UPDATE_HARNESS_RESULT.value,
+                "request_id": frame.request_id,
+                "status": frame.status,
+                "version_before": frame.version_before,
+                "version_after": frame.version_after,
+                "running_sessions": frame.running_sessions,
+                **_encode_configured_harnesses(frame.configured_harnesses),
+                "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
                 "error": frame.error,
             }
@@ -3572,6 +3693,21 @@ def _decode_known_host_frame(
             return _decode_install_harness(msg)
         case HostFrameKind.INSTALL_HARNESS_RESULT:
             return _decode_install_harness_result(msg)
+        case HostFrameKind.HARNESS_REPORT:
+            return HostHarnessReportFrame(
+                request_id=_required_str(msg, "request_id"),
+                check_latest=bool(msg.get("check_latest", False)),
+            )
+        case HostFrameKind.HARNESS_REPORT_RESULT:
+            return _decode_harness_report_result(msg)
+        case HostFrameKind.UPDATE_HARNESS:
+            return HostUpdateHarnessFrame(
+                request_id=_required_str(msg, "request_id"),
+                harness=_required_str(msg, "harness"),
+                force=bool(msg.get("force", False)),
+            )
+        case HostFrameKind.UPDATE_HARNESS_RESULT:
+            return _decode_update_harness_result(msg)
         case HostFrameKind.REFRESH_HARNESSES:
             return HostRefreshHarnessesFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.REFRESH_HARNESSES_RESULT:
@@ -4397,6 +4533,37 @@ def _decode_install_harness_result(msg: _JsonObject) -> HostInstallHarnessResult
         configured_harnesses=_decode_configured_harnesses(msg),
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         version=_optional_nullable_str(msg, "version"),
+        gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_harness_report_result(msg: _JsonObject) -> HostHarnessReportResultFrame:
+    """Decode a host.harness_report_result frame."""
+    harnesses = msg.get("harnesses")
+    return HostHarnessReportResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        harnesses=(
+            [dict(row) for row in harnesses if isinstance(row, dict)]
+            if isinstance(harnesses, list)
+            else None
+        ),
+        error=_optional_nullable_str(msg, "error"),
+    )
+
+
+def _decode_update_harness_result(msg: _JsonObject) -> HostUpdateHarnessResultFrame:
+    """Decode a host.update_harness_result frame."""
+    running = msg.get("running_sessions")
+    return HostUpdateHarnessResultFrame(
+        request_id=_required_str(msg, "request_id"),
+        status=_required_str(msg, "status"),
+        version_before=_optional_nullable_str(msg, "version_before"),
+        version_after=_optional_nullable_str(msg, "version_after"),
+        running_sessions=running if isinstance(running, int) else None,
+        configured_harnesses=_decode_configured_harnesses(msg),
+        harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
         error=_optional_nullable_str(msg, "error"),
     )

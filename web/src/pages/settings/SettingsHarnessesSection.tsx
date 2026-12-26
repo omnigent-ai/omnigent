@@ -26,6 +26,13 @@ import { cn } from "@/lib/utils";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { ComposerAgentIcon } from "@/shell/NewChatDialog";
+import { useHarnessVersions } from "@/hooks/useHarnessReport";
+import type { HarnessVersionView } from "@/lib/harnessReport";
+import {
+  HarnessVersionCheck,
+  HarnessVersionFooter,
+  HarnessVersionWarning,
+} from "@/pages/settings/HarnessVersionInfo";
 import {
   useHarnessStartup,
   useHosts,
@@ -169,6 +176,7 @@ export const SettingsHarnessesSection = () => {
     selectedHost?.host_id ?? null,
     canSetup && selectedHost?.harness_accounts_supported === true,
   );
+  const harnessVersions = useHarnessVersions(selectedHost?.host_id ?? null, canSetup);
 
   // Capture the selected host when the fix opens so a later host change cannot
   // redirect an in-progress install or credential write to another machine.
@@ -253,11 +261,14 @@ export const SettingsHarnessesSection = () => {
           <SettingsItem entry={HARNESSES_GRID_ENTRY}>
             <div className="flex flex-wrap items-center justify-between gap-4 pb-6">
               <h1 className="text-2xl font-medium">Harnesses</h1>
-              <HostSelect
-                hosts={sortedHosts}
-                selected={selectedHost}
-                onSelect={setSelectedHostId}
-              />
+              <div className="flex items-center gap-2">
+                <HostSelect
+                  hosts={sortedHosts}
+                  selected={selectedHost}
+                  onSelect={setSelectedHostId}
+                />
+                <HarnessVersionCheck versions={harnessVersions} />
+              </div>
             </div>
             <div className="mb-6 flex items-center gap-2">
               <div className="flex h-8 flex-1 items-center gap-2 rounded-lg border border-border px-2.5">
@@ -284,6 +295,7 @@ export const SettingsHarnessesSection = () => {
                 </TabsList>
               </Tabs>
             </div>
+            <HarnessVersionWarning versions={harnessVersions} />
           </SettingsItem>
           {selectedHost && hostDiskWarning(selectedHost) && <MachineField host={selectedHost} />}
           {!selectedHost && <NoHostNotice loading={hostsLoading} />}
@@ -309,6 +321,7 @@ export const SettingsHarnessesSection = () => {
                 entry={entry}
                 host={selectedHost}
                 canSetup={canSetup}
+                version={harnessVersions.forHarness(entry.harness)}
                 credentialKind={
                   selectedHost
                     ? credentialKinds[hostHarnessKey(selectedHost.host_id, entry.harness)]
@@ -639,12 +652,14 @@ function HarnessCard({
   entry,
   host,
   canSetup,
+  version,
   credentialKind,
   onFix,
 }: {
   entry: HarnessEntry;
   host: Host | null;
   canSetup: boolean;
+  version: HarnessVersionView | null;
   credentialKind?: HarnessCredentialKind;
   onFix: (mode: HarnessFixMode) => void;
 }) {
@@ -703,6 +718,7 @@ function HarnessCard({
       <p id={descriptionId} className="line-clamp-2 text-sm text-muted-foreground">
         {entry.description}
       </p>
+      {version && <HarnessVersionFooter version={version} />}
     </>
   );
   const className =

@@ -663,6 +663,12 @@ class HostConnection:
     pending_harness_refreshes: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_harness_reports: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
+    pending_harness_updates: dict[str, asyncio.Future[dict[str, Any]]] = field(
+        default_factory=dict,
+    )
     pending_harness_account_probes: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )

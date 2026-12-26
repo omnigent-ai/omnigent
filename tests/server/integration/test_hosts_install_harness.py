@@ -33,6 +33,7 @@ from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_HARNESS_REPORT,
     CAP_REFRESH_HARNESSES,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
@@ -41,6 +42,8 @@ from omnigent.host.frames import (
     HostHarnessLoginResultFrame,
     HostHarnessLogoutFrame,
     HostHarnessLogoutResultFrame,
+    HostHarnessReportFrame,
+    HostHarnessReportResultFrame,
     HostHelloFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
@@ -48,6 +51,8 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostUpdateHarnessFrame,
+    HostUpdateHarnessResultFrame,
     decode_host_frame,
     encode_host_frame,
 )
@@ -106,6 +111,7 @@ def _hello_text(name: str = _HOST_NAME) -> str:
                 CAP_REFRESH_HARNESSES,
                 CAP_HARNESS_ACCOUNTS,
                 CAP_HARNESS_LOGIN,
+                CAP_HARNESS_REPORT,
             ],
         )
     )
@@ -305,6 +311,45 @@ async def install_setup(
                                     if reply is not None
                                     else {frame.harness: {"kind": "unknown", "expired": True}}
                                 ),
+                            )
+                        ),
+                    }
+                )
+                continue
+            if isinstance(frame, HostHarnessReportFrame):
+                replies.setdefault("__report_calls__", []).append(frame.check_latest)
+                report_reply = replies.get("__report__", {"status": "ok", "harnesses": []})
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostHarnessReportResultFrame(
+                                request_id=frame.request_id,
+                                status=report_reply.get("status", "ok"),
+                                harnesses=report_reply.get("harnesses", []),
+                                error=report_reply.get("error"),
+                            )
+                        ),
+                    }
+                )
+                continue
+            if isinstance(frame, HostUpdateHarnessFrame):
+                update_reply = replies.get(
+                    "__update__",
+                    {"status": "ok", "version_before": "0.1.0", "version_after": "0.2.0"},
+                )
+                replies.setdefault("__update_calls__", []).append((frame.harness, frame.force))
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostUpdateHarnessResultFrame(
+                                request_id=frame.request_id,
+                                status=update_reply.get("status", "ok"),
+                                version_before=update_reply.get("version_before"),
+                                version_after=update_reply.get("version_after"),
+                                running_sessions=update_reply.get("running_sessions"),
+                                error=update_reply.get("error"),
                             )
                         ),
                     }
@@ -611,6 +656,233 @@ async def test_install_coalesces_concurrent_same_family(
 
 
 # ── Feature flag ────────────────────────────────────────
+
+
+_REPORT_ROW = {
+    "harness": "claude",
+    "display": "Claude",
+    "installed_version": "2.1.160",
+    "minimum_version": "2.1.161",
+    "latest_version": None,
+    "latest_source": None,
+    "latest_error": None,
+    "status": "too-old",
+    "can_update": True,
+}
+
+
+async def test_harness_report_returns_the_hosts_rows(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, _registry, _comm, replies, _drain = install_setup
+    replies["__report__"] = {"status": "ok", "harnesses": [_REPORT_ROW]}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/report")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "object": "harness_report",
+        "host_id": _HOST_ID,
+        "harnesses": [_REPORT_ROW],
+    }
+    assert replies["__report_calls__"] == [False]
+
+
+async def test_harness_report_forwards_the_latest_check_only_when_asked(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, _registry, _comm, replies, _drain = install_setup
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/report")
+        resp = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/report?check_latest=true")
+
+    assert resp.status_code == 200
+    assert replies["__report_calls__"] == [False, True]
+
+
+async def test_harness_update_refuses_busy_host_until_forced(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, _registry, _comm, replies, _drain = install_setup
+    replies["__update__"] = {"status": "busy", "running_sessions": 2}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        busy = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={})
+        replies["__update__"] = {
+            "status": "ok",
+            "version_before": "2.1.160",
+            "version_after": "2.1.170",
+        }
+        forced = await client.post(
+            f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={"force": True}
+        )
+
+    assert busy.status_code == 409
+    assert busy.json()["code"] == "sessions_running"
+    assert busy.json()["running_sessions"] == 2
+    assert forced.status_code == 200
+    assert forced.json()["status"] == "ok"
+    assert forced.json()["version_after"] == "2.1.170"
+    assert replies["__update_calls__"] == [("claude", False), ("claude", True)]
+
+
+async def test_harness_update_failure_is_a_502_with_the_host_reason(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, _registry, _comm, replies, _drain = install_setup
+    replies["__update__"] = {
+        "status": "failed",
+        "error": "installer completed but 'claude' is still 2.1.160",
+    }
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={})
+
+    assert resp.status_code == 502
+    assert "still 2.1.160" in resp.json()["detail"]
+
+
+async def test_harness_update_maps_a_host_refusal_to_a_400(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    # The host, not the server, decides which harnesses it can update.
+    app, _registry, _comm, replies, _drain = install_setup
+    replies["__update__"] = {"status": "unsupported", "error": "cannot be updated from the UI"}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/cursor/update", json={})
+
+    assert resp.status_code == 400
+    assert replies["__update_calls__"] == [("cursor", False)]
+
+
+async def test_harness_update_is_refused_while_an_install_of_the_family_runs(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, registry, _comm, replies, _drain = install_setup
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    running = asyncio.create_task(asyncio.sleep(60))
+    conn.inflight_installs["anthropic"] = running
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={})
+    finally:
+        running.cancel()
+        conn.inflight_installs.pop("anthropic", None)
+
+    assert resp.status_code == 409
+    assert "__update_calls__" not in replies
+
+
+async def test_harness_install_is_refused_while_an_update_of_the_family_runs(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, registry, _comm, _replies, _drain = install_setup
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    running = asyncio.create_task(asyncio.sleep(60), name="harness-update:anthropic")
+    conn.inflight_installs["anthropic"] = running
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            resp = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/install")
+    finally:
+        running.cancel()
+        conn.inflight_installs.pop("anthropic", None)
+
+    assert resp.status_code == 409
+
+
+async def test_harness_report_and_update_reject_a_host_without_the_capability(
+    install_setup: tuple[
+        FastAPI,
+        HostRegistry,
+        ApplicationCommunicator,
+        dict[str, dict[str, Any]],
+        asyncio.Task[None],
+    ],
+) -> None:
+    app, registry, _comm, replies, _drain = install_setup
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    conn.hello.capabilities = [
+        capability for capability in conn.hello.capabilities if capability != CAP_HARNESS_REPORT
+    ]
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        report = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/report")
+        update = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={})
+
+    assert report.status_code == 409
+    assert report.json()["code"] == "harness_report_unsupported"
+    assert update.status_code == 409
+    assert "__update_calls__" not in replies
+
+
+async def test_harness_report_and_update_are_hidden_when_flag_off(
+    install_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    _app, registry, host_store, conv_store = install_app
+    off_app = FastAPI()
+    off_app.include_router(
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            feature_flags=FeatureFlags(),
+        ),
+        prefix="/v1",
+    )
+    async with AsyncClient(transport=ASGITransport(app=off_app), base_url="http://test") as client:
+        report = await client.get(f"/v1/hosts/{_HOST_ID}/harnesses/report")
+        update = await client.post(f"/v1/hosts/{_HOST_ID}/harnesses/claude/update", json={})
+
+    assert report.status_code == 404
+    assert update.status_code == 404
 
 
 async def test_refresh_harnesses_returns_fresh_host_maps(
