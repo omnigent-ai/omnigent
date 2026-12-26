@@ -221,6 +221,7 @@ from omnigent.server.routes._sessions.common import (
     _pushed_model_options_cache,
     _session_active_response_cache,
     _session_last_applied_intake,
+    _session_last_running_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -290,6 +291,7 @@ from omnigent.server.routes._sessions.helpers import (
     _require_filesystem_attachment_harness,
     _resolve_harness,
     _response_agent_name_from_store,
+    _runner_settled_busy_edge,
     _RunnerForwardResult,
     _session_status_from_cache,
     _set_background_tasks,
@@ -4089,6 +4091,14 @@ def register_events_routes(
                 runner_router,
                 forward_body,
             )
+            if (
+                status in {"running", "waiting"}
+                and _runner_settled_busy_edge(runner_result)
+                and _session_last_running_intake.get(session_id, 0) <= status_intake
+            ):
+                # The turn this edge reported had already ended; a newer edge
+                # published during the forward takes precedence.
+                _publish_status(session_id, "idle", status_intake=status_intake)
             if (
                 conv.kind == "sub_agent"
                 and status in {"idle", "failed"}
