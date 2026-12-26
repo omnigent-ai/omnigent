@@ -8,12 +8,15 @@ harness as a ``policy_verdict`` event.
 from __future__ import annotations
 
 import logging
+import math
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpcore
 import httpx
 
+from omnigent.native.policy_allow_cache import MAX_ALLOW_CACHE_SECONDS
 from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -55,6 +58,54 @@ _DEAD_HARNESS_CHANNEL_ERRORS: tuple[type[BaseException], ...] = (
     httpcore.ConnectError,
     httpcore.TimeoutException,
 )
+
+
+_LLM_PHASES = frozenset({"PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"})
+_llm_policy_allow_until: dict[str, float] = {}
+
+
+def set_llm_policy_allow_window(conversation_id: str, seconds: str | None) -> None:
+    """
+    Record how long a session's LLM-phase checks may allow without the server.
+
+    :param conversation_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param seconds: The server's ``X-Omnigent-LLM-Policy-Allow-Seconds`` header,
+        e.g. ``"29.500"``. Anything but a finite positive number clears the window.
+    """
+    try:
+        allow_seconds = float(seconds) if seconds is not None else 0.0
+    except ValueError:
+        allow_seconds = 0.0
+    if not math.isfinite(allow_seconds) or allow_seconds <= 0:
+        _llm_policy_allow_until.pop(conversation_id, None)
+        return
+    _llm_policy_allow_until[conversation_id] = time.monotonic() + min(
+        allow_seconds, MAX_ALLOW_CACHE_SECONDS
+    )
+
+
+def clear_llm_policy_allow_windows() -> None:
+    """Close every session's LLM-phase allow window, as after a policy is added."""
+    _llm_policy_allow_until.clear()
+
+
+def _llm_policy_allowed_locally(conversation_id: str, phase: str) -> bool:
+    """
+    Whether an LLM-phase check falls in its session's allow window.
+
+    :param conversation_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+    :param phase: Proto-style phase string, e.g. ``"PHASE_LLM_REQUEST"``.
+    :returns: ``True`` when the server said no policy applies and the window is open.
+    """
+    if phase not in _LLM_PHASES:
+        return False
+    allow_until = _llm_policy_allow_until.get(conversation_id)
+    if allow_until is None:
+        return False
+    if time.monotonic() < allow_until:
+        return True
+    _llm_policy_allow_until.pop(conversation_id, None)
+    return False
 
 
 async def _evaluate_policy_via_omnigent(
@@ -160,48 +211,52 @@ async def _evaluate_policy_via_omnigent(
             timeout=_ASK_GATE_DELIVERY_TIMEOUT,
         )
 
-    try:
-        ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
-        if ap_resp.status_code == 429:
-            # Still rate limited when the budget ran out: the server never evaluated
-            # the request, so report a rate limit rather than an evaluation failure.
-            if _fail_closed:
-                verdict_reason = (
-                    f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
+    if not _llm_policy_allowed_locally(conversation_id, phase):
+        try:
+            ap_resp = await wait_out_rate_limits(_send, budget_s=_RATE_LIMIT_BUDGET_S)
+            if ap_resp.status_code == 429:
+                # Still rate limited when the budget ran out: the server never evaluated
+                # the request, so report a rate limit rather than an evaluation failure.
+                if _fail_closed:
+                    verdict_reason = (
+                        f"Omnigent policy evaluation was rate limited; failing closed for {phase}."
+                    )
+                _logger.warning(
+                    "AP policy evaluate for %s still rate limited within its %.0fs budget; "
+                    "defaulting to %s",
+                    evaluation_id,
+                    _RATE_LIMIT_BUDGET_S,
+                    _default_action,
+                    extra={
+                        "session_id": conversation_id,
+                        "policy_fallback_reason": "rate_limited",
+                    },
                 )
+            elif ap_resp.status_code == 200:
+                result = ap_resp.json()
+                # A well-formed 200 carries "result"; a malformed body that
+                # omits it falls back to _default_action — i.e. DENY on a
+                # tool-call phase. That's deliberate: a 200 we can't read is
+                # an unevaluable verdict, which fails closed like any other.
+                verdict_action = result.get("result", _default_action)
+                verdict_reason = result.get("reason")
+                verdict_data = result.get("data")
+            else:
+                _logger.warning(
+                    "AP policy evaluate returned %d for %s; defaulting to %s",
+                    ap_resp.status_code,
+                    evaluation_id,
+                    _default_action,
+                    extra={"session_id": conversation_id},
+                )
+        except Exception:  # fail-open (LLM phases) / fail-closed (tool phases)
             _logger.warning(
-                "AP policy evaluate for %s still rate limited within its %.0fs budget; "
-                "defaulting to %s",
-                evaluation_id,
-                _RATE_LIMIT_BUDGET_S,
-                _default_action,
-                extra={"session_id": conversation_id, "policy_fallback_reason": "rate_limited"},
-            )
-        elif ap_resp.status_code == 200:
-            result = ap_resp.json()
-            # A well-formed 200 carries "result"; a malformed body that
-            # omits it falls back to _default_action — i.e. DENY on a
-            # tool-call phase. That's deliberate: a 200 we can't read is
-            # an unevaluable verdict, which fails closed like any other.
-            verdict_action = result.get("result", _default_action)
-            verdict_reason = result.get("reason")
-            verdict_data = result.get("data")
-        else:
-            _logger.warning(
-                "AP policy evaluate returned %d for %s; defaulting to %s",
-                ap_resp.status_code,
+                "AP policy evaluate failed for %s; defaulting to %s",
                 evaluation_id,
                 _default_action,
+                exc_info=True,
                 extra={"session_id": conversation_id},
             )
-    except Exception:  # fail-open (LLM phases) / fail-closed (tool phases)
-        _logger.warning(
-            "AP policy evaluate failed for %s; defaulting to %s",
-            evaluation_id,
-            _default_action,
-            exc_info=True,
-            extra={"session_id": conversation_id},
-        )
 
     # Post the verdict back to the harness as a policy_verdict event.
     verdict_body: dict[str, Any] = {

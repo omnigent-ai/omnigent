@@ -9,16 +9,18 @@ spec's guardrails and returns the correct verdict.
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.agent import Agent, LoadedAgent
 from omnigent.entities.conversation import FunctionCallData
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.types import EvaluationContext, PolicyAction, PolicyResult
+from omnigent.server.routes._sessions.helpers import _llm_policy_allow_seconds
 from omnigent.server.routes._sessions.orchestration import (
     _evaluate_policy_with_fresh_engine,
 )
@@ -49,10 +51,13 @@ class _FakeConversationStore:
     labels: dict[str, str] = field(default_factory=dict)
     appended_items: list[Any] = field(default_factory=list)
 
-    def get_conversation(self, conversation_id: str) -> Conversation:
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation:
         """Return a stub conversation.
 
         :param conversation_id: Session id, e.g. ``"sess_1"``.
+        :param label_keys: Ignored; the stub has no labels.
         :returns: Stub conversation with agent_id set.
         """
         return Conversation(
@@ -224,6 +229,31 @@ _STREAM_PATCH = "omnigent.server.routes.sessions.session_stream"
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rebound", [False, True])
+async def test_no_policy_shortcut_fails_closed_when_the_session_was_rebound(
+    rebound: bool,
+) -> None:
+    """A spec resolved before the session moved to another agent is not enforced as empty."""
+    conversation_store = _FakeConversationStore()
+    conv = conversation_store.get_conversation("sess_rebound")
+    if rebound:
+        conv = replace(conv, agent_id="ag_before_rebind")
+    ctx = EvaluationContext(phase=Phase.TOOL_CALL, content={}, tool_name="tool")
+    with patch("omnigent.server.routes._sessions.helpers.get_policy_store", return_value=None):
+        if rebound:
+            with pytest.raises(OmnigentError) as raised:
+                await _evaluate_policy_with_fresh_engine(
+                    "sess_rebound", _make_spec_no_guardrails(), conversation_store, conv, ctx
+                )
+            assert raised.value.code == ErrorCode.CONFLICT
+        else:
+            _engine, result = await _evaluate_policy_with_fresh_engine(
+                "sess_rebound", _make_spec_no_guardrails(), conversation_store, conv, ctx
+            )
+            assert result.action == PolicyAction.ALLOW
+
+
+@pytest.mark.asyncio
 async def test_fresh_policy_engines_are_serialized_per_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -252,7 +282,7 @@ async def test_fresh_policy_engines_are_serialized_per_session(
         *(
             _evaluate_policy_with_fresh_engine(
                 "sess_serialized",
-                _make_spec_no_guardrails(),
+                _make_spec_with_guardrails(),
                 conversation_store,
                 conv,
                 ctx,
@@ -272,7 +302,7 @@ async def test_allow_verdict():
     conv = conv_store.get_conversation("sess_1")
     body = _make_function_call_body()
 
-    spec = _make_spec_no_guardrails()
+    spec = _make_spec_with_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     allow_result = PolicyResult(action=PolicyAction.ALLOW)
 
@@ -310,7 +340,7 @@ async def test_deny_verdict():
     conv = conv_store.get_conversation("sess_1")
     body = _make_function_call_body()
 
-    spec = _make_spec_no_guardrails()
+    spec = _make_spec_with_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     deny_result = PolicyResult(
         action=PolicyAction.DENY,
@@ -352,7 +382,7 @@ async def test_pending_verdict_registers_elicitation():
     conv = conv_store.get_conversation("sess_1")
     body = _make_function_call_body()
 
-    spec = _make_spec_no_guardrails()
+    spec = _make_spec_with_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     ask_result = PolicyResult(
         action=PolicyAction.ASK,
@@ -410,7 +440,7 @@ async def test_pending_verdict_carries_per_policy_ask_timeout():
     conv = conv_store.get_conversation("sess_1")
     body = _make_function_call_body()
 
-    spec = _make_spec_no_guardrails()
+    spec = _make_spec_with_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
     ask_result = PolicyResult(
         action=PolicyAction.ASK,
@@ -500,19 +530,18 @@ def _make_user_message_body(
 
 
 def _make_spec_with_guardrails() -> AgentSpec:
-    """Build an AgentSpec with a guardrails block (but no policies).
+    """Build an AgentSpec whose guardrails declare a policy.
 
-    The presence of ``guardrails`` triggers policy engine
-    construction; the empty policy list means ALLOW by default.
+    A declared policy triggers policy engine construction.
 
-    :returns: AgentSpec with guardrails enabled.
+    :returns: AgentSpec with one guardrail policy.
     """
     from omnigent.spec.types import GuardrailsSpec
 
     return AgentSpec(
         spec_version=1,
         name="test-agent",
-        guardrails=GuardrailsSpec(),
+        guardrails=GuardrailsSpec(policies=[PolicySpec(name="test_policy", on=None)]),
     )
 
 
@@ -1022,6 +1051,20 @@ async def test_output_deny_replaces_text():
     denied_text = denied_content[0]["text"]
     assert "[Denied by policy: Response contains a secret]" in denied_text
     assert "sk-1234" not in denied_text
+
+
+@pytest.mark.parametrize("with_policy", [False, True])
+def test_llm_policy_allow_window_is_granted_only_without_policies(with_policy: bool) -> None:
+    """A turn tells the runner to skip LLM-phase checks only when no policy applies."""
+    conv = _FakeConversationStore().get_conversation("sess_1")
+    spec = _make_spec_with_guardrails() if with_policy else _make_spec_no_guardrails()
+    with (
+        patch("omnigent.server.routes.sessions._load_agent_spec_for_session", return_value=spec),
+        patch("omnigent.runtime.get_agent_store"),
+        patch("omnigent.server.routes._sessions.helpers.get_policy_store", return_value=None),
+    ):
+        seconds = _llm_policy_allow_seconds(conv, MagicMock())
+    assert seconds == (None if with_policy else 30.0)
 
 
 def test_build_evaluation_context_request_accepts_string_data() -> None:

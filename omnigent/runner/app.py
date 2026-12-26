@@ -98,6 +98,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     genie_session_permission_mode,
 )
+from omnigent.policies.types import LLM_POLICY_ALLOW_HEADER
 from omnigent.process_logging import data_dir
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
@@ -193,7 +194,10 @@ from omnigent.runner.native import (
 from omnigent.runner.native import orchestration as _native_runtime
 from omnigent.runner.native.interrupt import NativeInterruptRunner
 from omnigent.runner.native_controls import build_native_controls
-from omnigent.runner.policy_proxy import _evaluate_policy_via_omnigent
+from omnigent.runner.policy_proxy import (
+    _evaluate_policy_via_omnigent,
+    set_llm_policy_allow_window,
+)
 from omnigent.runner.proxy_mcp_manager import McpTurnContext, ProxyMcpManager
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
@@ -9797,6 +9801,10 @@ def create_runner_app(
                 if authorized_command is not None:
                     body["authorized_native_shell_command"] = authorized_command
         body_type = body.get("type") if isinstance(body, dict) else None
+        if body_type == "message":
+            set_llm_policy_allow_window(
+                conversation_id, request.headers.get(LLM_POLICY_ALLOW_HEADER)
+            )
         if isinstance(body, dict) and body_type in ("message", "child_question"):
             set_remote_child_questions_available(body.get("child_questions_to_parent"))
         if isinstance(body, dict):

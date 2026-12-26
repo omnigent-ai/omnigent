@@ -88,6 +88,7 @@ from omnigent.runner.journal_tools import (
     server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.policy_proxy import clear_llm_policy_allow_windows
 from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
@@ -5915,6 +5916,8 @@ async def _execute_add_policy(
         )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_add_policy failed: {exc}"})
+    finally:
+        clear_llm_policy_allow_windows()
 
 
 # Fields the create tool forwards to POST /v1/scheduled-tasks.

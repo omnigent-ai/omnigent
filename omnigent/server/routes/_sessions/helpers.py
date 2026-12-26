@@ -145,6 +145,11 @@ from omnigent.runtime.conversation_events import (
 from omnigent.runtime.conversation_events import (
     routing_item_from_event as _routing_decision_item_from_sse,
 )
+from omnigent.runtime.policies.builder import (
+    PolicyBuild,
+    policy_build_needed,
+    policy_specs_cache_remaining,
+)
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server import (
@@ -11252,6 +11257,72 @@ def _build_policy_engine_from_spec_impl(
     )
 
 
+def _no_policy_applies(
+    spec: AgentSpec,
+    session_id: str,
+    conversation: Conversation,
+    phase: Phase,
+    tool_name: str | None = None,
+) -> bool:
+    """Whether no configured policy or approval guard could fire for an evaluation.
+
+    Reads the same caches as the engine build; a cold cache reads the policy
+    store, so call it off the event loop.
+
+    :param spec: The session's agent spec.
+    :param session_id: The session id, e.g. ``"conv_abc123"``.
+    :param conversation: The session's conversation row, read in this request.
+    :param phase: The evaluation phase.
+    :param tool_name: The tool being called or returning, if any.
+    :returns: ``True`` when evaluating would build an engine with no policy.
+    """
+    return (
+        policy_build_needed(
+            spec=spec,
+            conversation_id=session_id,
+            default_policies=get_caps().default_policies,
+            policy_store=get_policy_store(),
+            phase=phase,
+            tool_name=tool_name,
+            conversation=conversation,
+        )
+        is PolicyBuild.NONE
+    )
+
+
+def _llm_policy_allow_seconds(conv: Conversation, agent: Agent) -> float | None:
+    """How long the runner may allow the session's LLM-phase checks without asking.
+
+    The window never outlasts the server's cached no-policy answer.
+
+    :param conv: The session's conversation row, read in this request.
+    :param agent: The session's agent row, read in this request.
+    :returns: Seconds, e.g. ``29.8``, or ``None`` when a policy could apply to
+        an LLM phase or the answer cannot be determined.
+    """
+    try:
+        from omnigent.runtime import get_agent_store
+
+        spec = _load_agent_spec_for_session(conv, get_agent_store(), agent)
+        if spec is None or not all(
+            _no_policy_applies(spec, conv.id, conv, phase)
+            for phase in (Phase.LLM_REQUEST, Phase.LLM_RESPONSE)
+        ):
+            return None
+        seconds = policy_specs_cache_remaining(
+            conv.id, get_policy_store(), conv.root_conversation_id
+        )
+    except Exception:  # noqa: BLE001
+        _logger.warning(
+            "Could not resolve LLM policies for session=%s; the runner evaluates them",
+            conv.id,
+            exc_info=True,
+            extra={"session_id": conv.id},
+        )
+        return None
+    return seconds if seconds > 0 else None
+
+
 async def _apply_pending_policy_ask_writes(
     session_id: str,
     conv: Conversation,
@@ -11757,7 +11828,7 @@ async def _evaluate_output_policy(
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
     if spec is None:
         return None
-    if not spec.guardrails and not get_caps().default_policies and get_policy_store() is None:
+    if await asyncio.to_thread(_no_policy_applies, spec, session_id, conv, Phase.RESPONSE):
         return None
 
     engine = await asyncio.to_thread(

@@ -15,6 +15,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
 from omnigent.server.routes import sessions as sessions_mod
+from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import _handle_mcp_tools_call
 from omnigent.spec.types import PolicyAction
 
@@ -59,6 +60,7 @@ async def test_tunnel_disconnect_marks_retained_execution_as_detached(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: object(),
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",

@@ -120,6 +120,7 @@ from omnigent.native.permission_modes import (
 )
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
+    LLM_POLICY_ALLOW_HEADER,
     ElicitationRequest,
     EvaluationContext,
     PolicyResult,
@@ -146,7 +147,6 @@ from omnigent.runner.transports.ws_tunnel.registry import (
 )
 from omnigent.runtime import (
     disconnect_outcome,
-    get_policy_store,
     inflight_text,
     pending_elicitations,
     pending_inputs,
@@ -389,6 +389,7 @@ from omnigent.server.routes._sessions.helpers import (
     _latest_message_preview,
     _launch_runner_on_host,
     _lineage_session_owner,
+    _llm_policy_allow_seconds,
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
@@ -406,6 +407,7 @@ from omnigent.server.routes._sessions.helpers import (
     _native_terminal_failure_from_runner_response,
     _native_terminal_name_for_harness,
     _NativeTerminalEnsureOutcome,
+    _no_policy_applies,
     _optional_error_text,
     _owner_from_grants,
     _owns_host_runner,
@@ -541,6 +543,7 @@ from omnigent.server.subagent_activity import (
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.types import (
+    DEFAULT_ASK_TIMEOUT,
     AgentSpec,
     Phase,
     PolicyAction,
@@ -10058,6 +10061,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    agent: Agent | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -10091,6 +10095,7 @@ async def _forward_event_to_runner(
         ``None`` reads as unknown, which counts as backed.
     :param agent_revision: The agent's effective bundle and selection revision; the
         runner rebuilds the session's spec when it changes.
+    :param agent: The session's agent row when the caller already holds it.
     :returns: The store-assigned id of the persisted item.
     """
     import uuid
@@ -10587,6 +10592,13 @@ async def _forward_event_to_runner(
                 runner_body["content"] = await role_backlog.content(
                     conv, runner_body["content"], waiting_inputs, context_harness
                 )
+    forward_options: dict[str, Any] = {}
+    if body.type == "message" and agent is not None:
+        llm_policy_allow_seconds = await asyncio.to_thread(_llm_policy_allow_seconds, conv, agent)
+        if llm_policy_allow_seconds is not None:
+            forward_options["headers"] = {
+                LLM_POLICY_ALLOW_HEADER: f"{llm_policy_allow_seconds:.3f}"
+            }
     forwarded_ids = _session_forwarded_input_ids.setdefault(session_id, deque(maxlen=16))
     if persisted_items[0].id not in forwarded_ids:
         forwarded_ids.append(persisted_items[0].id)
@@ -10595,6 +10607,7 @@ async def _forward_event_to_runner(
             f"/v1/sessions/{session_id}/events",
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
+            **forward_options,
         )
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
@@ -11061,6 +11074,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_live: bool | None = None,
     factory_project: Project | None = None,
     runs_genie: bool = False,
+    agent: Agent | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11141,6 +11155,7 @@ async def _dispatch_session_event_to_runner_impl(
     :param native_terminal: The caller's per-request native-terminal check, so
         a message whose session it already resolved is not resolved again.
         ``None`` resolves it here.
+    :param agent: The session's agent row when the caller already holds it.
     :returns: A :class:`_SessionEventDispatchResult` carrying the
         persisted item id (non-native) or the pending-input id
         (claude-native message bypass).
@@ -11617,6 +11632,7 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        agent=agent,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
@@ -13869,6 +13885,24 @@ def _build_policy_engine_for_context(
         automation_kwargs["automation_task"] = ctx.automation_task
     if automation_delete_review:
         automation_kwargs["automation_delete_review"] = True
+    if not automation_kwargs and _no_policy_applies(
+        spec, session_id, conv, ctx.phase, ctx.tool_name
+    ):
+        fresh = conversation_store.get_conversation(session_id, label_keys=())
+        if fresh is None or (conv.agent_id is not None and fresh.agent_id != conv.agent_id):
+            raise OmnigentError(
+                f"Session {session_id!r} no longer resolves to agent {conv.agent_id!r}; "
+                f"the spec this engine would enforce is stale. Re-resolve and retry.",
+                code=ErrorCode.CONFLICT,
+            )
+        return PolicyEngine(
+            policies=[],
+            label_defs={},
+            ask_timeout=DEFAULT_ASK_TIMEOUT,
+            conversation_id=session_id,
+            initial_labels=conv.labels,
+            conversation_store=conversation_store,
+        )
     engine = _build_policy_engine_from_spec(
         spec,
         session_id,
@@ -14055,11 +14089,7 @@ async def _evaluate_input_policy(
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store, agent)
     if spec is None:
         return None
-    # Skip only when there are no agent guardrails AND no server-wide
-    # default policies AND no session policies. Without this, default/
-    # session policies (e.g. deny_pii_in_llm_request added via the UI)
-    # are silently skipped for agents without a guardrails: YAML block.
-    if not spec.guardrails and not get_caps().default_policies and get_policy_store() is None:
+    if await asyncio.to_thread(_no_policy_applies, spec, session_id, conv, Phase.REQUEST):
         return None
 
     # Text-like attachments (e.g. an uploaded CSV) arrive as ``input_file`` blocks
