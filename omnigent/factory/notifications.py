@@ -250,6 +250,7 @@ RELAY_WINDOW_SECONDS = 3600.0
 # A separate mention window admits one last fan-out up to RELAY_LIMIT + AGENT_MENTION_LIMIT - 1.
 AGENT_MENTION_LIMIT = 3
 # At most 32,768 timestamps remain idle per notifier until the next admission prunes them.
+# Workspaces share this cap, so one can temporarily crowd out new tickets on this notifier.
 MENTION_TICKETS_MAX = 1024
 _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
@@ -3027,23 +3028,63 @@ class FactoryNotifications:
         reviewers = reviewer_identities(settings)
         author = event.actor.session_id
         assert author is not None
+        # Only a skipped comment without a route can address roles outside review.
+        route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+        review_only = state != NOTIFICATION_SKIPPED or bool(route)
+        reviewer_author = any(
+            roles[r].active_session_id == author for r in reviewers if r in roles
+        )
+        stages = project_stages(settings)
+        review = review_stage(settings, stages)
+        if review_only and (reviewer_author or not reviewers or review is None):
+            return None
+
+        kind = _relay_author(roles, author, router)
         text = str(event.payload.get("text") or "")
-        mentions = mentioned_roles(text, names, strict=True)
-        if not mentions:
+        first = roles.get(reviewers[0]) if reviewers else None
+        blocked = {author}
+        if router is not None and (session := roles[router].active_session_id):
+            blocked.add(session)
+        targets = []
+        review_targets = []
+        for identity_id in mentioned_roles(text, names, strict=True):
+            role = roles[identity_id]
+            session = role.active_session_id
+            if identity_id == router or session in blocked:
+                continue
+            if session:
+                blocked.add(session)
+            targets.append(role)
+            if first and (role.id == first.id or (session and session == first.active_session_id)):
+                continue
+            review_targets.append(role)
+        if not targets or (review_only and not review_targets):
             return None
         if state is None:
-            # Only a review can hold an agent comment. Avoid polling for nonexistent work.
-            excluded = {router, *reviewers[:1]}
-            if all(r in excluded or roles[r].active_session_id == author for r in mentions):
-                return None
             # A held primary returns no event, even when it wrote a reservation or refusal.
             saved = self._runtime.tickets.notification_event(event)
             if saved is None or saved.notification_state != NOTIFICATION_PENDING:
                 return None
             event = saved
-        metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
-        if AGENT_MENTIONS_KEY in metadata:
+            metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
+            if AGENT_MENTIONS_KEY in metadata:
+                return None
+            route = metadata.get("immediate_route", {})
+
+        # The store verifies this complete route under lock before committing any claim.
+        current = (route.get("current") or {}).get("deliveries", [])
+        primary = {item["session"] for item in current} | set(route.get("done", {}))
+        live = {role.active_session_id for role in roles.values()}
+        limit = AGENT_MENTION_LIMIT - len(primary & live)
+        if limit <= 0:
             return None
+        if primary:
+            review_targets = [
+                role for role in review_targets if role.active_session_id not in primary
+            ]
+            if not review_targets:
+                return None
+
         # A held review will be polled again. Consume invalidated mentions once.
         invalidated = (event, False, []) if state is None else None
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
@@ -3052,7 +3093,6 @@ class FactoryNotifications:
             or turn_level(self._runtime, project, TurnActor(event.actor.user_id)) is None
         ):
             return invalidated
-        stages = project_stages(settings)
         stage = stages.get(ticket.stage_id)
         if stage is None or stage.is_complete:
             return invalidated
@@ -3068,14 +3108,14 @@ class FactoryNotifications:
                 )
                 return invalidated
 
-        review = review_stage(settings, stages)
         if review is None or review.id != stage.id:
             reviewers = []
-        kind = _relay_author(roles, author, router)
         standalone = True
         if reviewers:
-            if any(roles[r].active_session_id == author for r in reviewers if r in roles):
+            # A skipped comment needs the fresh stage to distinguish review from routine work.
+            if reviewer_author or not review_targets:
                 return None
+            targets = review_targets
             labels = label_values(ticket.labels)
             ask = relay_ask(
                 text,
@@ -3084,35 +3124,9 @@ class FactoryNotifications:
                 mentioned=reviewers[0] in mentioned_roles(text, names),
             )
             standalone = kind in ("worker", "reviewer") and ask == "info"
-        route = metadata.get("immediate_route", {})
-        if standalone and (route or state != NOTIFICATION_SKIPPED):
+        if standalone and review_only:
             return None
 
-        # The store verifies this complete route under lock before committing any claim.
-        current = (route.get("current") or {}).get("deliveries", [])
-        primary = {item["session"] for item in current} | set(route.get("done", {}))
-        excluded = {router, *reviewers[:1]}
-        blocked = {author, *primary}
-        blocked.update(roles[r].active_session_id for r in excluded if r in roles)
-        live = {role.active_session_id for role in roles.values()}
-        limit = AGENT_MENTION_LIMIT - len(primary & live)
-        if limit <= 0:
-            return None
-        targets = []
-        for identity_id in mentions:
-            role = roles[identity_id]
-            if identity_id in excluded or (
-                role.active_session_id and role.active_session_id in blocked
-            ):
-                continue
-            targets.append(role)
-            if role.active_session_id:
-                blocked.add(role.active_session_id)
-            # Cap before checking liveness so offline targets cannot amplify session reads.
-            if len(targets) == limit:
-                break
-        if not targets:
-            return None
         return (
             event,
             standalone,
@@ -3129,7 +3143,8 @@ class FactoryNotifications:
                     if reviewers
                     else comment_turn(ticket, f"Session `{author}`", text, MENTIONED),
                 )
-                for role in targets
+                # Cap before liveness checks so offline targets cannot amplify session reads.
+                for role in targets[:limit]
             ],
         )
 

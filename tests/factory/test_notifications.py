@@ -2749,6 +2749,38 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
     assert relay.text.split("TICKET_COMMENT>>>\n\n", 1)[1] == then + reply
 
 
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(board: _Board) -> None:
+    """A held Reviewer comment retries only its worker route until a replacement accepts."""
+    project, ticket, worker, reviewer = _legacy_review(board)
+    board.role(project, "QA")
+    board.comment(project, ticket, "The log is attached.", by=worker)
+    await board.worker.run_pass()
+    board.sent.attempts.clear()
+    board.sent.turns.clear()
+    board.sent.refused.add(worker)
+    [change] = _written(lambda: board.comment(project, ticket, "@QA check the logs.", by=reviewer))
+    for reads, writes in [(26, 2), (24, 0)]:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await board.worker.run_pass()
+        _assert_mention_budget(board, statements, reads, writes)
+        saved = board.factory.tickets.notification_event(change.events[0])
+        assert saved and saved.notification_state == NOTIFICATION_PENDING
+        metadata = saved.payload[ticket_store.BATCH_PAYLOAD_KEY]
+        assert ticket_store.AGENT_MENTIONS_KEY not in metadata
+        assert metadata["immediate_route"] == {"current": None, "done": {worker: False}}
+    assert board.sent.attempts == [worker]
+    replacement = board.session(project)
+    tickets.link_session(board.factory, board.person(project), ticket, replacement)
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await board.worker.run_pass()
+    _assert_mention_budget(board, statements, 30, 3)
+    assert board.sent.to() == [replacement]
+    saved = board.factory.tickets.notification_event(change.events[0])
+    assert saved and saved.notification_state == NOTIFICATION_QUEUED
+
+
 @pytest.mark.parametrize(
     ("text", "availability", "expected"),
     [
@@ -3749,10 +3781,14 @@ async def test_legacy_reader_preserves_review_after_mention(board: _Board, refus
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_agent_mentions_outside_review(board: _Board) -> None:
-    """Routine mentions reach live roles and are skipped when refused."""
+    """Outside review, a listed Reviewer can mention a role and a refusal stays skipped."""
     project = board.project()
     board.lead(project)
-    author = board.role(project, "Engineer").active_session_id
+    engineer = board.role(project, "Engineer")
+    board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: engineer.id}
+    )
+    author = engineer.active_session_id
     target = board.role(project, "Tester").active_session_id
     assert author is not None and target is not None
     ticket = board.ticket(project, author)
