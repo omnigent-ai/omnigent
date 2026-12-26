@@ -169,8 +169,9 @@ _CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV = "ENABLE_CLAUDEAI_MCP_SERVERS"
 # Claude Code floors a thinking budget at this size and requires max_tokens above it.
 _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 
-# A fresh client's replayed history may fill this share of the context window,
-# leaving room for Claude Code's prompt, tools and reply before it can compact.
+# A fresh client's replayed history, latest message, instructions and tool schemas
+# share this part of the context window, leaving room for Claude Code's own prompt,
+# tools and reply before it can compact.
 _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 # Overcounts English and code tokens, and approximates one token per CJK character.
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
@@ -4688,7 +4689,7 @@ class ClaudeSDKExecutor(Executor):
                 after_interrupt=self._clients[session_key].interruption_marker_pending,
             )
             if resume_session
-            else await self._fresh_session_prompt(messages, cfg)
+            else await self._fresh_session_prompt(messages, cfg, system_prompt, tools)
         )
         if not prompt:
             # Resumed sessions can have nothing new to say; signal turn
@@ -4716,7 +4717,7 @@ class ClaudeSDKExecutor(Executor):
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
                 messages = await self._deliver_large_text_uploads(messages, tools, cfg)
-                prompt = await self._fresh_session_prompt(messages, cfg)
+                prompt = await self._fresh_session_prompt(messages, cfg, system_prompt, tools)
 
         from omnigent.harnesses.claude_native.bridge import (
             MANAGED_MCP_RELAY_MISSING_WARNING,
@@ -5778,22 +5779,35 @@ class ClaudeSDKExecutor(Executor):
         return self._model_override
 
     async def _fresh_session_prompt(
-        self, messages: list[Message], cfg: ExecutorConfig
+        self,
+        messages: list[Message],
+        cfg: ExecutorConfig,
+        system_prompt: str,
+        tools: list[ToolSpec],
     ) -> str | list[_JsonObject]:
         """
         Build the first prompt for a newly launched client.
 
         Prior history is replayed within a share of the turn model's context
-        window, so a long session still fits after its client restarts.
+        window, less the instructions and tool schemas sent with it, so a long
+        session still fits after its client restarts.
 
         :param messages: Conversation history as inner :class:`Message` dicts.
         :param cfg: The turn's executor config, carrying any model override.
+        :param system_prompt: The instructions the client launches with.
+        :param tools: The Omnigent tool schemas the client is given.
         :returns: The prompt from :meth:`_build_prompt`.
         """
         budget = None
         if _has_replayable_history(messages):
             window = await self._turn_context_window(cfg)
-            budget = int(window * _REPLAYED_HISTORY_WINDOW_SHARE)
+            supplied_tokens = _estimated_replay_tokens(
+                [
+                    _text_block(system_prompt),
+                    _text_block(json.dumps(tools, ensure_ascii=False, default=str)),
+                ]
+            )
+            budget = max(0, int(window * _REPLAYED_HISTORY_WINDOW_SHARE) - supplied_tokens)
         return self._build_prompt(messages, resume_session=False, history_token_budget=budget)
 
     async def _turn_context_window(self, cfg: ExecutorConfig) -> int:
@@ -5917,9 +5931,10 @@ class ClaudeSDKExecutor(Executor):
             already has prior turns cached (no need to replay
             history).
         :param history_token_budget: Estimated tokens the replayed
-            history may use, e.g. ``100000``. The newest prior messages
-            that fit are kept behind a marker counting the omitted ones;
-            ``None`` replays every prior message.
+            history and latest user message may use, e.g. ``100000``. The
+            latest message is always sent; the newest prior messages that
+            fit beside it are kept behind a marker counting the omitted
+            ones. ``None`` replays every prior message.
         :param after_interrupt: ``True`` when the resumed session's
             interruption marker has not been delivered yet.
         :returns: A plain string prompt, or a list of Anthropic
@@ -5945,6 +5960,12 @@ class ClaudeSDKExecutor(Executor):
 
         kept: list[list[_JsonObject]] = []
         remaining_tokens = history_token_budget
+        if remaining_tokens is not None:
+            remaining_tokens -= _estimated_replay_tokens(
+                latest_content
+                if isinstance(latest_content, list)
+                else [_text_block(latest_content)]
+            )
         for msg in reversed(prior):
             rendered = _render_prior_message(msg)
             if remaining_tokens is not None:

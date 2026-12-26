@@ -503,6 +503,38 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertNotIn("turn-", prompt)
         self.assertTrue(prompt.endswith("user: What next?"))
 
+    def test_budgeted_fresh_replay_leaves_room_for_the_latest_message(self):
+        executor = self._make_executor()
+        latest_text = "What next? " + "u" * 3000
+        file_text = "f" * 3000
+        attached = [
+            {"type": "input_text", "text": "What next?"},
+            {
+                "type": "input_file",
+                "filename": "notes.txt",
+                "file_data": "data:text/plain;base64,"
+                + base64.b64encode(file_text.encode()).decode("ascii"),
+            },
+        ]
+        for latest in (latest_text, attached):
+            with self.subTest(latest=type(latest).__name__):
+                messages = [*_long_prior_messages(), {"role": "user", "content": latest}]
+
+                prompt = executor._build_prompt(
+                    messages, resume_session=False, history_token_budget=2_100
+                )
+
+                text = prompt if isinstance(prompt, str) else self._text_of(prompt)
+                marker = "[Earlier messages omitted to fit the model's context window: 3.]"
+                self.assertIn(marker, text)
+                self.assertNotIn("turn-2", text)
+                self.assertIn("assistant: turn-3", text)
+                if isinstance(prompt, str):
+                    self.assertTrue(prompt.endswith(f"user: {latest_text}"))
+                else:
+                    [document] = [block for block in prompt if block.get("type") == "document"]
+                    self.assertEqual(document["source"]["data"], file_text)
+
     def test_budgeted_replay_counts_an_image_by_estimate_not_encoded_size(self):
         executor = self._make_executor()
         image_payload = base64.b64encode(b"\0" * 300_000).decode("ascii")
@@ -8966,7 +8998,7 @@ def _make_recovery_fake_sdk():
         usage={"input_tokens": 10, "output_tokens": 5},
     )
 
-    class _FakeSDK:
+    class _FakeSDK(_SDKTools):
         AssistantMessage = _Sentinel
         UserMessage = _Sentinel
         SystemMessage = _Sentinel
@@ -9119,6 +9151,59 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
         catalog_lookup.assert_not_called()
     else:
         catalog_lookup.assert_called_once_with(model_override)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("instructions", "tool_description", "replayed_turns", "rebuild"),
+    [
+        ("i" * 3_000, "", 1, False),
+        ("", "t" * 3_000, 1, False),
+        ("i" * 9_000, "", 0, False),
+        ("i" * 3_000, "", 1, True),
+    ],
+    ids=["instructions", "tool-schemas", "over-half-the-window", "effort-change"],
+)
+async def test_fresh_client_replay_leaves_room_for_instructions_and_tools(
+    instructions, tool_description, replayed_turns, rebuild
+) -> None:
+    """Large instructions or tool schemas shrink a new client's replay instead of overflowing."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    tools = (
+        [
+            {
+                "name": "lookup",
+                "description": tool_description,
+                "parameters": {"type": "object", "properties": {}},
+            }
+        ]
+        if tool_description
+        else []
+    )
+    config = None
+    if rebuild:
+        executor._clients["default"] = _ClaudeClientState(
+            client=fake_sdk.ClaudeSDKClient(options=None), model="claude-sonnet-4-5", effort="low"
+        )
+        fake_sdk.created_clients.clear()
+        config = ExecutorConfig(extra={"reasoning_effort": "high"})
+    messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [
+            event async for event in executor.run_turn(messages, tools, instructions, config)
+        ]
+
+    assert not [event for event in events if isinstance(event, ExecutorError)]
+    [fresh] = fake_sdk.created_clients
+    [prompt] = fresh.prompts
+    omitted = 4 - replayed_turns
+    assert f"[Earlier messages omitted to fit the model's context window: {omitted}.]" in prompt
+    assert "turn-2" not in prompt
+    assert ("turn-3" in prompt) == bool(replayed_turns)
+    assert prompt.endswith("user: What next?")
 
 
 @pytest.mark.asyncio
