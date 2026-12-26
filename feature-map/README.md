@@ -274,7 +274,7 @@ map an area, remove it here in the same change.
   `omnigent copilot`
 - Installing reusable agents: `omnigent agent`
 - Integrations, extensions, and remote sandboxes: `omnigent integration`,
-  `omnigent extensions`, `omnigent sandbox`
+  `omnigent github`, `omnigent extensions`, `omnigent sandbox`
 
 **Partly mapped:** embedded authentication covers project writes and supporting
 account-context tests; other resource APIs and real identity-provider journeys

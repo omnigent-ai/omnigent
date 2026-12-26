@@ -79,6 +79,7 @@ from omnigent.config import (
     resolve_effective_config,
 )
 from omnigent.configuration_commands import cloud as _configuration_cloud
+from omnigent.github_connect_commands import github as _github_group
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.daemon_lifecycle import (
     DAEMON_CONFIG_SIG_ENV_VAR,
@@ -2302,6 +2303,7 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "diagnose",
         "doctor",
         "extensions",
+        "github",
         "goose",
         "hermes",
         "host",
@@ -5383,27 +5385,13 @@ def server(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    # GitHub App integration (per-user "Connect GitHub"). Enabled only
-    # when OMNIGENT_GITHUB_APP_* env supplies a client id/secret + a
-    # resolvable redirect URI; otherwise both stay None and the feature
-    # is inert (see docs/GITHUB_APP_SETUP.md).
-    from omnigent.server.github_app import GitHubAppConfig
+    # Per-user GitHub connections: a GitHub App ("Connect GitHub") and/or
+    # user-supplied tokens (OMNIGENT_GITHUB_USER_TOKENS). Both stay None and
+    # the feature is inert when neither is configured (see
+    # docs/GITHUB_APP_SETUP.md and docs/GITHUB_USER_TOKENS.md).
+    from omnigent.connections.github import build_github_connection
 
-    github_config = GitHubAppConfig.from_env()
-    github_store = None
-    if github_config is not None:
-        from omnigent.stores.credential_store import build_secret_cipher
-
-        cipher = build_secret_cipher()
-        if cipher is None:
-            logging.getLogger(__name__).error(
-                "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
-                "(the credential store's encryption key) to enable it."
-            )
-        else:
-            from omnigent.connections.github import GithubConnectionStore
-
-            github_store = GithubConnectionStore(db_uri, cipher)
+    github_config, github_store = build_github_connection(db_uri)
 
     # Databricks Connect (per-user OAuth U2M). Shares the credential store's
     # cipher; inert unless OMNIGENT_DATABRICKS_CLIENT_ID/_SECRET are set.
@@ -13651,6 +13639,7 @@ def config_grp() -> None:
 
 
 config_grp.add_command(_configuration_cloud)
+cli.add_command(_github_group)
 
 
 @config_grp.command("list")

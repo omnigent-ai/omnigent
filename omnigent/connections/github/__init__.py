@@ -10,11 +10,18 @@ never see ciphertext. See ``designs/CREDENTIAL_STORE.md``.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, ClassVar
 
 from omnigent.connections import ConnectionStore
 from omnigent.entities import GithubConnection, ProviderConnection
-from omnigent.server.github_app import GitHubTokenSet
+from omnigent.server.github_app import (
+    GitHubAppConfig,
+    GitHubTokenSet,
+    github_user_tokens_enabled,
+)
+
+_logger = logging.getLogger(__name__)
 
 
 class GithubConnectionStore(ConnectionStore[GithubConnection]):
@@ -43,6 +50,7 @@ class GithubConnectionStore(ConnectionStore[GithubConnection]):
             scopes=str(meta.get("scopes") or ""),
             created_at=conn.created_at,
             updated_at=conn.updated_at,
+            source=str(meta.get("source") or "app"),
         )
 
     @staticmethod
@@ -51,7 +59,7 @@ class GithubConnectionStore(ConnectionStore[GithubConnection]):
 
     @staticmethod
     def _metadata(
-        tokens: GitHubTokenSet, *, github_login: str, github_user_id: int
+        tokens: GitHubTokenSet, *, github_login: str, github_user_id: int, source: str
     ) -> dict[str, Any]:
         return {
             "github_login": github_login,
@@ -59,6 +67,7 @@ class GithubConnectionStore(ConnectionStore[GithubConnection]):
             "token_expires_at": tokens.expires_at,
             "refresh_token_expires_at": tokens.refresh_token_expires_at,
             "scopes": tokens.scopes,
+            "source": source,
         }
 
     def upsert(
@@ -68,14 +77,18 @@ class GithubConnectionStore(ConnectionStore[GithubConnection]):
         github_login: str,
         github_user_id: int,
         tokens: GitHubTokenSet,
+        source: str = "app",
     ) -> GithubConnection:
-        """Create or replace a user's GitHub connection (idempotent on ``user_id``)."""
+        """Create or replace a user's GitHub connection (idempotent on ``user_id``).
+
+        :param source: How the token was obtained (see :class:`GithubConnection`).
+        """
         conn = self._store.upsert(
             user_id,
             self._PROVIDER,
             secret=self._secret(tokens),
             metadata=self._metadata(
-                tokens, github_login=github_login, github_user_id=github_user_id
+                tokens, github_login=github_login, github_user_id=github_user_id, source=source
             ),
         )
         return self._to_entity(conn)
@@ -96,3 +109,30 @@ class GithubConnectionStore(ConnectionStore[GithubConnection]):
         self._store.update_secret(
             user_id, self._PROVIDER, secret=self._secret(tokens), metadata=meta
         )
+
+
+def build_github_connection(
+    database_uri: str,
+) -> tuple[GitHubAppConfig | None, GithubConnectionStore | None]:
+    """Build the server's GitHub App config and connection store from the environment.
+
+    The store is wired when a GitHub App is configured (``OMNIGENT_GITHUB_APP_*``)
+    or users may store their own token (``OMNIGENT_GITHUB_USER_TOKENS``), and
+    the credential store's cipher is available to encrypt tokens at rest.
+
+    :param database_uri: The server database, e.g. ``"sqlite:///chat.db"``.
+    :returns: ``(config, store)``; either may be ``None``.
+    """
+    config = GitHubAppConfig.from_env()
+    if config is None and not github_user_tokens_enabled():
+        return None, None
+    from omnigent.stores.credential_store import build_secret_cipher
+
+    cipher = build_secret_cipher()
+    if cipher is None:
+        _logger.error(
+            "GitHub connections are configured but disabled: configure the credential "
+            "store's cipher (OMNIGENT_CREDENTIAL_KMS_KEY_ID or OMNIGENT_CREDENTIAL_VAULT_KEY)."
+        )
+        return config, None
+    return config, GithubConnectionStore(database_uri, cipher)
