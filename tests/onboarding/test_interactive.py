@@ -521,48 +521,45 @@ def test_count_terminal_lines_empty_string() -> None:
     assert interactive._count_terminal_lines("", width=80) == 0
 
 
-def _select_over_pty(monkeypatch: pytest.MonkeyPatch, keys: bytes) -> int:
+def _select_over_pty(
+    monkeypatch: pytest.MonkeyPatch, keys: bytes, *, high_fd: bool = False
+) -> int:
     """Run :func:`select` against a real pty, feeding it *keys*.
 
     ``openpty`` gives the raw-termios path the controlling terminal a
     headless runner otherwise lacks, so the ↑/↓ escape-sequence parsing
     can be exercised directly. ``setcbreak`` flushes pending input, so the
-    keys are written from a helper thread only once the menu has switched
-    the pty into cbreak mode.
+    keys are written immediately after the menu switches to cbreak mode.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param keys: Raw bytes to deliver as keystrokes, e.g. ``b"\\x1b[B\\r"``.
+    :param high_fd: Use a terminal descriptor outside the range of select().
     :returns: The index :func:`select` returned.
     """
     import os
     import pty
-    import threading
     import tty
 
-    ready = threading.Event()
     real_setcbreak = tty.setcbreak
 
-    def _setcbreak_then_signal(fd: int, when: int = tty.TCSAFLUSH) -> None:
+    def _setcbreak_then_send(fd: int, when: int = tty.TCSAFLUSH) -> None:
         real_setcbreak(fd, when)
-        ready.set()
-
-    monkeypatch.setattr(tty, "setcbreak", _setcbreak_then_signal)
-
-    controller, follower = pty.openpty()
-
-    def _send() -> None:
-        ready.wait(timeout=10)
         os.write(controller, keys)
 
-    writer = threading.Thread(target=_send, daemon=True)
+    monkeypatch.setattr(tty, "setcbreak", _setcbreak_then_send)
+
+    controller, follower = pty.openpty()
     try:
-        stdin = os.fdopen(follower, "rb", buffering=0)
-        monkeypatch.setattr(sys, "stdin", stdin)
-        monkeypatch.setattr(sys, "stdout", io.StringIO())
-        writer.start()
-        return interactive.select("Pick", ["Claude", "Codex", "Quit"])
+        if high_fd:
+            import fcntl
+
+            with os.fdopen(follower, "rb", buffering=0) as original:
+                follower = fcntl.fcntl(original, fcntl.F_DUPFD, 1024)
+        with os.fdopen(follower, "rb", buffering=0) as stdin:
+            monkeypatch.setattr(sys, "stdin", stdin)
+            monkeypatch.setattr(sys, "stdout", io.StringIO())
+            return interactive.select("Pick", ["Claude", "Codex", "Quit"])
     finally:
-        writer.join(timeout=10)
         os.close(controller)
 
 
@@ -592,6 +589,18 @@ def test_select_arrow_keys_work_in_both_cursor_modes(
     keys += b"\x1b" + introducer + b"A" + b"\r"
 
     assert _select_over_pty(monkeypatch, keys) == 1, label
+
+
+@pytest.mark.parametrize(("keys", "expected"), [(b"\x1b[B\r", 1), (b"\x1b", -1)])
+def test_select_escape_on_high_descriptor(
+    monkeypatch: pytest.MonkeyPatch, keys: bytes, expected: int
+) -> None:
+    """Arrow keys navigate and bare Escape cancels even above select's descriptor limit."""
+    resource = pytest.importorskip("resource")
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1024:
+        pytest.skip("requires a terminal descriptor above 1023")
+
+    assert _select_over_pty(monkeypatch, keys, high_fd=True) == expected
 
 
 def _console_with_encoding(encoding: str | None):

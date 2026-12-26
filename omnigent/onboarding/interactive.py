@@ -391,6 +391,29 @@ def _term_width() -> int:
         return 80
 
 
+def _escape_sequence_pending(fd: int) -> bool:
+    """Wait briefly for the byte that distinguishes an arrow key from bare Escape."""
+    import select as _select
+
+    timeout = 0.05
+    try:
+        return bool(_select.select([fd], [], [], timeout)[0])
+    except ValueError:
+        # Above FD_SETSIZE, check the terminal's input queue directly.
+        # poll() and kqueue can both reject /dev/tty on macOS.
+        import array
+        import fcntl
+        import termios
+        import time
+
+        pending = array.array("i", [0])
+        fcntl.ioctl(fd, termios.FIONREAD, pending)
+        if not pending[0]:
+            time.sleep(timeout)
+            fcntl.ioctl(fd, termios.FIONREAD, pending)
+        return pending[0] > 0
+
+
 def select(
     title: str,
     options: list[str],
@@ -533,10 +556,7 @@ def select(
                 cancelled = True
                 break
             if ch == b"\x1b":
-                # Escape alone, or the start of an arrow sequence.
-                import select as _select
-
-                if _select.select([fd], [], [], 0.05)[0]:
+                if _escape_sequence_pending(fd):
                     nxt = os.read(fd, 1)
                     # b"[" is normal cursor mode, b"O" application cursor
                     # mode (DECCKM) — terminals send either for ↑/↓.
