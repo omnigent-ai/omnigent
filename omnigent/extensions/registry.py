@@ -40,6 +40,9 @@ _EXTENSION_ID_RE = re.compile(rf"^{_ID_SEGMENT}(?:\.{_ID_SEGMENT})+$")
 _CONTRIBUTION_ID_RE = re.compile(rf"^{_ID_SEGMENT}(?:[.-]{_ID_SEGMENT})+$")
 _ROUTE_SEGMENT_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$")
 _ASSET_SEGMENT_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+# An origin-absolute path of unreserved-character segments: no scheme, host,
+# query, fragment, empty segment, or dot segment can reach the frame's src.
+_FRAME_PATH_RE = re.compile(r"^(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]*)+/?$")
 _SYMBOL_RE = _ASSET_SEGMENT_RE
 _ACTIVATION_EVENT_RE = re.compile(r"^(onPage|onCommand):(.+)$")
 _MAX_TEXT_LENGTH = 512
@@ -162,6 +165,13 @@ def _validate_page(extension_id: str, page: PageContribution) -> None:
     _require_text(page.title, f"page {page.id!r} title")
     _validate_relative_path(page.route, f"page {page.id!r} route", route=True)
     _require_symbol(page.view, f"page {page.id!r} view")
+    if page.frame_path is not None:
+        _require_text(page.frame_path, f"page {page.id!r} frame_path")
+        if not _FRAME_PATH_RE.fullmatch(page.frame_path):
+            raise ExtensionValidationError(
+                f"page {page.id!r} frame_path {page.frame_path!r} must be a plain path "
+                "on this origin, such as /reports/"
+            )
 
 
 def _validate_navigation(
@@ -269,7 +279,8 @@ def validate_manifest(manifest: ExtensionManifest) -> None:
             f"running version is {VERSION}"
         )
 
-    if manifest.pages and manifest.entrypoints.browser is None:
+    has_bundle_page = any(page.frame_path is None for page in manifest.pages)
+    if has_bundle_page and manifest.entrypoints.browser is None:
         raise ExtensionValidationError(
             f"extension {manifest.id!r} contributes pages but has no browser entrypoint"
         )

@@ -33,12 +33,18 @@ class ExtensionEntrypoints:
 
 @dataclass(frozen=True)
 class PageContribution:
-    """A page rendered below the extension's namespaced route."""
+    """A page rendered below the extension's namespaced route.
+
+    ``frame_path`` names a path on the application's own origin (for example a
+    service behind the same ingress) that the host frames in place of the browser
+    bundle. The framed page is not sandboxed: it runs with the application's origin.
+    """
 
     id: str
     title: str
     route: str
     view: str
+    frame_path: str | None = None
 
 
 @dataclass(frozen=True)

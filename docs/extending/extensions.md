@@ -15,6 +15,10 @@ iframe, cannot access the parent React tree, cookies, authenticated transport,
 or native bridges, and has no network egress. Privileged actions use the
 versioned, permission-checked browser SDK.
 
+A page that declares a `frame_path` is the exception: the host frames that
+same-origin path without a sandbox, so it is trusted like the installed
+package that declared it.
+
 ```text
 trusted Python package -> validated manifest -> server catalog
                                                 |

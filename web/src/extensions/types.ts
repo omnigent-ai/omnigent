@@ -3,6 +3,8 @@ export interface ExtensionPage {
   title: string;
   route: string;
   view: string;
+  /** A path on this origin framed, unsandboxed, in place of the bundle; older servers omit it. */
+  frame_path?: string | null;
 }
 
 export interface ExtensionPrimaryNavigation {

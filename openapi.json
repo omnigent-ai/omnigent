@@ -3921,6 +3921,17 @@
       "ExtensionPageResponse": {
         "description": "One namespaced page contribution.",
         "properties": {
+          "frame_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Frame Path"
+          },
           "id": {
             "title": "Id",
             "type": "string"
