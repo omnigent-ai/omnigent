@@ -7,6 +7,7 @@ import {
 } from "@/hooks/useTerminals";
 import {
   type WorkspaceChangedFile,
+  useCancelUnserveableWorkspaceReads,
   useWorkspaceChangedFiles,
   useWorkspaceEnvironment,
 } from "@/hooks/useWorkspaceChangedFiles";
@@ -41,6 +42,8 @@ export function useWorkspaceResources({
     [changedFiles.data],
   );
   const isChangedPath = useCallback((path: string) => changedPaths.has(path), [changedPaths]);
+  // A cold load leaves retry chains no observer can stop; end them once liveness says offline.
+  useCancelUnserveableWorkspaceReads(canBrowseWorkspace ? sessionId : undefined);
   const { terminals } = useTerminals(sessionId ?? null, { reconcileWhilePending: terminalPending });
   const agentTerminal = useMemo(() => findAgentTerminal(terminals), [terminals]);
   // Hide the agent terminal from shells only when it has its own Terminal view.

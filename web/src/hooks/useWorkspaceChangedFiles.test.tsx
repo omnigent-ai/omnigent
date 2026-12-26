@@ -45,6 +45,7 @@ import {
   folderListingRetry,
   runnerOfflineRetryDelay,
   shouldRetryRunnerOffline,
+  useCancelUnserveableWorkspaceReads,
   useSessionActive,
   useWorkspaceAllFiles,
   useWorkspaceChangedFiles,
@@ -180,6 +181,12 @@ function DisabledChangedFilesProbe({ id }: { id: string | undefined }) {
 
 function EnvironmentProbe({ id }: { id: string | undefined }) {
   useWorkspaceEnvironment(id);
+  return null;
+}
+
+function CancellingEnvironmentProbe({ id }: { id: string | undefined }) {
+  useWorkspaceEnvironment(id);
+  useCancelUnserveableWorkspaceReads(id);
   return null;
 }
 
@@ -2796,6 +2803,74 @@ describe("runner-offline retry liveness gate", () => {
 
     // The retry already scheduled at the first failure still runs; none after it.
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("useCancelUnserveableWorkspaceReads", () => {
+  const offline503 = () => jsonResponse({ error: { code: "runner_unavailable" } }, 503);
+
+  /** A cold load: the first read 503s while the snapshot loads, then the tree remounts. */
+  async function coldLoadThenRemount(probe: (id: string) => ReactNode) {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-23T00:00:00Z"));
+    onlineMock.mockReturnValue(undefined);
+    hostOnlineMock.mockReturnValue(undefined);
+    sessionMock.mockReturnValue({ session: null, isLoading: true, error: null });
+    fetchMock.mockImplementation(async () => offline503());
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
+    const first = render(
+      <QueryClientProvider client={qc}>{probe("conv_cold")}</QueryClientProvider>,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    // The snapshot lands and the shell swaps in fresh instances of the same hooks,
+    // before liveness has answered: the new observers resume the old retry chain.
+    stubSession({ createdAtSecondsAgo: 3600 });
+    first.unmount();
+    const tree = () => <QueryClientProvider client={qc}>{probe("conv_cold")}</QueryClientProvider>;
+    const second = render(tree());
+    await vi.advanceTimersByTimeAsync(0);
+    // Then liveness says neither the runner nor its host is there.
+    onlineMock.mockReturnValue(false);
+    hostOnlineMock.mockReturnValue(false);
+    second.rerender(tree());
+    return { qc, second };
+  }
+
+  it("ends a cold load's retry chain once nothing can serve the workspace", async () => {
+    const { qc, second } = await coldLoadThenRemount((id) => (
+      <CancellingEnvironmentProbe id={id} />
+    ));
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // The host comes back: the gate opens and the environment is read once.
+    fetchMock.mockImplementation(async () => environmentResponse());
+    hostOnlineMock.mockReturnValue(true);
+    second.rerender(
+      <QueryClientProvider client={qc}>
+        <CancellingEnvironmentProbe id="conv_cold" />
+      </QueryClientProvider>,
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves reads alone while liveness is unknown", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-06-23T00:00:00Z"));
+    onlineMock.mockReturnValue(undefined);
+    sessionMock.mockReturnValue({ session: null, isLoading: true, error: null });
+    fetchMock.mockImplementation(async () => offline503());
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <CancellingEnvironmentProbe id="conv_unknown" />
+      </QueryClientProvider>,
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 });
 
