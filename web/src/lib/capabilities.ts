@@ -236,6 +236,12 @@ export interface ServerInfo {
   /** Public permission ceiling; older servers support Read only. */
   public_sharing_max_level?: "read" | "edit";
   /**
+   * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
+   * the Share modal's "Commenter" option; the server rejects the grant when
+   * off. Fails closed to ``false`` — a missing field means an older server.
+   */
+  comment_sharing_enabled: boolean;
+  /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
    * footer. ``null`` only when the probe failed (the OFF sentinel) — a
@@ -389,6 +395,11 @@ export interface ServerInfo {
    */
   move_to_managed_sandbox?: boolean;
   /**
+   * True when ``POST /v1/sessions/{id}/managed-host`` accepts a sandbox profile
+   * for a session with no host; older servers reject the field. Fails to ``false``.
+   */
+  managed_host_sandbox_profile?: boolean;
+  /**
    * True when the server stores user agents (``omnigent agent add``,
    * ``GET /v1/agents?scope=user``). Gates the picker's "my agents" source
    * and the Import bundle button. Absent on older servers (off).
@@ -498,6 +509,12 @@ export interface ServerInfo {
    * repeated with the returned cursor until it is null; absent on older servers (off).
    */
   inbox_mark_all_read?: boolean;
+  /**
+   * The same batch call takes ``dismiss: true`` and closes open (unread or
+   * read) items with the ``not_now`` resolution, atomically open-only; absent
+   * on older servers (off).
+   */
+  inbox_dismiss_all?: boolean;
   /**
    * Automations shared with the viewer can be listed (``/v1/scheduled-tasks/shared``);
    * absent on older servers (off), including some that advertise sharing.
@@ -671,6 +688,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sharing_mode: "on",
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
+  comment_sharing_enabled: false,
   server_version: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
@@ -700,6 +718,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   request_managed_sandbox_host_id: false,
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
+  managed_host_sandbox_profile: false,
   comment_anchor_metadata: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
@@ -948,6 +967,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         // Fail open: only an explicit false disables the public toggle.
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        comment_sharing_enabled: data.comment_sharing_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
@@ -995,6 +1015,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         request_managed_sandbox_host_id: data.request_managed_sandbox_host_id === true,
         session_fork_workspaces: data.session_fork_workspaces === true,
         move_to_managed_sandbox: data.move_to_managed_sandbox === true,
+        managed_host_sandbox_profile: data.managed_host_sandbox_profile === true,
         agent_install: data.agent_install === true,
         agent_detail: data.agent_detail === true,
         agent_config_edit: data.agent_config_edit === true,
@@ -1028,6 +1049,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         scheduled_task_sharing: data.scheduled_task_sharing === true,
         inbox_items_available: data.inbox_items_available === true,
         inbox_mark_all_read: data.inbox_mark_all_read === true,
+        inbox_dismiss_all: data.inbox_dismiss_all === true,
         scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
         scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
         chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,

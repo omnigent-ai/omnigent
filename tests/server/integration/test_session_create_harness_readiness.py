@@ -357,3 +357,20 @@ async def test_nested_parent_readiness_has_bounded_reads(
     with pytest.raises(OmnigentError, match="not configured"):
         await validation
     assert read.call_count == min(depth, 16)
+
+
+@pytest.mark.parametrize(
+    ("harness", "shipped"),
+    [("native-pi", ("pi-native",)), ("pi-native", ("native-pi",))],
+)
+async def test_sandbox_profile_harness_check_folds_aliases(
+    harness: str, shipped: tuple[str, ...]
+) -> None:
+    from omnigent.server.routes._session_harness_readiness import (
+        validate_sandbox_profile_harness,
+    )
+
+    validate_sandbox_profile_harness(
+        harness=harness,
+        sandbox_profile={"id": "build", "name": "Build image", "harnesses": shipped},
+    )

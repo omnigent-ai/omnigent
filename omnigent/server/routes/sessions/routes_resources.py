@@ -56,6 +56,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_agent_name,
     native_coding_agent_for_terminal_name,
 )
+from omnigent.planes.image_admission import image_admission_gate
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
 from omnigent.runner.session_init_protocol import LaunchWindowState
 from omnigent.runner.session_prs import ASSOCIATION_REPLY
@@ -73,12 +74,15 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import ActivityLog, activity_log
 from omnigent.server.agent_session_scope import require_session_scope
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.feature_flags import (
     Feature,
@@ -489,25 +493,6 @@ _FAMILY_FILE_SCOPE_HEADERS = {
     "X-Omnigent-File-Scope": "family",
     "Access-Control-Expose-Headers": "X-Omnigent-File-Scope",
 }
-
-# Admission gate bounding how many image uploads hold their raw bytes in memory
-# and decode/re-encode at once. Created lazily on first use so it binds to the
-# running server loop (not import time) and picks up the configured size. The
-# raw upload is already spooled to disk by the multipart parser before the
-# handler runs, so waiting here serializes only the in-memory materialize +
-# decode — the memory-heavy work — never the network transfer.
-_image_compression_gate: asyncio.Semaphore | None = None
-
-
-def _get_image_compression_gate() -> asyncio.Semaphore:
-    """Return the process-wide image-compression admission semaphore."""
-    global _image_compression_gate
-    if _image_compression_gate is None:
-        from omnigent.server.server_config import image_compression_concurrency
-
-        _image_compression_gate = asyncio.Semaphore(image_compression_concurrency())
-    return _image_compression_gate
-
 
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _attachment_upload_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
@@ -1513,9 +1498,7 @@ def register_resources_routes(
             if conv is None:
                 raise _session_not_found()
         if permission_store is None or (
-            conv.parent_conversation_id is None
-            and access.level is not None
-            and access.level >= LEVEL_OWNER
+            conv.parent_conversation_id is None and level_satisfies(access.level, LEVEL_OWNER)
         ):
             return _MutationAuthorization(level, conv)
         entry = matched_executable_config_entry(client_path)
@@ -1586,7 +1569,7 @@ def register_resources_routes(
         diffs, search, and the GitHub diff views) all serve the workspace's
         own bytes or paths. An ABSOLUTE ``client_path`` is the owner's own
         machine — owner-only, exactly as :func:`_browse_level` decides for a
-        mutation. A workspace-relative read needs ``LEVEL_EDIT`` *unless* the
+        mutation. A workspace-relative read needs ``LEVEL_COMMENT`` *unless* the
         session owner opted into ``share_workspace_files``, which lowers the
         bar to ``LEVEL_READ``.
 
@@ -1650,29 +1633,31 @@ def register_resources_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
-        # Edit collaborators keep the workspace unconditionally; a view-only grant
-        # reaches it only once the owner shares its files. A sub-agent's access is
-        # its parent's, so its edit check is made on the parent chain.
+        # Comment collaborators keep the workspace unconditionally, since commenting
+        # needs the files; a view-only grant reaches it only once the owner shares its
+        # files. A sub-agent's access is its parent's, so its check is made on the
+        # parent chain, at the same level.
         if permission_store is None or (
             access.level is None and conv.parent_conversation_id is None
         ):
             # Permissions disabled, or an admin / top-level session with no direct grant.
             return conv, await _owns_session(user_id, conv, access.level)
         if conv.parent_conversation_id is None:
-            edit_ok = access.level is not None and access.level >= LEVEL_EDIT
+            # A Comment grant's raw level (5) is above Edit's, so rank the levels.
+            comment_ok = level_satisfies(access.level, LEVEL_COMMENT)
         else:
-            edit_ok = await asyncio.to_thread(
+            comment_ok = await asyncio.to_thread(
                 check_session_access,
                 user_id,
                 conv.parent_conversation_id,
-                LEVEL_EDIT,
+                LEVEL_COMMENT,
                 permission_store,
                 conversation_store,
             )
-        if edit_ok or conv.share_workspace_files:
+        if comment_ok or conv.share_workspace_files:
             return conv, await _owns_session(user_id, conv, access.level)
         raise OmnigentError(
-            f"{user_id!r} needs edit access to browse the workspace of session "
+            f"{user_id!r} needs comment access to browse the workspace of session "
             f"{session_id!r}, or the owner must enable file sharing",
             code=ErrorCode.FORBIDDEN,
         )
@@ -1702,7 +1687,7 @@ def register_resources_routes(
                 permission_store,
                 conversation_store,
             )
-        return level is not None and level >= LEVEL_OWNER
+        return level_satisfies(level, LEVEL_OWNER)
 
     def _resolve_browse_path(request: Request, client_path: str) -> tuple[bool, str]:
         """Resolve a filesystem request path against its declared base.
@@ -2969,10 +2954,21 @@ def register_resources_routes(
         :param file: The uploaded file (multipart form data).
         :returns: The session file resource object.
         """
-        return await _store_session_file(request, session_id, file)
+        with activity_log(
+            "file.uploaded", session_id=session_id, http_status=201, request=request
+        ) as activity:
+            activity.result = await _store_session_file(
+                request, session_id, file, activity=activity
+            )
+        return activity.result
 
     async def _store_session_file(
-        request: Request, session_id: str, file: UploadFile, *, initial_input: bool = False
+        request: Request,
+        session_id: str,
+        file: UploadFile,
+        *,
+        initial_input: bool = False,
+        activity: ActivityLog | None = None,
     ) -> dict[str, Any]:
         conv = await _validate_session(session_id, request, LEVEL_EDIT)
         if file_store is None or artifact_store is None:
@@ -3077,7 +3073,7 @@ def register_resources_routes(
                 # file), instead of every one buffering the full image in RAM and
                 # decoding at once. This bounds peak memory to the gate size × the
                 # per-upload cost, without serializing the network transfer.
-                async with _get_image_compression_gate():
+                async with image_admission_gate():
                     content = await _read_upload_capped(file, read_limit)
                     if image_needs_compression(len(content), content_type):
                         try:
@@ -3155,6 +3151,8 @@ def register_resources_routes(
                 )
                 return resource
 
+            if activity is not None:
+                activity.attributes.update(size=len(content), content_type=content_type)
             # Joined as one unit so cancellation can't separate a stored file from
             # its resource event or release the quota lock before both are written.
             return await await_joined(_store_and_announce(file_store, artifact_store))
@@ -4595,16 +4593,25 @@ def register_resources_routes(
             f"/v1/sessions/{session_id}/resources/environments"
             f"/{_runner_environment_segment(environment_id)}/shell"
         )
-        return await _proxy_fs_response(
-            session_id,
-            "POST",
-            path,
-            body,
+        with activity_log(
+            "shell.run",
+            session_id=session_id,
+            http_status=200,
             request=request,
-            required_level=LEVEL_OWNER,
+            body=body,
             environment_id=environment_id,
-            publish_invalidation=False,
-        )
+        ) as activity:
+            activity.result = await _proxy_fs_response(
+                session_id,
+                "POST",
+                path,
+                body,
+                request=request,
+                required_level=LEVEL_OWNER,
+                environment_id=environment_id,
+                publish_invalidation=False,
+            )
+        return activity.result
 
     # ── Pull requests (stored on the server) ──────────────────────
     # The server owns which PRs belong to a session. The runner or host fetches
