@@ -974,19 +974,38 @@ async def test_post_resolve_invalid_action_returns_422(
     assert resp.status_code == 422, resp.text
 
 
-async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str) -> None:
+@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str, source: str) -> None:
     from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
 
-    async with question_family(db_uri, "claude-native") as family:
-        event = question_event("claude-native", "Color?", ["Blue"])
-        await family.offer(event, "claude-native")
+    async with question_family(db_uri, source) as family:
+        event = question_event(source, "Color?", ["Blue"])
+        await family.offer(event, source)
         generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
             0
         ]["generation"]
+        handoff = _handoffs[(family.child_id, "question")]
         with pending_elicitations.claim_answer(family.child_id, "question", generation) as claimed:
             assert claimed
             assert await family.answer() == {"error": "stale"}
-        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is not None
+            assert family.answer_deliveries == []
+            assert _handoffs[(family.child_id, "question")].state == "active"
+        assert await family.answer() == {"status": "answered"}
+        assert len(family.answer_deliveries) == 1
+        assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
+        assert handoff.state == "answered"
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        # Re-open a distinct question for the router's subsequent accepted verdict.
+        event = question_event(source, "Shape?", ["Circle"])
+        event["elicitation_id"] = "next-question"
+        await family.offer(event, source)
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        assert (
+            pending_elicitations.lookup("next-question", conversation_id=family.child_id)
+            is not None
+        )
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda _: httpx.Response(200, json={"outcome": "accepted"})
@@ -995,12 +1014,18 @@ async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str) -> N
         ) as runner:
             result = await _resolve_elicitation(
                 family.child_id,
-                {"elicitation_id": "question", "action": "accept", "content": {"Color?": "Blue"}},
+                {
+                    "elicitation_id": "next-question",
+                    "action": "accept",
+                    "content": {"Shape?": "Circle"},
+                },
                 None,
                 family.store,
                 generation=generation,
                 runner_client=runner,
             )
         assert result == "accepted"
-        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        assert (
+            pending_elicitations.lookup("next-question", conversation_id=family.child_id) is None
+        )
         assert await family.answer() == {"error": "stale"}

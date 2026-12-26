@@ -353,10 +353,13 @@ describe("ApprovePage states", () => {
 
 describe("ApprovePage submission", () => {
   beforeEach(() => {
-    // First call (GET) returns a pending prompt; later calls (POST) are set
-    // per-test below.
-    promptFetch.mockResolvedValue(
-      jsonResponse({ status: "pending", message: "Run the migration?" }),
+    // Response bodies are consumable; each request needs its own.
+    promptFetch.mockImplementation(async (_url, init) =>
+      jsonResponse(
+        init?.method === "POST"
+          ? { queued: false }
+          : { status: "pending", message: "Run the migration?" },
+      ),
     );
   });
 
@@ -366,7 +369,9 @@ describe("ApprovePage submission", () => {
     renderPage("sess_a", "eli_a");
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
 
-    await waitFor(() => expect(screen.getByText("Approved")).toBeInTheDocument());
+    expect(await screen.findByText("You can close this page.")).toBeInTheDocument();
+    expect(screen.getByText("Approved")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Error");
     const resolveCall = promptFetch.mock.calls.find(([url]) => String(url).includes("/resolve"));
     expect(resolveCall).toBeDefined();
     expect(String(resolveCall![0])).toContain("/v1/sessions/sess_a/elicitations/eli_a/resolve");
@@ -379,7 +384,9 @@ describe("ApprovePage submission", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Reject/ }));
 
-    await waitFor(() => expect(screen.getByText("Rejected")).toBeInTheDocument());
+    expect(await screen.findByText("You can close this page.")).toBeInTheDocument();
+    expect(screen.getByText("Rejected")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Error");
     const resolveCall = promptFetch.mock.calls.find(([url]) => String(url).includes("/resolve"));
     expect(JSON.parse(String(resolveCall![1]!.body))).toEqual({ action: "decline" });
   });

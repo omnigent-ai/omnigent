@@ -10,9 +10,11 @@ import sqlite3
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 
 import httpx
 import pytest
@@ -1075,6 +1077,20 @@ async def test_citation_is_bound_to_one_opening(client_for, db_uri, case):  # no
         assert not error and first["outcome"] == "accepted", first
         assert (await future).action == "accept"
         args, future = other
+    if case == "reused":
+        for event_id in (
+            citation["event_id"].upper(),
+            str(uuid.UUID(citation["event_id"])),
+            str(uuid.UUID(citation["event_id"])).upper(),
+        ):
+            alternate = {
+                **citation,
+                "ticket_id": str(uuid.UUID(citation["ticket_id"])).upper(),
+                "event_id": event_id,
+            }
+            error, result = await _answer(board, args, "accept", citation=alternate)
+            assert error and result == {"outcome": "refused", "reason_code": "citation_reused"}
+            assert not future.done()
     error, result = await _answer(board, args, "accept", citation=citation)
     reasons = {
         "before": "citation_before_prompt",
@@ -1843,8 +1859,14 @@ async def test_two_router_requests_reserve_one_citation(client_for, db_uri):  # 
     board = await _board(client_for, db_uri)
     first, second = _park(board), _park(board)
     citation = await _citation(board)
+    alternate = {
+        **citation,
+        "ticket_id": str(uuid.UUID(citation["ticket_id"])).upper(),
+        "event_id": str(uuid.UUID(citation["event_id"])).upper(),
+    }
     replies = await asyncio.gather(
-        *(_answer(board, args, "accept", citation=citation) for args, _ in (first, second))
+        _answer(board, first[0], "accept", citation=citation),
+        _answer(board, second[0], "accept", citation=alternate),
     )
     assert sorted(result["outcome"] for _, result in replies) == ["accepted", "refused"]
     assert next(result for error, result in replies if error)["reason_code"] == "citation_reused"
@@ -1855,6 +1877,7 @@ async def test_two_router_requests_reserve_one_citation(client_for, db_uri):  # 
         if e.payload.get("type") == "prompt_answer"
     ]
     assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
+    assert audits[0].payload["citation"] == citation
 
 
 @pytest.mark.parametrize("features", ["", "factory"])
@@ -2116,3 +2139,142 @@ async def test_lineage_free_snapshot_does_not_read_factory_availability(client_f
         board.target
     )
     assert "generation" not in response.json()["pending_elicitations"][0]
+
+
+async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noqa: F811
+    """Oversized strings, keys, lists and aggregate answers cannot reach a live prompt."""
+    from omnigent.planes.api import PROMPT_ANSWER_CONTENT_LIMIT, PROMPT_ANSWER_LIST_LIMIT
+
+    board = await _board(client_for, db_uri)
+    args, future = _park(board, "mcp")
+    oversized = "x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1)
+    for content in (
+        {"value": oversized},
+        {oversized: "value"},
+        {"value": [""] * (PROMPT_ANSWER_LIST_LIMIT + 1)},
+        {str(i): "x" * 1024 for i in range(64)},
+        {"value": "\uffff" * 6000},
+    ):
+        error, _ = await _answer(board, args, "accept", content=content)
+        assert error and not future.done()
+    assert not [
+        event
+        for event in board.app.state.factory.tickets.list_events(board.project, board.ticket).items
+        if event.payload.get("type") == "prompt_answer"
+    ]
+    # The bound counts JSON escaping and punctuation, not only raw text characters.
+    boundary = "x" * (PROMPT_ANSWER_CONTENT_LIMIT - len(json.dumps({"value": ""})))
+    error, result = await _answer(board, args, "accept", content={"value": boundary})
+    assert not error and result["outcome"] == "accepted", result
+    assert (await future).content == {"value": boundary}
+
+
+@pytest.mark.parametrize(
+    "phase,cancel",
+    [("authorize", False), ("generation_is_current", False), ("generation_is_current", True)],
+)
+async def test_snapshot_lock_cannot_stall_prompt_answer_loop(client_for, db_uri, phase, cancel):  # noqa: F811
+    """Real snapshot copying may delay an answer, but cannot block the loop or strand consent."""
+    board = await _board(client_for, db_uri)
+    args, future = _park(board)
+    armed, held, release, loop_blocked = (threading.Event() for _ in range(4))
+    waiting = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    owner_thread = threading.get_ident()
+    original_lock = pending_elicitations._lock
+    previous_executor = loop._default_executor
+    selected_lock = threading.Lock()
+    selected = False
+    snapshot = None
+
+    class SnapshotMessage(str):
+        def __deepcopy__(self, memo):
+            if armed.is_set():
+                held.set()
+                assert release.wait(10), "The test must release the snapshot reader"
+            return self
+
+    class ObservedLock:
+        def __enter__(self):
+            if held.is_set() and not release.is_set():
+                loop.call_soon_threadsafe(waiting.set)
+                if threading.get_ident() == owner_thread:
+                    # An old synchronous acquisition must fail the test without hanging it.
+                    loop_blocked.set()
+                    release.set()
+            return original_lock.__enter__()
+
+        def __exit__(self, *values):
+            return original_lock.__exit__(*values)
+
+    copies = ThreadPoolExecutor(max_workers=1)
+
+    class SnapshotExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *values, **kwargs):
+            def run():
+                nonlocal selected, snapshot
+                result = fn(*values, **kwargs)
+                operation = fn.args[0] if isinstance(fn, partial) else fn
+                with selected_lock:
+                    if selected or getattr(operation, "__name__", "") != phase:
+                        return result
+                    selected = True
+                # Complete the actual worker job only after a real snapshot holds the lock.
+                armed.set()
+                snapshot = copies.submit(pending_elicitations.snapshot_for, board.target)
+                assert held.wait(5), "Snapshot copying did not acquire the index"
+                return result
+
+            return super().submit(run)
+
+    executor = SnapshotExecutor(max_workers=4)
+    session_stream.publish(
+        board.target,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": args["elicitation_id"],
+            "params": {**PERMISSION, "message": SnapshotMessage("Question")},
+        },
+    )
+    args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[
+        0
+    ]["generation"]
+    citation = await _citation(board)
+    pending_elicitations._lock = ObservedLock()
+    loop.set_default_executor(executor)
+    answer = asyncio.create_task(_answer(board, args, "accept", citation=citation))
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        response = await board.client.get("/health")
+        assert response.status_code == 200, response.text
+        assert held.is_set() and not release.is_set() and not loop_blocked.is_set()
+        assert not future.done()
+        if cancel:
+            answer.cancel()
+        release.set()
+        if cancel:
+            with pytest.raises(asyncio.CancelledError):
+                await answer
+            assert not future.done() and not pending_elicitations._answer_claims
+            audits = [
+                event
+                for event in board.app.state.factory.tickets.list_events(
+                    board.project, board.ticket
+                ).items
+                if event.payload.get("type") == "prompt_answer"
+            ]
+            assert [event.payload["outcome"] for event in audits] == ["not_delivered"]
+            error, result = await _answer(board, args, "accept", citation=citation)
+        else:
+            error, result = await answer
+        assert not error and result["outcome"] == "accepted", result
+        assert (await future).action == "accept"
+    finally:
+        release.set()
+        await asyncio.gather(answer, return_exceptions=True)
+        if snapshot is not None:
+            snapshot.result(timeout=5)
+        loop.set_default_executor(previous_executor)
+        executor.shutdown(wait=True)
+        copies.shutdown(wait=True)
+        pending_elicitations._lock = original_lock

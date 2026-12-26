@@ -188,6 +188,10 @@ implements them separately, so a fix for one harness does not reach the others.
   Claude native and Codex native children send `child_question` for a direct
   parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
   shares this flow; pass-up, expiry or failed delivery preserves the human card.
+  Parent answers claim the shared delivery boundary before forwarding. A parent
+  that already claimed its handoff wins against a competing UI holder after a
+  release wait capped at one second; an unsent timeout restores the handoff.
+  A router holding the claim prevents an SDK parent from sending a second verdict.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare

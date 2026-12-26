@@ -3329,11 +3329,16 @@ async def _resolve_native_delivery(
     on_accepted: Callable[[], None] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
-    entry = (
-        (session_id, pending_event)
-        if pending_event is not None
-        else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-    )
+    if pending_event is None and on_accepted is not None:
+        entry = await to_thread_joined(
+            pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+        )
+    else:
+        entry = (
+            (session_id, pending_event)
+            if pending_event is not None
+            else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+        )
     if entry is None:
         return False
     event = entry[1]
@@ -3391,7 +3396,7 @@ async def _resolve_native_delivery(
             "native_delivery": {**delivery, "state": "sending", "action": result.action},
         },
     }
-    if pending_event is None:
+    if pending_event is None and on_accepted is None:
         session_stream.publish(session_id, waiting)
     else:
         from omnigent.server.child_questions import question_publication_condition
@@ -3400,12 +3405,20 @@ async def _resolve_native_delivery(
             session_stream.publish,
             session_id,
             waiting,
-            pending_condition=question_publication_condition(session_id, elicitation_id),
+            pending_condition=(
+                question_publication_condition(session_id, elicitation_id)
+                if pending_event is not None
+                else None
+            ),
         )
     if conversation_store is not None:
-        await asyncio.to_thread(
+        publication = asyncio.to_thread(
             _publish_elicitation_request_to_ancestors, conversation_store, session_id, waiting
         )
+        if on_accepted is None:
+            await publication
+        else:
+            await await_joined(publication)
     return True
 
 
@@ -3417,10 +3430,11 @@ async def _resolve_elicitation(
     *,
     generation: str | None = None,
     before_resolve: Callable[[], Awaitable[None]] | None = None,
-    before_send: Callable[[], str | None] | None = None,
+    before_send: Callable[[], Awaitable[str | None]] | None = None,
     deadline_epoch: float | None = None,
     runner_client: httpx.AsyncClient | None = None,
     on_accepted: Callable[[], None] | None = None,
+    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
     **kwargs: Any,
 ) -> str | None:
     """Share one answer claim between the UI, child questions and strict Factory answers."""
@@ -3484,6 +3498,7 @@ async def _resolve_elicitation(
                 runner_router,
                 conversation_store,
                 on_accepted=on_accepted,
+                forward_parent_answer=forward_parent_answer,
                 **kwargs,
             )
         future = _harness_elicitation_registry.get(elicitation_id)
@@ -3529,9 +3544,9 @@ async def _resolve_elicitation(
                     for_control=data.get("action") in ("decline", "cancel"),
                 )
 
-            def admit_send() -> str | None:
+            async def admit_send() -> str | None:
                 nonlocal sending
-                refusal = before_send() if before_send is not None else None
+                refusal = await before_send() if before_send is not None else None
                 sending = refusal is None
                 return refusal
 
@@ -3595,7 +3610,7 @@ async def _resolve_elicitation(
                 _harness_parked_elicitations.pop(elicitation_id, None)
                 retry.resolved_elsewhere.set()
                 _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
-        elif before_send is not None and (refusal := before_send()) is not None:
+        elif before_send is not None and (refusal := await before_send()) is not None:
             return refusal
         # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
         kwargs["runner_forwarded"] = True
@@ -3630,7 +3645,8 @@ async def _resolve_elicitation_impl(
     agents_by_id: Mapping[str, Agent] | None = None,
     allow_pre_resolution: bool = True,
     on_accepted: Callable[[], None] | None = None,
-) -> Literal["stale"] | None:
+    forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
 
@@ -3709,6 +3725,11 @@ async def _resolve_elicitation_impl(
     question_resolution_complete = False
     written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
+        # The shared answer claim remains owned through delivery and finalization.
+        if forward_parent_answer is not None:
+            if not await forward_parent_answer():
+                return "not_delivered"
+            runner_forwarded = True
         if isinstance(elicitation_id, str):
             registration_tasks = cancel_child_question_registrations(session_id, elicitation_id)
         content = data.get("content")
@@ -3937,7 +3958,7 @@ async def _resolve_elicitation_impl(
         # The verdict rides along so the parent-side resolution notice
         # states how the gate was answered instead of a bare "resolved".
         if isinstance(elicitation_id, str) and elicitation_id:
-            if question_event is None:
+            if question_event is None and on_accepted is None:
                 _publish_elicitation_resolved(
                     session_id, elicitation_id, action=data.get("action")
                 )
@@ -3947,7 +3968,9 @@ async def _resolve_elicitation_impl(
                     session_id,
                     elicitation_id,
                     action=data.get("action"),
-                    pending_condition=publication_condition,
+                    pending_condition=publication_condition
+                    if question_event is not None
+                    else None,
                 )
             if conversation_store is not None:
                 publication = asyncio.to_thread(

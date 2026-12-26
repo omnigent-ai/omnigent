@@ -8,12 +8,8 @@ from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
-    ROUTER_SETTING,
     ProjectIdentity,
-    effective_router,
-    retired_identities,
 )
-from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import (
     COORDINATION_LABEL_KEYS,
     LIVE_IDENTITY_LABEL_KEYS,
@@ -121,34 +117,10 @@ def require_router_binding(
             if lead is not None
             else None
         )
-    elif identities is not None:
-
-        def identity(identity_id: str) -> ProjectIdentity | None:
-            if identity_id not in identities:
-                identities[identity_id] = factory.identities.get_identity(project.id, identity_id)
-            return identities[identity_id]
-
-        lead = identity(LEAD_IDENTITY_UUID)
-        candidates = [LEAD_IDENTITY_UUID] if lead is not None else []
-        settings = factory_settings(project.config)
-        selected = settings.get(ROUTER_SETTING)
-        if (
-            lead is not None
-            and isinstance(selected, str)
-            and selected not in retired_identities(settings)
-            and selected != LEAD_IDENTITY_UUID
-            and identity(selected) is not None
-        ):
-            candidates.append(selected)
-        selected_id = effective_router(settings, candidates)
-        selected_identity = identities.get(selected_id) if selected_id else None
-        router = (
-            factory.read_live_identity_session(project, selected_identity, conversation=source)
-            if selected_identity is not None
-            else None
-        )
     else:
-        router = factory.live_router_session(project, conversation=source)
+        router = factory.live_router_session(
+            project, conversation=source, identities=identities, expected_session_id=source_id
+        )
     if router is None or router.id != source_id:
         raise refusal
     factory.require_coordination(
