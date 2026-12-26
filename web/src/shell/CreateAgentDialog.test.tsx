@@ -116,6 +116,48 @@ describe("CreateAgentDialog", () => {
     expect(screen.getByTestId("create-agent-import")).not.toBeDisabled();
   });
 
+  it("keeps the dialog open and shows the reason when an async create fails", async () => {
+    const onCreate = vi.fn().mockRejectedValue(new Error("agent 'orion' already exists"));
+    const onOpenChange = vi.fn();
+    renderDialog({ onCreate, onOpenChange });
+    fireEvent.change(screen.getByTestId("create-agent-name"), { target: { value: "orion" } });
+    fireEvent.change(screen.getByTestId("create-agent-model"), { target: { value: "test-model" } });
+
+    fireEvent.click(screen.getByTestId("create-agent-submit"));
+
+    expect(await screen.findByTestId("create-agent-error")).toHaveTextContent(
+      "agent 'orion' already exists",
+    );
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByTestId("create-agent-name")).toHaveValue("orion");
+    expect(screen.getByTestId("create-agent-submit")).not.toBeDisabled();
+  });
+
+  it("locks dismissal while an async create is in flight, then closes", async () => {
+    let finish: () => void = () => {};
+    const onCreate = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const onOpenChange = vi.fn();
+    renderDialog({ onCreate, onOpenChange });
+    fireEvent.change(screen.getByTestId("create-agent-name"), { target: { value: "orion" } });
+    fireEvent.change(screen.getByTestId("create-agent-model"), { target: { value: "test-model" } });
+
+    fireEvent.click(screen.getByTestId("create-agent-submit"));
+
+    await waitFor(() => expect(screen.getByTestId("create-agent-submit")).toBeDisabled());
+    expect(screen.getByTestId("create-agent-submit")).toHaveTextContent("Creating…");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onOpenChange).not.toHaveBeenCalled();
+    finish();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(screen.getByTestId("create-agent-name")).toHaveValue("");
+  });
+
   it("locks dismissal and Create while an import is in flight", async () => {
     let finish: () => void = () => {};
     const onImport = vi.fn(
