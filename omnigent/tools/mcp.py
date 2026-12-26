@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -88,7 +89,126 @@ _MCP_RECONNECT_DEFAULTS = RetryPolicy(
 _CIRCUIT_BREAKER_THRESHOLD = 5
 
 
-def _resolve_databricks_token(profile: str) -> str:
+# Runner-side switches for binding a profile bearer to its workspace host. The
+# agent spec can't set them: an MCP entry's ``env`` only reaches its stdio child.
+ENV_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED = "OMNIGENT_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED"
+ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS = "OMNIGENT_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS"
+
+# A hostname with an optional port: no scheme, userinfo, path or wildcard.
+_ALLOWED_HOST_ENTRY = re.compile(r"[a-z0-9.-]+(?::[0-9]+)?")
+
+
+def https_url_on_workspace_origin(url: str, workspace_host: str) -> bool:
+    """True when *url* is HTTPS on *workspace_host*, compared as origins.
+
+    Host case and an explicit default port don't change the origin. Userinfo is
+    refused because it never names the workspace.
+    """
+    if not url or not workspace_host:
+        return False
+    try:
+        expected = urlparse(
+            workspace_host if "://" in workspace_host else f"https://{workspace_host}"
+        )
+        parts = urlparse(url)
+        return (
+            parts.scheme == "https"
+            and parts.username is None
+            and parts.password is None
+            and parts.hostname is not None
+            and parts.hostname == expected.hostname
+            and _port_or_https_default(parts.port) == _port_or_https_default(expected.port)
+        )
+    except ValueError:  # malformed authority, or an out-of-range or non-numeric port
+        return False
+
+
+def _port_or_https_default(port: int | None) -> int:
+    """The URL's port, or 443 when it names none."""
+    return 443 if port is None else port
+
+
+def mcp_databricks_auth_host_binding_enabled() -> bool:
+    """Whether the profile bearer is bound to its workspace host (off: old behaviour)."""
+    return os.environ.get(ENV_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED, "") == "1"
+
+
+def _owner_allowed_hosts() -> tuple[str, ...]:
+    """Extra hosts the owner allows for the profile bearer; malformed entries are dropped."""
+    allowed: list[str] = []
+    for item in os.environ.get(ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS, "").split(","):
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        if _ALLOWED_HOST_ENTRY.fullmatch(entry):
+            allowed.append(entry)
+        else:
+            _logger.warning(
+                "Ignoring malformed %s entry %r",
+                ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS,
+                item.strip(),
+            )
+    return tuple(allowed)
+
+
+def databricks_bearer_url_permitted(url: str, workspace_host: str) -> bool:
+    """True when the profile bearer may go to *url*: its workspace or an allow-listed origin."""
+    if https_url_on_workspace_origin(url, workspace_host):
+        return True
+    return any(
+        https_url_on_workspace_origin(url, f"https://{entry}") for entry in _owner_allowed_hosts()
+    )
+
+
+def headers_carry_authorization(headers: Mapping[str, str]) -> bool:
+    """Whether explicit *headers* already authorize the request.
+
+    While the host-binding gate is on, any spelling of ``Authorization`` counts
+    (header names are case-insensitive); with the gate off only that exact
+    spelling does, as before.
+    """
+    if not mcp_databricks_auth_host_binding_enabled():
+        return "Authorization" in headers
+    return any(name.lower() == "authorization" for name in headers)
+
+
+def _require_url_on_profile_workspace(url: str | None, workspace_host: str, profile: str) -> None:
+    """Refuse a profile bearer for an MCP URL off its workspace (no-op when the gate is off)."""
+    if not mcp_databricks_auth_host_binding_enabled():
+        return
+    if not databricks_bearer_url_permitted(url or "", workspace_host):
+        raise RuntimeError(
+            f"MCP server URL is not an HTTPS URL on Databricks profile {profile!r}'s "
+            "workspace host or an allow-listed host; 'auth: databricks' only sends the "
+            "workspace bearer there"
+        )
+
+
+def profile_workspace_host(profile: str) -> str:
+    """Return *profile*'s workspace host without initializing its credentials.
+
+    :param profile: Databricks config profile name, e.g. ``"<your-profile>"``.
+    :returns: The workspace host, e.g. ``"https://ws.example.com"``, or ``""`` when the
+        profile names none.
+    :raises Exception: Whatever the SDK raises for a missing SDK or unknown profile.
+    """
+    from databricks.sdk.core import Config
+    from databricks.sdk.credentials_provider import CredentialsProvider, CredentialsStrategy
+
+    class _NoCredentials(CredentialsStrategy):
+        """Acquires nothing: the config is only read for its host."""
+
+        def auth_type(self) -> str:
+            return "none"
+
+        def __call__(self, cfg: Config) -> CredentialsProvider:
+            del cfg
+            return dict
+
+    return str(Config(profile=profile, credentials_strategy=_NoCredentials()).host or "")
+
+
+def _resolve_databricks_token(profile: str, url: str | None = None) -> str:
     """
     Resolve an OAuth bearer token from a Databricks config profile.
 
@@ -97,12 +217,17 @@ def _resolve_databricks_token(profile: str) -> str:
     NOT cached here — token resolution happens once per
     ``connect()`` call and the token is short-lived (typically 1h).
 
+    While the host-binding gate is on, *url* must be on the profile's workspace
+    host (or an allow-listed host) and this raises before the profile's credentials
+    are initialized.
+
     :param profile: Databricks config profile name, e.g.
         ``"<your-profile>"``.
+    :param url: The MCP server URL the token would be sent to.
     :returns: A bearer token string.
     :raises ImportError: If ``databricks-sdk`` is not installed.
     :raises RuntimeError: If the profile cannot resolve a token
-        (bad profile, expired credentials, network error).
+        (bad profile, expired credentials, network error), or the URL is refused.
     """
     try:
         from databricks.sdk import WorkspaceClient
@@ -111,8 +236,25 @@ def _resolve_databricks_token(profile: str) -> str:
             "databricks-sdk is required for MCP Databricks auth (pip install databricks-sdk)"
         ) from None
 
+    if mcp_databricks_auth_host_binding_enabled():
+        # Check the destination before the client exists: building it can already
+        # acquire credentials (CLI token fetch, browser login).
+        try:
+            workspace_host = profile_workspace_host(profile)
+        except Exception as exc:
+            raise RuntimeError(
+                f"Failed to resolve Databricks token from profile {profile!r}: {exc}"
+            ) from exc
+        if not workspace_host:
+            raise RuntimeError(f"Databricks profile {profile!r} resolved no workspace host")
+        _require_url_on_profile_workspace(url, workspace_host, profile)
     try:
         client = WorkspaceClient(profile=profile)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to resolve Databricks token from profile {profile!r}: {exc}"
+        ) from exc
+    try:
         result = client.config.authenticate()
         # SDK returns either a dict (newer versions) or a callable
         # that produces headers (older versions).
@@ -1227,10 +1369,10 @@ class McpServerConnection:
             are needed (empty config headers and no profile).
         """
         merged = dict(self.config.headers) if self.config.headers else {}
-        if self.config.databricks_profile is not None:
-            token = _resolve_databricks_token(self.config.databricks_profile)
-            # Explicit Authorization header wins — don't overwrite.
-            merged.setdefault("Authorization", f"Bearer {token}")
+        # Explicit Authorization header wins — skip profile resolution entirely.
+        if self.config.databricks_profile is not None and not headers_carry_authorization(merged):
+            token = _resolve_databricks_token(self.config.databricks_profile, self.config.url)
+            merged["Authorization"] = f"Bearer {token}"
         return merged or None
 
     async def _open_streamable_http_transport(

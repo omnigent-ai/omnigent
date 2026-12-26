@@ -2226,7 +2226,15 @@ async def _auto_create_opencode_terminal(
 
     # MCP: the Omnigent builtin-tool relay (only when it will be started below, so
     # serve-mcp finds tool_relay.json) plus the agent's own declared servers.
-    mcp_servers = build_opencode_mcp_block(_opencode_native_mcp_servers_from_spec(agent_spec))
+    refused_mcp_servers: list[str] = []
+    mcp_servers = build_opencode_mcp_block(
+        _opencode_native_mcp_servers_from_spec(agent_spec), refused=refused_mcp_servers
+    )
+    await _post_refused_opencode_mcp_notices(
+        session_id=session_id,
+        server_client=server_client,
+        names=refused_mcp_servers,
+    )
     if server_client is not None and ensure_comment_relay is not None:
         mcp_servers.update(build_opencode_omnigent_mcp_server(bridge_dir))
 
@@ -3658,6 +3666,33 @@ async def _post_native_launch_notice(
             code,
             session_id,
             exc_info=True,
+        )
+
+
+async def _post_refused_opencode_mcp_notices(
+    *,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    names: Sequence[str],
+) -> None:
+    """Tell the user why each opencode MCP server was left out of the session.
+
+    Names only: the URL can carry credentials in its query.
+
+    :param session_id: Session/conversation identifier.
+    :param server_client: Runner Omnigent server client (``None`` in tests).
+    :param names: MCP server names skipped by the host-binding gate.
+    """
+    for name in names:
+        await _post_native_launch_notice(
+            session_id=session_id,
+            server_client=server_client,
+            code="opencode_mcp_databricks_host_refused",
+            notice=(
+                f"MCP server {name!r} was not connected: its URL is not on this Databricks "
+                "workspace or an allow-listed host, so its Databricks token was not sent. "
+                "Its tools are unavailable in this session."
+            ),
         )
 
 

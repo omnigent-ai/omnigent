@@ -1013,6 +1013,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # This carries variable names only; their values still follow normal forwarding.
         "OMNIGENT_PI_ENV_UNSET",
         "OMNIGENT_ACP_ENV_UNSET",
+        # Runner-owned MCP Databricks bearer host binding; agent specs can't set these.
+        "OMNIGENT_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED",
+        "OMNIGENT_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS",
         # Keep host and spawned-runner routing decisions aligned when the
         # host-slice-key kill switch is explicitly disabled.
         "OMNIGENT_HOST_SLICE_KEY_ENABLED",
