@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
 from omnigent.stores.conversation_store import DeliveryClaim
 
@@ -15,6 +15,70 @@ DELEGATED_ROLE_SESSION_PATH = ROLE_SESSION_PATH + "/delegated"
 ROLE_DELEGATION_HEADER = "X-Omnigent-Role-Delegation"
 TICKET_WRITE_PATH = "/internal/v1/ticket-writes"
 TICKET_WRITE_HEADER = "X-Omnigent-Ticket-Write"
+SESSION_PROMPT_ANSWER_PATH = "/internal/v1/session-prompts/answer"
+
+
+class PromptAnswerCitation(BaseModel):
+    """An owner comment; message text and audit user IDs are never evidence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    kind: Literal["ticket_comment"]
+    ticket_id: str = Field(min_length=1, max_length=64)
+    event_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def ticket_comments_only(cls, value: object) -> object:
+        if value == "router_message":
+            raise ValueError("Router-chat citations are unsupported; use an owner ticket comment")
+        return value
+
+
+class SessionPromptAnswer(BaseModel):
+    """A bounded Factory answer, with no permission-persistence controls."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    session_id: str = Field(min_length=1, max_length=64)
+    elicitation_id: str = Field(min_length=1, max_length=256, pattern=r"^[a-zA-Z0-9_.:-]+$")
+    generation: str = Field(min_length=1, max_length=128)
+    action: Literal["accept", "decline", "cancel"]
+    content: dict[str, str | int | float | bool | list[str] | None] | None = Field(
+        default=None, max_length=64
+    )
+    ticket_ids: list[str] = Field(min_length=1, max_length=10)
+    citation: PromptAnswerCitation | None = None
+
+
+class SessionPromptAnswerRequest(BaseModel):
+    """Verified source authority rechecked by the server holding the target waiter."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    workspace_id: int
+    project_id: str
+    source_session_id: str
+    source_runner_id: str
+    principal_id: str | None
+    user_id: str | None
+    level_cap: int | None
+    host_id: str | None
+    answer: SessionPromptAnswer
+    deadline_epoch: float | None = Field(default=None, allow_inf_nan=False)
+
+
+class SessionPromptAnswerReply(BaseModel):
+    """Only a positive waiter acknowledgement reports acceptance."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    outcome: Literal[
+        "accepted",
+        "stale",
+        "expired",
+        "unsupported",
+        "not_delivered",
+        "refused",
+        "delivery_unknown",
+    ]
+    reason_code: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PlaneError(BaseModel):
@@ -122,6 +186,16 @@ class CrossReplicaInterrupt(Protocol):
         Refused or unreachable local Stops raise; receivers never forward another hop.
         """
         ...
+
+
+class CrossReplicaPromptAnswers(Protocol):
+    """An authenticated delivery to the replica owning the prompt; never a local fallback."""
+
+    prompt_answers_reach_other_replicas: bool
+
+    async def answer_prompt(
+        self, request: SessionPromptAnswerRequest
+    ) -> SessionPromptAnswerReply: ...
 
 
 class TurnEndedEvent(BaseModel):

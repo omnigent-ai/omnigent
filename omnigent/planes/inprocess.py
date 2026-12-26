@@ -34,6 +34,8 @@ from omnigent.planes.api import (
     SessionEventsRequest,
     SessionInterruptReply,
     SessionInterruptRequest,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketCommentRequest,
     TicketCreateRequest,
     TicketIntakeRequest,
@@ -422,6 +424,12 @@ class InProcessTurnDelivery:
     def __init__(self, app: Any, inputs: ManagedStartupInputs | None) -> None:
         self._app = app
         self._inputs = inputs
+
+    async def answer_prompt(self, request: SessionPromptAnswerRequest) -> SessionPromptAnswerReply:
+        from omnigent.factory.session_prompts import receive_prompt_answer
+        from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+
+        return await receive_prompt_answer(self._app, request, resolve=_resolve_elicitation)
 
     async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
         from omnigent.server.feature_flags import factory_may_be_enabled

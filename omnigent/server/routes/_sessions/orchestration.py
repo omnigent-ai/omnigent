@@ -2234,7 +2234,7 @@ def _build_session_response(
         pending_elicitations=(
             pending_elicitation_events
             if pending_elicitation_events is not None
-            else pending_elicitations.snapshot_for(conv.id)
+            else pending_elicitations.snapshot_for(conv.id, include_generation=True)
         ),
         # Replay un-consumed web messages on native-terminal sessions
         # so a client that posted then navigated away / rebound re-
@@ -3395,12 +3395,97 @@ async def _resolve_elicitation(
     runner_router: RunnerRouter | None,
     conversation_store: ConversationStore | None = None,
     *,
+    generation: str | None = None,
+    before_resolve: Callable[[], Awaitable[None]] | None = None,
+    before_send: Callable[[], str | None] | None = None,
+    deadline_epoch: float | None = None,
+    runner_client: httpx.AsyncClient | None = None,
+    **kwargs: Any,
+) -> str | None:
+    """Share one answer claim between the UI, child questions and strict Factory answers."""
+    elicitation_id = data.get("elicitation_id", "")
+    with pending_elicitations.claim_answer(session_id, elicitation_id, generation) as claimed:
+        if not claimed:
+            return (
+                "expired"
+                if pending_elicitations.native_resolution_for(session_id, elicitation_id)
+                == "unanswered"
+                else "stale"
+            )
+        if generation is None:
+            return await _resolve_elicitation_impl(
+                session_id, data, runner_router, conversation_store, **kwargs
+            )
+        future = _harness_elicitation_registry.get(elicitation_id)
+        if future is not None and (
+            future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
+        ):
+            return "stale"
+        if before_resolve is not None:
+            await before_resolve()
+        if not pending_elicitations.generation_is_current(session_id, elicitation_id, generation):
+            return "stale"
+        if future is None:
+            from omnigent.server.routes._sessions.helpers import (
+                _forward_pending_approval_to_runner,
+            )
+
+            sending = False
+
+            def admit_send() -> str | None:
+                nonlocal sending
+                refusal = before_send() if before_send is not None else None
+                sending = refusal is None
+                return refusal
+
+            try:
+                outcome = await _forward_pending_approval_to_runner(
+                    session_id,
+                    data,
+                    resolved_by=kwargs.get("resolved_by"),
+                    before_send=admit_send,
+                    deadline_epoch=deadline_epoch,
+                    client=runner_client,
+                )
+            except BaseException:
+                if sending:
+                    pending_elicitations.begin_answer_attempt(
+                        session_id, elicitation_id, generation
+                    )
+                raise
+            if outcome == "delivery_unknown":
+                pending_elicitations.begin_answer_attempt(session_id, elicitation_id, generation)
+            if outcome != "accepted":
+                return outcome
+        elif before_send is not None and (refusal := before_send()) is not None:
+            return refusal
+        # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
+        kwargs["runner_forwarded"] = True
+        result = await _resolve_elicitation_impl(
+            session_id,
+            data,
+            runner_router,
+            conversation_store,
+            allow_pre_resolution=False,
+            **kwargs,
+        )
+        # A positive runner receipt survives a stale local projection/child-question claim.
+        return "accepted" if future is None else result or "accepted"
+
+
+async def _resolve_elicitation_impl(
+    session_id: str,
+    data: dict[str, Any],
+    runner_router: RunnerRouter | None,
+    conversation_store: ConversationStore | None = None,
+    *,
     resolved_by: str | None = None,
     question_claim: str | None = None,
     question_ancestor_ids: tuple[str, ...] | None = None,
     conversation: Conversation | None = None,
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
+    allow_pre_resolution: bool = True,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3474,7 +3559,7 @@ async def _resolve_elicitation(
         if question_claim is not None:
             await release_question_claim(session_id, elicitation_id, question_claim)
             raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
-        return None
+        return "stale"
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
     verdict_delivered_to_hook = False
     question_resolution_complete = False
@@ -3588,7 +3673,12 @@ async def _resolve_elicitation(
                         )
                     )
                     _prune_pre_resolved_harness_elicitations()
-        elif harness_future is None and isinstance(elicitation_id, str) and elicitation_id:
+        elif (
+            allow_pre_resolution
+            and harness_future is None
+            and isinstance(elicitation_id, str)
+            and elicitation_id
+        ):
             # Nothing parked (severed long-poll mid-retry, or a runner-side
             # id that just ages out) — tombstone the verdict so a re-park
             # returns it; consume is session-checked, so no cross-session use.

@@ -206,6 +206,10 @@ class TicketEventCapError(TicketStoreError):
     """
 
 
+class PromptCitationUsedError(TicketStoreError):
+    """The citation's deterministic audit key has already reserved a prompt."""
+
+
 class TicketValueTooLargeError(TicketStoreError):
     """A value exceeds its column's stored-size limit."""
 
@@ -2077,6 +2081,139 @@ class SqlAlchemyProjectTicketStore:
 
     # ── Events ──────────────────────────────────────────────────────────────
 
+    def get_event(
+        self, project_id: str, ticket_id: str, event_id: str, *, session: Session | None = None
+    ) -> TicketEvent | None:
+        """Read citation provenance by complete tenant/project/ticket/event key."""
+        key = self._ticket_key(project_id, ticket_id)
+        stored_id = parse_id(event_id)
+        if key is None or stored_id is None:
+            return None
+        with (
+            nullcontext(session)
+            if session is not None
+            else self._session("read_ticket_citation") as read
+        ):
+            row = get_envelope_row(read, SqlProjectTicketEvent, (*key, stored_id))
+            return _event(row, self._session_ids) if row is not None else None
+
+    def record_prompt_answer(
+        self,
+        project_id: str,
+        ticket_ids: Sequence[str],
+        *,
+        answer_id: str,
+        payload: dict[str, Any],
+        actor: EventActor,
+        authorize: Callable[[Project, Session], set[str]],
+        citation_ticket_id: str | None = None,
+    ) -> list[tuple[Ticket, TicketEvent]]:
+        """Commit all audit destinations together, rechecking evidence under the project lock."""
+        project = _require_id(project_id, "project")
+        ids = sorted({_require_id(value, "ticket") for value in ticket_ids})
+        if not 1 <= len(ids) <= 11:
+            raise TicketStoreError("Prompt answers need bounded ticket destinations")
+        event_id = _require_id(answer_id, "answer")
+        _check_actor(actor, self._session_ids)
+
+        def write(session: Session) -> list[tuple[Ticket, TicketEvent]]:
+            project_row = session.get(
+                SqlProject, (current_workspace_id(), project), with_for_update=True
+            )
+            if project_row is None:
+                raise TicketStoreError("Project not found")
+            linked = authorize(project_entity(project_row), session)
+            if not set(ids).issubset(linked):
+                raise TicketStoreError("Audit ticket is not linked to the target session")
+            citation_ticket = (
+                _require_id(citation_ticket_id, "ticket") if citation_ticket_id else None
+            )
+            if (
+                citation_ticket is not None
+                and session.get(
+                    SqlProjectTicketEvent,
+                    (current_workspace_id(), project, citation_ticket, event_id),
+                )
+                is not None
+            ):
+                raise PromptCitationUsedError("This owner comment already authorizes a prompt")
+            written = []
+            for ticket_id in ids:
+                key = (current_workspace_id(), project, ticket_id)
+                row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
+                if row is None:
+                    raise TicketStoreError("Audit ticket is not linked to the target session")
+                event = _append(
+                    session,
+                    row,
+                    "execution",
+                    payload,
+                    actor,
+                    NOTIFICATION_SKIPPED,
+                    session_ids=self._session_ids,
+                )
+                event.id = event_id
+                written.append((row, event))
+            flush_envelope_rows(session)
+            return [(_ticket(row), _event(event, self._session_ids)) for row, event in written]
+
+        return _sized(
+            lambda: run_write_transaction(self._session_immediate, "record_prompt_answer", write)
+        )
+
+    def linked_prompt_tickets(
+        self,
+        project_id: str,
+        ticket_ids: Sequence[str],
+        session_ids: Sequence[str],
+        *,
+        session: Session | None = None,
+    ) -> set[str]:
+        """Read at most eleven tickets by thirty-two ancestors, locking links at audit commit."""
+        project = _require_id(project_id, "project")
+        tickets = {_require_id(value, "ticket") for value in ticket_ids}
+        if not 1 <= len(tickets) <= 11 or not 1 <= len(session_ids) <= 32:
+            raise TicketStoreError("Prompt evidence exceeds its ticket or ancestry limit")
+        candidates = {
+            _stored_session(self._session_ids, value, "session") for value in session_ids
+        }
+        statement = select(SqlProjectTicketSession.ticket_id).where(
+            SqlProjectTicketSession.workspace_id == current_workspace_id(),
+            SqlProjectTicketSession.project_id == project,
+            SqlProjectTicketSession.ticket_id.in_(tickets),
+            SqlProjectTicketSession.session_id.in_(candidates),
+        )
+        if session is not None:
+            statement = statement.with_for_update()
+        with (
+            nullcontext(session)
+            if session is not None
+            else self._session("select_prompt_ticket_links") as read
+        ):
+            return set(read.scalars(statement))
+
+    def finish_prompt_answer(
+        self, project_id: str, ticket_ids: Sequence[str], answer_id: str, outcome: str
+    ) -> None:
+        """Replace the conservative unknown outcome after a positive delivery receipt."""
+
+        def write(session: Session) -> None:
+            for ticket_id in sorted(set(ticket_ids)):
+                key = self._ticket_key(project_id, ticket_id)
+                if key is None:
+                    continue
+                row = get_envelope_row(
+                    session,
+                    SqlProjectTicketEvent,
+                    (*key, _require_id(answer_id, "answer")),
+                    with_for_update=True,
+                )
+                if row is not None and row.payload.get("type") == "prompt_answer":
+                    row.payload = {**row.payload, "outcome": outcome}
+            flush_envelope_rows(session)
+
+        run_write_transaction(self._session_immediate, "finish_prompt_answer", write)
+
     def append_event(
         self,
         project_id: str,
@@ -3341,7 +3478,12 @@ class SqlAlchemyProjectTicketStore:
         return Page([_ticket_session(row, self._session_ids) for row in page], next_cursor)
 
     def linked_ticket_sessions(
-        self, project_id: str, ticket_id: str, session_ids: Sequence[str]
+        self,
+        project_id: str,
+        ticket_id: str,
+        session_ids: Sequence[str],
+        *,
+        session: Session | None = None,
     ) -> set[str]:
         """Return the linked IDs from a bounded set of candidates, using complete keys."""
         if len(session_ids) > SESSION_PAGE_MAX:
@@ -3350,11 +3492,15 @@ class SqlAlchemyProjectTicketStore:
         if key is None or not session_ids:
             return set()
         ids = {_stored_session(self._session_ids, value, "session") for value in session_ids}
-        with self._session("select_linked_ticket_sessions") as session:
+        with (
+            nullcontext(session)
+            if session is not None
+            else self._session("select_linked_ticket_sessions") as read
+        ):
             return set(
                 map(
                     self._session_ids.to_public,
-                    session.scalars(
+                    read.scalars(
                         select(SqlProjectTicketSession.session_id)
                         .prefix_with(
                             f"/*+ MAX_EXECUTION_TIME({SESSION_LOOKUP_MAX_EXECUTION_MS}) */",

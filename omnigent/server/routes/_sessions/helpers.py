@@ -2375,7 +2375,7 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    events = pending_elicitations.snapshot_for(conv.id)
+    events = pending_elicitations.snapshot_for(conv.id, include_generation=True)
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2397,7 +2397,7 @@ def _pending_elicitation_snapshot_for_session(
         if isinstance(event.get("elicitation_id"), str)
     }
     for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child_id):
+        for event in pending_elicitations.snapshot_for(child_id, include_generation=True):
             elicitation_id = event.get("elicitation_id")
             if isinstance(elicitation_id, str) and elicitation_id in seen:
                 continue
@@ -4230,6 +4230,50 @@ _DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
 def deferred_wake_actor_enforced() -> bool:
     """Whether deferred runner wakes are attributed to the actor responsible for them."""
     return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
+
+
+async def _forward_pending_approval_to_runner(
+    session_id: str,
+    data: dict[str, Any],
+    *,
+    resolved_by: str | None,
+    before_send: Callable[[], str | None] | None = None,
+    deadline_epoch: float | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Send once to a runner endpoint that acknowledges a live waiter, never a legacy event."""
+    if client is None:
+        return "not_delivered"
+    if before_send is not None and (refusal := before_send()) is not None:
+        return refusal
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{data['elicitation_id']}/resolve",
+            json={
+                "result": {k: v for k, v in data.items() if k != "elicitation_id"},
+                "resolved_by": resolved_by,
+                "deadline_epoch": deadline_epoch,
+            },
+            timeout=10.0,
+        )
+        if response.status_code in (404, 405, 501):
+            return "unsupported"
+        if response.status_code in (401, 403, 422):
+            return "not_delivered"
+        if response.status_code == 503:
+            refusal = response.json()
+            if isinstance(refusal, dict) and refusal.get("delivery_refused") is True:
+                return "not_delivered"
+        if response.status_code == 200:
+            receipt = response.json()
+            outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+            if outcome in ("accepted", "stale", "expired", "unsupported", "not_delivered"):
+                return outcome
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return "not_delivered"
+    except (httpx.HTTPError, ConnectionError, ValueError):
+        pass
+    return "delivery_unknown"
 
 
 async def _forward_approval_to_runner(
