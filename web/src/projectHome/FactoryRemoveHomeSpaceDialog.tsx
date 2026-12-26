@@ -28,7 +28,7 @@ export function FactoryRemoveHomeSpaceDialog({
         if (!open && !pending) onClose();
       }}
     >
-      <DialogContent>
+      <DialogContent showCloseButton={!pending}>
         <DialogHeader>
           <DialogTitle>Remove Home space?</DialogTitle>
           <DialogDescription>

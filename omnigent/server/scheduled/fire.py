@@ -104,6 +104,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -117,6 +118,7 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
@@ -1929,6 +1931,12 @@ def _launch_args_approval_skipping_mode(
     launch_args: Sequence[str], *, harness: str | None = None
 ) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) == "genie":
+        # Genie reads its own flag; with none, a session runs with full access.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
@@ -1946,8 +1954,6 @@ def _launch_args_approval_skipping_mode(
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    from omnigent.harness_aliases import canonicalize_harness
-
     # An unresolved harness keeps the conservative policy check.
     if canonicalize_harness(harness) in (
         None,
@@ -1981,8 +1987,17 @@ def launch_args_skip_approval(launch_args: Sequence[str], *, harness: str | None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness) is not None
 
 
+class _Unresolved(Enum):
+    """A harness the caller hasn't resolved; ``None`` is a resolved, unknown one."""
+
+    HARNESS = "unresolved"
+
+
 def session_approval_skipping_mode(
-    conv: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+    conv: Conversation,
+    *,
+    agents_by_id: Mapping[str, Agent] | None = None,
+    harness: str | _Unresolved | None = _Unresolved.HARNESS,
 ) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1990,6 +2005,9 @@ def session_approval_skipping_mode(
     CLI, so it wins over the launch flags it may have replaced. Without a live
     label, check every original argument first, then permission options using
     the equals spelling, then Codex's own reading of its approval policy.
+
+    :param harness: *conv*'s harness when the caller already resolved it, so the
+        session's agent isn't read again.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
@@ -1999,7 +2017,11 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    if harness is _Unresolved.HARNESS:
+        harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    # An unflagged Genie session runs with full access, so its empty args skip approval.
+    if not launch_args and harness != "genie":
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -2085,6 +2107,31 @@ async def continued_session_problem(
     )
 
 
+def continued_session_label_keys() -> tuple[str, ...]:
+    """The labels :func:`check_continued_session` reads, for a bounded session read.
+
+    Keep this in step with that function and its placement check.
+    """
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+    from omnigent.server.routes._sessions.common import (
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+
+    return (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        *MANAGED_REPO_LABEL_KEYS,
+        # Only the code and message decide whether the session's context is full.
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+
+
 def check_continued_session(
     task: ScheduledTask,
     conv: Conversation | None,
@@ -2093,8 +2140,12 @@ def check_continued_session(
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
-    """Check a stored continuation from a worker, shared by firing and manager health."""
+    """Check a stored continuation from a worker, shared by firing and manager health.
+
+    :param hosts_by_id: Prefetched hosts to read instead of *host_store*.
+    """
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
@@ -2127,7 +2178,9 @@ def check_continued_session(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
-    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    problem = continued_session_placement_problem(
+        task, conv, host_store=host_store, hosts_by_id=hosts_by_id
+    )
     if problem is not None:
         return problem
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -2145,7 +2198,11 @@ def check_continued_session(
 
 
 def continued_session_placement_problem(
-    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+    task: ScheduledTask,
+    conv: Conversation,
+    *,
+    host_store: Any | None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
     """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
@@ -2199,11 +2256,14 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    host = (
-        host_store.get_host(conv.host_id)
-        if host_store is not None and conv.host_id is not None
-        else None
-    )
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
+    else:
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and conv.host_id is not None
+            else None
+        )
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
@@ -2660,6 +2720,10 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
+    if task.permission_mode is None and harness == "genie":
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
+        return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:
@@ -3168,7 +3232,16 @@ async def _copy_source_session_for_run(
             raise _CannotLaunchScheduledFire(
                 exc.message, error_code="source_session_incompatible"
             ) from exc
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
     agent_changed = source is not None and source.agent_id != task.agent_id
+    if (
+        source is not None
+        and not agent_changed
+        and source.project_id == project_id
+        and PROJECT_IDENTITY_LABEL_KEY in source.labels
+    ):
+        labels = {**labels, PROJECT_IDENTITY_LABEL_KEY: source.labels[PROJECT_IDENTITY_LABEL_KEY]}
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed
     )

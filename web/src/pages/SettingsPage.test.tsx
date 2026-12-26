@@ -1275,6 +1275,72 @@ describe("SettingsPage", () => {
     );
   });
 
+  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
+    mocks.workspaceSidebarV2 = true;
+    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
+    renderPage("/settings/appearance");
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
+    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+    // A page the session opened from + stays open.
+    expect(readSessionWorkspaceState("opened")).toEqual({
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+
+    // Another window changes the pins: the buttons and the picker follow without a remount.
+    act(() => {
+      localStorage.setItem("omnigent:pinned-workspace-tabs", '["changes","tasks"]');
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    for (const [label, pressed] of [
+      ["Files", "false"],
+      ["Changes", "true"],
+      ["Tasks", "true"],
+    ] as const) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        pressed,
+      );
+    }
+    const picker = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
+    expect(
+      within(picker)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["Changes", "Tasks"]);
+    expect(within(picker).getByRole("radio", { name: "Changes" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    // A reset in another window clears them again.
+    act(() => {
+      localStorage.removeItem("omnigent:pinned-workspace-tabs");
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+  });
+
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
     writeSessionWorkspaceState("file", {
       rightRailTab: "files",

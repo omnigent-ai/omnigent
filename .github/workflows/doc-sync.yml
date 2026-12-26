@@ -34,6 +34,16 @@ on:
         description: "PR number to classify/draft (manual run)."
         required: true
         type: string
+      dry_run:
+        description: "Draft without labeling, commenting or opening a site PR; print the diff instead."
+        required: false
+        default: false
+        type: boolean
+      site_ref:
+        description: "omnigent-site ref to draft against instead of the X.Y-docs branch (for example pull/123/head). Requires dry_run: a live run with site_ref fails."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -63,6 +73,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
+      # site_ref replaces the X.Y-docs checkout, so a live run would push it as
+      # a new X.Y-docs branch or build the bot's docs PR on that ref's commits. Only
+      # dry runs may use it.
+      - name: Check inputs
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SITE_REF: ${{ inputs.site_ref }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ -n "$SITE_REF" ] && [ "$DRY_RUN" != "true" ]; then
+            echo "::error::site_ref can only be used with dry_run: true."
+            exit 1
+          fi
+
       # --- Plan: resolve PR + decide classify-vs-draft-vs-skip from the event ---
       - name: Plan
         id: plan
@@ -244,6 +268,28 @@ jobs:
         # Agents classify or edit external-site prose; repository checks never run.
         run: uv sync --extra all
 
+      # Release flags and whether each is on by default, for the classifier and
+      # the drafter's flag rule. Reads omnigent/server/feature_flags.py from the
+      # trusted default-branch checkout; `follows` is resolved by the module itself.
+      - name: Snapshot release flags
+        if: steps.plan.outputs.proceed == 'true' && steps.creds.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          uv run python - <<'PYEOF'
+          import json, os, pathlib
+          from omnigent.server.feature_flags import FEATURE_DEFINITIONS, resolve_feature_flags
+          flags = resolve_feature_flags({})
+          snapshot = {
+              d.feature.value: {"on_by_default": flags.enabled(d.feature), "description": d.description}
+              for d in FEATURE_DEFINITIONS
+          }
+          out = pathlib.Path(os.environ["GITHUB_WORKSPACE"]) / "_feature_flags.json"
+          out.write_text(json.dumps(snapshot, indent=2, sort_keys=True))
+          off = sorted(k for k, v in snapshot.items() if not v["on_by_default"])
+          pathlib.Path("/tmp/flags_off.txt").write_text(", ".join(off))
+          print(f"::notice::{len(snapshot)} release flags, {len(off)} off by default")
+          PYEOF
+
       - name: Install Claude Code CLI
         if: steps.plan.outputs.proceed == 'true' && steps.creds.outputs.available == 'true'
         uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
@@ -317,6 +363,7 @@ jobs:
                         "If the visible portion is inconclusive, lean toward needs-doc-update.\n" if truncated else "")
           files = "\n".join(f"- {f['path']} (+{f['additions']}/-{f['deletions']})"
                             for f in meta.get("files", [])[:200])
+          flags_off = pathlib.Path("/tmp/flags_off.txt").read_text().strip() or "(none)"
           # Deliberately NOT including the PR title or description: they are
           # free-form, author-controlled prose (a prompt-injection surface) and add
           # little over the code itself. Classify from the actual change — the
@@ -328,6 +375,9 @@ jobs:
           ## Stats
           +{meta['additions']}/-{meta['deletions']} across {meta['changedFiles']} file(s)
           {trunc_note}
+          ## Release flags that are off by default
+          {flags_off}
+
           ## Changed files
           {files if files else '(none reported)'}
 
@@ -393,7 +443,7 @@ jobs:
           echo "::notice::decision draft=$draft label=$label failed=$failed"
 
       - name: Apply label and comment
-        if: steps.decide.outputs.label == 'needs-doc-update' || steps.decide.outputs.label == 'no-doc-update'
+        if: inputs.dry_run != true && (steps.decide.outputs.label == 'needs-doc-update' || steps.decide.outputs.label == 'no-doc-update')
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -425,7 +475,7 @@ jobs:
 
       # Classifier produced no parseable verdict — leave a recovery pointer.
       - name: Note classifier failure
-        if: steps.decide.outputs.failed == 'true'
+        if: inputs.dry_run != true && steps.decide.outputs.failed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -464,9 +514,14 @@ jobs:
         working-directory: omnigent-site
         env:
           DOCS_BRANCH: ${{ steps.docsbranch.outputs.branch }}
+          SITE_REF: ${{ inputs.site_ref }}
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --heads origin "$DOCS_BRANCH" >/dev/null 2>&1; then
+          if [ -n "${SITE_REF:-}" ]; then
+            git fetch --depth=1 origin "$SITE_REF"
+            git checkout -B "$DOCS_BRANCH" FETCH_HEAD
+            echo "::notice::Drafting against ${SITE_REF} (site_ref input)."
+          elif git ls-remote --exit-code --heads origin "$DOCS_BRANCH" >/dev/null 2>&1; then
             git fetch --depth=1 origin "$DOCS_BRANCH"
             git checkout -B "$DOCS_BRANCH" FETCH_HEAD
             echo "::notice::Drafting against existing ${DOCS_BRANCH}."
@@ -475,6 +530,43 @@ jobs:
             echo "::notice::${DOCS_BRANCH} does not exist yet — will be created off the default branch."
           fi
 
+      # Release posts merge to site main, not X.Y-docs, so a post can be on main
+      # while the docs branch was cut before it. Copy main's posts next to the
+      # site checkout (outside it, so they're never committed) and list each
+      # off-by-default flag key that a post on either branch names in backticks.
+      # If main can't be read, the drafter still sees the docs branch's posts.
+      - name: Find announced release flags
+        if: steps.decide.outputs.draft == 'true'
+        run: |
+          set -uo pipefail
+          dest="${GITHUB_WORKSPACE}/_site_main_releases"
+          mkdir -p "$dest"
+          tmp="$(mktemp -d)"
+          if git clone -q --depth=1 --filter=blob:none --sparse \
+                "https://github.com/${SITE_REPO_SLUG}.git" "$tmp/site" \
+              && git -C "$tmp/site" sparse-checkout set app/releases \
+              && [ -d "$tmp/site/app/releases" ]; then
+            cp -R "$tmp/site/app/releases/." "$dest/"
+          else
+            echo "::warning::Couldn't read release posts from site main; using the docs branch's posts only."
+          fi
+          rm -rf "$tmp"
+          python3 - <<'PYEOF'
+          import json, os, pathlib, re
+          ws = pathlib.Path(os.environ["GITHUB_WORKSPACE"])
+          ff = ws / "_feature_flags.json"
+          flags = json.loads(ff.read_text()) if ff.exists() else {}
+          off = {k for k, v in flags.items() if not v["on_by_default"]}
+          found = {}
+          for root in (ws / "_site_main_releases", ws / "omnigent-site" / "app" / "releases"):
+              for post in sorted(root.glob("*/page.mdx")):
+                  for key in set(re.findall(r"`([a-z0-9_]+)`", post.read_text(errors="replace"))) & off:
+                      found.setdefault(key, set()).add(post.parent.name)
+          lines = [f"{k}\t{', '.join(sorted(v))}" for k, v in sorted(found.items())]
+          (ws / "_announced_flags.txt").write_text("".join(l + "\n" for l in lines))
+          print(f"::notice::Off-by-default flags named in a release post ({len(found)}): {', '.join(sorted(found)) or 'none'}")
+          PYEOF
+
       - name: Build drafter prompt
         if: steps.decide.outputs.draft == 'true'
         env:
@@ -482,7 +574,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -u <<'PYEOF'
-          import os, pathlib
+          import os, pathlib, runpy
           ws = os.environ["GITHUB_WORKSPACE"]
           truncated = pathlib.Path("/tmp/diff_truncated").read_text().strip() == "true"
           trunc_note = ("\n> NOTE: the diff was truncated at 512 KB — document only what the visible "
@@ -492,10 +584,19 @@ jobs:
           # split mid-codepoint can't leave a tail sys_os_read chokes on.
           diff = pathlib.Path("/tmp/pr_diff.txt").read_text(encoding="utf-8", errors="replace")
           (pathlib.Path(ws) / "_pr_diff.txt").write_text(diff, encoding="utf-8")
+          # Internal names the public docs never use: the repository's own reference
+          # policy list, written to a file so this workflow and the prompt don't
+          # repeat the names.
+          names = runpy.run_path(f"{ws}/dev/lint/lint_reference_policy.py")["PROHIBITED_NAMES"]
+          (pathlib.Path(ws) / "_internal_names.txt").write_text("".join(n + "\n" for n in sorted(names)))
           # No PR title/description by design — author-controlled prose / injection surface.
           prompt = f"""SITE_REPO={ws}/omnigent-site
           PR_NUMBER={os.environ['PR_NUMBER']}
           DIFF_FILE=./_pr_diff.txt
+          FLAGS_FILE=./_feature_flags.json
+          ANNOUNCED_FILE=./_announced_flags.txt
+          MAIN_RELEASES_DIR=./_site_main_releases
+          INTERNAL_NAMES_FILE=./_internal_names.txt
 
           Read DIFF_FILE first — it holds the merged PR's full diff and is your only
           source of truth (there is no PR title or description, by design). Then
@@ -562,11 +663,37 @@ jobs:
             fi
           fi
 
+      # The public docs never use the internal names in the repository's
+      # reference policy (dev/lint/lint_reference_policy.py). The drafter's
+      # prompt says so too; this catches a draft that uses one anyway, before
+      # anything is pushed. Names only: the policy's host rule would flag the
+      # docs' example workspace URLs.
+      - name: Keep internal names out of drafted docs
+        if: steps.sitechanges.outputs.changed == 'true'
+        working-directory: omnigent-site
+        run: |
+          set -euo pipefail
+          { git diff HEAD -U0 | grep '^+' | grep -v '^+++' || true
+            git ls-files --others --exclude-standard -z | xargs -0 cat 2>/dev/null || true
+          } > /tmp/drafted_added.txt
+          python3 - <<'PYEOF'
+          import os, re, runpy, sys
+          ws = os.environ["GITHUB_WORKSPACE"]
+          names = runpy.run_path(f"{ws}/dev/lint/lint_reference_policy.py")["PROHIBITED_NAMES"]
+          rx = re.compile(r"\b(?:" + "|".join(map(re.escape, sorted(names))) + r")\b", re.IGNORECASE)
+          text = open("/tmp/drafted_added.txt", encoding="utf-8", errors="replace").read()
+          found = [line for line in text.splitlines() if rx.search(line)]
+          if found:
+              print("\n".join(found[:20]))
+              print("::error::Drafted docs use an internal name from the reference policy; not opening a PR.")
+              sys.exit(1)
+          PYEOF
+
       # Mint the omnigent-site write-token ONLY now — after the drafter has run and
       # produced changes. It never coexists with the (PR-influenced) drafter.
       - name: Mint omnigent-site App token
         id: site-token
-        if: steps.sitechanges.outputs.changed == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
+        if: inputs.dry_run != true && steps.sitechanges.outputs.changed == 'true' && vars.OMNIGENT_BOT_APP_ID != ''
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510  # v3.3.0
         with:
           app-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
@@ -585,7 +712,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -u <<'PYEOF'
-          import os, re, pathlib
+          import os, re, pathlib, subprocess
           site = os.environ["SITE_REPO_SLUG"]; code = os.environ["CODE_REPO"]
           author = os.environ.get("AUTHOR", ""); merger = os.environ.get("MERGER", "")
           pr = os.environ["PR_NUMBER"]
@@ -627,11 +754,17 @@ jobs:
           # durable ping — it reaches concealed org members too.
           mention = f" · {role} @{reviewer}" if reviewer else ""
 
+          # Nav and redirect edits change the IA, so reviewers see them verbatim.
+          nav = subprocess.run(
+              ["git", "-C", "omnigent-site", "diff", "--", "lib/docs-navigation.js", "next.config.mjs",
+               "lib/section-redirects.js"],
+              capture_output=True, text=True).stdout.strip()
+          nav_block = f"\n### Sidebar and redirect changes\n\n```diff\n{nav}\n```\n" if nav else ""
           body = f"""<!-- doc-sync -->
           Documentation update for **{code}#{pr}** — {title}
 
           {summary}
-
+          {nav_block}
           ---
           Source PR: {code}#{pr}{mention}
           <sub>Drafted automatically by the doc-sync workflow. Review for accuracy before merging.</sub>
@@ -700,6 +833,23 @@ jobs:
             fi
           fi
 
+          # A redraft is built on $DOCS_BRANCH. If the open PR for this branch now
+          # has another base (docs-leftovers.yml moves PRs off published X.Y-docs
+          # branches to main), pushing would add that branch's unpublished commits
+          # to the PR. Fails closed: if the PR's base can't be read, skip.
+          if ! OPEN_BASE="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open \
+              --json baseRefName --jq '.[0].baseRefName // empty')"; then
+            echo "::warning::Could not read the open site PR for $BRANCH — skipping (fail-closed)."
+            exit 0
+          fi
+          if [ -n "$OPEN_BASE" ] && [ "$OPEN_BASE" != "$DOCS_BRANCH" ]; then
+            echo "::warning::The open site PR for $BRANCH targets '$OPEN_BASE', not $DOCS_BRANCH — skipping the redraft."
+            SITE_PR="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+            [ -n "$SITE_PR" ] && gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
+              --body "doc-sync skipped the redraft for ${CODE_REPO}#${PR_NUMBER}: this PR targets \`${OPEN_BASE}\`, not \`${DOCS_BRANCH}\`. Close this PR to let doc-sync open a new one against \`${DOCS_BRANCH}\`." || true
+            exit 0
+          fi
+
           git checkout -B "$BRANCH"
           git add -A
           git commit -m "$PR_TITLE"
@@ -751,12 +901,69 @@ jobs:
           fi
 
       - name: Note draft skipped (no site token)
-        if: steps.sitechanges.outputs.changed == 'true' && steps.site-token.outputs.token == ''
+        if: inputs.dry_run != true && steps.sitechanges.outputs.changed == 'true' && steps.site-token.outputs.token == ''
         run: |
           echo "::warning::Doc edits were drafted but the omnigent-site App token could not be minted"
           echo "(OMNIGENT_BOT_APP_ID/KEY missing, or the omnigent-ci App lost access to omnigent-site). The PR was not opened."
           echo "### Doc-sync: drafted but not pushed" >> "$GITHUB_STEP_SUMMARY"
           { echo '```diff'; (cd omnigent-site && git --no-pager diff); echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+
+      # The drafter left an off-by-default, unannounced feature undocumented (the
+      # release-flag rule), possibly alongside other docs it did write. Label the
+      # source PR so it's found when the feature ships.
+      - name: Note release-flag skip
+        if: inputs.dry_run != true && steps.decide.outputs.draft == 'true'
+        env:
+          SITE_CHANGED: ${{ steps.sitechanges.outputs.changed }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.plan.outputs.pr }}
+        run: |
+          set -euo pipefail
+          keys="$(grep -oE '^DOC_SKIPPED_FLAG:[[:space:]]*[a-z0-9_]+' /tmp/draft_out.txt | sed -E 's/^DOC_SKIPPED_FLAG:[[:space:]]*//' | sort -u | paste -sd, - || true)"
+          [ -n "$keys" ] || exit 0
+          gh label create docs-on-flag --repo "$REPO" --color FBCA04 \
+            --description "User-facing, but behind an off-by-default flag that no release post announces yet" 2>/dev/null || true
+          gh pr edit "$PR_NUMBER" --repo "$REPO" --add-label docs-on-flag
+          IFS=, read -ra flag_keys <<< "$keys"
+          formatted=""
+          for k in "${flag_keys[@]}"; do formatted+="${formatted:+, }\`$k\`"; done
+          if [ "${#flag_keys[@]}" -eq 1 ]; then
+            flags_text="the release flag $formatted, which is off by default and no release post announces it"
+          else
+            flags_text="the release flags $formatted, which are off by default and no release post announces them"
+          fi
+          if [ "${SITE_CHANGED:-false}" = "true" ]; then
+            held="part of this change is behind $flags_text, so that part has no public docs yet."
+          else
+            held="this change is behind $flags_text, so it has no public docs yet."
+          fi
+          {
+            echo "<!-- doc-sync -->"
+            echo "**Docs held back:** $held"
+            echo
+            echo "The \`docs-on-flag\` label marks this PR so its docs get written when the flag turns on by default or a release post announces the feature."
+          } > /tmp/flag_comment.md
+          gh pr comment "$PR_NUMBER" --repo "$REPO" --body-file /tmp/flag_comment.md
+
+      - name: Report dry run
+        if: inputs.dry_run == true && steps.decide.outputs.draft == 'true'
+        working-directory: omnigent-site
+        env:
+          PR_NUMBER: ${{ steps.plan.outputs.pr }}
+        run: |
+          set -euo pipefail
+          git add -A
+          git --no-pager diff --cached --stat
+          git --no-pager diff --cached > /tmp/dry_run.diff
+          {
+            echo "### Doc-sync dry run for #${PR_NUMBER}"
+            echo
+            echo '```'
+            git --no-pager diff --cached --stat
+            echo '```'
+            grep -E '^DOC_SKIPPED_FLAG:' /tmp/draft_out.txt || true
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # ::add-mask:: redacts rendered logs, not artifact files — scrub the key from
       # the artifacts (incl. the otherwise-unscanned stderr logs) before upload.
@@ -771,7 +978,8 @@ jobs:
           import os, pathlib
           key = os.environ.get("LLM_API_KEY", "")
           for f in ["classify-stderr.log", "draft-stderr.log",
-                    "/tmp/classify_out.txt", "/tmp/draft_out.txt", "/tmp/site_pr_body.md"]:
+                    "/tmp/classify_out.txt", "/tmp/draft_out.txt", "/tmp/site_pr_body.md",
+                    "/tmp/dry_run.diff"]:
               p = pathlib.Path(f)
               if not p.is_file() or not key:
                   continue
@@ -793,5 +1001,6 @@ jobs:
             /tmp/classify_out.txt
             /tmp/draft_out.txt
             /tmp/site_pr_body.md
+            /tmp/dry_run.diff
           retention-days: 7
           if-no-files-found: ignore

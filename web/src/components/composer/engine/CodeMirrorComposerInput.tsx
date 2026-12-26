@@ -50,6 +50,11 @@ import {
 } from "@/lib/replyDraftDocument";
 import { cn } from "@/lib/utils";
 import { useComposerPresentation } from "@/shell/composerPresentation";
+import {
+  REMOVE_QUOTE_BUTTON_CLASS,
+  REPLY_QUOTE_CARD_CLASS,
+  REPLY_QUOTE_TEXT_CLASS,
+} from "@/components/composer/replyQuoteCard";
 
 import type {
   ComposerEditorSurface,
@@ -278,12 +283,13 @@ class QuoteCardWidget extends WidgetType {
 
   override toDOM(view: EditorView): HTMLElement {
     const row = document.createElement("div");
-    row.className = "flex w-full min-w-0 max-w-full select-none items-start gap-2 py-1.5";
+    row.className = "w-full min-w-0 max-w-full select-none py-1.5";
     row.setAttribute("data-testid", "composer-reply-quote");
-    const card = document.createElement("blockquote");
-    card.className =
-      "min-w-0 max-w-full flex-1 overflow-hidden bg-muted/40 rounded-md border-l-2 border-l-primary/60 px-2 py-1.5 text-sm text-muted-foreground";
-    card.title = this.text;
+    const card = document.createElement("div");
+    card.className = REPLY_QUOTE_CARD_CLASS;
+    const quote = document.createElement("blockquote");
+    quote.className = REPLY_QUOTE_TEXT_CLASS;
+    quote.title = this.text;
     const preview = document.createElement("span");
     preview.className = "block min-w-0 truncate";
     preview.setAttribute("aria-hidden", "true");
@@ -294,11 +300,10 @@ class QuoteCardWidget extends WidgetType {
     const full = document.createElement("span");
     full.className = "sr-only";
     full.textContent = this.text;
-    card.append(preview, full);
+    quote.append(preview, full);
     const remove = document.createElement("button");
     remove.type = "button";
-    remove.className =
-      "mt-0.5 shrink-0 rounded-full text-muted-foreground hover:text-foreground disabled:opacity-60";
+    remove.className = REMOVE_QUOTE_BUTTON_CLASS;
     remove.setAttribute("aria-label", "Remove quote");
     remove.disabled = this.readOnly;
     remove.innerHTML = REMOVE_QUOTE_ICON;
@@ -320,7 +325,8 @@ class QuoteCardWidget extends WidgetType {
       view.dispatch({ selection: { anchor: Math.min(line.to + 1, view.state.doc.length) } });
       view.focus();
     });
-    row.append(card, remove);
+    card.append(quote, remove);
+    row.append(card);
     return row;
   }
 }

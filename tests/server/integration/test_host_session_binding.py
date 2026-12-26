@@ -1608,6 +1608,7 @@ async def test_factory_move_resolves_provider_before_profile_admission(
     assert env.catalog.get_session_snapshot(session_id) is None
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 async def test_scheduled_launch_after_move_records_its_own_failure(
     managed_session_env: ManagedSessionEnv, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
@@ -4554,11 +4555,17 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
     assert calls == ["wake islo"]
 
 
+@pytest.mark.parametrize("tunnel_found", [True, False], ids=["tunnel-found", "no-tunnel"])
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    tunnel_found: bool,
 ) -> None:
-    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica."""
+    """A paused Islo host wakes stale tunnels and signals re-address when online cross-replica.
+
+    A wake no request started keeps the forced resume only when it found this replica's tunnel
+    to the host, whose heartbeats can keep the row online.
+    """
     from omnigent.server.routes import sessions as sessions_module
 
     host_store = HostStore(db_uri)
@@ -4604,17 +4611,20 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     runner_deregistered: list[tuple[str, bool]] = []
     fresh_host_conn = SimpleNamespace(last_frame_at=time.time())
     fresh_runner_session = object()
-    host_registry_state: dict[str, object | None] = {"conn": fresh_host_conn}
+    host_registry_state: dict[str, object | None] = {
+        "conn": fresh_host_conn if tunnel_found else None
+    }
 
     def _finish_wake(**kwargs: object) -> None:
-        del kwargs
-        calls.append("wake")
+        calls.append(f"wake skip_if_running={kwargs['skip_if_running']}")
         tracker.begin(conv.id)
         tracker.finish(conv.id)
 
-    def _deregister_host(host_id: str) -> None:
+    def _deregister_host(host_id: str) -> bool:
         host_deregistered.append(host_id)
+        removed = host_registry_state["conn"] is not None
         host_registry_state["conn"] = None
+        return removed
 
     monkeypatch.setattr(sessions_module, "_kick_managed_wake", _finish_wake)
     app_state = SimpleNamespace(
@@ -4642,7 +4652,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             conversation_store=conv_store,
         )
     assert exc.value.code == ErrorCode.WRONG_REPLICA
-    assert calls == ["wake"]
+    assert calls == [f"wake skip_if_running={not tunnel_found}"]
     assert host_deregistered == ["055e31f38d07908f171ebad4ff5cbe9c"]
     # A stale tunnel is torn down, not handed off: its turns stay reconcilable here.
     assert runner_deregistered == [("runner_stale_tunnel", False)]
@@ -4754,7 +4764,10 @@ async def test_resumable_managed_wake_waits_out_the_host_tunnels_ping_gap(
     for tick_s in ticks_s:
         window.next_tick(interval_s(tick_s))
     conn.ping_gap_s = window.gap_s
-    conn.last_frame_at = time.time() - silent_s
+    # Keep the silence boundary independent of database and scheduling delays.
+    current_time = time.time()
+    monkeypatch.setattr(time, "time", lambda: current_time)
+    conn.last_frame_at = current_time - silent_s
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=config,
