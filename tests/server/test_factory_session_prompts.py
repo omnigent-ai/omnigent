@@ -436,7 +436,9 @@ async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state
 
 
 @asynccontextmanager
-async def _tunnel(client, headers, *, lose_receipt=False, network_fault=None):
+async def _tunnel(
+    client, headers, *, lose_receipt=False, network_fault=None, network_restored=None
+):
     app = client._transport.app
     runner_id = app.state.factory.conversation_store.get_conversation(
         headers[ORCHESTRATION_SOURCE_HEADER]
@@ -456,7 +458,9 @@ async def _tunnel(client, headers, *, lose_receipt=False, network_fault=None):
     if network_fault == "connect-error":
 
         async def unreachable(request):
-            if request.url.path.endswith("/resolve"):
+            if request.url.path.endswith("/resolve") and not (
+                network_restored is not None and network_restored.is_set()
+            ):
                 raise httpx.ConnectError("Connection failed before sending", request=request)
             return await httpx.ASGITransport(app=runner).handle_async_request(request)
 
@@ -1101,3 +1105,162 @@ async def test_plane_admission_errors_are_definite(client_for, db_uri, fault):  
         json={"action": "decline"},
     )
     assert response.status_code == 202 and (await future).action == "decline"
+
+
+async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, request):  # noqa: F811
+    """A role without router authority cannot distinguish a remote target's transport state."""
+    board = await _board(client_for, db_uri)
+    target_client = client_for("factory")
+    child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
+    child_id = child[ORCHESTRATION_SOURCE_HEADER]
+    ready = asyncio.Event()
+    eid = "elicit_" + uuid.uuid4().hex
+
+    async def published():
+        session_stream.publish(
+            child_id,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": eid,
+                "params": QUESTION,
+            },
+        )
+        ready.set()
+
+    wait = asyncio.create_task(
+        pending_approvals.wait_for_user_verdict(
+            elicitation_id=eid,
+            conversation_id=child_id,
+            publish_event=session_stream.publish,
+            on_registered=published,
+        )
+    )
+    await ready.wait()
+    args = {
+        "session_id": child_id,
+        "elicitation_id": eid,
+        "ticket_ids": [board.ticket],
+        "generation": pending_elicitations.snapshot_for(child_id, include_generation=True)[0][
+            "generation"
+        ],
+    }
+    board.lead = board.worker
+    try:
+        async with _tunnel(target_client, child):
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                error, result = await _answer(board, args, "accept", content={"value": "chosen"})
+            selects = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
+            writes = sum(map(is_write_statement, statements))
+            request.node.user_properties.extend(
+                [
+                    ("sql_select", selects),
+                    ("sql_write", writes),
+                    ("sql_control", len(statements) - selects - writes),
+                ]
+            )
+            assert all(
+                actual <= ceiling
+                for actual, ceiling in zip(
+                    (selects, writes, len(statements) - selects - writes), (20, 0, 24), strict=True
+                )
+            )
+            assert error and "Only the project's router" in result, result
+            assert not wait.done()
+    finally:
+        wait.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await wait
+
+
+@pytest.mark.parametrize("outcome", ["not_delivered", "accepted", "delivery_unknown"])
+async def test_citation_retry_after_delivery(client_for, db_uri, outcome):  # noqa: F811
+    """Definite failures release owner consent; accepted and uncertain sends consume it."""
+    board = await _board(client_for, db_uri)
+    waits, prompts = [], []
+    restored = asyncio.Event()
+
+    def runner_events(session_id, event):
+        if outcome != "delivery_unknown" or event.get("type") != "response.elicitation_resolved":
+            session_stream.publish(session_id, event)
+
+    for _ in range(2):
+        ready = asyncio.Event()
+        eid = "elicit_" + uuid.uuid4().hex
+
+        async def published(eid=eid, ready=ready):
+            session_stream.publish(
+                board.target,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": eid,
+                    "params": PERMISSION,
+                },
+            )
+            ready.set()
+
+        waits.append(
+            asyncio.create_task(
+                pending_approvals.wait_for_user_verdict(
+                    elicitation_id=eid,
+                    conversation_id=board.target,
+                    publish_event=runner_events,
+                    on_registered=published,
+                )
+            )
+        )
+        await ready.wait()
+        prompts.append(
+            {
+                "session_id": board.target,
+                "elicitation_id": eid,
+                "generation": next(
+                    p["generation"]
+                    for p in pending_elicitations.snapshot_for(
+                        board.target, include_generation=True
+                    )
+                    if p["elicitation_id"] == eid
+                ),
+                "ticket_ids": [board.ticket],
+            }
+        )
+    citation = await _citation(board)
+    try:
+        async with _tunnel(
+            board.client,
+            board.worker,
+            network_fault="connect-error" if outcome == "not_delivered" else None,
+            network_restored=restored,
+            lose_receipt=outcome == "delivery_unknown",
+        ):
+            error, result = await _answer(board, prompts[0], "accept", citation=citation)
+            assert not error and result == {"outcome": outcome}, result
+            if outcome == "not_delivered":
+                assert not waits[0].done()
+                restored.set()
+                error, result = await _answer(board, prompts[0], "accept", citation=citation)
+                assert not error and result == {"outcome": "accepted"}, result
+            assert (await asyncio.wait_for(waits[0], timeout=10)).approved
+            error, result = await _answer(board, prompts[1], "accept", citation=citation)
+            assert not error and result == {
+                "outcome": "refused",
+                "reason_code": "citation_reused",
+            }, result
+            assert not waits[1].done()
+            events = board.app.state.factory.tickets.list_events(board.project, board.ticket)
+            audits = [
+                event for event in events.items if event.payload.get("type") == "prompt_answer"
+            ]
+            assert [event.payload["outcome"] for event in audits] == (
+                ["not_delivered", "accepted"] if outcome == "not_delivered" else [outcome]
+            )
+            assert len({event.id for event in audits}) == len(audits)
+            public = await board.client.get(
+                f"/v1/projects/{board.project}/tickets/{board.ticket}/events", headers=HEADERS
+            )
+            assert public.status_code == 200, public.text
+            assert "prompt_answer_reservation" not in public.text
+    finally:
+        for wait in waits:
+            wait.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await wait

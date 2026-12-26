@@ -126,6 +126,8 @@ LABEL_ROUTINE_PAYLOAD_KEY = "label_routine"
 TICKET_OWNER_PAYLOAD_KEY = "ticket_owner_id"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
+# The citation's first audit row points directly to its latest retry reservation.
+PROMPT_ANSWER_RESERVATION_PAYLOAD_KEY = "prompt_answer_reservation"
 BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
@@ -384,11 +386,17 @@ class TicketEvent:
 
 
 def public_event_payload(event: TicketEvent) -> dict[str, Any]:
-    """An activity payload without the notification worker's private metadata."""
+    """An activity payload without private store and notification metadata."""
     return {
         key: value
         for key, value in event.payload.items()
-        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY, ACTOR_LEVEL_CAP_PAYLOAD_KEY)
+        if key
+        not in (
+            HANDOFF_PAYLOAD_KEY,
+            BATCH_PAYLOAD_KEY,
+            ACTOR_LEVEL_CAP_PAYLOAD_KEY,
+            PROMPT_ANSWER_RESERVATION_PAYLOAD_KEY,
+        )
     }
 
 
@@ -2117,6 +2125,7 @@ class SqlAlchemyProjectTicketStore:
         _check_actor(actor, self._session_ids)
 
         def write(session: Session) -> list[tuple[Ticket, TicketEvent]]:
+            attempt_id = event_id
             project_row = session.get(
                 SqlProject, (current_workspace_id(), project), with_for_update=True
             )
@@ -2128,15 +2137,43 @@ class SqlAlchemyProjectTicketStore:
             citation_ticket = (
                 _require_id(citation_ticket_id, "ticket") if citation_ticket_id else None
             )
-            if (
-                citation_ticket is not None
-                and session.get(
+            if citation_ticket is not None:
+                key = (current_workspace_id(), project, citation_ticket)
+                reservation = get_envelope_row(
+                    session,
                     SqlProjectTicketEvent,
-                    (current_workspace_id(), project, citation_ticket, event_id),
+                    (*key, event_id),
+                    with_for_update=True,
                 )
-                is not None
-            ):
-                raise PromptCitationUsedError("This owner comment already authorizes a prompt")
+                if reservation is not None:
+                    previous = reservation
+                    latest = reservation.payload.get(PROMPT_ANSWER_RESERVATION_PAYLOAD_KEY)
+                    if latest is not None:
+                        previous = (
+                            get_envelope_row(
+                                session,
+                                SqlProjectTicketEvent,
+                                (*key, _require_id(latest, "answer")),
+                                with_for_update=True,
+                            )
+                            if isinstance(latest, str)
+                            else None
+                        )
+                    if (
+                        previous is None
+                        or previous.payload.get("type") != "prompt_answer"
+                        or previous.payload.get("outcome")
+                        not in {"not_delivered", "unsupported", "stale", "expired", "refused"}
+                    ):
+                        raise PromptCitationUsedError(
+                            "This owner comment already authorizes a prompt"
+                        )
+                    # Keep every attempt's audit history; serialize retries on the anchor.
+                    attempt_id = uuid.uuid4().hex
+                    reservation.payload = {
+                        **reservation.payload,
+                        PROMPT_ANSWER_RESERVATION_PAYLOAD_KEY: attempt_id,
+                    }
             written = []
             for ticket_id in ids:
                 key = (current_workspace_id(), project, ticket_id)
@@ -2152,7 +2189,7 @@ class SqlAlchemyProjectTicketStore:
                     NOTIFICATION_SKIPPED,
                     session_ids=self._session_ids,
                 )
-                event.id = event_id
+                event.id = attempt_id
                 written.append((row, event))
             flush_envelope_rows(session)
             return [(_ticket(row), _event(event, self._session_ids)) for row, event in written]
