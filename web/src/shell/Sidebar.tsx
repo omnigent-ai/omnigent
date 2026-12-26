@@ -2331,6 +2331,7 @@ function ProjectFolder({
   windowConversations,
   archived,
   activeConversationId,
+  activeRootSessionId,
   expanded,
   active,
   homeActive,
@@ -2392,6 +2393,9 @@ function ProjectFolder({
   /** The active conversation's resolved top-level root id (see
       ConversationSection) — forwarded to the folder's section for row highlight. */
   activeConversationId: string | null;
+  /** The routed session's root, listed here even when archived, as the flat list
+      does; shared folders omit it and list only live sessions. */
+  activeRootSessionId?: string | null;
   expanded: boolean;
   /** Whether the new-session composer is currently scoped to this project. */
   active: boolean;
@@ -2472,15 +2476,16 @@ function ProjectFolder({
   );
   const visibleRows = shared ? sharedRows.sessions : ownedRows;
   const conversations = useMemo(() => {
-    // Pins take precedence over live folders.
+    // Pins take precedence over live folders. An archived open session stays in
+    // its live folder, as the flat list keeps it.
     return orderSessionFamilies(
       sortConversations(
         visibleRows.filter(
           (c) =>
-            (c.archived === true) === archived &&
+            ((c.archived === true) === archived || (!archived && c.id === activeRootSessionId)) &&
             (shared ||
               sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns)) &&
-            (archived || !isSessionPinned(c, pinnedSet)),
+            (c.archived === true || !isSessionPinned(c, pinnedSet)),
         ),
         activeOverride,
         frozenSortKeys,
@@ -2496,6 +2501,7 @@ function ProjectFolder({
     sortBy,
     customOrder,
     archived,
+    activeRootSessionId,
     projectId,
     name,
     viewerId,
@@ -3576,7 +3582,7 @@ function ConversationList({
   const loadedSections = useMemo(() => {
     const notArchived = allWithPinned.filter((c) => c.archived !== true);
     // An archived open session lists on the live views too, wherever its row
-    // came from; Pinned and project folders keep showing only live sessions.
+    // came from, including its project folder; Pinned keeps showing only live sessions.
     const listed = allWithPinned.filter((c) => c.archived !== true || c.id === activeRootSessionId);
     // The filter picks the slice; the Pinned / Projects / Sessions structure is
     // then built from it, so every filter reuses the same layout.
@@ -3613,13 +3619,13 @@ function ConversationList({
     );
     const pinnedIdSet = new Set(pinned.map((c) => c.id));
 
-    // Folders use live members on All / My and archives on Archived. Filing is
+    // Folders use listed members on All / My and archives on Archived. Filing is
     // owner-only, so Shared and grouped views omit folders; pins precede them.
     // My sessions' own rows hold no shared runs, so they come from the loaded rows.
     const folderCandidates =
       activeTab === "archived"
         ? tabScoped
-        : dedupeConversationsById([...notArchived, ...mineSharedRuns]);
+        : dedupeConversationsById([...listed, ...mineSharedRuns]);
     const sharedRunsToFile =
       includeSharedRuns &&
       folderCandidates.some((c) => isSharedAutomationRun(c, viewerId) && !pinnedIdSet.has(c.id));
@@ -5091,6 +5097,7 @@ function ConversationList({
                               windowConversations={group.conversations}
                               archived={activeTab === "archived"}
                               activeConversationId={displayedActiveId}
+                              activeRootSessionId={activeRootSessionId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
                               homeActive={projectHomeRowActive(group)}
