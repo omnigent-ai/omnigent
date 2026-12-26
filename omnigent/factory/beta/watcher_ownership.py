@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Iterable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import LargeBinary, and_, select, tuple_, type_coerce
 from sqlalchemy.exc import SQLAlchemyError
@@ -26,11 +26,17 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     document_provider,
     managed_run_problem,
-    managed_task_message,
     unverified_watchers,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
+from omnigent.server.routes.scheduled_task_permissions import (
+    owned_by_stored_owner,
+    scheduled_task_owner_id,
+)
+
+if TYPE_CHECKING:
+    from omnigent.entities import ScheduledTask
 
 _logger = logging.getLogger(__name__)
 
@@ -45,11 +51,11 @@ OWNERSHIP_READ_ERRORS = (
 
 
 def management_documents(
-    session: Session, tasks: Iterable[tuple[str, str]]
+    session: Session, tasks: Iterable[ScheduledTask]
 ) -> dict[WatcherTarget, dict[str, Any] | None]:
     """Resolve exact document keys in bounded batches, including displaced watchers."""
-    marked = [(task_id, target) for task_id, prompt in tasks if (target := watcher_target(prompt))]
-    targets = list(dict.fromkeys(target for _, target in marked))
+    marked = [target for task in tasks if (target := watcher_target(task.prompt))]
+    targets = list(dict.fromkeys(marked))
     documents = {}
     for offset in range(0, len(targets), 100):
         keys = [
@@ -98,7 +104,7 @@ def management_documents(
 
 def managed_tasks(
     session: Session,
-    tasks: Iterable[tuple[str, str]],
+    tasks: Iterable[ScheduledTask],
     *,
     documents: dict[WatcherTarget, dict[str, Any] | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
@@ -106,10 +112,10 @@ def managed_tasks(
     tasks = list(tasks)
     if documents is None:
         documents = management_documents(session, tasks)
-    marked = [(task_id, target) for task_id, prompt in tasks if (target := watcher_target(prompt))]
     result: dict[str, dict[str, Any]] = {}
-    for task_id, target in marked:
-        if target not in documents:
+    for task in tasks:
+        task_id, target = task.id, watcher_target(task.prompt)
+        if target is None or target not in documents:
             continue
         payload = documents[target]
         try:
@@ -133,7 +139,11 @@ def managed_tasks(
         if watcher is None:
             continue
         provider = document_provider(target.kind, payload)
-        if provider is None:
+        # A watcher runs as its connection's account. Only stored owners are compared here;
+        # account generations are checked where the task is read or changed.
+        if provider is None or not owned_by_stored_owner(
+            task, scheduled_task_owner_id(provider.owner(payload))
+        ):
             continue
         result[task_id] = {
             "kind": target.kind,
@@ -150,11 +160,10 @@ def managed_tasks(
 
 def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:
     """Resolve response metadata after the deployment and owner gates pass."""
-    marked = [(task.id, task.prompt) for task in tasks]
     try:
         with factory.beta._session("resolve_managed_automations") as session:
-            documents = management_documents(session, marked)
-            ownerships = managed_tasks(session, marked, documents=documents)
+            documents = management_documents(session, tasks)
+            ownerships = managed_tasks(session, tasks, documents=documents)
         project_ids = list({target.project_id for target in documents})
         projects = {}
         for offset in range(0, len(project_ids), 500):
@@ -162,11 +171,6 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
     except OWNERSHIP_READ_ERRORS:
         _logger.warning("Could not resolve Factory-managed automation metadata")
         return unverified_watchers(tasks)
-    from omnigent.server.routes.scheduled_task_permissions import (
-        owns_scheduled_task,
-        scheduled_task_owner_id,
-    )
-
     for task in tasks:
         ownership = ownerships.get(task.id)
         if ownership is None or ownership["kind"] == UNVERIFIED:
@@ -174,15 +178,8 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
         target = watcher_target(task.prompt)
         assert target is not None
         project = projects.get(ownership["project_id"])
-        problem = None
         opted_in = project is not None and factory_enabled(project.config)
-        if ownership["kind"] == "connection_rule":
-            problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
-        elif project is not None and owns_scheduled_task(
-            task, scheduled_task_owner_id(project.user_id)
-        ):
-            problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
-            if factory.slack_manager_mutation_problem is None or not factory.beta_ready():
-                problem = managed_task_message(ownership["provider"])
-        ownership["run_blocked_reason"] = problem
+        ownership["run_blocked_reason"] = managed_run_problem(
+            ownership, documents.get(target), task.id, opted_in
+        )
     return ownerships

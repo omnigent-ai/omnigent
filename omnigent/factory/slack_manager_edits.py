@@ -65,10 +65,10 @@ def manager_mutation_guard(
                 raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT)
             try:
                 with runtime.beta._session("resolve_managed_automation") as session:
-                    documents = management_documents(session, [(current.id, current.prompt)])
-                    ownership = managed_tasks(
-                        session, [(current.id, current.prompt)], documents=documents
-                    ).get(current.id)
+                    documents = management_documents(session, [current])
+                    ownership = managed_tasks(session, [current], documents=documents).get(
+                        current.id
+                    )
             except OWNERSHIP_READ_ERRORS as error:
                 raise OmnigentError(managed_task_message(None), code=ErrorCode.CONFLICT) from error
             payload = documents.get(marker)

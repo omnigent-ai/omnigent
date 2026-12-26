@@ -44,7 +44,7 @@ from omnigent.factory.managed_tasks import (
 )
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_manager_edits import manager_mutation_guard
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
     UpdateScheduledTaskRequest,
@@ -124,7 +124,9 @@ def _owned(
         )
         target = {"projectId": project, "bindingId": connection_id}
     else:
-        rule = _rule(project, task, provider, watcher)
+        # The watcher runs as the rule's account; its creator may be someone else.
+        account = ConnectionAccountRef("example", task.user_id or RESERVED_USER_LOCAL)
+        rule = replace(_rule(project, task, provider, watcher), account_ref=account)
         assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
         connection_id = rule.id
         target = {"projectId": project, "ruleId": rule.id}

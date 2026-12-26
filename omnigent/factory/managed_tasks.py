@@ -156,7 +156,7 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
 
 
 def management_documents(
-    session: Session, tasks: Iterable[tuple[str, str]]
+    session: Session, tasks: Iterable[Any]
 ) -> dict[WatcherTarget, dict[str, Any] | None]:
     """Read watcher documents only when a caller has passed the Factory gate."""
     from omnigent.factory.beta.watcher_ownership import management_documents as read_documents
@@ -166,7 +166,7 @@ def management_documents(
 
 def managed_tasks(
     session: Session,
-    tasks: Iterable[tuple[str, str]],
+    tasks: Iterable[Any],
     *,
     documents: dict[WatcherTarget, dict[str, Any] | None] | None = None,
 ) -> dict[str, dict[str, Any]]:

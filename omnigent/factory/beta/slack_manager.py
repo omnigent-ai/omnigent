@@ -92,7 +92,7 @@ def manager_mutation_problem(
         if not factory.beta_ready():
             return managed_task_message("slack")
         with factory.beta._session("resolve_managed_automation") as session:
-            documents = management_documents(session, [(task.id, task.prompt)])
+            documents = management_documents(session, [task])
         marker = watcher_target(task.prompt)
         if marker is None:
             return None
