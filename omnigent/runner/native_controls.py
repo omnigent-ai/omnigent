@@ -2063,10 +2063,21 @@ def build_native_controls(
         state = read_bridge_state(bridge_dir_for_bridge_id(conv_id))
         if state is None or not state.server_base_url:
             raise _CodexNativeModelOptionsNotReady("OpenCode-native app-server is not ready yet.")
-        client = opencode_app_server.client_for_state(
-            base_url=state.server_base_url,
-            auth_secret=state.auth_secret,
-            directory=state.workspace,
+        server_pid = getattr(state, "server_pid", None)
+        client = (
+            opencode_app_server.client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+                server_pid=server_pid,
+                server_start_id=getattr(state, "server_start_id", None),
+            )
+            if server_pid is not None
+            else opencode_app_server.client_for_state(
+                base_url=state.server_base_url,
+                auth_secret=state.auth_secret,
+                directory=state.workspace,
+            )
         )
         try:
             models = await client.list_models()

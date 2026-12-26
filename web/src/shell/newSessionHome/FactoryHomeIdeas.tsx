@@ -4,11 +4,14 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { cn } from "@/lib/utils";
-import { HOME_IDEA_SECTIONS, type HomeIdea } from "./homeIdeas";
+import { CUSTOM_HOME_IDEA, HOME_IDEA_SECTIONS, type HomeIdea } from "./homeIdeas";
 import { HomeAvatarMarquee } from "./HomeAvatarMarquee";
+import type { HomeProjectIdea } from "./useHomeProject";
 
 export interface FactoryHomeIdeasProps {
   onChooseIdea: (idea: HomeIdea) => void;
+  /** Custom: a project the person describes in the composer themselves. */
+  onChooseCustom: (idea: HomeProjectIdea) => void;
   /** The title of the card the composer is set up from, if any. */
   chosenTitle?: string | null;
   /** While a project is created, the cards can't be chosen. */
@@ -17,6 +20,7 @@ export interface FactoryHomeIdeasProps {
 
 export default function FactoryHomeIdeas({
   onChooseIdea,
+  onChooseCustom,
   chosenTitle = null,
   disabled = false,
 }: FactoryHomeIdeasProps) {
@@ -39,6 +43,13 @@ export default function FactoryHomeIdeas({
         </div>
         <HomeAvatarMarquee />
       </div>
+      <HomeIdeaCard
+        idea={CUSTOM_HOME_IDEA}
+        className="home-idea-card-custom"
+        chosen={chosenTitle === CUSTOM_HOME_IDEA.title}
+        disabled={disabled}
+        onClick={() => onChooseCustom(CUSTOM_HOME_IDEA)}
+      />
       <Tabs value={activeSection} onValueChange={setActiveSection} className="home-ideas">
         <div className="home-ideas-tab-scroll">
           <TabsList variant="pill" aria-label="Project idea categories" className="home-ideas-tabs">
@@ -72,7 +83,7 @@ function FactoryIdeaPanel({
   onChooseIdea,
   chosenTitle,
   disabled,
-}: Required<FactoryHomeIdeasProps> & {
+}: Required<Omit<FactoryHomeIdeasProps, "onChooseCustom">> & {
   section: (typeof HOME_IDEA_SECTIONS)[number];
   active: boolean;
 }) {
@@ -95,49 +106,69 @@ function FactoryIdeaPanel({
         >
           {[...section.cards]
             .sort((left, right) => Number(!!right.emphasized) - Number(!!left.emphasized))
-            .map((idea) => {
-              const chosen = idea.title === chosenTitle;
-              return (
-                <button
-                  key={idea.title}
-                  type="button"
-                  tabIndex={active ? 0 : -1}
-                  className={cn(
-                    "home-idea-card",
-                    idea.emphasized && "home-idea-card-featured",
-                    idea.placement,
-                  )}
-                  data-chosen={chosen || undefined}
-                  disabled={disabled}
-                  onClick={() => onChooseIdea(idea)}
-                >
-                  <span className="flex gap-2" aria-hidden="true">
-                    {idea.icons.map((Icon, index) => (
-                      <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
-                    ))}
-                  </span>
-                  <span className="home-idea-card-copy">
-                    <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
-                    <span className="home-idea-card-description text-sm">{idea.description}</span>
-                    <span className="home-idea-card-cta text-sm" aria-hidden={!chosen || undefined}>
-                      {chosen ? (
-                        <>
-                          <ArrowUpIcon className="size-3.5" aria-hidden="true" />
-                          In the composer
-                        </>
-                      ) : (
-                        <>
-                          Start project
-                          <ArrowRightIcon className="size-3.5" aria-hidden="true" />
-                        </>
-                      )}
-                    </span>
-                  </span>
-                </button>
-              );
-            })}
+            .map((idea) => (
+              <HomeIdeaCard
+                key={idea.title}
+                idea={idea}
+                tabIndex={active ? 0 : -1}
+                className={cn(idea.emphasized && "home-idea-card-featured", idea.placement)}
+                chosen={idea.title === chosenTitle}
+                disabled={disabled}
+                onClick={() => onChooseIdea(idea)}
+              />
+            ))}
         </div>
       </div>
     </TabsContent>
+  );
+}
+
+function HomeIdeaCard({
+  idea,
+  className,
+  tabIndex,
+  chosen,
+  disabled,
+  onClick,
+}: {
+  idea: Pick<HomeIdea, "title" | "description" | "icons">;
+  className?: string;
+  tabIndex?: number;
+  chosen: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      tabIndex={tabIndex}
+      className={cn("home-idea-card", className)}
+      data-chosen={chosen || undefined}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      <span className="flex gap-2" aria-hidden="true">
+        {idea.icons.map((Icon, index) => (
+          <Icon key={Icon.displayName ?? index} size={22} strokeWidth={1.6} />
+        ))}
+      </span>
+      <span className="home-idea-card-copy">
+        <span className="home-idea-card-title text-ui font-medium">{idea.title}</span>
+        <span className="home-idea-card-description text-sm">{idea.description}</span>
+        <span className="home-idea-card-cta text-sm" aria-hidden={!chosen || undefined}>
+          {chosen ? (
+            <>
+              <ArrowUpIcon className="size-3.5" aria-hidden="true" />
+              In the composer
+            </>
+          ) : (
+            <>
+              Start project
+              <ArrowRightIcon className="size-3.5" aria-hidden="true" />
+            </>
+          )}
+        </span>
+      </span>
+    </button>
   );
 }
