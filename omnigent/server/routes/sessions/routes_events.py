@@ -5817,6 +5817,7 @@ def register_events_routes(
                 conversation_store=conversation_store,
                 exclude_conversation_id=conv.id,
                 fail_if_unavailable=True,
+                runner_router=runner_router,
             )
         # The subtree delete below also removes every sub-agent, so clean their
         # files too; a blob a fork in another session still shares survives.

@@ -50,10 +50,25 @@ _HOST_ID = "a65b7d8e4613a95946c9134383308ac7"
 
 
 @pytest.fixture()
-def app(app: FastAPI, db_uri: str) -> FastAPI:
-    """The shared app plus the host store production always wires in."""
-    app.state.host_store = HostStore(db_uri)
-    return app
+def app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
+    """The shared app's stores plus the host store production always wires in."""
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import create_app
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+    return create_app(
+        agent_store=SqlAlchemyAgentStore(db_uri),
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifact_store,
+        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+        comment_store=SqlAlchemyCommentStore(db_uri),
+        host_store=HostStore(db_uri),
+    )
 
 
 class _FakeWebSocket:
@@ -490,25 +505,6 @@ async def test_sharded_delete_with_flag_redirects_when_host_is_on_another_replic
 
     assert resp.status_code == 400, resp.text
     assert resp.json()["error"]["code"] == "wrong_replica"
-    _assert_session_still_exists(db_uri, conv_id)
-
-
-async def test_sharded_delete_with_flag_when_host_offline_returns_conflict(
-    client: httpx.AsyncClient,
-    db_uri: str,
-) -> None:
-    """An offline host stays a 409 when sharded, so clients don't re-address forever."""
-    _upsert_host_row(db_uri)
-    HostStore(db_uri).set_offline(_HOST_ID)
-    conv_id = _make_worktree_conversation(db_uri)
-
-    configure_host_sharding(True)
-    try:
-        resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
-    finally:
-        configure_host_sharding(False)
-
-    _assert_worktree_offline_conflict(resp)
     _assert_session_still_exists(db_uri, conv_id)
 
 
@@ -980,3 +976,22 @@ async def test_managed_worktree_lives_until_sandbox_teardown(
     assert captured == []
     tombstone = hosts.get_host(_HOST_ID, include_deleted=True)
     assert tombstone is not None and tombstone.deleted_at is not None
+
+
+async def test_sharded_delete_with_flag_when_host_offline_returns_conflict(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """An offline host stays a 409 when sharded, so clients don't re-address forever."""
+    _upsert_host_row(db_uri)
+    HostStore(db_uri).set_offline(_HOST_ID)
+    conv_id = _make_worktree_conversation(db_uri)
+
+    configure_host_sharding(True)
+    try:
+        resp = await client.delete(f"/v1/sessions/{conv_id}?delete_branch=true")
+    finally:
+        configure_host_sharding(False)
+
+    _assert_worktree_offline_conflict(resp)
+    _assert_session_still_exists(db_uri, conv_id)

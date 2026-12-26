@@ -12164,6 +12164,7 @@ async def _remove_session_worktree_best_effort(
     exclude_conversation_id: str | None = None,
     fail_if_unavailable: bool = False,
     expected_root_fingerprint: str | None = None,
+    runner_router: RunnerRouter | None = None,
 ) -> None:
     """
     Best-effort removal of a session's git worktree.
@@ -12200,8 +12201,9 @@ async def _remove_session_worktree_best_effort(
         host cannot be reached to run git, or ``WRONG_REPLICA`` if it is live
         on another replica. Create-rollback leaves this ``False`` so a failed
         create still surfaces its original error.
+    :param runner_router: Classifies an absent host as live on another replica.
     """
-    from omnigent.server.routes._host_launch import host_absent_error
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
     from omnigent.server.routes._host_worktree import (
         WorktreeHostUnavailableError,
         WorktreeProxyError,
@@ -12212,7 +12214,6 @@ async def _remove_session_worktree_best_effort(
     )
     from omnigent.server.routes._workspace_validation import _is_subpath_of
 
-    host = None
     if host_store is not None:
         host = await asyncio.to_thread(host_store.get_host, host_id, include_deleted=True)
         if host is not None and host.sandbox_provider is not None:
@@ -12259,9 +12260,12 @@ async def _remove_session_worktree_best_effort(
     host_conn = host_registry.get(host_id)
     if host_conn is None:
         if fail_if_unavailable:
-            absent = host_absent_error(host) if host is not None else None
-            if isinstance(absent, WrongReplicaError):
-                raise absent
+            if (
+                _deployment_is_sharded()
+                and runner_router is not None
+                and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
+            ):
+                raise WrongReplicaError("host is on another replica", host_id=host_id)
             raise OmnigentError(
                 _DELETE_WORKTREE_OFFLINE_MESSAGE,
                 code=ErrorCode.CONFLICT,
