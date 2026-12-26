@@ -27,6 +27,18 @@ export function sessionActionRestrictions(
   };
 }
 
+/** Every effort the server stores on a session (``EFFORT_ORDER`` in ``reasoning_effort.py``). */
+export const SESSION_EFFORT_VALUES: readonly string[] = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+
 const CLAUDE_NATIVE_WRAPPER = "claude-code-native-ui";
 const CODEX_NATIVE_WRAPPER = "codex-native-ui";
 const PI_NATIVE_WRAPPER = "pi-native-ui";

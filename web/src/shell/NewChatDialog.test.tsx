@@ -14691,9 +14691,9 @@ describe("managed sandbox gateway preview", () => {
   const astra = {
     id: "system.ai.gpt-6-astra",
     displayName: "Astra 6",
-    supportedReasoningEfforts: ["low", "medium", "high", "max"].map((reasoningEffort) => ({
-      reasoningEffort,
-    })),
+    supportedReasoningEfforts: ["low", "medium", "high", "max", "persistent"].map(
+      (reasoningEffort) => ({ reasoningEffort }),
+    ),
   };
   const catalog: SandboxModelOptions = {
     configured: false,
@@ -14770,6 +14770,8 @@ describe("managed sandbox gateway preview", () => {
     openAgentModels("a2");
     expect(screen.getByTestId("sandbox-model-provider")).toHaveTextContent("AI Gateway");
     pickPrimaryOption("model", "Astra 6");
+    // The server rejects an effort outside its vocabulary, so the menu omits it.
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-persistent")).toBeNull();
     fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-max"));
     closeMenu();
     const { body } = await submitAndReadBody();

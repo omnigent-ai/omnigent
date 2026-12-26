@@ -1,3 +1,4 @@
+import { SESSION_EFFORT_VALUES } from "./sessionCapabilities";
 import type { NativeModelOption } from "./types";
 
 /** Catalog prefixes a gateway model id carries, mirroring the server's fold. */
@@ -102,6 +103,8 @@ export function isCodexNativeModel(
  * model a session launched with, so it cannot stand in for an unresolved
  * model — it would offer levels the running model rejects. An unknown model
  * yields no levels and the caller hides the picker until the model resolves.
+ * Levels outside the server's session vocabulary are dropped, since create
+ * and update would reject them.
  *
  * @param options - Codex model options from the session snapshot.
  * @param currentModel - Active override or bound model id.
@@ -118,7 +121,10 @@ export function codexEffortLevelsForModel(
     new Set(
       efforts
         .map((option) => option.reasoningEffort)
-        .filter((effort): effort is string => typeof effort === "string" && effort.length > 0),
+        .filter(
+          (effort): effort is string =>
+            typeof effort === "string" && SESSION_EFFORT_VALUES.includes(effort),
+        ),
     ),
   );
 }

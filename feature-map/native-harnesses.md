@@ -133,7 +133,8 @@ implements them separately, so a fix for one harness does not reach the others.
   Appearance, per device. Independent of the readiness filter above, which only
   drops rows that cannot launch.
 - `model-and-effort`: the harness's own model catalog, and reasoning effort where
-  the harness declares it. The web picker should offer what the CLI offers.
+  the harness declares it. The web picker should offer what the CLI offers,
+  except efforts outside the session vocabulary, which create and update reject.
 - `smart-routing`: Pi applies the chosen route before inference from the
   composer or native terminal; a tool turn and follow-up retain history.
 - `genie-permission-modes`: a `genie` session starts in the mode New Chat
