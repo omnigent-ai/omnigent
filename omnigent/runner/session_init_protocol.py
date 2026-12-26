@@ -46,6 +46,9 @@ class RunnerSessionInitSnapshot(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # Recorded cost of this session alone, excluding sessions it spawned; a
     # native harness resumes its running cost total from it.
     own_cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # The ACP permission mode chosen at create, e.g. "acceptEdits". Only the server fills
+    # it; older servers leave it out, and the runner then uses the agent spec's mode.
+    acp_permission_mode: str | None = None
 
 
 def _own_cost_usd(conversation: Conversation) -> float | None:
@@ -233,6 +236,7 @@ def build_runner_session_init_payload(
         this server's live one.
     """
     from omnigent.inference_config import snapshot_runtime_config
+    from omnigent.native.permission_modes import acp_permission_init_mode
 
     if conversation.agent_id is None:
         raise ValueError("runner session initialization requires an agent_id")
@@ -286,6 +290,9 @@ def build_runner_session_init_payload(
             root_session_id=conversation.root_conversation_id,
             inference_config=snapshot_runtime_config(conversation.inference_snapshot),
             own_cost_usd=_own_cost_usd(conversation),
+            acp_permission_mode=acp_permission_init_mode(
+                conversation.labels, conversation.harness_override
+            ),
         ),
     )
     return {

@@ -112,3 +112,89 @@ async def test_acp_selection_survives_init_and_turn_without_override(
             assert env["HARNESS_ACP_MODEL"] == "goose-model"
         await client.delete("/v1/sessions/selection")
     assert spec.executor.config["harness"] == "acp:gemini"
+
+
+_CLIENT_BYPASS = "bypassPermissions"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("init_mode", "expected"),
+    [("acceptEdits", "acceptEdits"), ("old-server", "plan"), ("no-init", "plan")],
+    ids=["server-snapshot", "old-server-snapshot", "no-init"],
+)
+async def test_the_acp_mode_comes_only_from_the_servers_init_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, init_mode: str, expected: str
+) -> None:
+    """An older server forwards client labels and event data as sent, so neither sets it.
+
+    The runner takes the mode from the init snapshot's own field, which only the server
+    fills, on the init spawn and on each turn; without it, the spec's mode applies.
+
+    **What breaks if this fails**: behind an older server, a client's
+    ``bypassPermissions`` label or event field turns off approval cards.
+    """
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"acp": {"agents": []}}))
+    spec = AgentSpec(
+        spec_version=1,
+        name="agy",
+        executor=ExecutorSpec(
+            type="omnigent", config={"harness": "antigravity-acp", "permission_mode": "plan"}
+        ),
+    )
+
+    async def resolve(_agent_id: str, _session_id: str | None = None) -> AgentSpec:
+        return spec
+
+    harness = _ScriptedHarnessClient(
+        [
+            'event: response.completed\ndata: {"type":"response.completed",'
+            '"response":{"id":"response","status":"completed"}}\n\n'
+        ]
+    )
+    manager = _FakeProcessManager(harness)
+    app = create_runner_app(
+        process_manager=manager, spec_resolver=resolve, server_client=NullServerClient()
+    )
+    snapshot = RunnerSessionInitSnapshot(
+        created_at=0,
+        updated_at=0,
+        labels={"omnigent.acp.permission_mode": _CLIENT_BYPASS},
+        acp_permission_mode=None if init_mode == "old-server" else init_mode,
+    ).model_dump(mode="json")
+    if init_mode == "old-server":
+        # An older server's snapshot has no such field at all.
+        del snapshot["acp_permission_mode"]
+    envelope = RunnerSessionInitEnvelope(
+        protocol_version=SESSION_INIT_PROTOCOL_VERSION,
+        server_version="0.0.0.dev0",
+        session_id="agy-mode",
+        agent_id="agent",
+        snapshot=RunnerSessionInitSnapshot.model_validate(snapshot),
+    ).model_dump(mode="json")
+    envelope["snapshot"] = snapshot
+    async with _runner_client(app) as client:
+        if init_mode != "no-init":
+            response = await client.post(
+                "/v1/sessions",
+                json={"session_id": "agy-mode", "agent_id": "agent", "session_init": envelope},
+            )
+            assert response.status_code == 201, response.text
+        response = await client.post(
+            "/v1/sessions/agy-mode/events?stream=true",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "agent",
+                "content": [{"type": "input_text", "text": "hello"}],
+                "acp_permission_mode": _CLIENT_BYPASS,
+                "session_acp_permission_mode": _CLIENT_BYPASS,
+            },
+        )
+        assert response.status_code == 200, response.text
+        assert manager.get_client_calls
+        for _session, _family, env in manager.get_client_calls:
+            assert env is not None
+            assert env["HARNESS_ACP_PERMISSION_MODE"] == expected
+        await client.delete("/v1/sessions/agy-mode")

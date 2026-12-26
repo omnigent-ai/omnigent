@@ -54,6 +54,12 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
     "approve-for-me": "automatic",
     "full-access": "full-access",
   },
+  "antigravity-acp": {
+    default: "manual",
+    acceptEdits: "edit-automatic",
+    plan: "read-only",
+    bypassPermissions: "full-access",
+  },
 };
 
 const NATIVE_HARNESS_ALIASES: Record<string, string> = {
@@ -109,6 +115,46 @@ export const AGY_NATIVE_SKIP_MODES: NativeHarnessMode[] = [
     args: ["--dangerously-skip-permissions"],
   },
 ];
+
+// Antigravity over ACP (`agy acp`). The mode rides as the session's label, not CLI args, so
+// no entry has args. Keep in sync with ACP_PERMISSION_MODES in omnigent/native/permission_modes.py.
+export const ACP_DEFAULT_PERMISSION_MODE = "default";
+export const ANTIGRAVITY_ACP_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "default",
+    label: "Ask every time",
+    description: "Asks before commands, edits and other servers' tools; reads run unasked",
+    args: [],
+  },
+  {
+    value: "acceptEdits",
+    label: "Accept edits",
+    description: "Also applies file edits without asking",
+    args: [],
+  },
+  {
+    value: "plan",
+    label: "Plan",
+    description: "Plans with agy's plan mode; reads run unasked",
+    args: [],
+  },
+  {
+    value: "bypassPermissions",
+    label: "Skip permissions",
+    description: "Runs everything without prompts; policies still apply",
+    args: [],
+  },
+];
+
+/** Session permission choices for an ACP harness that takes one, e.g. ``antigravity-acp``. */
+export function acpPermissionOptions(harness: string | null | undefined): NativeHarnessMode[] {
+  switch (harness) {
+    case "antigravity-acp":
+      return ANTIGRAVITY_ACP_PERMISSION_MODES;
+    default:
+      return [];
+  }
+}
 
 // The Auto Harness's Permissions vocabulary: Default only. No cross-harness
 // permission mapping exists, so the row stays locked and the create call sends
