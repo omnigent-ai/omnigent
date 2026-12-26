@@ -538,7 +538,7 @@ def _chain_allows_watcher_skip(
     worker: Conversation,
     worker_harness: str | None,
     conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation],
+    loaded_rows: Mapping[str, Conversation | None],
 ) -> bool:
     """Walk the parents of *worker* and report whether its watchers may skip the card.
 
@@ -594,7 +594,7 @@ def watcher_approval_skip_allowed(
     worker: Conversation,
     worker_harness: str | None,
     conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation] | None = None,
+    loaded_rows: Mapping[str, Conversation | None] | None = None,
 ) -> bool:
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 

@@ -20,11 +20,12 @@ from __future__ import annotations
 import enum
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections import ChainMap
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import cachetools
 
@@ -749,7 +750,7 @@ def _worker_watch_skip_review(
     conversation: Conversation | None,
     harness: str | None,
     conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation] | None = None,
+    loaded_rows: Mapping[str, Conversation | None] | None = None,
 ) -> Callable[[PolicyEvent], PolicyResponse] | None:
     """The scheduled-task review for a worker's ask spec, letting its watchers skip the card.
 
@@ -1228,14 +1229,12 @@ def build_policy_engine(
         # deciding — never silently proceed on an absent root.
         root_conv = conversation_store.get_conversation(root_conversation_id)
     # Reused ancestors carry every label, so a watcher check need not re-read them. A root
-    # missing from the tree is never reused: the check then reads it, and fails closed.
-    loaded_rows: dict[str, Conversation] = {
-        member_id: row
-        for member_id, row in (ancestry or {}).items()
-        if isinstance(row, Conversation) and member_id != root_conversation_id
-    }
-    if root_conv is not None:
-        loaded_rows[root_conv.id] = root_conv
+    # missing from the tree maps to None: the check then reads it, and fails closed.
+    # ChainMap only writes to its first map, so the read-only ancestry is never mutated.
+    loaded_rows: Mapping[str, Conversation | None] = ChainMap(
+        {root_conversation_id: root_conv},
+        cast("MutableMapping[str, Conversation | None]", ancestry or {}),
+    )
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,
