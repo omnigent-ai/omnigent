@@ -5521,22 +5521,19 @@ def register_events_routes(
                 flag_user_id = project.user_id
 
         def readable() -> bool:
-            from omnigent.db.utils import shared_read_scope
-            from omnigent.server.routes.sessions.routes_core import _readable_watched_sessions
+            from omnigent.server.permissions import check_session_access
 
             # Fresh project facts each pass: the request's own read scope lasts as long
-            # as the stream.
-            with project_policy_read_scope(fresh=True), shared_read_scope():
-                # Unlike lists, streams follow the project ACL whatever the caller's flag.
-                sessions, *_ = _readable_watched_sessions(
-                    conversation_store,
-                    permission_store,
-                    [root_id],
+            # as the stream. Only the viewer's and public grants are read, with no labels.
+            with project_policy_read_scope(fresh=True):
+                return check_session_access(
                     user_id,
-                    None,
-                    follow_project_acl=factory_session_policy_enabled(),
+                    root_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    label_keys=(),
                 )
-            return bool(sessions)
 
         async def recheck() -> bool:
             # Read live each pass, so turning Factory off stops the reads.

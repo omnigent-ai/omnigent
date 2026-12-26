@@ -11898,8 +11898,9 @@ async def _stream_live_events(
         once, when a browser action names its bound desktop. Only the owner sees that
         device; ``None`` shows it to no one.
     :param still_readable: Whether the viewer may still read the session, asked before
-        an event at most once per session-updates rescan interval. A ``False`` ends the
-        stream without ``[DONE]``, so the reconnect gets the open check's 404.
+        an event other than a heartbeat at most once per session-updates rescan interval.
+        A ``False`` ends the stream without ``[DONE]``, so the reconnect gets the open
+        check's 404.
     :returns: An async iterator of SSE message strings.
     :raises ValueError: If *viewer_user_id* is set without
         *presence_root_id* — a per-conversation presence scope would
@@ -11936,7 +11937,8 @@ async def _stream_live_events(
             )
         ) as live_events:
             async for event in live_events:
-                if still_readable is not None:
+                # A heartbeat carries no session data, so an idle stream reads nothing.
+                if still_readable is not None and event.get("type") != "session.heartbeat":
                     from omnigent.server.routes import sessions as _facade
 
                     # The session-updates stream's cadence; a lost read drops the

@@ -2373,9 +2373,18 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> None:
-        """Join the source's family, detaching its oldest archived workers if full."""
+        """Join the source's family, detaching its oldest archived workers if full.
+
+        With *move_existing*, *factory_project* refuses a join across a live Factory project.
+        """
         raise NotImplementedError
 
     def check_sibling_room(self, source_id: str) -> None:
@@ -2388,9 +2397,17 @@ class ConversationStore(ABC):
         del source_id
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> None:
-        """Move one independent session into a nest, or detach it with ``None``."""
+        """Move one independent session into a nest, or detach it with ``None``.
+
+        *factory_project* refuses a join that crosses a live Factory project.
+        """
         raise NotImplementedError
 
     def get_session_family(

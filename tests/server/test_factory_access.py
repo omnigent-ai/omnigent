@@ -16,6 +16,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.db.db_models import (
     SqlConversation,
@@ -47,6 +48,7 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
@@ -458,10 +460,12 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import helpers as stream_helpers
     from tests.server.helpers import start_session_stream_collector
 
     # Recheck before every event, not after the session-updates interval.
     monkeypatch.setattr(sessions_module, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.0)
+    monkeypatch.setattr(stream_helpers, "_SESSION_STREAM_HEARTBEAT_INTERVAL_S", 0.01)
     app, _ = _app(db_uri, tmp_path, "" if factory_users is None else _factory_for(factory_users))
     try:
         async with _client(app) as client:
@@ -477,6 +481,10 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                 _shares(db_uri, project_id, LEVEL_READ)
             else:
                 app.state.permission_store.grant(BOB, session_id, LEVEL_READ)
+            # Grants and labels the recheck has no reason to read.
+            for other in ("carol@example.com", "dave@example.com"):
+                app.state.permission_store.grant(other, session_id, LEVEL_READ)
+            SqlAlchemyConversationStore(db_uri).set_labels(session_id, {"topic": "a", "team": "b"})
             stream_id = session_id
             if child:
                 stream_id = (
@@ -488,12 +496,36 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                 )
             event = {"type": "session.status", "conversation_id": stream_id, "status": "running"}
             collector = await start_session_stream_collector(stream_id)
+            # The test client returns the body only at the end, so count heartbeats as sent.
+            sent: list[bytes] = []
+
+            async def recording_app(scope: Scope, receive: Receive, send: Send) -> None:
+                async def record(message: Message) -> None:
+                    if message["type"] == "http.response.body":
+                        sent.append(message.get("body", b""))
+                    await send(message)
+
+                await app(scope, receive, record)
+
+            def heartbeats() -> int:
+                return sum(chunk.count(b'"session.heartbeat"') for chunk in sent)
+
+            stream_client = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=recording_app), base_url="http://test"
+            )
             task = asyncio.create_task(
-                client.get(f"/v1/sessions/{stream_id}/stream", headers=AS_BOB)
+                stream_client.get(f"/v1/sessions/{stream_id}/stream", headers=AS_BOB)
             )
             try:
                 assert [v["user_id"] for v in (await collector.next_event())["viewers"]] == [BOB]
                 if ends:
+                    # Heartbeats carry nothing, so a dozen of them reread no access. A late
+                    # recheck for the stream's own first events reads two grants each.
+                    await poll_until_async(lambda: heartbeats() > 0, timeout_s=5)
+                    with recorded_statements(db_uri) as idle:
+                        idle_from = heartbeats()
+                        await poll_until_async(lambda: heartbeats() > idle_from + 10, timeout_s=5)
+                    assert len([sql for sql in idle if "session_permissions" in sql]) <= 4
                     _shares(db_uri, project_id, None)
                 else:
                     app.state.permission_store.revoke(BOB, session_id)
@@ -508,6 +540,13 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                     response = await asyncio.wait_for(task, 2.0)
                     assert '"session.status"' not in response.text, response.text
                     assert "[DONE]" not in response.text
+                    assert response.text.count('"session.heartbeat"') > 10, response.text
+                    # The recheck reads only the viewer's own grants, and no labels.
+                    grant_reads = [sql for sql in statements if "FROM session_permissions" in sql]
+                    assert grant_reads and all(
+                        "session_permissions.user_id = " in sql for sql in grant_reads
+                    ), grant_reads
+                    assert not [sql for sql in statements if "FROM conversation_labels" in sql]
                 else:
                     # As on main: an open stream outlives a plain share revoke.
                     assert not task.done()
@@ -525,6 +564,7 @@ async def test_revoked_viewers_stream_ends_only_in_a_live_factory_project(
                 session_stream.close(stream_id)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+                await stream_client.aclose()
                 await collector.stop()
     finally:
         app.state.factory.close()
@@ -1398,17 +1438,14 @@ async def test_session_move_checks_missing_family_placements(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["move", "move-and-title", "nest"])
 @pytest.mark.parametrize("direction", ["into", "out_of"])
 async def test_session_move_rechecks_factory_opt_in_inside_the_write(
-    runtime_init: None, db_uri: str, tmp_path: Path, direction: str
+    runtime_init: None, db_uri: str, tmp_path: Path, direction: str, change: str
 ) -> None:
-    """A project that opts in to Factory after the route's check still refuses the move."""
-
-    class LiveFlags(FeatureFlags):
-        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == ALICE
-
-    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    """A project that opts in to Factory after the route's check still refuses the move, and
+    the refused PATCH changes nothing else. Joining a nest in the other project moves too."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}, "sibling_sessions"))
     sessions = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
     armed = False
@@ -1435,21 +1472,32 @@ async def test_session_move_rechecks_factory_opt_in_inside_the_write(
             opted_in = target_id if direction == "into" else source_id
             session_id = _seed_session(db_uri, ALICE)
             await _file(client, session_id, source_id)
+            body: dict[str, Any] = {"project_id": target_id}
+            if change == "move-and-title":
+                body["title"] = "Renamed"
+            elif change == "nest":
+                nest_id = _seed_session(db_uri, ALICE)
+                await _file(client, nest_id, target_id)
+                body = {"nest_source_id": nest_id}
             armed = True
             sa.event.listen(engine, "after_cursor_execute", opt_in_after_route_check)
             try:
                 moved = await client.patch(
-                    f"/v1/sessions/{session_id}", json={"project_id": target_id}, headers=AS_ALICE
+                    f"/v1/sessions/{session_id}", json=body, headers=AS_ALICE
                 )
             finally:
                 sa.event.remove(engine, "after_cursor_execute", opt_in_after_route_check)
             assert not armed
             assert moved.status_code == 403, moved.text
-            assert moved.json()["error"]["message"] == (
-                "Sessions cannot move into or out of a Factory project. "
-                "Create a new session in the project instead."
+            assert moved.json()["error"]["message"].startswith(
+                "Sessions cannot move into or out of a Factory project."
             )
-            assert sessions.get_conversation(session_id).project_id == source_id
+            after = sessions.get_conversation(session_id)
+            assert (after.project_id, after.family_id, after.title) == (
+                source_id,
+                None,
+                "Alice's session",
+            )
     finally:
         app.state.factory.close()
 
@@ -1606,8 +1654,20 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("factory", "actor"),
-    [("on", ALICE), ("off", ALICE), ("everyone-off", BOB), ("everyone-off", ALICE)],
-    ids=["factory-on", "factory-off", "everyone-off-collaborator", "everyone-off-owner"],
+    [
+        ("on", ALICE),
+        ("off", ALICE),
+        ("everyone-off", BOB),
+        ("everyone-off", ALICE),
+        ("owner-on", BOB),
+    ],
+    ids=[
+        "factory-on",
+        "factory-off",
+        "everyone-off-collaborator",
+        "everyone-off-owner",
+        "owner-on-collaborator-off",
+    ],
 )
 @pytest.mark.parametrize("path", ["clear", "rewind", "fork"])
 async def test_continuations_copy_session_grants_only_outside_a_live_factory_project(
@@ -1622,8 +1682,9 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
     """A continuation of a live Factory session copies only the owner's grant.
 
     The other user's ignored session grant stays behind and the project's Edit still reaches
-    the new session. With Factory off, the grant is copied, as on main. So it is with everyone's
-    flag off, for the owner's or a collaborator's continuation, which leaves the project unread.
+    the new session. The project owner's flag decides, so a collaborator whose own flag is off
+    copies only the owner too. With Factory off, the grant is copied, as on main. So it is with
+    everyone's flag off; an owner's continuation leaves the project unread there.
     """
     from omnigent.server.routes.sessions import routes_core
     from tests.server.integration._session_continuation import (
@@ -1634,8 +1695,11 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
     )
 
     features = "terminal_rewind_continuation" + (",factory" if factory == "on" else "")
+    live_users = {"everyone-off": set(), "owner-on": {ALICE}}
     app, _ = _app(
-        db_uri, tmp_path, _factory_for(set(), features) if factory == "everyone-off" else features
+        db_uri,
+        tmp_path,
+        _factory_for(live_users[factory], features) if factory in live_users else features,
     )
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -1679,15 +1743,21 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
                 assert continued.is_success, continued.text
                 new_id = continued.json()["session_id"]
 
-        # Main's reads: only the fork's own project lookup.
-        assert not [n for n, _ in statements if n and n.endswith("select_projects_for_access")]
+        # Main's reads, plus the owner's policy for a collaborator's copy with the gate on.
+        policy_reads = [
+            sql
+            for name, sql in statements
+            if name and name.endswith("select_projects_for_access") and sql.startswith("SELECT")
+        ]
+        assert len(policy_reads) == (1 if actor == BOB and factory != "off" else 0)
         # Only an owner whose flag is on has the fork keep its project for later checks.
         assert set(seeded) == ({project_id} if factory == "on" else set())
         assert store.get_conversation(new_id).project_id == (
             project_id if actor == ALICE else None
         )
         copied = permissions.get(grantee, new_id)
-        assert (copied.level if copied else None) == (None if factory == "on" else LEVEL_READ)
+        live = factory in ("on", "owner-on")
+        assert (copied.level if copied else None) == (None if live else LEVEL_READ)
         owner = permissions.get(actor, new_id)
         assert owner is not None and owner.level == LEVEL_OWNER
         if actor == ALICE:

@@ -4278,13 +4278,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> None:
+        """Join the source's family, detaching its oldest archived workers if full.
+
+        :param factory_project: With *move_existing*, rechecks both sessions' projects under
+            their row locks; joining across a project it calls live is refused.
+        """
         source = self.get_conversation(source_id)
         if source is None:
             raise ConversationNotFoundError(source_id)
         family_id = source.family_id or self._conversation_storage_id(source.id)
         target = self.get_conversation(session_id) if move_existing else None
+        recheck = factory_project if move_existing and target is not None else None
         if source.family_id is None:
             with self._session("prepare_sibling_membership") as session:
                 members = self._family_member_ids(session, family_id)
@@ -4347,9 +4359,30 @@ class SqlAlchemyConversationStore(ConversationStore):
                 for member_id in member_ids:
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
+        def lock_factory_projects(session: Session) -> None:
+            # Locks project rows by primary key before any family lock, as a move does.
+            assert recheck is not None and target is not None
+            if source.project_id == target.project_id:
+                return
+            from omnigent.stores.project_store.sqlalchemy_store import project_entity
+
+            for candidate in sorted(
+                pid for pid in (source.project_id, target.project_id) if pid is not None
+            ):
+                row = session.get(
+                    SqlProject, (current_workspace_id(), candidate), with_for_update=True
+                )
+                if row is not None and recheck(project_entity(row)):
+                    raise OmnigentError(
+                        "Sessions cannot move into or out of a Factory project.",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+
         def write(session: Session) -> None:
             leaving: list[str] = []
             lock_ids = {family_id}
+            if recheck is not None:
+                lock_factory_projects(session)
             if move_existing:
                 lock_ids.update(
                     key
@@ -4366,6 +4399,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
+            if (
+                recheck is not None
+                and target is not None
+                and (
+                    source_meta.project_id != source.project_id
+                    or target_meta.project_id != target.project_id
+                )
+            ):
+                raise OmnigentError("Session family changed projects", code=ErrorCode.CONFLICT)
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -4467,12 +4509,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        factory_project: Callable[[Project], bool] | None = None,
     ) -> None:
+        """Move one independent session into a nest, or detach it with ``None``.
+
+        :param factory_project: Rechecks a join's projects inside the write, as moves do.
+        """
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
+            recheck = {"factory_project": factory_project} if factory_project else {}
+            self.add_new_sibling(
+                source_id, session_id, user_id=user_id, move_existing=True, **recheck
+            )
             return
         source = self.get_conversation(session_id)
         if source is None:

@@ -1214,6 +1214,21 @@ class _UnreturnedCreate:
 FORK_CONTINUATION_MAX_FILES = 1000
 
 
+def _continuation_needs_project_policy(
+    source_project_id: str | None, continuation_project_id: str | None, actor_id: str | None
+) -> bool:
+    """Whether a continuation's copied grants must pass the source project's Factory policy.
+
+    The project owner's flag governs the source. A continuation stays filed only in a project
+    its caller owns, so kept there, the caller's flag is that owner's and nothing is read.
+    """
+    if not factory_session_policy_enabled():
+        return False
+    return continuation_project_id != source_project_id or factory_session_policy_enabled_for(
+        actor_id
+    )
+
+
 def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str, int]) -> None:
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
@@ -1365,6 +1380,7 @@ def register_core_routes(
         state: Any,
         workspace: str | None,
         project_id: str | None,
+        target_project_id: str | None,
         actor_id: str | None,
     ) -> None:
         """Give *target_id*, a session created with no grants, *source_id*'s allowed grants.
@@ -1372,7 +1388,8 @@ def register_core_routes(
         :param state: ``app.state``, whose sharing policy each copied grant must pass.
         :param workspace: The session's working directory, for the sharing mode's checks.
         :param project_id: The source's project; a live Factory project copies only the owner.
-        :param actor_id: The caller, whose own flag decides whether *project_id* is read.
+        :param target_project_id: The project *target_id* was filed in, if any.
+        :param actor_id: The caller, who owns *target_project_id*.
         """
         if permission_store is None:
             return
@@ -1381,8 +1398,7 @@ def register_core_routes(
             kept = drop_disallowed_continuation_grants(
                 state, grants, load_workspace=lambda: workspace
             )
-            # Filed in the project, a continuation means the caller owns it; flag off copies all.
-            if not factory_session_policy_enabled_for(actor_id):
+            if not _continuation_needs_project_policy(project_id, target_project_id, actor_id):
                 return kept
             return drop_factory_session_grants(
                 conversation_store.storage_location, project_id, kept
@@ -6260,6 +6276,23 @@ def register_core_routes(
                         "Sessions cannot move into or out of a Factory project.",
                         code=ErrorCode.FORBIDDEN,
                     )
+
+        async def move_membership() -> None:
+            filed = await asyncio.to_thread(
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                expected_family_placements=family_placements,
+                protected_project_ids=protected_factory_project_ids,
+                factory_project=recheck_factory_project,
+            )
+            if not filed:
+                raise _session_not_found()
+
+        # A move its write may still refuse for Factory runs before any other change.
+        move_first = set_project and recheck_factory_project is not None
+        if move_first:
+            await move_membership()
         previous_runner_id = conv.runner_id
         previous_runner_binding = conv
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -6631,11 +6664,18 @@ def register_core_routes(
             )
 
         if set_nest:
+            # Joining a nest can change the session's project, so recheck it inside the write.
+            nest_recheck = (
+                {"factory_project": project_uses_factory}
+                if factory_session_policy_enabled()
+                else {}
+            )
             await asyncio.to_thread(
                 conversation_store.set_session_nest,
                 session_id,
                 body.nest_source_id,
                 user_id=user_id,
+                **nest_recheck,
             )
         # Revoke first; an incomplete metadata write cannot grant a launch mode.
         if launch_memory_mode is not None:
@@ -7005,17 +7045,8 @@ def register_core_routes(
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id
             )
-        if set_project:
-            filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project,
-                session_id,
-                body.project_id or None,
-                expected_family_placements=family_placements,
-                protected_project_ids=protected_factory_project_ids,
-                factory_project=recheck_factory_project,
-            )
-            if not filed:
-                raise _session_not_found()
+        if set_project and not move_first:
+            await move_membership()
         if body.archived is not None:
             await _set_session_archived(
                 request, session_id, body.archived, delete_worktree=body.delete_worktree
@@ -8131,16 +8162,15 @@ def register_core_routes(
             # open it before it is shared as the source is.
             def grant_continuation(grants: dict[str, int]) -> None:
                 # A live Factory source's project ACL, not its session grants, shares the fork.
-                # Filed in the project, a fork means the caller owns it; flag off copies all.
-                if factory_session_policy_enabled_for(user_id) and any(
+                if factory_session_policy_enabled() and any(
                     level != LEVEL_OWNER for level in grants.values()
                 ):
                     root = session_access_roots(conversation_store, [source]).get(source.id)
-                    grants = drop_factory_session_grants(
-                        conversation_store.storage_location,
-                        root.project_id if root is not None else source.project_id,
-                        grants,
-                    )
+                    project_id = root.project_id if root is not None else source.project_id
+                    if _continuation_needs_project_policy(project_id, fork_project_id, user_id):
+                        grants = drop_factory_session_grants(
+                            conversation_store.storage_location, project_id, grants
+                        )
                 _grant_continuation(permission_store, new_conv.id, grants)
 
             await asyncio.to_thread(grant_continuation, continuation_grants)
@@ -8847,6 +8877,7 @@ def register_core_routes(
                         request.app.state,
                         fork.workspace,
                         source.project_id,
+                        fork.project_id,
                         user_id,
                     )
                     # Created with no grants of its own, the fork is the caller's
