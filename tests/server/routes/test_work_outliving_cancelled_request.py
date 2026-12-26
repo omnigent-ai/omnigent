@@ -1,16 +1,14 @@
-"""Work that keeps running after its request is cancelled still reports its failure."""
+"""Work that keeps running after its request is cancelled still finishes or reports its failure."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Coroutine
-from typing import Any, cast
 
 import pytest
 
 from omnigent.server.routes.sessions import routes_core
-from omnigent.stores.conversation_store import ConversationStore
+from tests._helpers.conversation_store import RequestScopedStore, RequestState
 from tests._helpers.polling import poll_until_async
 
 
@@ -57,23 +55,41 @@ async def test_failure_of_work_outliving_its_request_is_logged(
     assert isinstance(record.exc_info[1], RuntimeError)
 
 
-async def test_a_given_store_starts_the_work() -> None:
-    """With a store, the work starts through it, and its result still reaches the request."""
-    started: list[str | None] = []
-
-    class _TaskStartingStore:
-        def create_background_task(
-            self, coroutine: Coroutine[Any, Any, str], *, name: str | None = None
-        ) -> asyncio.Task[str]:
-            started.append(name)
-            return asyncio.create_task(coroutine, name=name)
+async def test_store_work_outliving_its_cancelled_request_still_reads_and_writes(
+    db_uri: str,
+) -> None:
+    """Work a store started keeps its request's state, so it finishes after a cancellation."""
+    store = RequestScopedStore(db_uri)
+    states: list[RequestState] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
 
     async def work() -> str:
-        return "moved"
+        started.set()
+        await release.wait()
+        # The request has ended by now; its state stays open for this work alone.
+        created = await asyncio.to_thread(store.create_conversation)
+        written = await asyncio.to_thread(store.get_conversation, created.id)
+        assert written is not None
+        return written.id
 
-    result = await routes_core._finish_despite_cancellation(
-        work(),
-        name="continue-conv_1",
-        store=cast(ConversationStore, _TaskStartingStore()),
-    )
-    assert (result, started) == ("moved", ["continue-conv_1"])
+    async def handle() -> str:
+        with store.request() as state:
+            states.append(state)
+            return await routes_core._finish_despite_cancellation(
+                work(), name="continue-conv_1", store=store
+            )
+
+    request = asyncio.create_task(handle())
+    await started.wait()
+    [work_task] = [task for task in asyncio.all_tasks() if task.get_name() == "continue-conv_1"]
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    [state] = states
+    assert state.holders == 1, "only the work still holds the request's state"
+
+    release.set()
+    successor_id = await work_task
+    assert store.get_conversation(successor_id) is not None
+    assert state.holders == 0, "the state closes once the work has ended"

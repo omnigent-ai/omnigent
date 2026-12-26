@@ -12,7 +12,7 @@ import threading
 import time
 import types
 import uuid
-from collections.abc import Callable, Coroutine, Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +81,7 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
+from tests._helpers.conversation_store import record_background_tasks
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -5110,6 +5111,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     fake = _StatusIsloFake(
         running=True, on_host_start=_connect_on_start(host_store), can_resume=True
     )
+    started = record_background_tasks(conv_store, monkeypatch)
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=_injected_config(fake),
@@ -5192,6 +5194,8 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
     assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
+    # Each wake, the joined one too, ran in a task the conversation store started.
+    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
     original = "tok-" + host.host_id[:6]
     if caller == "timer-after-host-reconnects":
         # The wake no request started leaves the running, live host alone.
@@ -7326,52 +7330,6 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
         ("conv_relaunch", "provisioning", "arclet"),
         ("conv_wake", "provisioning", "arclet"),
     ]
-
-
-async def test_relaunch_and_wake_start_their_launch_through_the_store(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A relaunch and a wake start their launch task through the conversation store."""
-    from omnigent.server.routes._sessions import orchestration
-
-    async def _noop(**kwargs: object) -> None:
-        return None
-
-    monkeypatch.setattr(orchestration, "_run_managed_launch", _noop)
-    monkeypatch.setattr(orchestration, "_run_managed_wake", _noop)
-    started: list[asyncio.Task[None]] = []
-
-    def _start(
-        coroutine: Coroutine[Any, Any, None], *, name: str | None = None
-    ) -> asyncio.Task[None]:
-        task = asyncio.create_task(coroutine, name=name)
-        started.append(task)
-        return task
-
-    shared = {
-        "sandbox_config": SimpleNamespace(configs=()),
-        "conversation_store": SimpleNamespace(create_background_task=_start),
-        "host_store": SimpleNamespace(),
-        "app_state": SimpleNamespace(agent_store=_StubAgentStore()),
-    }
-    before = set(orchestration._managed_launch_tasks)
-    orchestration._kick_managed_relaunch(
-        session_id="conv_relaunch",
-        conv=SimpleNamespace(labels={}, host_id="host_1", agent_id=None),
-        host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
-        tracker=ManagedLaunchTracker(),
-        **shared,
-    )
-    orchestration._kick_managed_wake_impl(
-        session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
-        tracker=ManagedLaunchTracker(),
-        **shared,
-    )
-    launched = set(orchestration._managed_launch_tasks) - before
-    assert len(started) == 2
-    assert launched == set(started)
-    await asyncio.gather(*launched)
 
 
 def test_launch_stage_rows_name_the_provider(caplog: pytest.LogCaptureFixture) -> None:

@@ -35,7 +35,7 @@ import json
 import logging
 import warnings
 from collections.abc import Coroutine, Iterator
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -45,13 +45,14 @@ from omnigent.entities.conversation import (
     FunctionCallOutputData,
     NewConversationItem,
 )
+from omnigent.runtime import session_stream
 from omnigent.server._elicitation_registry import (
     _harness_parked_elicitations,
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes import sessions as sessions_route
-from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.conversation_store import RequestScopedStore
 
 SESSION = "conv_test"
 
@@ -103,26 +104,42 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
             coroutine.close()
 
 
-async def test_deferred_clear_starts_through_the_store() -> None:
-    """With a store, the deferred clear starts through the store."""
-    started: list[asyncio.Task[None]] = []
-
-    class _TaskStartingStore:
-        def create_background_task(
-            self, coroutine: Coroutine[Any, Any, None], *, name: str | None = None
-        ) -> asyncio.Task[None]:
-            task = asyncio.create_task(coroutine, name=name)
-            started.append(task)
-            return task
-
-    sessions_route._schedule_deferred_elicitation_clear(
-        SESSION, "e_store", cast(ConversationStore, _TaskStartingStore())
+@pytest.mark.parametrize("cancelled", [False, True], ids=["runs", "cancelled-before-first-step"])
+async def test_deferred_clear_keeps_its_request_state_until_it_ends(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """
+    The clear holds the state of the request that scheduled it, so it still reaches the
+    parent's stream after that request has ended. The state closes when the clear ends,
+    also when the clear is cancelled before its first step.
+    """
+    store = RequestScopedStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id)
+    published: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        session_stream,
+        "publish",
+        lambda session_id, event, **_kwargs: published.append((session_id, event)),
     )
-    [task] = started
-    assert task in sessions_route._deferred_elicitation_clear_tasks
-    task.cancel()
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
+    before = set(sessions_route._deferred_elicitation_clear_tasks)
+    with store.request() as state:
+        sessions_route._schedule_deferred_elicitation_clear(child.id, "e_store", store)
+        [clear] = sessions_route._deferred_elicitation_clear_tasks - before
+        if cancelled:
+            clear.cancel()
+    assert state.holders == 1, "the request has ended; only the clear holds its state"
+
     with contextlib.suppress(asyncio.CancelledError):
-        await task
+        await clear
+    assert state.holders == 0
+    resolved = {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": "e_store",
+        "reason": "unanswered",
+    }
+    assert published == ([] if cancelled else [(child.id, resolved), (parent.id, resolved)])
 
 
 @pytest.fixture(autouse=True)
