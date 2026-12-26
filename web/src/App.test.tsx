@@ -46,6 +46,9 @@ vi.mock("@/pages/InboxPage", () => ({
 }));
 vi.mock("@/pages/NotFoundPage", () => ({ NotFoundPage: () => <div>not found</div> }));
 vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }));
+vi.mock("@/components/pullRequests/PullRequestsList", () => ({
+  PullRequestsList: () => <div>pull requests list</div>,
+}));
 const floatingPage = vi.hoisted(() => ({ suspend: false }));
 vi.mock("@/shell/floatingComposer/FloatingComposerPage", () => ({
   FloatingComposerPage: () => {
@@ -484,6 +487,27 @@ describe("Usage release feature route", () => {
   it("registers /usage while the feature is on", async () => {
     renderUsageRoute(true);
     expect(await screen.findByText("usage page")).toBeInTheDocument();
+    expect(screen.queryByText("not found")).toBeNull();
+  });
+});
+
+describe("Pull requests release feature route", () => {
+  it("shows Page not found on /pull-requests while the feature is off or unknown", async () => {
+    renderRoute("/pull-requests", { pull_requests_page: false });
+    expect(await screen.findByText("not found")).toBeInTheDocument();
+    cleanup();
+
+    renderRoute("/pull-requests");
+    expect(await screen.findByText("not found")).toBeInTheDocument();
+    expect(screen.queryByText("pull requests list")).toBeNull();
+  });
+
+  it("renders the Pull requests page on /pull-requests while the feature is on", async () => {
+    renderRoute("/pull-requests", { pull_requests_page: true });
+    expect(
+      await screen.findByRole("heading", { level: 1, name: "Pull requests" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText("pull requests list")).toBeInTheDocument();
     expect(screen.queryByText("not found")).toBeNull();
   });
 });

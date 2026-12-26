@@ -768,6 +768,18 @@ the header menu), and each place is a separate entry point.
   interruption for this browser; a later one shows again
   (`web/src/pages/InboxPage.test.tsx`,
   `tests/server/routes/test_disconnect_outcome_recovery.py`).
+- `pull-requests-page`: with `pull_requests_page` on (off by default), the sidebar
+  shows **Pull requests** right after Inbox (with `quick_pick_palette`, ⌘K also
+  offers **Go to Pull requests**), opening `/pull-requests`: every PR linked to the
+  viewer's own and directly shared sessions, each with the sessions that link it and
+  an **Agent stopped** or **Idle** chip for follow-up. Filter by state (open,
+  including drafts, by default) and session, optionally include archived sessions,
+  and sort and group; the choices persist per browser. PRs load a few pages of
+  sessions at a time, in no particular order; **Load more** reads more. With the
+  flag off or on an older server, the entry is hidden (also while server info loads)
+  and `/pull-requests` shows Page not found
+  (`web/src/components/pullRequests/PullRequestsList.test.tsx`,
+  `web/src/shell/Sidebar.test.tsx`, `web/src/App.test.tsx`).
 - `workspace-recovery`: a missing-workspace error offers **Continue in another
   directory…**. Choose an existing host directory, optionally with a new git
   worktree of it, to fork the conversation into a new session; the original

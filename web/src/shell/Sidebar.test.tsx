@@ -1848,6 +1848,40 @@ describe("Sidebar session list", () => {
     expect(workflows).toHaveClass("bg-[var(--sidebar-active)]");
   });
 
+  it.each([
+    ["server info is loading", undefined],
+    [
+      "the release feature is off",
+      { ...FALLBACK_SERVER_INFO, features: { pull_requests_page: false } },
+    ],
+    ["the server predates the page", { ...FALLBACK_SERVER_INFO, features: { workflows: true } }],
+  ])("hides Pull requests navigation while %s", (_, info) => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/", undefined, info);
+
+    expect(screen.getByTestId("inbox-button")).toBeInTheDocument();
+    expect(screen.queryByTestId("pull-requests-nav")).toBeNull();
+  });
+
+  it("lists Pull requests right after Inbox and highlights it on its page, not New session", () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    renderSidebar(true, "/pull-requests", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      features: { workflows: true, pull_requests_page: true },
+    });
+
+    const pullRequests = screen.getByTestId("pull-requests-nav");
+    expect(pullRequests).toHaveAttribute("href", "/pull-requests");
+    expect(pullRequests).toHaveTextContent("Pull requests");
+    expect(pullRequests).toHaveClass("bg-[var(--sidebar-active)]");
+    expect(screen.getByTestId("new-chat-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+    expect(screen.getByTestId("inbox-button")).not.toHaveClass("bg-[var(--sidebar-active)]");
+    expect(screen.getByTestId("workflows-nav").nextElementSibling).toBe(
+      screen.getByTestId("inbox-button"),
+    );
+    expect(screen.getByTestId("inbox-button").nextElementSibling).toBe(pullRequests);
+  });
+
   it("hides Canvas navigation while the release feature is off", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar(true, "/canvas");
