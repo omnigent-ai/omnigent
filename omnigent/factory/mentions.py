@@ -139,7 +139,7 @@ def mentioned_roles(text: str, roles: Mapping[str, str], *, strict: bool = False
     """The roles ``@``-mentioned by name in *text*, outside code, in order of first mention.
 
     *roles* maps each role's id to its name; names match as people's forms do.
-    Strict routing ignores fenced and inline code, URLs and email-like tokens in agent comments.
+    Strict mode skips code, email and URLs except handles appended to a path, like ``/1@QA``.
     """
     if "@" not in text:
         return []

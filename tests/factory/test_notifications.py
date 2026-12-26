@@ -2910,10 +2910,14 @@ def _conversation_reads(sql: str, context: Any, sessions: Iterable[str]) -> Iter
 
 
 @pytest.mark.parametrize(
-    "primary_turn", [False, True], ids=["informational", "closed-during-review"]
+    ("primary_turn", "warm_roles"),
+    [(False, False), (False, True), (True, False)],
+    ids=["informational", "warm-roles", "closed-during-review"],
 )
 @pytest.mark.asyncio
-async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: bool) -> None:
+async def test_secondary_reviewer_session_reads(
+    board: _Board, primary_turn: bool, warm_roles: bool
+) -> None:
     """A co-reviewer's session can close while the primary transport is running."""
     project, ticket, author, reviewer, specialist = _review_with_specialist(board)
 
@@ -2930,6 +2934,8 @@ async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: boo
         batch_writes_enabled=lambda: True,
         agent_role_mentions_enabled=lambda: True,
     )
+    if warm_roles:
+        await asyncio.to_thread(worker._pass_roles_for(project))
     update = "pushed 4f9c2ab." if primary_turn else "the log is attached."
     [change] = _written(
         lambda: board.comment(project, ticket, f"@Reliability Reviewer {update}", by=author)
@@ -2948,7 +2954,7 @@ async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: boo
     finally:
         sa.event.remove(engine, "before_cursor_execute", count_reads)
     if not primary_turn:
-        _assert_mention_budget(board, statements, 11, 2)
+        _assert_mention_budget(board, statements, 10 if warm_roles else 11, 2)
     assert result and result[1] == NOTIFICATION_QUEUED
     assert board.sent.attempts == board.sent.to() == [reviewer if primary_turn else specialist]
     assert reads[reviewer] == 1
@@ -3778,16 +3784,18 @@ async def test_legacy_reader_preserves_review_after_mention(board: _Board, refus
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED] * 2
 
 
+@pytest.mark.parametrize("listed", [False, True], ids=["no-reviewer", "listed-reviewer"])
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
-async def test_agent_mentions_outside_review(board: _Board) -> None:
-    """Outside review, a listed Reviewer can mention a role and a refusal stays skipped."""
+async def test_agent_mentions_outside_review(board: _Board, listed: bool) -> None:
+    """Outside review, agents can mention roles regardless of Reviewer configuration."""
     project = board.project()
     board.lead(project)
     engineer = board.role(project, "Engineer")
-    board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: engineer.id}
-    )
+    if listed:
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: engineer.id}
+        )
     author = engineer.active_session_id
     target = board.role(project, "Tester").active_session_id
     assert author is not None and target is not None
@@ -4378,6 +4386,47 @@ async def test_agent_fanout_retry_charges_each_recipient_once(
     _assert_mention_budget(board, statements, 2, 0)
     assert board.sent.attempts == [first, second, third]
     assert board.sent.to() == [first]
+
+
+@pytest.mark.parametrize("disabled_gate", ["mentions", "batch"])
+@pytest.mark.asyncio
+async def test_agent_mention_disable_during_primary(board: _Board, disabled_gate: str) -> None:
+    """A live opt-out during review leaves only the primary outcome to persist."""
+    project, ticket, author, reviewer = _legacy_review(board)
+    board.role(project, "QA")
+    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+    event = change.events[0]
+    disabled = None
+    cutoff = 0
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        nonlocal disabled, cutoff
+        if session.id == reviewer:
+            disabled = disabled_gate
+            cutoff = len(statements)
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory,
+        deliver,
+        agent_role_mentions_enabled=lambda: disabled != "mentions",
+        batch_writes_enabled=lambda: disabled != "batch",
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        result = await worker._event(project, event)
+    assert result and result[1] == NOTIFICATION_QUEUED
+    assert board.factory.tickets.set_notification_state(*result)
+    saved = board.factory.tickets.notification_event(event)
+    assert saved and saved.notification_state == NOTIFICATION_QUEUED
+    metadata = saved.payload[ticket_store.BATCH_PAYLOAD_KEY]
+    assert ticket_store.AGENT_MENTIONS_KEY not in metadata
+    if disabled_gate == "mentions":
+        assert metadata["immediate_route"]["done"] == {reviewer: True}
+    assert board.sent.attempts == board.sent.to() == [reviewer]
+    # With batch writes on, the primary still records the Reviewer's acceptance.
+    outcome = int(disabled_gate == "mentions")
+    _assert_mention_budget(board, statements[cutoff:], outcome, outcome)
+    _assert_mention_budget(board, statements, 6 + outcome, 1 + outcome)
 
 
 @pytest.mark.parametrize("interrupt", ["disable", "batch-off", "expire", "crash"])

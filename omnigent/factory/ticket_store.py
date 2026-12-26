@@ -2820,6 +2820,10 @@ class SqlAlchemyProjectTicketStore:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("mention delivery requires its workspace scope")
 
+        # SQLite locks at transaction entry. Recheck before writing in case the lock waited.
+        if not enabled():
+            return None
+
         def write(session: Session) -> TicketEvent | None:
             row = get_envelope_row(
                 session,

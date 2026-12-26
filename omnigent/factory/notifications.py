@@ -1872,7 +1872,9 @@ class FactoryNotifications:
         finally:
             if token is not None:
                 _OBSERVED_ROLE_SESSIONS.reset(token)
-        result = await self._agent_mentions(project, event, load_roles, result, sessions)
+        # The primary transport can outlast either gate.
+        if await asyncio.to_thread(self._mentions_enabled):
+            result = await self._agent_mentions(project, event, load_roles, result, sessions)
         if retry_key is not None and self._mention_retry_at.get(retry_key) == retry:
             self._mention_retry_at.pop(retry_key, None)
         return result
@@ -3085,7 +3087,7 @@ class FactoryNotifications:
             if not review_targets:
                 return None
 
-        # A held review will be polled again. Consume invalidated mentions once.
+        # An empty claim prevents repeated ticket checks when a held review fails revalidation.
         invalidated = (event, False, []) if state is None else None
         ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
         if (
@@ -3108,11 +3110,11 @@ class FactoryNotifications:
                 )
                 return invalidated
 
+        # Outside review, a listed Reviewer can send or receive a standalone mention.
         if review is None or review.id != stage.id:
             reviewers = []
         standalone = True
         if reviewers:
-            # A skipped comment needs the fresh stage to distinguish review from routine work.
             if reviewer_author or not review_targets:
                 return None
             targets = review_targets
