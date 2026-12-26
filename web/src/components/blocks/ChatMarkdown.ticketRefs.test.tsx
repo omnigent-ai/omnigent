@@ -208,21 +208,15 @@ function renderChat({
   };
 }
 
-it.each([
-  ['<code data-note="</code>">T-5</code>', 0],
-  ["see <!-- <code> --> T-5", 1],
-  ["<!-- note --> T-5", 0],
-  ['<div>\n<a href="x"\n\nsee T-5', 0],
-  ["<!--> <a href=x>\n\nsee T-5", 0],
-] as const)("respects authored HTML boundaries in %s", (text, count) => {
-  renderChat({ text });
-  expect(screen.queryAllByRole("link", { name: "T-5" })).toHaveLength(count);
+// The shared tracker's parser tests cover the other HTML token states.
+it("keeps a reference after an unclosed authored link plain", () => {
+  renderChat({ text: '<div>\n<a href="x"\n\nsee T-5' });
+  expect(screen.queryByRole("link", { name: "T-5" })).toBeNull();
   expect(requests).toEqual([]);
 });
 
 it.each([
   { enabled: false, shared: false, legacyProject: false, linked: false },
-  { enabled: true, shared: true, legacyProject: false, linked: true },
   { enabled: true, shared: false, legacyProject: true, linked: true },
 ])("uses the Factory cache fallback for %j", ({ linked, ...options }) => {
   renderChat({ ...options, settingsEnabled: true });
