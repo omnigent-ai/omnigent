@@ -9,6 +9,8 @@ other route keeps uvicorn's negotiation unchanged.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from collections.abc import Sequence
 from typing import Final
@@ -44,3 +46,18 @@ class OmnigentWebSocketProtocol(WebSocketProtocol):
         if available_extensions and _TERMINAL_ATTACH_PATH.search(path):
             available_extensions = _TERMINAL_ATTACH_EXTENSIONS
         return WebSocketProtocol.process_extensions(headers, available_extensions)
+
+    def connection_open(self) -> None:
+        """Enter the data transfer phase and release per-connection state once it closes."""
+        super().connection_open()
+        self.close_connection_task.add_done_callback(self._release_closed_connection_state)
+
+    def _release_closed_connection_state(self, _task: asyncio.Task[None]) -> None:
+        """Free a closed socket's zlib state now rather than at the next full GC."""
+        for extension in self.extensions:
+            for codec in ("encoder", "decoder"):
+                if hasattr(extension, codec):
+                    delattr(extension, codec)
+        self.extensions = []
+        if isinstance(self.logger, logging.LoggerAdapter):
+            self.logger = self.logger.logger
