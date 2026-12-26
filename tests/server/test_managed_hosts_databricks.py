@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import HTTPException
+from starlette.types import Receive, Scope, Send
 
 from omnigent.db.utils import now_epoch
 from omnigent.onboarding.sandboxes.base import OwnerCredentialMissingError
 from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.databricks_sandbox_obo import AppsSandboxAuthorization
 from omnigent.server.managed_hosts import (
     DATABRICKS_MANAGED_TOKEN_TTL_S,
     ManagedSandboxConfig,
@@ -121,6 +126,91 @@ def test_shared_server_identity_cannot_be_configured(section: dict[str, object])
         parse_sandbox_config(
             {"provider": "databricks", "server_url": "https://x.example", "databricks": section}
         )
+
+
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"api_scopes": None},
+        {"api_scopes": [" "]},
+        {"api_scopes": [], "proxy_bearer": True},
+        {"api_scopes": [], "native_proxy_bearer": True},
+        {"apps_obo": True},
+        {"api_scopes": ["workspace"], "apps_obo": True, "proxy_bearer": True},
+    ],
+)
+def test_reject_ambiguous_credential_sources(section: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="api_scopes"):
+        _owner_deployment(**section)
+
+
+@pytest.mark.databricks
+async def test_apps_delegation_is_owner_and_request_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    import databricks.sdk
+    from databricks.sdk.config import Config
+
+    monkeypatch.setattr(Config, "_resolve_host_metadata", lambda self: None)
+
+    owner = "alice@example.com"
+    enabled = True
+    auth = AppsSandboxAuthorization(
+        _WS, UnifiedAuthProvider("header", local_single_user=False), lambda: enabled
+    )
+    client = MagicMock()
+    client.return_value.current_user.me.return_value.user_name = owner
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", client)
+    monkeypatch.setenv("DATABRICKS_CLIENT_ID", "server")
+    monkeypatch.setenv("DATABRICKS_CLIENT_SECRET", "server-secret")
+    deployment = _owner_deployment(
+        {
+            "databricks_obo": auth.resolve,
+            "databricks": lambda _: pytest.fail("unexpected connection fallback"),
+        },
+        apps_obo=True,
+        api_scopes=[],
+    )
+    launcher = build_owner_launcher(deployment.default, deployment, owner)
+    assert isinstance(launcher, DatabricksSandboxLauncher)
+    expected = "Bearer delegated"
+
+    async def launch(scope: Scope, receive: Receive, send: Send) -> None:
+        nonlocal enabled
+        assert auth.resolve("bob@example.com") is None
+        config = await asyncio.to_thread(launcher._workspace_config)
+        assert config.authenticate()["Authorization"] == expected
+        assert launcher._owner_token is None
+        enabled = False
+        with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+            launcher._owner_access_token()
+        enabled = True
+        grant = auth.current.get()
+        assert grant is not None
+        grant.deadline = 0
+        with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+            launcher._owner_access_token()
+
+    scope: Scope = {
+        "type": "http",
+        "headers": [
+            (b"x-forwarded-email", owner.encode()),
+            (b"x-forwarded-access-token", b"delegated"),
+        ],
+    }
+    bind = auth.middleware(launch)
+    await bind(scope, MagicMock(), MagicMock())
+    client.return_value.current_user.me.assert_called_once()
+    assert client.call_args.kwargs["config"].authenticate()["Authorization"] == expected
+    with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+        launcher._owner_access_token()
+    with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+        await bind({**scope, "headers": scope["headers"][:1]}, MagicMock(), MagicMock())
+    client.return_value.current_user.me.return_value.user_name = "bob@example.com"
+    with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+        await bind(scope, MagicMock(), MagicMock())
+    enabled = False
+    with pytest.raises(OwnerCredentialMissingError, match="Apps"):
+        await bind(scope, MagicMock(), MagicMock())
+    assert client.call_count == 2
 
 
 def test_build_owner_launcher_binds_the_owners_resolver() -> None:

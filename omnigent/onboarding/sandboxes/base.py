@@ -1169,6 +1169,14 @@ class ExecModelHostLauncher(SandboxHostLauncher, SandboxExecTransport):
     exec transport.
     """
 
+    def cli_host_command(self, sandbox_id: str, server_url: str, host_name: str | None) -> str:
+        """Prepare the CLI host identity and return the command to connect it."""
+        from omnigent.onboarding.sandboxes.bootstrap import set_sandbox_host_name
+
+        if host_name is not None:
+            set_sandbox_host_name(self, sandbox_id, host_name)
+        return f"omnigent host --server {shlex.quote(server_url)}"
+
     def capture_logs(self, sandbox_id: str) -> str | None:
         """
         Tail the host stdout log and the newest host and runner process logs.

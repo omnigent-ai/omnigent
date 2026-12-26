@@ -977,6 +977,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Path (not a secret) to the launcher-refreshed front-door bearer, and
         # the only server it may be sent to.
         "OMNIGENT_PROXY_BEARER_FILE",
+        "OMNIGENT_PROXY_BEARER_WORKSPACE",
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",

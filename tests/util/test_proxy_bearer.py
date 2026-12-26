@@ -10,6 +10,7 @@ from omnigent.host.identity import HOST_TOKEN_ENV_VAR, MANAGED_HOST_TOKEN_HEADER
 from omnigent.util.proxy_bearer import (
     PROXY_BEARER_FILE_ENV_VAR,
     PROXY_BEARER_SERVER_URL_ENV_VAR,
+    SANDBOX_WORKSPACE_ENV_VAR,
     proxy_bearer_configured,
     read_proxy_bearer,
 )
@@ -91,6 +92,40 @@ def test_runner_env_allowlist_keeps_the_file_path_and_its_server() -> None:
 
     assert PROXY_BEARER_FILE_ENV_VAR in _RUNNER_ENV_ALLOWLIST
     assert PROXY_BEARER_SERVER_URL_ENV_VAR in _RUNNER_ENV_ALLOWLIST
+    assert SANDBOX_WORKSPACE_ENV_VAR in _RUNNER_ENV_ALLOWLIST
+    assert "DATABRICKS_CONFIG_FILE" in _RUNNER_ENV_ALLOWLIST
+
+
+def test_native_bearer_is_bound_and_rotates_without_ambient_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner import _entry
+
+    path = tmp_path / "credentials"
+    workspace = "https://workspace.example.com"
+    server = "https://omnigent.example.com"
+    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR, raising=False)
+    monkeypatch.setenv(SANDBOX_WORKSPACE_ENV_VAR, workspace)
+    monkeypatch.setenv(PROXY_BEARER_SERVER_URL_ENV_VAR, server)
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(path))
+    monkeypatch.setenv("DATABRICKS_TOKEN", "ambient")
+    monkeypatch.setenv(HOST_TOKEN_ENV_VAR, "launch-token")
+    monkeypatch.setenv("RUNNER_SERVER_URL", server)
+    monkeypatch.setattr(_entry, "_runner_auth_factory", None)
+    factory = _entry._make_auth_token_factory()
+    assert factory is not None and factory() is None
+    path.write_text(f"[DEFAULT]\nhost = {workspace}/\ntoken = first\n")
+    assert _host()._build_connect_headers()["Authorization"] == "Bearer first"
+    assert factory() == "first"
+    assert read_proxy_bearer() is None
+    assert read_proxy_bearer(server + ".example.org") is None
+    path.write_text(f"[DEFAULT]\nhost = {workspace}\ntoken = rotated\n")
+    assert factory() == "rotated"
+    monkeypatch.setenv(PROXY_BEARER_FILE_ENV_VAR, str(path))
+    assert factory() is None
+    monkeypatch.delenv(PROXY_BEARER_FILE_ENV_VAR)
+    path.write_text("[DEFAULT]\nhost = https://other.example.com\ntoken = other\n")
+    assert factory() is None
 
 
 def test_runner_factory_reads_the_file_and_drops_the_seeded_token(

@@ -4390,7 +4390,10 @@ def create_app(
                 sandbox_config, factory_project_enabled=factory_project_enabled
             )
         if _owner_credentials:
-            sandbox_config = _dc_replace(sandbox_config, owner_credentials=_owner_credentials)
+            sandbox_config = _dc_replace(
+                sandbox_config,
+                owner_credentials={**sandbox_config.owner_credentials, **_owner_credentials},
+            )
         if "daytona" in sandbox_config.launchable_providers():
             sandbox_config = _dc_replace(
                 sandbox_config,

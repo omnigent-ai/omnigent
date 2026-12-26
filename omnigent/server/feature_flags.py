@@ -36,6 +36,7 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
+    DATABRICKS_SANDBOX_OBO = "databricks_sandbox_obo"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
@@ -228,6 +229,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.22.0",
         default_enabled=True,
+    ),
+    FeatureDefinition(
+        feature=Feature.DATABRICKS_SANDBOX_OBO,
+        description="Use verified Databricks Apps user authorization for sandbox operations",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.SANDBOX_PROFILES,

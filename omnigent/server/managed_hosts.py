@@ -2255,6 +2255,10 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                     "inactivity_timeout_s",
                     "bootstrap_command",
                     "proxy_bearer",
+                    "api_scopes",
+                    "apps_obo",
+                    "native_proxy_bearer",
+                    "persistence_enabled",
                     "workspace_host",
                     "image_uri",
                 },
@@ -2278,11 +2282,32 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
                 "server config 'sandbox.databricks.inactivity_timeout_s' must be at least "
                 f"{min_timeout_s:.0f} (twice the keepalive interval), got {inactivity_timeout_s}"
             )
+        api_scopes = _parse_provider_string_list(raw, "databricks", "api_scopes")
+        if section is not None and "api_scopes" in section and api_scopes is None:
+            raise ValueError(
+                "sandbox.databricks.api_scopes must be a list; use [] for no credentials"
+            )
+        proxy_bearer = bool(_parse_provider_bool(raw, "databricks", "proxy_bearer"))
+        apps_obo = bool(_parse_provider_bool(raw, "databricks", "apps_obo"))
+        if apps_obo and api_scopes is None:
+            raise ValueError("sandbox.databricks.apps_obo requires explicit api_scopes")
+        native_proxy_bearer = bool(_parse_provider_bool(raw, "databricks", "native_proxy_bearer"))
+        if api_scopes is not None and proxy_bearer:
+            raise ValueError("sandbox.databricks.proxy_bearer cannot be combined with api_scopes")
+        if native_proxy_bearer and (not api_scopes or not server_url.startswith("https://")):
+            raise ValueError(
+                "sandbox.databricks.native_proxy_bearer requires non-empty api_scopes "
+                "and an HTTPS server_url"
+            )
         launcher_factory = _databricks_launcher_factory(
+            apps_obo=apps_obo,
             sandbox_id_prefix=_parse_provider_string(raw, "databricks", "sandbox_id_prefix"),
             inactivity_timeout_s=inactivity_timeout_s,
             bootstrap_command=_parse_provider_string(raw, "databricks", "bootstrap_command"),
-            proxy_bearer=bool(_parse_provider_bool(raw, "databricks", "proxy_bearer")),
+            proxy_bearer=proxy_bearer,
+            native_proxy_bearer=native_proxy_bearer,
+            api_scopes=api_scopes,
+            persistence_enabled=_parse_provider_bool(raw, "databricks", "persistence_enabled"),
             workspace_host=workspace_host,
             image_uri=_parse_provider_string(raw, "databricks", "image_uri"),
         )
@@ -3139,6 +3164,10 @@ def _parse_islo_idle_pause_after_s(raw: dict[str, object]) -> int | None:
 
 def _databricks_launcher_factory(
     *,
+    apps_obo: bool = False,
+    api_scopes: list[str] | None = None,
+    persistence_enabled: bool | None = None,
+    native_proxy_bearer: bool = False,
     sandbox_id_prefix: str | None,
     inactivity_timeout_s: int | None,
     bootstrap_command: str | None,
@@ -3152,6 +3181,10 @@ def _databricks_launcher_factory(
         from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxLauncher
 
         return DatabricksSandboxLauncher(
+            apps_obo=apps_obo,
+            api_scopes=api_scopes,
+            persistence_enabled=persistence_enabled,
+            native_proxy_bearer=native_proxy_bearer,
             sandbox_id_prefix=sandbox_id_prefix,
             inactivity_timeout_s=inactivity_timeout_s,
             bootstrap_command=bootstrap_command,

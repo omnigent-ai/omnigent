@@ -390,7 +390,7 @@ the Web UI's New Sandbox option) in [Databricks
 Sandbox](https://docs.databricks.com/aws/en/compute/serverless/sandbox) over the
 workspace REST API. The Sandbox preview must be enabled in the workspace.
 
-Each Sandbox is created and driven by the user who started the session, with the
+By default each Sandbox is created and driven by the user who started the session, with the
 token they connected under **Settings → Connections → Databricks** (a Databricks
 account connection). The token inside the Sandbox and its proxy bearer are that
 user's, and the server's own identity is never used: a user who has not connected
@@ -433,19 +433,63 @@ in your local SDK configuration. The CLI refuses a mismatch rather than
 redirecting your credentials to a different workspace.
 `--sandbox-id <id>` attaches to an existing sandbox and resumes it if stopped.
 Then run `omnigent sandbox connect --provider databricks --sandbox-id <id>
---server https://server.example.com` to start its host.
+--server https://server.example.com` to start its host. `connect` also resumes
+a stopped sandbox without rebuilding or reinstalling wheels.
+
+Use `--persist-home` at creation if you need stop/resume. Some workspaces
+reject stop for ephemeral storage. On images where the host config is a
+symlink into temporary storage, `connect` saves just the host ID and name in
+`~/.omnigent/sandbox-identity.json` so the same host reconnects after restart.
+Use a unique `--host-name` for each sandbox. Files under `/tmp` do not persist.
+
+For native downloads and HTTP/WebSocket forwarding, use the same local SDK profile:
+
+```sh
+omnigent sandbox download --provider databricks --sandbox-id "$id" /tmp/result.txt ./result.txt
+omnigent sandbox forward --provider databricks --sandbox-id "$id" 8000
+```
+
+The download requires a new destination. Forwarding requires the SDK's `forward`
+method (0.180 or newer) and a sandbox app listening on `0.0.0.0`. It prints a
+loopback URL; use `--local-port` to choose a port and Ctrl-C to close it. This
+is not a raw TCP tunnel or an interactive OAuth callback. The CLI still skips
+in-sandbox browser login.
 
 The CLI test builds real wheels and uploads them to a local simulation of the
 Sandbox API. The build may access a package index. A separate shell test uses
 a stand-in for `uv`. These tests do not verify live provisioning, package
 installation in a sandbox, or a host connection to a running server.
 
-Local SDK authentication is restricted to the CLI launcher: server-managed
-sessions still require their owner's connected credential and never fall back
-to the server identity. Port forwarding and the CLI's in-sandbox App OAuth login
-remain unavailable, so the CLI automatically skips that login. Use a server
-that does not require it. Native sandbox OAuth credentials and Databricks Apps
-OBO integration are not enabled by this provider.
+**Sandbox identity and storage.** With `databricks-sdk[sandbox]>=0.177` and
+workspace support, set `sandbox.databricks.persistence_enabled: true` to retain
+the home directory. Set `api_scopes` in that same section to a list of scopes
+the caller can grant (`--api-scope` repeated on CLI create), or `[]` for no
+workspace credentials (`--no-credentials`). Omission leaves the platform
+default, which can grant the owner's permissions. Identity is fixed at creation;
+use a new sandbox when changing it. Do not combine `api_scopes` with legacy
+`proxy_bearer`: a copied credential could grant more access than requested.
+
+**Databricks Apps user authorization (opt-in).** For interactive sessions behind
+the trusted Apps proxy only, configure user authorization for the Sandbox and
+current-user APIs and any requested scopes. Enable `databricks_sandbox_obo` in
+`OMNIGENT_FEATURES` and set `sandbox.databricks.apps_obo: true` with explicit
+`api_scopes` and no legacy bearer. The Apps entry point verifies the delegated
+user against the host owner in the app's workspace. The owner need not connect
+a second account. The grant is limited to that request and its launch tasks for
+at most ten minutes. No grant is stored in Connections or copied into the sandbox.
+Missing consent, another user's request, an expired grant, or a disabled gate
+refuses the operation. Keep the default account connection for unattended work,
+including background keepalive, cleanup and scheduled runs: they have no user
+request. Neither mode falls back to the app service principal.
+
+**Apps proxy authentication is separate.** Only on images with a rotating
+workspace token accepted by the Apps proxy, set `native_proxy_bearer: true`
+with nonempty `api_scopes` granting the necessary access. Use an HTTPS
+`server_url` you trust and matching host/runner versions. They re-read the
+platform's `DEFAULT` token from `DATABRICKS_CONFIG_FILE` for that workspace
+and server, without a launcher-written bearer. This does not turn a PAT into
+OAuth. If the workspace only supplies a PAT that Apps rejects, keep the
+connected-account setup with `proxy_bearer: true` instead of enabling OBO.
 
 **Databricks account connection.** The server needs an account-level [custom OAuth
 app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
