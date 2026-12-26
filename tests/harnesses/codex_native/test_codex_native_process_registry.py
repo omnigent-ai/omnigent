@@ -10,6 +10,7 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -541,6 +542,51 @@ def test_registry_lock_serializes_read_modify_write(tmp_path: Path) -> None:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             registry.os.close(fd)
+
+
+def test_registry_mutations_give_up_when_the_lock_stays_held(tmp_path: Path, monkeypatch) -> None:
+    """A wedged lock holder delays registry callers boundedly instead of hanging them."""
+    monkeypatch.setattr(registry, "_REGISTRY_LOCK_TIMEOUT_S", 0.2)
+    path = tmp_path / "registry.json"
+    registry.register_codex_native_process(
+        pid=123,
+        pgid=456,
+        session_tag="tag-existing",
+        owner_lock_path=None,
+        registry_path=path,
+    )
+    before = _registry_payload(path)
+    reconciled: list[str] = []
+    monkeypatch.setattr(
+        registry, "_owner_lock_held", lambda owner: reconciled.append(str(owner)) or False
+    )
+
+    def mutate() -> None:
+        registry.register_codex_native_process(
+            pid=789,
+            pgid=789,
+            session_tag="tag-new",
+            owner_lock_path=None,
+            registry_path=path,
+        )
+        registry.unregister_codex_native_process("tag-existing", registry_path=path)
+        registry.reconcile_codex_native_process_registry(registry_path=path)
+
+    holder = os.open(str(path) + ".lock", os.O_RDWR)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        worker = threading.Thread(target=mutate, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive()
+    finally:
+        os.close(holder)
+
+    # Each caller gave up without touching the registry it could not lock.
+    assert _registry_payload(path) == before
+    assert reconciled == []
+    registry.unregister_codex_native_process("tag-existing", registry_path=path)
+    assert _registry_payload(path) == []
 
 
 def test_reap_state_dir_kills_matching_app_server_and_spares_others(tmp_path: Path) -> None:
