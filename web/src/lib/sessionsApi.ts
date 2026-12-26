@@ -62,6 +62,7 @@ export interface ElicitResult {
 export interface PostEventResponse {
   /** True for item-typed events (persisted); false for interrupt / approval. */
   queued: boolean;
+  alreadyAnswered?: boolean;
   /**
    * Store-assigned conversation item id for item-typed events.
    * Matches `session.input.consumed.data.item_id`; absent for
@@ -469,6 +470,7 @@ export {
 
 function postEventResponseFromWire(wire: {
   queued: boolean;
+  already_answered?: boolean;
   item_id?: string;
   denied?: boolean;
   rejected?: boolean;
@@ -480,6 +482,7 @@ function postEventResponseFromWire(wire: {
 }): PostEventResponse {
   return {
     queued: wire.queued,
+    ...(wire.already_answered ? { alreadyAnswered: true } : {}),
     itemId: wire.item_id,
     denied: wire.denied,
     rejected: wire.rejected,
@@ -2428,6 +2431,6 @@ export async function approve(
     },
   );
   return postEventResponseFromWire(
-    await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
+    await readJsonOrThrow<{ queued: boolean; item_id?: string; already_answered?: boolean }>(res),
   );
 }

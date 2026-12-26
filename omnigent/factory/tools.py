@@ -1299,7 +1299,8 @@ class FactoryTools:
             if isinstance(parsed, SessionPromptAnswer):
                 if request is None:
                     raise OmnigentError("A runner request is required", code=ErrorCode.FORBIDDEN)
-                return _result(await answer_session_prompt(request, parsed))
+                output = await answer_session_prompt(request, parsed)
+                return {**_result(output), "isError": output["outcome"] != "accepted"}
             if isinstance(parsed, (BoardRead, FileTicket)):
                 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 

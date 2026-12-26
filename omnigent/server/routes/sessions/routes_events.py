@@ -3387,6 +3387,8 @@ def register_events_routes(
                 conversation_store,
                 resolved_by=created_by,
             )
+            if resolution == "in_flight":
+                return {"queued": False, "already_answered": True}
             if resolution in ("stale", "expired"):
                 return {"queued": False}
             await settle_pending_count_writes()

@@ -2164,7 +2164,7 @@ class SqlAlchemyProjectTicketStore:
                         previous is None
                         or previous.payload.get("type") != "prompt_answer"
                         or previous.payload.get("outcome")
-                        not in {"not_delivered", "unsupported", "stale", "expired", "refused"}
+                        not in {"not_delivered", "unsupported", "stale", "expired"}
                     ):
                         raise PromptCitationUsedError(
                             "This owner comment already authorizes a prompt"
