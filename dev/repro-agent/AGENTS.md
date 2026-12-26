@@ -556,6 +556,13 @@ retryable rather than becoming a product verdict.
   environment you could not drive (for example the CI egress proxy standing in
   for a network-restricted host) → **`likely_repro`**. Name the stand-in in
   `environment_fidelity` (see below). It still dispatches the fix workflow.
+  The stand-in's cause must be able to produce the reported failure on the
+  reported build and client. If your own evidence rules that out (the
+  reporter's build predates the failing code, or their client never reaches
+  it), you found a different problem, and disclosing the stand-in does not make
+  it a reproduction. Do not give it a facet: verdict the report on the journeys
+  that could explain it (`not_reproduced` or `already_fixed`) and describe the
+  new mechanism in `evidence` as a separate lead for follow-up.
 - The failure depends on **native behaviour this environment cannot exercise**
   (the iOS soft keyboard, WebKit-only rendering, a native-chrome layout) and the
   stand-in you can drive — desktop Chromium at a phone viewport — cannot exhibit
@@ -815,7 +822,9 @@ Field meanings:
 - `environment_fidelity` — which environment you actually drove. `real` when you
   drove the surface the ticket reports (or the bug is environment-independent and
   reproduced here). When you reproduced the failure only against a **stand-in**
-  for the reported environment — the verdict is then `likely_repro` — set
+  for the reported environment — the verdict is then `likely_repro`, provided
+  its cause could produce the reported failure on the reported build and client
+  (Step 2) — set
   `stand-in: <what you drove> — could not drive <the reported surface>`, e.g.
   `stand-in: CI egress proxy — could not drive the network-restricted host`, and
   say the same in `journey` and `evidence`. (When the stand-in *cannot exhibit*

@@ -78,6 +78,25 @@ def test_repro_agent_films_likely_repro_facets_as_before_clips() -> None:
     assert "a `reproduced` or `likely_repro` facet yields a **`before`** clip" in lanes
 
 
+def test_repro_agent_withholds_likely_repro_from_a_cause_ruled_out_for_the_report() -> None:
+    instructions = _loaded_repro_instructions()
+
+    assert (
+        "The stand-in's cause must be able to produce the reported failure on the "
+        "reported build and client" in instructions
+    )
+    assert "disclosing the stand-in does not make it a reproduction" in instructions
+    assert (
+        "verdict the report on the journeys that could explain it "
+        "(`not_reproduced` or `already_fixed`)" in instructions
+    )
+    assert "describe the new mechanism in `evidence` as a separate lead" in instructions
+    assert (
+        "the verdict is then `likely_repro`, provided its cause could produce the "
+        "reported failure on the reported build and client" in instructions
+    )
+
+
 def test_repro_agent_requires_a_recorder_attempt_once_the_preflight_check_passed() -> None:
     instructions = _loaded_repro_instructions()
 
