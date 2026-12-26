@@ -57,6 +57,7 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { refreshAnsweredSessions } from "@/lib/answeredSessionRefresh";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -4729,15 +4730,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ),
     }));
     // Sidebar counts drop now, before the server confirms the verdict.
-    const holdToken = beginLocalElicitationResolution(
-      elicitationId,
-      affectedSessionIds(
-        [sessionId, targetSessionId],
-        (knownSessionId) =>
-          queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-      ),
-      { nativeDelivery: Boolean(originalBlock?.nativeDelivery) },
+    const answeredIds = affectedSessionIds(
+      [sessionId, targetSessionId],
+      (knownSessionId) =>
+        queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
     );
+    const holdToken = beginLocalElicitationResolution(elicitationId, answeredIds, {
+      nativeDelivery: Boolean(originalBlock?.nativeDelivery),
+    });
     // Human-in-the-loop decision: accept = granted, decline = rejected, cancel =
     // dismissed without deciding. Fires on the user's action (live only).
     emitInteractionPhase({
@@ -4755,6 +4755,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(meta === undefined ? {} : { _meta: meta }),
       });
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+      if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
