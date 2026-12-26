@@ -54,6 +54,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { ProjectRowIcon } from "@/shell/ProjectPicker";
 import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
 import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { isTriggerPrompt } from "./triggerTemplates";
@@ -76,6 +77,7 @@ export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowCo
 
 function ScheduledTaskRowContent({
   task,
+  project,
   now,
   onEdit,
   onPauseToggle,
@@ -88,6 +90,8 @@ function ScheduledTaskRowContent({
   hideActions = false,
 }: {
   task: ScheduledTask;
+  /** The task's resolved project; omitted when unfiled, unresolved, or redundant. */
+  project?: { name: string; icon?: string | null };
   // The current wall-clock time, supplied by the parent's shared `useNow` ticker
   // so the relative next-run label ("in 3 hours") re-renders and stays fresh as
   // time passes. Passed in (not read here) to keep the row a pure function of
@@ -163,6 +167,15 @@ function ScheduledTaskRowContent({
             className="shrink-0 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
           >
             Paused
+          </span>
+        )}
+        {project && (
+          <span
+            data-testid="task-project-chip"
+            className="flex min-w-0 shrink items-center gap-1 rounded-full bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
+          >
+            <ProjectRowIcon icon={project.icon} className="size-3 text-[11px]" />
+            <span className="truncate">{project.name}</span>
           </span>
         )}
       </span>
