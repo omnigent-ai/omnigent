@@ -64,16 +64,41 @@ def _path(bridge_dir: Path, launch_id: str) -> Path:
     return bridge_dir / f"lifecycle-{launch_id}.json"
 
 
+def _is_link(info: os.stat_result) -> bool:
+    reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & reparse)
+
+
 def _read(path: Path) -> dict[str, object] | None:
     """Bound input and reject links/devices before reading any persisted evidence."""
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    inspected: os.stat_result | None = None
+    if not no_follow:
+        # Without O_NOFOLLOW, refuse links up front and confirm the open hit the same file.
+        try:
+            inspected = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        if _is_link(inspected):
+            raise ValueError("Lifecycle input is a link")
+    flags = os.O_RDONLY | no_follow | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (hasattr(os, "getuid") and info.st_uid != os.getuid())
+        ):
             raise ValueError("Lifecycle input is not an owned regular file")
+        if inspected is not None and (info.st_dev, info.st_ino) != (
+            inspected.st_dev,
+            inspected.st_ino,
+        ):
+            raise ValueError("Lifecycle input changed while it was opened")
         raw = os.read(fd, _MAX_BYTES + 1)
     finally:
         os.close(fd)
