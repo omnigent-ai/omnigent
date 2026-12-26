@@ -198,3 +198,18 @@ export function projectNameFromHomePath(pathname: string): string | null {
     return null;
   }
 }
+
+export const PROJECT_CONNECTIONS_PARAM = "connections";
+export const PROJECT_CONNECTION_PARAM = "connection";
+
+/** The project search with the managing connection selected. */
+export function projectConnectionSearch(
+  search: URLSearchParams,
+  provider: string,
+  connectionId: string,
+): URLSearchParams {
+  const next = new URLSearchParams(search);
+  next.set(PROJECT_CONNECTIONS_PARAM, provider);
+  next.set(PROJECT_CONNECTION_PARAM, connectionId);
+  return next;
+}

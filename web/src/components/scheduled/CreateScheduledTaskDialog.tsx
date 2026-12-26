@@ -154,11 +154,7 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
-import {
-  FactoryWatcherProvider,
-  useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
-} from "@/hooks/useFactoryWatcher";
+import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
@@ -214,6 +210,8 @@ import { codexApprovalModeFromSession } from "@/lib/codexApprovalMode";
 import type { AutomationSourceSession } from "@/lib/automationFromSession";
 import { DEFAULT_AUTOMATION_PROJECT } from "@/lib/automationSessions";
 import type { Session } from "@/lib/types";
+
+import { FactoryWatcherGuidance } from "./FactoryWatcherAction";
 
 const PROVIDER_DEFAULT = "provider-default";
 const PERMISSION_SELECT_DEFAULT = "__agent_default__";
@@ -320,7 +318,7 @@ export function CreateScheduledTaskDialog(
   props: ComponentProps<typeof ScheduledTaskDialogContent>,
 ) {
   return (
-    <FactoryWatcherProvider task={props.editingTask} enabled={props.open}>
+    <FactoryWatcherProvider task={props.editingTask}>
       <ScheduledTaskDialogContent {...props} />
     </FactoryWatcherProvider>
   );
@@ -2262,8 +2260,10 @@ function ScheduledTaskDialogContent({
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
           <DialogHeader>
-            <DialogTitle>Slack watcher</DialogTitle>
-            <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
+            <DialogTitle>Factory watcher</DialogTitle>
+            <DialogDescription>
+              <FactoryWatcherGuidance />
+            </DialogDescription>
           </DialogHeader>
           <p className="text-sm">
             Open the watcher from Connections to view its status and history.

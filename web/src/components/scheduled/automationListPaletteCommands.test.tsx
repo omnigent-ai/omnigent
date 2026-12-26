@@ -153,6 +153,25 @@ describe("automationListPaletteCommands", () => {
     });
   });
 
+  it("locks a watcher's Edit, Pause and Clone with its connection guidance", () => {
+    const run = handlers();
+    const commands = automationListPaletteCommands(
+      state({ tasks: [task({ managedBy: { kind: "unverified" } })] }),
+      { current: run },
+    );
+    for (const label of ["Edit “Daily digest”…", "Pause “Daily digest”", "Clone “Daily digest”"]) {
+      expect(named(commands, label).availability).toEqual({
+        available: false,
+        reason:
+          "Factory can't confirm which connection manages this automation, so it can't be changed here. The project owner can check the project's Factory Connections.",
+      });
+      named(commands, label).run();
+    }
+    expect(run.edit).not.toHaveBeenCalled();
+    expect(run.pauseToggle).not.toHaveBeenCalled();
+    expect(run.clone).not.toHaveBeenCalled();
+  });
+
   it("offers only New while the list loads, after a failed load, and on the other tabs", () => {
     for (const overrides of [
       { tasks: undefined },

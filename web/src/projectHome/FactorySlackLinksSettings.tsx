@@ -1,4 +1,4 @@
-import { useId, useState, type KeyboardEvent } from "react";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { InfoIcon } from "lucide-react";
 import {
   useInfiniteQuery,
@@ -16,6 +16,8 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   factoryKeys,
+  WATCHER_STATE_LABELS,
+  watcherActionLabel,
   getFactoryOptInSettings,
   linkSlackChannel,
   listSlackLinks,
@@ -27,8 +29,12 @@ import {
   type SlackLinkInput,
   type SlackManagerRecovery,
 } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
-import { projectHomePath } from "@/projectHome/projectHomeNavigation";
+import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
+import {
+  projectHomePath,
+  PROJECT_CONNECTIONS_PARAM,
+  PROJECT_CONNECTION_PARAM,
+} from "@/projectHome/projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 import { useFactoryFeature } from "./useFactoryProject";
 
@@ -94,28 +100,38 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
 }
 
 /** Mount Slack-link requests only while Factory is available to this project reader. */
+interface SlackLinksSettingsProps {
+  projectId: string;
+  canManage: boolean;
+  selectedConnectionId?: string;
+  onConnectionUnavailable?: () => void;
+}
+
 export function FactorySlackLinksSettings({
   projectId,
   canManage,
-}: {
-  projectId: string;
-  canManage: boolean;
-}) {
+  selectedConnectionId,
+  onConnectionUnavailable,
+}: SlackLinksSettingsProps) {
   const info = useServerInfo();
   const sharedFactoryOn = useFactoryFeature();
   const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
-    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
+    <ProjectSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedConnectionId={selectedConnectionId}
+      onConnectionUnavailable={onConnectionUnavailable}
+    />
   ) : null;
 }
 
 function ProjectSlackLinksSettings({
   projectId,
   canManage,
-}: {
-  projectId: string;
-  canManage: boolean;
-}) {
+  selectedConnectionId,
+  onConnectionUnavailable,
+}: SlackLinksSettingsProps) {
   const settings = useQuery({
     queryKey: factoryKeys.optIn(projectId),
     queryFn: () => getFactoryOptInSettings(projectId),
@@ -145,16 +161,22 @@ function ProjectSlackLinksSettings({
       </p>
     );
   }
-  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} />;
+  return (
+    <EnabledSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedConnectionId={selectedConnectionId}
+      onConnectionUnavailable={onConnectionUnavailable}
+    />
+  );
 }
 
 function EnabledSlackLinksSettings({
   projectId,
   canManage,
-}: {
-  projectId: string;
-  canManage: boolean;
-}) {
+  selectedConnectionId,
+  onConnectionUnavailable,
+}: SlackLinksSettingsProps) {
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
@@ -234,15 +256,19 @@ function EnabledSlackLinksSettings({
     mutationFn: (linkId: string) => repairSlackManager(projectId, linkId),
     onSettled: refresh,
   });
-  const stateLabels = {
-    active: "Active",
-    paused: "Paused",
-    starting: "Starting",
-    needs_repair: "Needs repair",
-    lead_not_started: "Lead not started",
-  };
   const currentLinks = links.data?.pages.flatMap((page) => page.data) ?? [];
   const canLink = canManage && links.isSuccess && currentLinks.length === 0;
+  const selectedRow = useConnectionSelection<HTMLLIElement>({
+    selectedId: selectedConnectionId,
+    provider: "slack",
+    found: currentLinks.some((candidate) => candidate.id === selectedConnectionId),
+    pending: links.isPending,
+    fetching: links.isFetching,
+    failed: links.isError,
+    hasNextPage: links.hasNextPage,
+    fetchNextPage: links.fetchNextPage,
+    onUnavailable: onConnectionUnavailable,
+  });
   const channelId = draft.channel_id.trim();
   const submit = () => {
     if (!channelId || link.isPending) return;
@@ -302,7 +328,12 @@ function EnabledSlackLinksSettings({
           {currentLinks.map((current) => (
             <li
               key={current.id}
-              className="@container/slack-link flex min-w-0 flex-col gap-3 rounded-md border p-3"
+              ref={current.id === selectedConnectionId ? selectedRow : undefined}
+              aria-current={current.id === selectedConnectionId ? "true" : undefined}
+              className={[
+                "@container/slack-link flex min-w-0 flex-col gap-3 rounded-md border p-3",
+                current.id === selectedConnectionId ? "bg-accent ring-2 ring-ring" : "",
+              ].join(" ")}
             >
               <div className="min-w-0 text-sm break-words">
                 <div className="flex items-center justify-between gap-2">
@@ -315,7 +346,7 @@ function EnabledSlackLinksSettings({
                         aria-hidden="true"
                         className="size-1.5 shrink-0 rounded-full bg-muted-foreground"
                       />
-                      {stateLabels[current.manager_state]}
+                      {WATCHER_STATE_LABELS.get(current.manager_state) ?? "Unavailable"}
                     </span>
                   )}
                 </div>
@@ -333,8 +364,7 @@ function EnabledSlackLinksSettings({
                 )}
                 {canManage && current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
-                    Connect a host, then use Repair. Repair preserves the link's paused or active
-                    state.
+                    {watcherActionLabel("repair_watcher")}
                   </p>
                 )}
               </div>
@@ -412,7 +442,14 @@ function EnabledSlackLinksSettings({
           <p role="alert" className="text-destructive text-sm">
             Couldn’t refresh linked channels: {writeErrorMessage(links.error)}
           </p>
-          <Button type="button" size="sm" variant="outline" onClick={() => void links.refetch()}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() =>
+              void (links.isFetchNextPageError ? links.fetchNextPage() : links.refetch())
+            }
+          >
             Try again
           </Button>
         </div>
@@ -533,4 +570,76 @@ function LinkErrorMessage({ error }: { error: unknown }) {
       {text.slice(at + name.length)}
     </>
   );
+}
+
+/** Clear a resolved deep link while retaining failed reads for Retry. */
+export function useResolvedConnectionLink(
+  provider: string | undefined,
+  id: string | undefined,
+  resolved: boolean,
+) {
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
+  useEffect(() => {
+    if (
+      !resolved ||
+      !provider ||
+      !id ||
+      searchParams.get(PROJECT_CONNECTIONS_PARAM) !== provider ||
+      searchParams.get(PROJECT_CONNECTION_PARAM) !== id
+    )
+      return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(PROJECT_CONNECTIONS_PARAM);
+    next.delete(PROJECT_CONNECTION_PARAM);
+    replaceSearchParams(next);
+  }, [provider, id, resolved, searchParams, replaceSearchParams]);
+}
+
+/** Resolve a connection only while a deep link is pending, paging sequentially if needed. */
+export function useConnectionSelection<Element extends HTMLElement>({
+  selectedId,
+  provider,
+  found,
+  pending,
+  fetching,
+  failed,
+  hasNextPage = false,
+  fetchNextPage,
+  onUnavailable,
+}: {
+  selectedId?: string;
+  provider?: string;
+  found: boolean;
+  pending: boolean;
+  fetching: boolean;
+  failed: boolean;
+  hasNextPage?: boolean;
+  fetchNextPage?: () => Promise<unknown>;
+  onUnavailable?: () => void;
+}) {
+  useResolvedConnectionLink(
+    provider,
+    selectedId,
+    !pending && !fetching && !failed && (found || !hasNextPage),
+  );
+  const selectedRow = useRef<Element>(null);
+  const resolvedId = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!selectedId) {
+      resolvedId.current = undefined;
+      return;
+    }
+    if (resolvedId.current === selectedId || pending || fetching) return;
+    if (found) {
+      selectedRow.current?.scrollIntoView?.({ block: "nearest" });
+      resolvedId.current = selectedId;
+    } else if (failed) {
+      return;
+    } else if (!hasNextPage) {
+      resolvedId.current = selectedId;
+      onUnavailable?.();
+    } else void fetchNextPage?.();
+  }, [selectedId, found, pending, fetching, failed, hasNextPage, fetchNextPage, onUnavailable]);
+  return selectedRow;
 }

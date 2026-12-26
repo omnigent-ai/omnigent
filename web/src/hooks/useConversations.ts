@@ -27,6 +27,7 @@ import {
   useMutationState,
   useQuery,
   useQueryClient,
+  queryOptions,
   type QueryClient,
   type MutationKey,
 } from "@tanstack/react-query";
@@ -2786,11 +2787,8 @@ export interface ProjectSummary {
 }
 
 /** Fetch the caller's first-class projects, including empty folders. */
-export function useProjects({
-  enabled = true,
-  subscribed = true,
-}: { enabled?: boolean; subscribed?: boolean } = {}) {
-  return useQuery<ProjectSummary[]>({
+export function projectsQueryOptions() {
+  return queryOptions({
     queryKey: ["projects"],
     queryFn: async ({ signal }) => {
       const res = await authenticatedFetch("/v1/sessions/projects", { signal });
@@ -2804,6 +2802,15 @@ export function useProjects({
     // A `projects_changed` push reaches only the updates streams on the replica
     // that handled the write, so this poll picks up projects made elsewhere.
     refetchInterval: PROJECTS_REFETCH_INTERVAL_MS,
+  });
+}
+
+export function useProjects({
+  enabled = true,
+  subscribed = true,
+}: { enabled?: boolean; subscribed?: boolean } = {}) {
+  return useQuery({
+    ...projectsQueryOptions(),
     enabled,
     subscribed,
   });

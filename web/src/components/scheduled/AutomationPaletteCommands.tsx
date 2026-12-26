@@ -52,7 +52,9 @@ export function AutomationPaletteCommands({
             keywords: ["automation", "task", "schedule"],
             availability: action.availability,
             movesFocus: OPENS_DIALOG.has(id),
-            run: () => handlers.current[id](),
+            run: () => {
+              if (action.availability.available) handlers.current[id]();
+            },
           },
         ];
       }),

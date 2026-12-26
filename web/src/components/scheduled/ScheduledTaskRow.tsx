@@ -40,7 +40,6 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useNavigate } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -59,12 +58,16 @@ import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
-import {
-  FactoryWatcherProvider,
-  useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
-} from "@/hooks/useFactoryWatcher";
+import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
+import { isCommandListed } from "@/store/paletteCommands";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
+
+import {
+  automationDetailActions,
+  automationOwnerAction,
+  type AutomationDetailActionId,
+} from "./automationDetailActions";
+import { FactoryWatcherAction, FactoryWatcherGuidance } from "./FactoryWatcherAction";
 
 export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
   return (
@@ -116,6 +119,7 @@ function ScheduledTaskRowContent({
   const watcher = useFactoryWatcher();
   const failureLabelId = useId();
   const failed = task.lastRunStatus === "failed";
+  const actionsHidden = hideActions && !watcher.restricted;
   const paused = task.state === "paused";
   const readOnly = isSharedWithViewer(task);
   // Subtitle: the schedule summary, plus the SERVER's next-run time when armed
@@ -190,7 +194,7 @@ function ScheduledTaskRowContent({
     triggerMode,
     readOnly,
     watcherRestricted: watcher.restricted,
-    watcherCanRun: watcher.canRun,
+    busy,
     onOpenWatcher: () => navigate(`/tasks/${encodeURIComponent(task.id)}`),
     onEdit,
     onPauseToggle,
@@ -216,8 +220,8 @@ function ScheduledTaskRowContent({
         // inset so the two edges are symmetric. A subtle `hover:bg-muted/40`
         // keeps the full-card hover affordance. Paused rows are NOT dimmed — the
         // title must stay legible (AA); the "Paused" pill is the sole signal.
-        "group relative flex items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40",
-        !hideActions && "pr-12",
+        "group relative flex flex-wrap items-center gap-3 rounded-xl border border-border bg-card py-3 pl-4 transition-colors hover:bg-muted/40 sm:flex-nowrap",
+        !actionsHidden && "pr-12",
       )}
     >
       {/* Stretch the body's hit area across the card while keeping the menu
@@ -237,11 +241,20 @@ function ScheduledTaskRowContent({
         <div className="flex min-w-0 flex-1 flex-col">{body}</div>
       )}
 
+      {watcher.restricted && (
+        <div
+          className="relative z-10 basis-full text-xs text-muted-foreground sm:max-w-72 sm:basis-auto"
+          onClick={(event) => event.stopPropagation()}
+        >
+          <FactoryWatcherGuidance />
+        </div>
+      )}
+
       {/* Hover-revealed ellipsis menu, mirroring the sidebar conversation-row
           action button: absolute-positioned on the right, hidden until the row
           is hovered / focused, and kept surfaced while the menu is open via
           `aria-expanded`. */}
-      {!hideActions && (
+      {!actionsHidden && (
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
           <DropdownMenuTrigger asChild>
             <Button
@@ -279,7 +292,7 @@ function ScheduledTaskRowContent({
   );
 
   // Right-clicking the card opens the same actions in place of the browser menu.
-  if (hideActions) return card;
+  if (actionsHidden) return card;
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild disabled={busy}>
@@ -308,7 +321,6 @@ interface TaskMenuItemProps {
   "data-testid"?: string;
 }
 
-// Keep the wrapper and Item mounted while the binding loads so focus survives.
 // Restricted watcher actions stay focusable so keyboard users can read why.
 function TaskMenuItem({
   Item,
@@ -327,47 +339,20 @@ function TaskMenuItem({
   variant?: TaskMenuItemProps["variant"];
   children: ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
-  const reasonId = useId();
+  const disabled = reason !== undefined;
   return (
-    <Tooltip open={!!reason && open} onOpenChange={(value) => setOpen(!!reason && value)}>
-      <TooltipTrigger asChild>
-        <div
-          onClick={
-            explainOnActivation
-              ? (event) => {
-                  event.preventDefault();
-                  setOpen(true);
-                }
-              : undefined
-          }
-        >
-          <Item
-            disabled={!!reason && !explainOnActivation}
-            {...(explainOnActivation ? { "aria-disabled": true } : {})}
-            aria-describedby={explainOnActivation && open ? reasonId : undefined}
-            className={explainOnActivation ? "cursor-default opacity-50" : undefined}
-            onSelect={
-              explainOnActivation
-                ? (event) => {
-                    event.preventDefault();
-                    setOpen(true);
-                  }
-                : onSelect
-            }
-            variant={reason ? undefined : variant}
-            data-testid={testId}
-          >
-            {children}
-          </Item>
-        </div>
-      </TooltipTrigger>
-      {reason && (
-        <TooltipContent id={reasonId} side="left">
-          {reason}
-        </TooltipContent>
-      )}
-    </Tooltip>
+    <FactoryWatcherAction restricted={disabled && explainOnActivation} reason={reason}>
+      <Item
+        disabled={disabled && !explainOnActivation}
+        {...(disabled && explainOnActivation ? { "aria-disabled": true } : {})}
+        className={disabled && explainOnActivation ? "cursor-default opacity-50" : undefined}
+        onSelect={disabled ? (event) => event.preventDefault() : onSelect}
+        variant={disabled ? undefined : variant}
+        data-testid={testId}
+      >
+        {children}
+      </Item>
+    </FactoryWatcherAction>
   );
 }
 
@@ -380,7 +365,7 @@ function TaskMenuItems({
   triggerMode,
   readOnly,
   watcherRestricted,
-  watcherCanRun,
+  busy,
   onOpenWatcher,
   onEdit,
   onPauseToggle,
@@ -397,7 +382,7 @@ function TaskMenuItems({
   /** The automation is shared with the viewer, so every action is the owner's. */
   readOnly: boolean;
   watcherRestricted: boolean;
-  watcherCanRun: boolean;
+  busy: boolean;
   onOpenWatcher: () => void;
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
@@ -408,7 +393,21 @@ function TaskMenuItems({
   shareDisabledReason?: string;
   onClone?: (task: ScheduledTask) => void;
 }) {
+  const watcher = useFactoryWatcher();
   const { trackClick } = useOmnigentAnalytics();
+  const facts = {
+    readOnly,
+    busy,
+    triggerMode,
+    runStarting: false,
+    paused,
+    canShare: !!onShare,
+    shareDisabledReason,
+    watcherLock: watcher.lock,
+  };
+  const actions = automationDetailActions(facts);
+  const shareAvailability = actions.find((candidate) => candidate.id === "share")!.availability;
+  const shareReason = shareAvailability.available ? undefined : shareAvailability.reason;
   // One action: disabled with the owner-only reason on a shared automation.
   function action(
     testId: string,
@@ -417,21 +416,24 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    const restricted = readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted);
+    const id =
+      testId === "task-pause-toggle"
+        ? paused
+          ? "resume"
+          : "pause"
+        : testId === "task-clone"
+          ? "edit"
+          : (testId.slice(5) as AutomationDetailActionId);
+    const availability =
+      testId === "task-clone"
+        ? automationOwnerAction(facts, OWNER_ONLY_REASONS.clone)
+        : actions.find((candidate) => candidate.id === id)!.availability;
     return (
       <TaskMenuItem
         Item={Item}
-        reason={
-          restricted
-            ? watcherRestricted
-              ? FACTORY_WATCHER_SETTINGS_MESSAGE
-              : ownerOnlyReason
-            : undefined
-        }
+        reason={availability.available ? undefined : (availability.reason ?? ownerOnlyReason)}
         testId={testId}
-        explainOnActivation={
-          watcherRestricted && ["task-edit", "task-delete", "task-pause-toggle"].includes(testId)
-        }
+        explainOnActivation={watcherRestricted}
         onSelect={onSelect}
         variant={variant}
       >
@@ -447,8 +449,15 @@ function TaskMenuItems({
   );
   return (
     <>
-      {watcherRestricted && <Item onSelect={onOpenWatcher}>Open watcher</Item>}
-      {!triggerMode &&
+      {watcherRestricted && (
+        <>
+          <div className="max-w-72 px-2 py-1 text-xs whitespace-normal text-muted-foreground">
+            <FactoryWatcherGuidance />
+          </div>
+          <Item onSelect={onOpenWatcher}>Open watcher</Item>
+        </>
+      )}
+      {isCommandListed(actions.find((candidate) => candidate.id === "run-now")!.availability) &&
         action(
           "task-run-now",
           OWNER_ONLY_REASONS.runNow,
@@ -473,21 +482,17 @@ function TaskMenuItems({
           Edit
         </>,
       )}
-      {readOnly || watcherRestricted ? (
+      {shareReason ? (
         <TaskMenuItem
           Item={Item}
-          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : OWNER_ONLY_REASONS.share}
+          reason={shareReason}
           testId="task-share"
+          explainOnActivation={watcherRestricted}
         >
           {share}
         </TaskMenuItem>
       ) : (
-        onShare &&
-        (shareDisabledReason ? (
-          <TaskMenuItem Item={Item} reason={shareDisabledReason} testId="task-share">
-            {share}
-          </TaskMenuItem>
-        ) : (
+        onShare && (
           <Item
             onSelect={() => {
               trackClick("tasks.scheduled.share", "button");
@@ -497,15 +502,15 @@ function TaskMenuItems({
           >
             {share}
           </Item>
-        ))
+        )
       )}
-      {onClone &&
+      {(onClone || watcherRestricted) &&
         action(
           "task-clone",
           OWNER_ONLY_REASONS.clone,
           () => {
             trackClick("tasks.scheduled.clone", "button");
-            onClone(task);
+            onClone?.(task);
           },
           <>
             <CopyIcon className="size-4" />
@@ -531,13 +536,13 @@ function TaskMenuItems({
           </>
         ),
       )}
-      {onDelete &&
+      {(onDelete || watcherRestricted) &&
         action(
           "task-delete",
           OWNER_ONLY_REASONS.delete,
           () => {
             trackClick("tasks.scheduled.delete", "button");
-            onDelete(task);
+            onDelete?.(task);
           },
           <>
             <Trash2Icon className="size-4" />

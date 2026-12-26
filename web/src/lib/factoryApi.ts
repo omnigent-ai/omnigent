@@ -629,6 +629,57 @@ export interface ProjectConnections {
   slack_count_more: boolean;
 }
 
+export const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["healthy", "Healthy"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherActionLabel(action: string | null): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
+export type ConnectionRuleProvider = "jira" | "linear" | "github" | "pagerduty";
+
+interface ConnectionRuleRead {
+  object: "project.connection_rule";
+  id: string;
+  project_id: string;
+  provider: ConnectionRuleProvider;
+  source_label: string;
+  desired_state: string;
+  health: { state: string };
+  events: string[];
+  destination: { kind: string };
+  can_manage: false;
+}
+
+interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
+  can_manage: true;
+  provider_instance: string;
+  source_scope: Record<string, unknown>;
+  filters: Record<string, unknown>;
+  destination: { kind: "lead" | "factory_ticket"; stage_id: string | null };
+  destination_project_id: string;
+  revision: number;
+  health: { state: string; action: string | null; reason: string | null };
+  account_user_id: string;
+}
+
+export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
+
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : "Something went wrong";
@@ -740,13 +791,27 @@ async function request<T>(
   init?: AuthenticatedRequestInit,
   managerSetup = false,
   observer?: ReturnType<typeof observeFactoryRoleResource>,
+  errorEnvelopeOnly = false,
 ): Promise<T> {
   try {
     const res =
       managerSetup && init
         ? await managerSetupFetch(path, init)
         : await authenticatedFetch(path, init);
-    if (!res.ok) throw await apiErrorFromResponse(res);
+    if (!res.ok) {
+      if (errorEnvelopeOnly) {
+        const body = (await res
+          .clone()
+          .json()
+          .catch(() => null)) as {
+          error?: { code?: unknown };
+        } | null;
+        const error = await apiErrorFromResponse(res);
+        const code = typeof body?.error?.code === "string" ? body.error.code : null;
+        throw new ApiError(error.message, error.status, code, error.retryAfterMs);
+      }
+      throw await apiErrorFromResponse(res);
+    }
     const value = normalizeFactoryResponse((await res.json()) as T);
     observer?.succeeded();
     return value;
@@ -947,6 +1012,72 @@ export function listSlackLinks(
   after: string | null = null,
 ): Promise<Page<SlackLink>> {
   return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
+  if (
+    !rule ||
+    rule.object !== "project.connection_rule" ||
+    typeof rule.id !== "string" ||
+    typeof rule.project_id !== "string" ||
+    !["jira", "linear", "github", "pagerduty"].includes(rule.provider) ||
+    typeof rule.source_label !== "string" ||
+    typeof rule.desired_state !== "string" ||
+    typeof rule.health?.state !== "string" ||
+    !Array.isArray(rule.events) ||
+    typeof rule.destination?.kind !== "string" ||
+    typeof rule.can_manage !== "boolean"
+  )
+    throw new Error("Invalid connection rule response");
+  return rule;
+}
+
+/** One rule, including rules whose watcher has not been provisioned. */
+export async function getConnectionRule(
+  projectId: string,
+  ruleId: string,
+  signal?: AbortSignal,
+): Promise<ConnectionRule> {
+  const rule = validateConnectionRule(
+    await request<ConnectionRule>(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}`),
+      { signal, retryRouting: false },
+      false,
+      undefined,
+      true,
+    ),
+  );
+  if (rule.project_id !== projectId || rule.id !== ruleId)
+    throw new Error("Unexpected connection rule");
+  return rule;
+}
+
+/** One manually requested page, in rule-id order, with at most 50 rows. */
+export async function listConnectionRules(
+  projectId: string,
+  provider: ConnectionRuleProvider,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<ConnectionRule>> {
+  const page = await request<Page<ConnectionRule>>(
+    projectPath(projectId, `/connections/rules${query({ provider, after, limit: PAGE })}`),
+    { signal, retryRouting: false },
+    false,
+    undefined,
+    true,
+  );
+  if (
+    !page ||
+    !Array.isArray(page.data) ||
+    (page.next_cursor !== null && typeof page.next_cursor !== "string")
+  )
+    throw new Error("Invalid connection rules page");
+  for (const row of page.data) {
+    const rule = validateConnectionRule(row);
+    if (rule.project_id !== projectId || rule.provider !== provider)
+      throw new Error("Unexpected connection rule");
+  }
+  return page;
 }
 
 /** Link a Slack channel to a Factory project (owner only). */
