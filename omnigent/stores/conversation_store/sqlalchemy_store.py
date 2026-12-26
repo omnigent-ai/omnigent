@@ -352,6 +352,20 @@ def _binary_id_hex(value: bytes | memoryview | str) -> str:
     return uuid_to_bytes(value).hex()
 
 
+_TOOL_OUTPUT_SEARCH_CHARS = 2048
+
+
+def _searchable_item_text() -> ColumnElement[str]:
+    """Item text that session search matches: all of it, or a tool output's first 2,048 chars."""
+    return case(
+        (
+            SqlConversationItem.type == encode_item_type("function_call_output"),
+            func.substr(SqlConversationItem.search_text, 1, _TOOL_OUTPUT_SEARCH_CHARS),
+        ),
+        else_=SqlConversationItem.search_text,
+    )
+
+
 def _like_contains_pattern(query: str) -> str:
     """
     Return a lowercase ``LIKE`` pattern matching ``query`` as a literal substring.
@@ -1624,10 +1638,11 @@ def _fetch_search_snippets(
     # same reason as the content match in ``list_conversations``: the lower()
     # form matches the pg_trgm index expression, and the planner then scans the
     # whole workspace even though this is already scoped to one page of ids.
+    searchable_text = _searchable_item_text()
     match_pred = and_(
         SqlConversationItem.workspace_id == workspace_id,
         SqlConversationItem.conversation_id.in_(conversation_ids),
-        SqlConversationItem.search_text.ilike(pattern, escape=_LIKE_ESCAPE),
+        searchable_text.ilike(pattern, escape=_LIKE_ESCAPE),
     )
     # Earliest matching position per conversation — a small (conv_id, position)
     # aggregate, no bodies materialized.
@@ -1645,7 +1660,7 @@ def _fetch_search_snippets(
     rows = session.execute(
         select(
             SqlConversationItem.conversation_id,
-            SqlConversationItem.search_text,
+            searchable_text,
         ).join(
             earliest,
             and_(
@@ -7589,7 +7604,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .where(
                         SqlConversationItem.workspace_id == current_workspace_id(),
                         SqlConversationItem.conversation_id == SqlConversation.id,
-                        SqlConversationItem.search_text.ilike(pattern, escape=_LIKE_ESCAPE),
+                        _searchable_item_text().ilike(pattern, escape=_LIKE_ESCAPE),
                     )
                     .exists()
                 )

@@ -3808,6 +3808,35 @@ def test_list_conversations_search_query_matches_content(
     assert conv_neither.id not in matched_ids, "non-matching conversation excluded"
 
 
+def test_list_conversations_search_matches_only_the_start_of_tool_outputs(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Search matches a tool output's first 2,048 characters, not text past them.
+
+    :param conversation_store: The conversation store fixture.
+    """
+    conversation = conversation_store.create_conversation()
+    conversation_store.append(
+        conversation.id,
+        [
+            NewConversationItem(
+                type="function_call_output",
+                response_id="resp_long_output",
+                data=FunctionCallOutputData(
+                    call_id="call_long_output",
+                    output="early-marker " + "x" * 2048 + " late-marker",
+                ),
+            ),
+        ],
+    )
+
+    early = conversation_store.list_conversations(search_query="early-marker").data
+    assert [c.id for c in early] == [conversation.id]
+    assert "early-marker" in (early[0].search_snippet or "")
+    assert conversation_store.list_conversations(search_query="late-marker").data == []
+
+
 def test_list_conversations_search_scope_splits_title_and_content_matches(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
