@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
@@ -19,6 +20,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI, Request
+from fastapi.testclient import TestClient
 from PIL import Image
 
 from omnigent.db.utils import get_or_create_engine
@@ -35,6 +37,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
+from tests._helpers.websocket import receive_json_before
 from tests.server.test_session_read_checkout_budget import meter_engine
 
 
@@ -245,6 +248,77 @@ def _build_liveness_app(
         ),
     )
     return _LivenessApp(app=app, conversation_store=conversation_store)
+
+
+def test_session_updates_reuse_watched_connectivity(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Watch snapshots should not read the same runner bindings and labels twice."""
+    from sqlalchemy import delete
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+    from omnigent.db.utils import generate_agent_id
+    from omnigent.server.routes import sessions
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+
+    wired = _build_liveness_app(db_uri, tmp_path)
+    store = wired.conversation_store
+    agent = wired.app.state.agent_store.create(generate_agent_id(), "test", "loc")
+    host_id = "2fd786c75c03cfbbec099a6820c08b62"
+    remote = store.create_conversation(
+        agent_id=agent.id, runner_id="remote", host_id=host_id, workspace="/tmp/ws"
+    )
+    store.touch_runner_liveness(["remote"], now=int(time.time()))
+    plain = store.create_conversation(agent_id=agent.id)
+    fork = store.create_conversation(agent_id=agent.id, labels={FORK_SOURCE_LABEL_KEY: plain.id})
+    imported = store.create_conversation(agent_id=agent.id, labels={IMPORT_SOURCE_LABEL_KEY: ""})
+    orphan = store.create_conversation(agent_id=agent.id, labels={FORK_SOURCE_LABEL_KEY: plain.id})
+    # A split-store write can leave the conversation and labels without metadata.
+    with store._session("seed_missing_metadata") as session:
+        session.execute(
+            delete(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == orphan.id,
+            )
+        )
+
+    # Keep the periodic tick outside the statement budget for one snapshot.
+    monkeypatch.setattr(sessions, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    with TestClient(wired.app).websocket_connect("/v1/sessions/updates") as socket:
+        with recorded_statements(db_uri) as statements:
+            socket.send_json({"type": "watch", "session_ids": [remote.id, plain.id]})
+            snapshot = receive_json_before(socket, time.monotonic() + 5)
+        rows = {item["id"]: item for item in snapshot["items"]}
+        assert rows[remote.id]["runner_online"] is True
+        assert rows[remote.id]["host_online"] is True
+        assert rows[plain.id]["runner_online"] is True
+
+        store.clear_runner_liveness("remote")
+        wired.app.state.host_store.set_offline(host_id)
+        ids = [remote.id, fork.id, imported.id, orphan.id]
+        with recorded_statements(db_uri) as refresh_statements:
+            socket.send_json({"type": "watch", "session_ids": ids})
+            refreshed = receive_json_before(socket, time.monotonic() + 5)
+        rows = {item["id"]: item for item in refreshed["items"]}
+        assert rows[remote.id]["host_online"] is False
+        assert {sid: row["runner_online"] for sid, row in rows.items()} == {
+            remote.id: False,
+            fork.id: False,
+            imported.id: False,
+            orphan.id: True,
+        }
+
+    # Even several ambiguous sessions cost at most one extra metadata-only probe.
+    for reads, max_binding_reads in ((statements, 1), (refresh_statements, 2)):
+        bindings = [
+            sql
+            for sql in reads
+            if "FROM omnigent_conversation_metadata" in sql and "runner_id" in sql
+        ]
+        assert len(bindings) <= max_binding_reads
+        assert sum("runner_last_seen" in sql for sql in bindings) == 1
+        assert sum("FROM conversation_labels" in sql for sql in reads) == 1
 
 
 @pytest.mark.asyncio

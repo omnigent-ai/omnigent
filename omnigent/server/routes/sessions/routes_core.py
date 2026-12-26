@@ -1002,6 +1002,7 @@ class _WatchedRowReads:
     child_ids_by_parent: dict[str, list[str]]
     comments_fingerprints: dict[str, CommentsFingerprint]
     pull_request_summaries: dict[str, SessionSummary]
+    liveness: dict[str, SessionLiveness] | None
 
 
 # Request work running on after its request was cancelled.
@@ -1083,6 +1084,8 @@ def register_core_routes(
     permission_store: PermissionStore | None = None,
     agent_cache: AgentCache | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
+    watched_liveness_lookup: Callable[[Sequence[Conversation]], dict[str, SessionLiveness]]
+    | None = None,
     comment_store: CommentStore | None = None,
     runner_tunnel_tokens: frozenset[str] | None = None,
     runner_exit_reports: RunnerExitReports | None = None,
@@ -4561,10 +4564,8 @@ def register_core_routes(
         interval — it is a drop-in for the client's former list poll, not
         a new event source, so it carries no new cross-replica semantics.
 
-        When ``liveness_lookup`` is wired, each payload also carries
-        ``runner_online`` and ``host_online`` (the same values
-        ``GET /health`` and ``GET /v1/sessions`` return), so the client
-        can drop its per-session ``/health`` poll for watched sessions.
+        When wired, compute ``runner_online`` and ``host_online`` from this
+        read's bindings and the same live checks as ``GET /health``.
 
         :param watched: Conversation ids the client is currently
             displaying, e.g. ``["conv_abc", "conv_def"]``. Already
@@ -4639,6 +4640,9 @@ def register_core_routes(
                     ),
                     comments_fingerprints=_comments_fingerprints_sync(conv_ids),
                     pull_request_summaries=_pull_request_summaries_sync(conv_ids),
+                    liveness=watched_liveness_lookup(convs)
+                    if watched_liveness_lookup is not None
+                    else None,
                 )
                 return convs, perms_by_conv, user_is_admin, project_levels, family_info, rows
 
@@ -4683,7 +4687,7 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
-        await _apply_liveness_to_items(items, liveness_lookup)
+        await _apply_liveness_to_items(items, liveness_lookup, prefetched=rows.liveness)
         # Full-row dumps (every field, nulls included) — NOT exclude_none. The
         # stream is a diff source: the client overlays these onto its cached
         # rows, so a field that cleared to null must arrive as an explicit null

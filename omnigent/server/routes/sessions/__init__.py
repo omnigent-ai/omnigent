@@ -839,6 +839,8 @@ def create_sessions_router(
     register_role_session_replace: Callable[..., None] | None = None,
     register_role_session_stop: Callable[..., None] | None = None,
     register_session_interrupt: Callable[..., None] | None = None,
+    watched_liveness_lookup: Callable[[Sequence[Conversation]], dict[str, SessionLiveness]]
+    | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -872,15 +874,9 @@ def create_sessions_router(
         ``POST /v1/sessions/{id}/mcp/execute``. The
         ``POST /v1/sessions/{id}/mcp`` endpoint is enabled whenever
         ``runner_router`` is set.
-    :param liveness_lookup: Bulk session-liveness lookup
-        (the server's ``_bulk_session_liveness``): maps a list of
-        session ids to ``{id: SessionLiveness}``, each carrying
-        strict ``runner_online`` and ``host_online``. When provided,
-        the ``GET /sessions`` list and ``WS /sessions/updates`` stream
-        include both fields per item, and the stream pushes a delta
-        when liveness flips, so the web app can stop polling
-        ``GET /health``. ``None`` (e.g. in focused tests) omits the
-        fields and the client falls back to its ``/health`` poll.
+    :param liveness_lookup: Bulk runner and host liveness by session id.
+    :param watched_liveness_lookup: Resolve liveness from the authorized rows of
+        a session-updates frame. Without it the stream uses ``liveness_lookup``.
     :param comment_store: Store for per-session review comments. When
         provided, ``GET /sessions`` and ``WS /sessions/updates`` items
         carry the per-session comments fingerprint
@@ -943,6 +939,7 @@ def create_sessions_router(
         permission_store=permission_store,
         agent_cache=agent_cache,
         liveness_lookup=liveness_lookup,
+        watched_liveness_lookup=watched_liveness_lookup,
         comment_store=comment_store,
         runner_tunnel_tokens=runner_tunnel_tokens,
         runner_exit_reports=runner_exit_reports,

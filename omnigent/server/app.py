@@ -243,6 +243,7 @@ from omnigent.server.server_config import (
 )
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.ws_origin import WebSocketOriginMiddleware
+from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.spaces.access import PermissionStoreSpaceAccess, SpaceAccess
 from omnigent.spaces.accounts import DeletedAccountSpaces
 from omnigent.spaces.ownership import SpaceOwnership
@@ -254,6 +255,7 @@ from omnigent.stores import (
 )
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
+    FORK_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     SessionActivity,
     SessionConnectivity,
@@ -5163,7 +5165,9 @@ def create_app(
         )
 
     @shared_read_scope()
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str], *, connectivity: Mapping[str, SessionConnectivity] | None = None
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -5202,13 +5206,15 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param connectivity: Bindings and markers from this read, if already loaded.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        if connectivity is None:
+            connectivity = conversation_store.get_session_connectivity(ids)
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -5259,6 +5265,38 @@ def create_app(
                 host_version=host_version,
             )
         return result
+
+    def _watched_session_liveness(
+        conversations: Sequence["Conversation"],
+    ) -> dict[str, SessionLiveness]:
+        """Use the same bindings and labels as the watched rows in this frame."""
+        connectivity = {
+            conv.id: SessionConnectivity(
+                runner_id=conv.runner_id,
+                host_id=conv.host_id,
+                runner_last_seen=conv.runner_last_seen,
+                needs_workspace=FORK_SOURCE_LABEL_KEY in conv.labels,
+                imported=IMPORT_SOURCE_LABEL_KEY in conv.labels,
+            )
+            for conv in conversations
+        }
+        # A missing metadata row reads as reachable even with a fork/import label.
+        # Only unbound marked rows need to distinguish missing from present but unbound.
+        unbound = [
+            sid
+            for sid, conn in connectivity.items()
+            if conn.runner_id is None
+            and conn.host_id is None
+            and (conn.needs_workspace or conn.imported)
+        ]
+        if unbound:
+            present = conversation_store.get_runner_ids(unbound)
+            for sid in unbound:
+                if sid not in present:
+                    del connectivity[sid]
+        return _bulk_session_liveness(
+            [conv.id for conv in conversations], connectivity=connectivity
+        )
 
     @app.get("/health")
     async def health(
@@ -5864,9 +5902,8 @@ def create_app(
             permission_store=permission_store,
             agent_cache=agent_cache,
             mcp_pool=_mcp_pool,
-            # Lets WS /v1/sessions/updates fold runner + host liveness into
-            # its pushes so the web app can drop its GET /health poll.
             liveness_lookup=_bulk_session_liveness,
+            watched_liveness_lookup=_watched_session_liveness,
             # Lets GET /sessions and WS /sessions/updates carry the
             # per-session comments fingerprint so the web app refreshes
             # its comment list on external mutations.
