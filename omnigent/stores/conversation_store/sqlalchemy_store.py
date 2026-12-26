@@ -5565,6 +5565,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         if bounded_store_reads_enabled():
             # Read the stored queue in response-id index order to avoid a filesort.
             with self._conv_session("list_pending_inputs") as session:
+                query = query.with_hint(
+                    SqlConversationItem,
+                    "FORCE INDEX (ix_conversation_items_response_id)",
+                    dialect_name="mysql",
+                )
                 rows = list(
                     session.scalars(
                         query.order_by(SqlConversationItem.id).limit(MAX_STORED_PENDING_INPUTS + 1)
