@@ -74,6 +74,7 @@ import {
 } from "@/components/composer/engine/composerInput";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { BackgroundTaskIndicator } from "@/components/composer/BackgroundTaskIndicator";
 import { SubagentTaskIndicator } from "@/components/composer/SubagentTaskIndicator";
 import { subAgentComposerLabel } from "@/shell/subagentLabel";
@@ -5428,21 +5429,6 @@ function ComposerImpl(
       )}
     >
       {replaceDraftDialog}
-      {/* Hidden file input for the attach button */}
-      <input
-        ref={fileInputRef}
-        type="file"
-        multiple
-        accept={fileAccept}
-        className="hidden"
-        onChange={(e) => {
-          if (e.target.files) {
-            addFiles(Array.from(e.target.files));
-            // Reset so the same file can be re-selected.
-            e.target.value = "";
-          }
-        }}
-      />
       {/* Drop cue, spanning the chat column this composer belongs to. */}
       {isDragActive && dropTarget ? <FileDropOverlay container={dropTarget} /> : null}
       {/* The composer stack above the card: trays dock onto the inset
@@ -5819,36 +5805,52 @@ function ComposerImpl(
         actions={{
           leading: (
             <>
-              <ComposerAddMenu
-                disabled={false}
-                attachDisabled={
-                  disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
-                }
-                onAttach={openFilePicker}
-                paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
-                showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
-                onGoal={openGoalDialog}
-                goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
-                goalActive={goal !== null}
-                goalDescription={goal ? "View or update your goal" : "Set a goal for this session"}
-                showPlan={showCodexPlanMode}
-                onPlan={togglePlanMode}
-                planDisabled={isReadOnly || planModeBusy}
-                planActive={codexPlanMode}
-                planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
-                onSideChat={
-                  composerSessionId &&
-                  !isReadOnly &&
-                  supportsSideChat(sessionHarness, canStartSideChat)
-                    ? startSideChat
-                    : undefined
-                }
-                onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
-                savedWorkflows={savedWorkflows.workflows}
-                workflowPagination={savedWorkflows.pagination}
-                onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
-                onOpen={savedWorkflows.refresh}
-              />
+              <div className="relative flex shrink-0 items-center">
+                <ComposerAddMenu
+                  disabled={false}
+                  attachDisabled={
+                    disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw
+                  }
+                  onAttach={openFilePicker}
+                  paletteSource={composerSessionId ? `composer:${composerSessionId}` : undefined}
+                  showGoal={showGoalControl || showClaudeGoalControl || showPollyCodexGoalControl}
+                  onGoal={openGoalDialog}
+                  goalDisabled={!composerSessionId || (!showGoalControl && isReadOnly)}
+                  goalActive={goal !== null}
+                  goalDescription={
+                    goal ? "View or update your goal" : "Set a goal for this session"
+                  }
+                  showPlan={showCodexPlanMode}
+                  onPlan={togglePlanMode}
+                  planDisabled={isReadOnly || planModeBusy}
+                  planActive={codexPlanMode}
+                  planLabel={codexPlanMode ? "Exit Plan mode" : "Enter Plan mode"}
+                  onSideChat={
+                    composerSessionId &&
+                    !isReadOnly &&
+                    supportsSideChat(sessionHarness, canStartSideChat)
+                      ? startSideChat
+                      : undefined
+                  }
+                  onWorkflow={canStartWorkflow ? openWorkflowDialog : undefined}
+                  savedWorkflows={savedWorkflows.workflows}
+                  workflowPagination={savedWorkflows.pagination}
+                  onRunSavedWorkflow={canStartWorkflow ? runSavedWorkflow : undefined}
+                  onOpen={savedWorkflows.refresh}
+                />
+                <ComposerFileInput
+                  ref={fileInputRef}
+                  multiple
+                  accept={fileAccept}
+                  onChange={(e) => {
+                    if (e.target.files) {
+                      addFiles(Array.from(e.target.files));
+                      // Reset so the same file can be re-selected.
+                      e.target.value = "";
+                    }
+                  }}
+                />
+              </div>
               {!subAgentLabel && composerSessionId && (
                 <MobileHeaderControlPortal
                   sessionId={composerSessionId}
