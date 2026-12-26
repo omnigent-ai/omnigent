@@ -132,6 +132,7 @@ from .sandbox import (
     _check_relative_grant_containment,
     _contained_relative_grant,
     register_backend,
+    verify_sandbox_workspace,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -545,6 +546,7 @@ class SeatbeltSandboxBackend(SandboxBackend):
             interpreter would require widening the sandbox to an
             unsafe ancestor (see :func:`_ensure_executable_visible`).
         """
+        verify_sandbox_workspace(policy, cwd)
         if policy.tcp_egress and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
         if policy.tcp_egress_hosts_path is not None or policy.tcp_egress_loopback_bindings:

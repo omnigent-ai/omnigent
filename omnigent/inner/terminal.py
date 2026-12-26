@@ -68,6 +68,8 @@ from .sandbox import (
     create_exec_launcher,
     create_private_tmpdir,
     has_unresolved_symlink,
+    pin_session_workspace,
+    pins_session_workspace,
     resolve_sandbox,
     with_additional_read_roots,
     with_additional_write_roots,
@@ -1306,6 +1308,7 @@ def build_terminal_os_env_spec(
             sandbox=OSEnvSandboxSpec(type="none"),
         )
 
+    cwd_forms: tuple[str, str] | None = None
     if cwd_override is not None:
         if not spec.allow_cwd_override:
             raise CwdOverrideRefused("This terminal does not allow cwd overrides")
@@ -1323,9 +1326,21 @@ def build_terminal_os_env_spec(
         # supervisor was launched from. Both forms are fully resolved
         # (symlinks included) before the check, and a result that
         # still contains a link is refused.
-        effective_os_env_spec.cwd = resolve_cwd_override(
+        resolved_cwd = resolve_cwd_override(
             effective_os_env_spec.cwd or os.getcwd(), cwd_override, contain=True
         )
+        # The name the caller gave is kept beside the resolved path, so a pinning sandbox can
+        # refuse a link in the name itself (the resolved path has none).
+        named_root = (
+            Path(effective_os_env_spec.cwd).expanduser()
+            if effective_os_env_spec.cwd
+            else Path(os.getcwd())
+        )
+        override_path = Path(cwd_override).expanduser()
+        named_cwd = str(
+            override_path if override_path.is_absolute() else named_root / override_path
+        )
+        cwd_forms = (resolved_cwd, named_cwd)
 
     if sandbox_override is not None:
         if not spec.allow_sandbox_override:
@@ -1344,6 +1359,15 @@ def build_terminal_os_env_spec(
             raise ValueError("sandbox_override is not allowed with copy_on_write paths")
         sandbox.type = sandbox_override
         effective_os_env_spec.sandbox = sandbox
+
+    if cwd_forms is not None:
+        # Decided after sandbox_override, which can turn pinning on. A pinning sandbox binds the
+        # name the caller gave, so pin_session_workspace refuses a link in it. Any
+        # other launch binds the resolved path, exactly as before the pin.
+        resolved_cwd, named_cwd = cwd_forms
+        effective_os_env_spec.cwd = (
+            named_cwd if pins_session_workspace(effective_os_env_spec) else resolved_cwd
+        )
 
     return effective_os_env_spec
 
@@ -3565,7 +3589,9 @@ def create_terminal_instance(
         cwd_override=cwd_override,
         sandbox_override=sandbox_override,
     )
-    source_cwd = Path(effective_os_env_spec.cwd or os.getcwd()).resolve()
+    source_cwd = pin_session_workspace(
+        effective_os_env_spec, Path(effective_os_env_spec.cwd or os.getcwd())
+    )
     if (
         effective_os_env_spec.fork
         and model_access is not None

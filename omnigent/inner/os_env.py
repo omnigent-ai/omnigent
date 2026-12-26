@@ -50,22 +50,26 @@ from .credential_proxy import (
     MtlsIdentityRule,
     prepare_credential_proxy_runtime,
 )
-from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec
+from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec, WorkspacePin
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
     HOST_SANDBOX_BACKEND_ENV,
     ContainmentHandle,
     SandboxPolicy,
+    _pins_workspace,
     activate_sandbox,
+    capture_workspace_pin,
     cleanup_private_tmpdir,
     create_private_tmpdir,
     get_backend,
     has_unresolved_symlink,
+    pin_session_workspace,
     reachable_roots,
     resolve_sandbox,
     set_sandbox_env,
     with_additional_read_roots,
     with_additional_write_roots,
+    with_registered_workspace_pin,
 )
 from .tcp_egress import (
     TcpEgressBroker,
@@ -1582,18 +1586,38 @@ def create_os_environment(
     if spec.type != "caller_process":
         raise NotImplementedError(f"os_env type '{spec.type}' is not implemented")
 
+    raw_spec_cwd = Path(spec.cwd or os.getcwd())
     cwd = Path(spec.cwd or os.getcwd()).resolve(strict=False)
+    launch_policy = sandbox_policy or resolve_sandbox(spec, cwd)
+    # The first sandboxed launch pins the workspace; every later launch re-verifies the pin.
+    # Inactive sandboxes resolve the path as they always have.
+    cwd = pin_session_workspace(spec, raw_spec_cwd, policy=launch_policy)
+    launch_policy = with_registered_workspace_pin(launch_policy, cwd)
     fork_dir: Path | None = None
+    fork_pin: WorkspacePin | None = None
     if spec.fork:
         if model_access is not None:
-            original_policy = sandbox_policy or resolve_sandbox(spec, cwd)
+            original_policy = launch_policy
             if original_policy.active:
                 model_access.protect_sources(original_policy, cwd)
         fork_dir = Path(tempfile.mkdtemp(prefix="omnigent-fork-"))
         effective_cwd = fork_dir / "root"
         _copy_tree(cwd, effective_cwd)
         cwd = effective_cwd
-    sandbox = replace(sandbox_policy) if sandbox_policy is not None else resolve_sandbox(spec, cwd)
+        if _pins_workspace(launch_policy):
+            # The fork is its own workspace; pin the copy it binds, not the source it came from.
+            fork_pin = capture_workspace_pin(effective_cwd)
+    if sandbox_policy is not None:
+        sandbox = replace(sandbox_policy)
+    elif spec.fork:
+        sandbox = resolve_sandbox(spec, cwd)
+    else:
+        sandbox = replace(launch_policy)
+    if fork_pin is not None:
+        if _pins_workspace(sandbox):
+            sandbox = replace(sandbox, workspace_pin=fork_pin)
+    else:
+        sandbox = with_registered_workspace_pin(sandbox, cwd)
     if additional_read_roots:
         sandbox = with_additional_read_roots(sandbox, list(additional_read_roots))
     if spec.start_in_scratch and not sandbox.active:

@@ -85,6 +85,7 @@ from omnigent.inner.executor import (
 from .sandbox import (
     create_exec_launcher,
     harness_sandbox_preparation,
+    pin_session_workspace,
     resolve_sandbox,
     validate_harness_sandbox,
     with_additional_read_roots,
@@ -633,7 +634,7 @@ class KimiAcpExecutor(AcpExecutor):
             self._link_ripgrep(())
             return self._launch()[:2]
         with harness_sandbox_preparation():
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            cwd = pin_session_workspace(os_env, Path(self._cwd or os.getcwd()))
             validate_harness_sandbox(os_env, "Kimi", cwd=cwd)
             if (os_env.sandbox or OSEnvSandboxSpec()).type == "none":
                 self._link_ripgrep(())
