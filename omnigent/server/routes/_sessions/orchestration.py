@@ -194,8 +194,12 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
 )
 from omnigent.server.bundles import (
-    agent_for_user,
+    CROSS_USER_HARNESS_CODE_NOTICE_CODE,
+    HarnessCodeRemoval,
+    adopt_agent_for_user,
+    adopt_parent_agent_for_user,
     bundle_location,
+    cross_user_harness_code_notice,
     uploaded_agent_for,
     validate_agent_bundle,
     validate_cross_user_agent,
@@ -8052,6 +8056,38 @@ def _recorded_repo_workspaces(
         return []
 
 
+async def _note_cross_user_harness_code_removed(
+    session_id: str,
+    removed: HarnessCodeRemoval,
+    conversation_store: ConversationStore,
+) -> None:
+    """Persist the notice that a copy of another user's agent left out harness code.
+
+    Best-effort: the session exists and works without the notice, so a failed write is logged.
+    """
+    visible_item = NewConversationItem(
+        type="error",
+        response_id=generate_task_id(),
+        data=ErrorData(
+            source="execution",
+            code=CROSS_USER_HARNESS_CODE_NOTICE_CODE,
+            level="info",
+            title="Some of this agent's code was left out",
+            message=cross_user_harness_code_notice(removed),
+        ),
+    )
+    try:
+        # Joined: a cancelled create undoes the session, so the notice must land before that undo.
+        await to_thread_joined(conversation_store.append, session_id, [visible_item])
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Failed to persist cross-user harness-code notice for session %s",
+            session_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+
+
 _WORKSPACE_RESET_ERROR_CODE = "managed_sandbox_workspace_reset"
 _WORKSPACE_RESET_NOTICE = (
     "The sandbox backing this session no longer exists. A fresh sandbox is being "
@@ -15607,7 +15643,9 @@ async def _create_session_from_existing_agent(
             conversation_store=conversation_store,
         )
 
-    await asyncio.to_thread(validate_cross_user_agent, agent, user_id, artifact_store)
+    validated_bundle_bytes = await asyncio.to_thread(
+        validate_cross_user_agent, agent, user_id, artifact_store
+    )
 
     # Resolve once for routing, permissions and terminal setup.
     root_spec = None
@@ -16633,12 +16671,27 @@ async def _create_session_from_existing_agent(
 
     # A new session from another user's agent runs on the caller's own copy, so
     # that user can never change code running here. A child reusing its parent's
-    # agent stays on it: collaborators act in the owner's session. A failed create
-    # below keeps the copy: it is listed to its owner from the start, so another of
-    # their requests may already be using it.
+    # agent stays on it, as collaborators act in the owner's session, unless harness
+    # code is dropped from cross-user copies. A failed create below keeps the copy: it
+    # is listed to its owner from the start, so another of their requests may already
+    # be using it.
+    # The copy may leave out the author's harness code; the session then tells its adopter what was
+    # left out.
+    removed_harness_code = HarnessCodeRemoval()
     if _parent_for_routing is None or _parent_for_routing.agent_id != agent.id:
-        agent = await asyncio.to_thread(
-            agent_for_user, agent_store, artifact_store, agent, user_id
+        agent, removed_harness_code = await asyncio.to_thread(
+            adopt_agent_for_user, agent_store, artifact_store, agent, user_id
+        )
+    else:
+        # A child of another user's session gets its own copy when the policy drops harness
+        # code; the policy is read before the bundle is scanned.
+        agent, removed_harness_code = await asyncio.to_thread(
+            adopt_parent_agent_for_user,
+            agent_store,
+            artifact_store,
+            agent,
+            user_id,
+            data=validated_bundle_bytes,
         )
 
     async def remove_created_worktree() -> None:
@@ -16717,6 +16770,11 @@ async def _create_session_from_existing_agent(
                     persisted = insert.result()
                     if on_persisted is not None:
                         on_persisted(persisted.id, persisted, remove_created_worktree)
+            if removed_harness_code:
+                # Registered before the notice, so a failed notice write leaves nothing unowned.
+                await _note_cross_user_harness_code_removed(
+                    conv.id, removed_harness_code, conversation_store
+                )
             if workflow is not None:
                 # Joined like the create's other writes: the journal entry and its marker
                 # land before an undo after a cancellation.

@@ -114,7 +114,7 @@ from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
 )
-from omnigent.server.bundles import agent_for_user
+from omnigent.server.bundles import agent_for_user, recorded_harness_code_removal
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
@@ -3118,6 +3118,7 @@ async def _create_session_resources(
                 labels=labels,
                 project_id=project.id if project else None,
             )
+        await _note_task_agent_harness_code(deps, task, agent, conv)
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
             reasoning_effort = await _spec_reasoning_effort(deps, task)
@@ -3163,6 +3164,23 @@ async def _create_session_resources(
                 reason="scheduled-create-rollback",
             )
         raise
+
+
+async def _note_task_agent_harness_code(
+    deps: FireDeps, task: ScheduledTask, agent: Agent | None, conv: Conversation
+) -> None:
+    """Tell a run's session what its owner's copy of another user's agent left out."""
+    if agent is None or task.user_id is None or agent.created_by != task.user_id:
+        return
+    removed = await asyncio.to_thread(
+        recorded_harness_code_removal, deps.artifact_store, agent, task.user_id
+    )
+    if removed:
+        from omnigent.server.routes._sessions.orchestration import (
+            _note_cross_user_harness_code_removed,
+        )
+
+        await _note_cross_user_harness_code_removed(conv.id, removed, deps.conversation_store)
 
 
 async def _copy_source_session_for_run(

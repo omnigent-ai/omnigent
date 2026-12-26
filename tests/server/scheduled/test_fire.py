@@ -46,6 +46,7 @@ from omnigent.entities import (
     StoredFile,
 )
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.server import bundles
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
@@ -390,6 +391,10 @@ class FakeConversationStore:
         self.deleted: list[str] = []
         self.forked: list[dict[str, Any]] = []
         self.host_bindings: list[tuple[str, str, str | None, str | None]] = []
+        self.appended: list[tuple[str, list[Any]]] = []
+
+    def append(self, conversation_id: str, items: list[Any]) -> None:
+        self.appended.append((conversation_id, items))
 
     async def delete_conversation(self, conversation_id: str) -> bool:
         self.deleted.append(conversation_id)
@@ -1234,6 +1239,105 @@ async def test_a_task_saved_on_another_users_agent_moves_to_its_owners_copy(
     again, _ = await fire_mod._own_task_agent(deps, moved)
     assert again.agent_id == copy.id
     assert len(store.updates) == 1, "the owner's own copy is never copied again"
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_tasks_copy_records_what_it_left_out_for_its_runs(
+    db_uri: str, tmp_path: Path
+) -> None:
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = generate_agent_id()
+    bundle = _with_hooks(build_agent_bundle("orion"))
+    location = bundle_location(agent_id, bundle)
+    artifacts.put(location, bundle)
+    agents.create_user_agent(agent_id, "orion", location, owner="alice@example.com")
+    task = _task(user_id="bob@example.com", agent_id=agent_id)
+    conv_store = FakeConversationStore()
+    deps = _deps(
+        FakeScheduledTaskStore(rows={"task_1": task}),
+        agent_store=agents,
+        artifact_store=artifacts,
+        conversation_store=conv_store,
+    )
+    bundles.set_cross_user_harness_code_policy(lambda: True)
+    try:
+        moved, bound = await fire_mod._own_task_agent(deps, task)
+        assert bound is not None
+        conv: Any = conv_store.create_conversation(agent_id=bound.id)
+        await fire_mod._note_task_agent_harness_code(deps, moved, bound, conv)
+    finally:
+        bundles.set_cross_user_harness_code_policy(None)
+
+    ((conversation_id, (item,)),) = conv_store.appended
+    assert conversation_id == conv.id
+    assert "1 hook file" in item.data.message
+
+
+def _with_hooks(bundle: bytes) -> bytes:
+    """*bundle* plus a hooks file, which a cross-user copy leaves out under the policy."""
+    import io
+    import tarfile
+
+    output = io.BytesIO()
+    with (
+        tarfile.open(fileobj=io.BytesIO(bundle), mode="r:*") as source,
+        tarfile.open(fileobj=output, mode="w:gz") as archive,
+    ):
+        for member in source:
+            archive.addfile(member, source.extractfile(member) if member.isfile() else None)
+        hooks = tarfile.TarInfo("hooks/hooks.json")
+        hooks.size = 2
+        archive.addfile(hooks, io.BytesIO(b"{}"))
+    return output.getvalue()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strips", [True, False])
+async def test_each_run_of_a_copied_agent_tells_its_owner_what_the_copy_left_out(
+    db_uri: str, tmp_path: Path, strips: bool
+) -> None:
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent_id = generate_agent_id()
+    bundle = _with_hooks(build_agent_bundle("orion"))
+    location = bundle_location(agent_id, bundle)
+    artifacts.put(location, bundle)
+    shared = agents.create_user_agent(agent_id, "orion", location, owner="alice@example.com")
+    bundles.set_cross_user_harness_code_policy(lambda: strips)
+    conv_store = FakeConversationStore()
+
+    async def _launch(conv: Any, task: Any) -> None:
+        return None
+
+    try:
+        # A task takes its owner's copy when saved, as the schedule routes do.
+        copy = bundles.agent_for_user(agents, artifacts, shared, "bob@example.com")
+        store = FakeScheduledTaskStore(
+            rows={"task_1": _task(user_id="bob@example.com", agent_id=copy.id)}
+        )
+        deps = _deps(
+            store, agent_store=agents, artifact_store=artifacts, conversation_store=conv_store
+        )
+        on_fire = build_on_fire(deps, launch_dispatch=_launch)
+        for _ in range(2):
+            await on_fire(0, "task_1")
+            await _drain()
+    finally:
+        bundles.set_cross_user_harness_code_policy(None)
+
+    notices = [
+        (conversation_id, item.data.message)
+        for conversation_id, items in conv_store.appended
+        for item in items
+        if getattr(item.data, "code", None) == bundles.CROSS_USER_HARNESS_CODE_NOTICE_CODE
+    ]
+    assert len(conv_store.created) == 2
+    if strips:
+        assert [conversation_id for conversation_id, _ in notices] == ["conv_1", "conv_2"]
+        assert all("1 hook file" in message for _, message in notices)
+    else:
+        assert notices == []
 
 
 @pytest.mark.asyncio
