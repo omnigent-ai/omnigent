@@ -26,7 +26,8 @@ from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, Con
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_manager import _usable_manager_session
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
-from omnigent.factory.beta.watcher_health import WatcherHealth
+from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -39,6 +40,7 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_wi
 from omnigent.server.scheduled.fire import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     check_continued_session,
+    continued_session_label_keys,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -80,9 +82,9 @@ OWNER_KEYS = READER_KEYS | {
     "revision",
     "account_user_id",
 }
-REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
-# A second chunk of sessions reads its rows, labels and metadata again.
-SECOND_LABEL_CHUNK_STATEMENTS = 3
+REPAIR = {"state": "needs_repair", "action": None, "reason": None}
+# Each chunk of sessions after the first reads its rows, labels and metadata again.
+LABEL_CHUNK_STATEMENTS = 3
 
 
 class UnsupportedPermissionStore(SqlAlchemyPermissionStore):
@@ -543,8 +545,8 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
 @pytest.mark.parametrize(
     ("state", "expected"),
     [
-        ("missing", REPAIR),
-        ("deleted", REPAIR),
+        ("missing", {**REPAIR, "state": "lead_not_started"}),
+        ("deleted", {**REPAIR, "state": "lead_not_started"}),
         ("shared", REPAIR),
         ("paused", {"state": "paused", "action": None, "reason": None}),
         ("usable", {"state": "lead_not_started", "action": "delivery_recovery", "reason": None}),
@@ -615,8 +617,10 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             shared = next(entry for entry in items if entry["id"] == first.id)
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
-    # Past 25 sessions the label read takes a second chunk (the 500-key IN limit).
-    assert counts["list", 50] == counts["list", 1] + SECOND_LABEL_CHUNK_STATEMENTS
+    # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    assert 500 // len(label_keys) == 18
+    assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
 
 

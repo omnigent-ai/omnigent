@@ -22,15 +22,12 @@ from omnigent.factory.beta.slack_manager import (
     manager_session_matches,
     sole_owner_grant,
 )
-from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth, watcher_health
 from omnigent.factory.connectors.types import RuleProvider
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-    scheduled_tasks_with_grants,
-)
+from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
@@ -157,7 +154,7 @@ def _views(
         dict.fromkeys(task.session_id for task in tasks.values() if task.session_id)
     )
     conversations = factory.conversation_store
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
     sessions: dict[str, Conversation] = {}
     if conversations is not None:
         # Sessions times label keys stay within the 500-key limit of one statement.
@@ -181,9 +178,9 @@ def _views(
     host_ids = {session.host_id for session in sessions.values() if session.host_id}
     hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
     configured = caller.project.config.get("agent_id")
-    project_agent = parse_id(configured) if isinstance(configured, str) else None
+    # None would skip the agent check; "" matches no agent when none is configured.
+    project_agent = (parse_id(configured) if isinstance(configured, str) else None) or ""
     lead_started = manager_lead_started(factory, caller.project)
-    owner = scheduled_task_owner_id(caller.project.user_id)
     # Only the project's owner manages rules; a Manager has the owner's level but not this view.
     can_manage = caller.is_owner
     result = []
@@ -200,16 +197,17 @@ def _views(
             hosts_by_id=hosts,
         )
         health = watcher_health(
-            rule,
+            PROVIDERS[rule.provider],
+            # Shallow: an unknown key may nest deeper than asdict can recurse.
+            {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)},
             task,
             session,
-            project_agent_id=project_agent,
-            lead_started=lead_started,
-            grant="unknown",
-            can_manage=can_manage,
-            task_owned=task is not None and owns_scheduled_task(task, owner),
+            target=WatcherTarget(rule.project_id, rule.id, "connection_rule"),
+            lead_started=lambda: lead_started,
             task_has_grants=task is not None and task.id in shared_tasks,
             session_usable=usable,
+            expected_agent=project_agent,
+            can_manage=can_manage,
         )
         result.append(rule_view(rule, health, can_manage=can_manage))
     return result

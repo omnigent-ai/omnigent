@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import LargeBinary, and_, select, tuple_, type_coerce
@@ -24,6 +24,7 @@ from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
     UNVERIFIED,
+    ConnectionProvider,
     WatcherTarget,
     document_provider,
     managed_run_problem,
@@ -34,6 +35,7 @@ from omnigent.factory.managed_tasks import (
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owned_by_stored_owner,
+    owns_scheduled_task,
     scheduled_task_owner_id,
 )
 
@@ -50,6 +52,13 @@ OWNERSHIP_READ_ERRORS = (
     EnvelopeWorkspaceError,
     json.JSONDecodeError,
 )
+
+
+def watcher_owned(
+    provider: ConnectionProvider, payload: Mapping[str, Any], task: ScheduledTask
+) -> bool:
+    """Whether live *task* runs as the account its connection's document names."""
+    return owns_scheduled_task(task, scheduled_task_owner_id(provider.owner(payload)))
 
 
 def management_documents(
