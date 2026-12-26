@@ -23,14 +23,7 @@ def _executable(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
 
 
-def test_codex_probe_reads_chatgpt_identity_from_app_server(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    _executable(
-        bin_dir / "codex",
-        """import json, sys
+_CODEX_CHATGPT_ACCOUNT_SERVER = """import json, sys
 for line in sys.stdin:
     message = json.loads(line)
     if message.get('method') == 'initialize':
@@ -39,8 +32,15 @@ for line in sys.stdin:
         print(json.dumps({'id': message['id'], 'result': {'account': {
             'type': 'chatgpt', 'email': 'person@example.test', 'planType': 'pro'
         }}}), flush=True)
-""",
-    )
+"""
+
+
+def test_codex_probe_reads_chatgpt_identity_from_app_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _executable(bin_dir / "codex", _CODEX_CHATGPT_ACCOUNT_SERVER)
     monkeypatch.setenv("PATH", str(bin_dir))
 
     assert harness_accounts.harness_account_map() == {
@@ -50,6 +50,31 @@ for line in sys.stdin:
             "plan": "pro",
         }
     }
+
+
+def test_codex_probe_starts_through_the_app_server_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The account probe starts Codex through the configured app-server wrapper."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _executable(bin_dir / "codex", _CODEX_CHATGPT_ACCOUNT_SERVER)
+    wrapper_argv = tmp_path / "wrapper-argv.json"
+    _executable(
+        bin_dir / "codex-wrapper",
+        f"""import json, os, sys
+open({str(wrapper_argv)!r}, "w").write(json.dumps(sys.argv[1:]))
+os.execvp("codex", ["codex", *sys.argv[1:]])
+""",
+    )
+    monkeypatch.setenv("PATH", str(bin_dir))
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.codex_command",
+        lambda codex_path, cfg=None: (str(bin_dir / "codex-wrapper"),),
+    )
+
+    assert harness_accounts.harness_account_map()["codex"]["email"] == "person@example.test"
+    assert json.loads(wrapper_argv.read_text()) == ["app-server"]
 
 
 @pytest.mark.asyncio

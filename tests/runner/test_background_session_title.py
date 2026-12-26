@@ -1100,6 +1100,59 @@ async def test_codex_native_title_prefers_title_model_over_session_sources(
 
 
 @pytest.mark.asyncio
+async def test_codex_native_title_starts_through_the_app_server_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    """The title's Codex starts through the configured app-server wrapper."""
+    commands: list[list[str]] = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return b"", b""
+
+    async def create_subprocess_exec(command: str, *args: str, **kwargs: Any) -> FakeProcess:
+        commands.append([command, *args])
+        return FakeProcess()
+
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.resolve_native_codex_launch",
+        lambda *, model, spec=None: NativeCodexLaunch([], model, None),
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._find_codex_cli",
+        lambda: "codex",
+    )
+    monkeypatch.setattr(
+        "omnigent.inner.codex_executor._codex_home_config_source_from_env",
+        lambda: source_home,
+    )
+    monkeypatch.setattr(
+        "omnigent.harness_startup_config.codex_command",
+        lambda codex_path, cfg=None: ("wrap", "--", codex_path),
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
+
+    await codex_native_titles.generate_background_title(
+        BackgroundTitleContext(
+            prompt="please investigate the authentication timeout",
+            harness="codex-native",
+            spawn_env={},
+            process_manager=None,
+            model_override="gpt-5.4-mini",
+        )
+    )
+
+    title_runs = [command for command in commands if "exec" in command]
+    assert len(title_runs) == 1
+    assert title_runs[0][:4] == ["wrap", "--", "codex", "exec"]
+
+
+@pytest.mark.asyncio
 async def test_codex_native_title_kills_process_when_cancelled(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from omnigent.harness_startup_config import (
+    codex_command,
     resolve_codex_app_server_command,
     resolve_harness_args,
     resolve_harness_command,
@@ -374,6 +375,20 @@ def test_codex_app_server_command_unset_runs_codex_directly() -> None:
     assert resolve_codex_app_server_command({}) == ()
     cfg = {"harness": {"codex-native": {"command": "isaac"}}}
     assert resolve_codex_app_server_command(cfg) == ()
+
+
+def test_codex_command_starts_host_codex_through_the_configured_wrapper() -> None:
+    cfg = {"harness": {"codex-native": {"app_server": {"command": "wrap", "args": ["--"]}}}}
+    assert codex_command("/opt/codex", cfg) == ("wrap", "--")
+    assert codex_command("/opt/codex", {}) == ("/opt/codex",)
+
+
+def test_codex_command_reads_the_effective_config_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = {"harness": {"codex-native": {"app_server": {"command": "wrap"}}}}
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda: cfg)
+    assert codex_command("/opt/codex") == ("wrap",)
 
 
 def test_codex_app_server_command_without_command_warns_and_skips(
