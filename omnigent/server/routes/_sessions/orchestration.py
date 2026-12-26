@@ -3440,12 +3440,34 @@ async def _resolve_elicitation(
             await before_resolve()
         if not pending_elicitations.generation_is_current(session_id, elicitation_id, generation):
             return "stale"
+        # The hook can lose its last waiter while the audit transaction is suspended.
+        future = _harness_elicitation_registry.get(elicitation_id)
+        if future is not None and (
+            future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
+        ):
+            return "stale"
+        accepted = False
+
+        def committed() -> None:
+            nonlocal accepted
+            accepted = True
+            if on_accepted is not None:
+                on_accepted()
+
         if future is None:
             from omnigent.server.routes._sessions.helpers import (
                 _forward_pending_approval_to_runner,
             )
 
             sending = False
+
+            if runner_client is None and runner_router is not None:
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=kwargs.get("conversation"),
+                    for_control=data.get("action") in ("decline", "cancel"),
+                )
 
             def admit_send() -> str | None:
                 nonlocal sending
@@ -3473,8 +3495,7 @@ async def _resolve_elicitation(
             if outcome != "accepted":
                 return outcome
             # Delivery is committed before any projection or notification can suspend.
-            if on_accepted is not None:
-                on_accepted()
+            committed()
         elif before_send is not None and (refusal := before_send()) is not None:
             return refusal
         # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
@@ -3485,11 +3506,11 @@ async def _resolve_elicitation(
             runner_router,
             conversation_store,
             allow_pre_resolution=False,
-            on_accepted=on_accepted,
+            on_accepted=committed,
             **kwargs,
         )
         # A positive runner receipt survives a stale local projection/child-question claim.
-        return "accepted" if future is None else result or "accepted"
+        return "accepted" if accepted else result or "stale"
 
 
 async def _resolve_elicitation_impl(
@@ -3654,7 +3675,7 @@ async def _resolve_elicitation_impl(
                         "This prompt expired when the runner stopped.", code=ErrorCode.CONFLICT
                     )
                 question_resolution_complete = True
-                return None
+                return "stale" if on_accepted is not None else None
         harness_future = _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
@@ -3826,7 +3847,7 @@ async def _resolve_elicitation_impl(
                     pending_condition=publication_condition,
                 )
             if conversation_store is not None:
-                await asyncio.to_thread(
+                publication = asyncio.to_thread(
                     _publish_elicitation_resolved_to_ancestors,
                     conversation_store,
                     session_id,
@@ -3834,6 +3855,11 @@ async def _resolve_elicitation_impl(
                     data.get("action"),
                     ancestor_ids=question_ancestor_ids,
                 )
+                if on_accepted is None:
+                    await publication
+                else:
+                    # Router attribution must follow fan-out even when its request is cancelled.
+                    await await_joined(publication)
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded:
