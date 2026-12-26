@@ -8,7 +8,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { LEVEL_COMMENT, LEVEL_OWNER } from "@/lib/permissionsApi";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 
 import { useSessionCommandFacts } from "./useSessionCommandFacts";
@@ -112,5 +112,11 @@ describe("useSessionCommandFacts", () => {
       ),
     });
     expect(result.current).toMatchObject({ owner: true, ownerUnknown: false });
+  });
+
+  it("gives an ownerless Comment grant no owner actions, though its level is above Owner's", () => {
+    const commenter: Conversation = { ...filed, permission_level: LEVEL_COMMENT };
+    const { result } = renderHook(() => useSessionCommandFacts(commenter), { wrapper: Providers });
+    expect(result.current).toMatchObject({ owner: false, ownerUnknown: true });
   });
 });

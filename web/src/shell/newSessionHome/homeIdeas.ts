@@ -1,5 +1,5 @@
 import type { ComponentType } from "react";
-import { AppWindow, Cloud, FileText, Gauge, Headset, ScrollText } from "lucide-react";
+import { AppWindow, Cloud, FileText, Gauge, Headset, PencilLine, ScrollText } from "lucide-react";
 import {
   GitHubIcon,
   JiraIcon,
@@ -179,3 +179,11 @@ export const HOME_IDEA_SECTIONS: {
     ],
   },
 ];
+
+/** Custom: a project the person describes in the composer, under a name they can change. */
+export const CUSTOM_HOME_IDEA = {
+  title: "Custom",
+  description: "Start from an empty prompt and describe what your factory should do.",
+  defaultName: "My project",
+  icons: [PencilLine],
+};

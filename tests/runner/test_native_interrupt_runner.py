@@ -5,8 +5,8 @@ HTTP-path tests in ``test_app_sessions_native_events_lifecycle.py`` /
 ``test_app_sessions_native_supervision.py`` (which POST to ``/events`` and patch
 the bridge-module control functions). The focus here is the registry dispatch
 and the descriptor-collapsed uniform handlers: which harnesses route where, the
-opencode interrupt (native ``/interrupt``) dispatch, the antigravity no-handler
-fall-through contract, and the 503 mapping.
+opencode interrupt (native ``/interrupt``) dispatch, the antigravity cancel-key
+stop and its fall-through to the in-process turn cancel, and the 503 mapping.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,12 +26,14 @@ import httpx
 import pytest
 from fastapi.responses import Response
 
+from omnigent.harnesses.antigravity_native import bridge as antigravity_bridge
 from omnigent.harnesses.opencode_native import app_server as opencode_app_server
 from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError
 from omnigent.runner.native import interrupt as interrupt_mod
 from omnigent.runner.native import orchestration
 from omnigent.runner.native.interrupt import NativeInterruptRunner
+from tests._helpers.native_bridge import isolate_native_bridge_roots
 
 
 @dataclass
@@ -168,12 +171,306 @@ def test_native_cancel_capability_follows_stop_registry() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("harness", ["antigravity-native", "claude-sdk", None])
+@pytest.mark.parametrize("harness", ["claude-sdk", None])
 async def test_no_handler_harnesses_return_none(harness: str | None) -> None:
     """Harnesses without an interrupt/stop handler return None (caller falls through)."""
     runner, _ = _make_runner()
     assert await runner.interrupt(harness, "conv_x") is None
     assert await runner.stop(harness, "conv_x") is None
+
+
+def _install_agy_rpc(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    outcome: str = "stopped",
+    on_read: Callable[[], None] | None = None,
+) -> list[str]:
+    """Script the actual RPC transport, not the interrupt implementation."""
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    methods: list[str] = []
+    cancelled = False
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal cancelled
+        method = request.url.path.rsplit("/", 1)[-1]
+        methods.append(method)
+        if method == "CancelCascadeInvocation":
+            assert json.loads(request.content) == {"cascadeId": "cascade-1"}
+            cancelled = True
+            return httpx.Response(503 if outcome == "rpc-error" else 200, json={})
+        assert method == "GetAllCascadeTrajectories"
+        if on_read is not None:
+            on_read()
+        idle = outcome == "idle" or (cancelled and outcome == "stopped")
+        status = "IDLE" if idle else "RUNNING"
+        return httpx.Response(
+            200,
+            json={
+                "trajectorySummaries": {
+                    "cascade-1": {
+                        "status": f"CASCADE_RUN_STATUS_{status}",
+                        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                        "lastUserInputTime": "2026-06-01T12:00:00Z",
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    monkeypatch.setattr(
+        interrupt,
+        "resolve_language_server_port",
+        lambda *_args, **_kw: None if outcome == "missing-port" else 52548,
+    )
+    if outcome == "still-running":
+        # Only the timeout case needs a shortened budget.
+        monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.25)
+    elif outcome == "stopped":
+        # The fake is idle immediately after cancel; no real polling delay is needed.
+        monkeypatch.setattr(interrupt, "_STOP_POLL_INTERVAL_S", 0.0)
+    return methods
+
+
+def _seed_agy_bridge(bridge_dir: Path, *, session_id: str = "conv_agy") -> None:
+    antigravity_bridge.write_bridge_state(
+        bridge_dir,
+        antigravity_bridge.AntigravityNativeBridgeState(
+            session_id=session_id, conversation_id="cascade-1"
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("control", ["interrupt", "stop"])
+@pytest.mark.parametrize(
+    "outcome", ["idle", "stopped", "missing-port", "still-running", "rpc-error"]
+)
+async def test_antigravity_interrupt_presses_cancel_then_hands_back_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    control: str,
+    outcome: str,
+) -> None:
+    """Both controls distinguish an already idle session from a confirmed cancel."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
+    _seed_agy_bridge(bridge_dir)
+    methods = _install_agy_rpc(monkeypatch, outcome=outcome)
+    labels = {antigravity_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "shared-bridge"}
+    client = SimpleNamespace(
+        get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
+    )
+    runner, _ = _make_runner(server_client=client, has_live_turn=lambda _conv_id: False)
+    with caplog.at_level(logging.INFO, logger="test.interrupt"):
+        response = await getattr(runner, control)("antigravity-native", "conv_agy")
+    assert response is not None
+    assert response.status_code == {"idle": 200, "stopped": 204}.get(outcome, 503)
+    assert methods.count("CancelCascadeInvocation") == (
+        0 if outcome in {"idle", "missing-port"} else 1
+    )
+    assert ("antigravity native stop: RPC confirmed IDLE" in caplog.text) is (outcome == "stopped")
+    if outcome == "stopped":
+        assert methods == [
+            "GetAllCascadeTrajectories",
+            "CancelCascadeInvocation",
+            "GetAllCascadeTrajectories",
+        ]
+    assert "HandleCascadeUserInteraction" not in methods
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("live", "status"), [(True, None), (False, 503)], ids=["live", "arriving"]
+)
+async def test_antigravity_interrupt_leaves_an_in_process_turn_to_its_harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool, status: int | None
+) -> None:
+    """The runner does not send RPCs while an in-process turn owns the bridge."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    _seed_agy_bridge(antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"))
+    methods = _install_agy_rpc(monkeypatch)
+    runner, _ = _make_runner(
+        has_live_turn=lambda conv_id: conv_id == "conv_agy", turn_is_live=lambda _conv_id: live
+    )
+    for control in (runner.interrupt, runner.stop):
+        response = await control("antigravity-native", "conv_agy")
+        assert (None if response is None else response.status_code) == status
+    assert methods == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "outcome", "status"),
+    [
+        ("antigravity-native", "still-running", 503),
+        ("antigravity-native", "stopped", 204),
+        ("claude-sdk", "still-running", None),
+    ],
+    ids=["agy-still-running", "agy-stopped", "other-harness"],
+)
+async def test_confirm_native_stop_reports_agy_still_running_after_the_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    outcome: str,
+    status: int | None,
+) -> None:
+    """An accepted RPC without an IDLE confirmation remains a failure."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("conv_agy")
+    _seed_agy_bridge(bridge_dir)
+    methods = _install_agy_rpc(monkeypatch, outcome=outcome)
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, captured = _make_runner(server_client=client, has_live_turn=lambda _id: False)
+    response = await runner.confirm_native_stop(harness, "conv_agy", began=time.monotonic())
+    assert (None if response is None else response.status_code) == status
+    assert methods.count("CancelCascadeInvocation") == int(harness == "antigravity-native")
+    assert captured["published"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed_s", [0.0, 3.5, 5.0], ids=["early", "late", "expired"])
+async def test_confirm_native_stop_fits_in_the_servers_interrupt_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, elapsed_s: float
+) -> None:
+    """No RPC action starts after the runner's bounded deadline."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("shared-bridge")
+    _seed_agy_bridge(bridge_dir)
+    methods = _install_agy_rpc(monkeypatch)
+    runner, _ = _make_runner(
+        server_client=SimpleNamespace(
+            get=AsyncMock(side_effect=AssertionError("looked up labels"))
+        ),
+        has_live_turn=lambda _id: False,
+        cached_bridge_dir=lambda _id: bridge_dir,
+    )
+    began = time.monotonic() - elapsed_s
+    response = await runner.confirm_native_stop("antigravity-native", "conv_agy", began=began)
+    assert response is not None
+    if elapsed_s >= interrupt_mod._ANTIGRAVITY_INTERRUPT_DEADLINE_S:
+        assert response.status_code == 503
+        assert methods == []
+    else:
+        assert response.status_code == 204
+        assert methods.count("CancelCascadeInvocation") == 1
+        assert time.monotonic() - began < interrupt_mod._ANTIGRAVITY_INTERRUPT_DEADLINE_S
+
+
+@pytest.mark.asyncio
+async def test_antigravity_interrupt_looks_up_the_bridge_when_the_cached_one_is_not_its(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale cached path falls back to the labeled session-owned bridge."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    labeled = antigravity_bridge.bridge_dir_for_bridge_id("cli-bridge")
+    _seed_agy_bridge(labeled)
+    methods = _install_agy_rpc(monkeypatch)
+    labels = {antigravity_bridge.ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY: "cli-bridge"}
+    client = SimpleNamespace(
+        get=AsyncMock(return_value=httpx.Response(200, json={"labels": labels}))
+    )
+    runner, _ = _make_runner(
+        server_client=client,
+        has_live_turn=lambda _id: False,
+        cached_bridge_dir=lambda _id: antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"),
+    )
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+    assert response is not None and response.status_code == 204
+    assert methods.count("CancelCascadeInvocation") == 1
+    assert antigravity_bridge.read_confirmed_agy_interrupt(labeled) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup",
+    [httpx.ConnectError("server unreachable"), httpx.Response(502, text="bad gateway")],
+    ids=["unreachable", "server-error"],
+)
+async def test_antigravity_interrupt_reports_a_failed_bridge_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: Exception | httpx.Response
+) -> None:
+    """A failed lookup never falls back to a possibly wrong session bridge."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    _seed_agy_bridge(antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"))
+    methods = _install_agy_rpc(monkeypatch)
+    get = (
+        AsyncMock(side_effect=lookup)
+        if isinstance(lookup, Exception)
+        else AsyncMock(return_value=lookup)
+    )
+    runner, _ = _make_runner(
+        server_client=SimpleNamespace(get=get), has_live_turn=lambda _id: False
+    )
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+    assert response is not None and response.status_code == 503
+    assert json.loads(bytes(response.body))["error"] == "antigravity_native_interrupt_failed"
+    assert methods == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arrives_during", ["label-lookup", "rpc-read", "idle-rpc-read"])
+async def test_antigravity_interrupt_rechecks_for_a_turn_just_before_pressing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrives_during: str
+) -> None:
+    """A turn arriving before the RPC cancellation, or during an idle read, owns the bridge."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    _seed_agy_bridge(antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"))
+    live_checks: list[str] = []
+    newer_turn = {"started": False}
+    methods = _install_agy_rpc(
+        monkeypatch,
+        outcome="idle" if arrives_during == "idle-rpc-read" else "stopped",
+        on_read=lambda: newer_turn.update(started=True),
+    )
+
+    def has_live_turn(conv_id: str) -> bool:
+        live_checks.append(conv_id)
+        return len(live_checks) > 1 if arrives_during == "label-lookup" else newer_turn["started"]
+
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, _ = _make_runner(server_client=client, has_live_turn=has_live_turn)
+    assert await runner.interrupt("antigravity-native", "conv_agy") is None
+    assert "CancelCascadeInvocation" not in methods
+    assert len(live_checks) >= 2
+
+
+@pytest.mark.asyncio
+async def test_antigravity_interrupt_never_types_into_another_sessions_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bridge owned by another session cannot be used as an RPC target."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    _seed_agy_bridge(
+        antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"), session_id="conv_other"
+    )
+    methods = _install_agy_rpc(monkeypatch)
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, _ = _make_runner(server_client=client)
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+    assert response is not None and response.status_code == 503
+    assert methods == []
+
+
+@pytest.mark.asyncio
+async def test_antigravity_interrupt_rechecks_bridge_owner_after_rpc_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transfer during discovery cannot cancel the new owner's cascade."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("conv_agy")
+    _seed_agy_bridge(bridge_dir)
+    methods = _install_agy_rpc(
+        monkeypatch, on_read=lambda: _seed_agy_bridge(bridge_dir, session_id="conv_other")
+    )
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, _ = _make_runner(server_client=client, has_live_turn=lambda _id: False)
+    response = await runner.interrupt("antigravity-native", "conv_agy")
+    assert response is not None and response.status_code == 503
+    assert "CancelCascadeInvocation" not in methods
 
 
 _OPENCODE_STATE = SimpleNamespace(
@@ -815,3 +1112,105 @@ async def test_stop_cancels_registered_transcript_forwarder(
         f"{task.get_name()} running; it would keep polling until the runner exits"
     )
     assert session_id not in orchestration._AUTO_FORWARDER_TASKS
+
+
+@pytest.mark.asyncio
+async def test_confirm_native_stop_confirms_an_idle_agy_without_cancelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An idle agy with no turn in flight stops at once, without waiting for a RUNNING cascade."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    _seed_agy_bridge(antigravity_bridge.bridge_dir_for_bridge_id("conv_agy"))
+    methods = _install_agy_rpc(monkeypatch, outcome="idle")
+    client = SimpleNamespace(get=AsyncMock(return_value=httpx.Response(200, json={"labels": {}})))
+    runner, _ = _make_runner(server_client=client, has_live_turn=lambda _id: False)
+    began = time.monotonic()
+    response = await runner.confirm_native_stop("antigravity-native", "conv_agy", began=began)
+    assert response is not None
+    assert response.status_code == 200
+    assert time.monotonic() - began < 1.0
+    assert "CancelCascadeInvocation" not in methods
+
+
+@pytest.mark.asyncio
+async def test_timed_out_runner_cancel_fences_executor_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner cancellation and executor delivery share the same bridge fence."""
+    import threading
+
+    import omnigent.inner.antigravity_native_executor as executor_mod
+    from omnigent.harnesses.antigravity_native import interrupt, rpc
+
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    bridge_dir = antigravity_bridge.bridge_dir_for_bridge_id("conv_agy")
+    _seed_agy_bridge(bridge_dir)
+    monkeypatch.setattr(interrupt_mod, "_ANTIGRAVITY_INTERRUPT_DEADLINE_S", 0.2)
+    monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: 52548)
+    entered = threading.Event()
+    release = threading.Event()
+    typed: list[str] = []
+
+    def inject(
+        bridge_dir: Path,
+        *,
+        content: str,
+        stop: threading.Event,
+        fence_budget: antigravity_bridge.AgyFenceWaitBudget,
+    ) -> None:
+        antigravity_bridge._fenced_type_into_agy(
+            bridge_dir,
+            "socket",
+            "send-keys",
+            content,
+            stop=stop,
+            fence_budget=fence_budget,
+        )
+
+    monkeypatch.setattr(executor_mod, "inject_user_message_via_tui", inject)
+    monkeypatch.setattr(
+        antigravity_bridge, "_type_into_agy", lambda _b, _s, *_args: typed.append(_args[-1])
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/CancelCascadeInvocation"):
+            entered.set()
+            assert release.wait(5)
+            return httpx.Response(200, json={})
+        return httpx.Response(
+            200,
+            json={
+                "trajectorySummaries": {
+                    "cascade-1": {
+                        "status": "CASCADE_RUN_STATUS_RUNNING",
+                        "trajectoryType": "CORTEX_TRAJECTORY_TYPE_CASCADE",
+                        "lastUserInputTime": "2026-06-01T12:00:00Z",
+                    }
+                }
+            },
+        )
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(handle))
+    monkeypatch.setattr(rpc, "_csrf_token_for_port", lambda _port: "test-token")
+    runner, _ = _make_runner(
+        server_client=SimpleNamespace(),
+        has_live_turn=lambda _id: False,
+        cached_bridge_dir=lambda _id: bridge_dir,
+    )
+    executor = executor_mod.AntigravityNativeExecutor(bridge_dir=bridge_dir)
+    later: asyncio.Task[Any] | None = None
+    try:
+        stopping = asyncio.create_task(runner.interrupt("antigravity-native", "conv_agy"))
+        assert await asyncio.to_thread(entered.wait, 5)
+        response = await asyncio.wait_for(stopping, 2)
+        assert response is not None and response.status_code == 503
+        later = asyncio.create_task(executor._deliver("later", stop=threading.Event()))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(later), timeout=0.1)
+        assert not typed
+        assert not later.done()
+    finally:
+        release.set()
+        if later is not None:
+            await asyncio.wait_for(later, 5)
+    assert typed == ["later"]

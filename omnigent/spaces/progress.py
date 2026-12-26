@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY as CREATED_BY_SESSION_LABEL,
@@ -358,17 +359,20 @@ class SessionStateReader:
         can_take_home: Callable[[Any, bool], bool] | None = None,
         *,
         can_take_actions_with_project: Callable[[str, str], bool] | None = None,
+        conversation_cache: dict[str, Conversation | None] | None = None,
     ) -> None:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
             actions: its agent's space calls must be allowed, so on a server with sharing
-            it is one the caller owns and hasn't shared with edit access. ``None`` allows any
-            readable session.
+            it is one the caller owns and hasn't shared with edit or comment access. ``None``
+            allows any readable session.
         :param can_take_home: The same test for a conversation already loaded with the labels
             :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
             ``can_take_actions``.
         :param can_take_actions_with_project: The action check with a project verified by this
             request not to share input with others. ``None`` falls back to ``can_take_actions``.
+        :param conversation_cache: Request-local rows including the lifecycle, creator and
+            task-error labels progress reads. ``None`` keeps independent store reads.
         """
         self._store = conversation_store
         self._can_read = can_read
@@ -376,6 +380,24 @@ class SessionStateReader:
         self._can_take_actions = can_take_actions
         self._can_take_home = can_take_home
         self._can_take_actions_with_project = can_take_actions_with_project
+        self._conversation_cache = conversation_cache
+
+    def _conversations(self, session_ids: list[str]) -> dict[str, Any]:
+        if self._conversation_cache is None:
+            return self._store.get_conversations(session_ids)
+        missing = [
+            identifier for identifier in session_ids if identifier not in self._conversation_cache
+        ]
+        if missing:
+            loaded = self._store.get_conversations(missing)
+            self._conversation_cache.update(
+                (identifier, loaded.get(identifier)) for identifier in missing
+            )
+        return {
+            identifier: row
+            for identifier in session_ids
+            if (row := self._conversation_cache.get(identifier)) is not None
+        }
 
     def home_eligible(self, conversation: Any, *, project_input_checked: bool = False) -> bool:
         """Whether the caller may route a Home space's actions to this loaded session.
@@ -398,7 +420,7 @@ class SessionStateReader:
         """Whether the session still exists, is not archived and the caller can read it."""
         if not self._can_read(session_id):
             return False
-        conversation = self._store.get_conversations([session_id]).get(session_id)
+        conversation = self._conversations([session_id]).get(session_id)
         return conversation is not None and not getattr(conversation, "archived", False)
 
     def takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
@@ -420,7 +442,7 @@ class SessionStateReader:
         ]
         if not roots:
             return SessionStates()
-        conversations = dict(self._store.get_conversations(roots))
+        conversations = self._conversations(roots)
         complete = True
         truncated: set[str] = set()
         trees_read: set[str] = set()
