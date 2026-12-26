@@ -59,6 +59,20 @@ nonisolated public struct SessionConfiguration: Sendable, Hashable {
   /// profile. Ephemeral profiles get none. Changing it takes effect at the next start.
   public var extensionDirectories: [URL] = []
 
+  /// Route all browser traffic through this authenticated local HTTP proxy.
+  public var loopbackProxy: LoopbackProxy?
+
+  public struct LoopbackProxy: Sendable, Hashable {
+    public let port: UInt16
+    public let password: String
+
+    public init?(port: UInt16, password: String) {
+      guard port != 0, !password.isEmpty else { return nil }
+      self.port = port
+      self.password = password
+    }
+  }
+
   /// Creates a configuration.
   public init(
     hostAppURL: URL,

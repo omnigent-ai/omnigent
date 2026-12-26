@@ -132,10 +132,10 @@ bool DevToolsPipeOpen() {
 
 class HostApp : public CefApp, public CefBrowserProcessHandler {
  public:
-  HostApp(bool use_mock_keychain, bool devtools_pipe, std::string load_extension)
+  HostApp(bool use_mock_keychain, bool devtools_pipe, std::string load_extension, int proxy_port)
       : use_mock_keychain_(use_mock_keychain),
         devtools_pipe_(devtools_pipe),
-        load_extension_(std::move(load_extension)) {}
+        load_extension_(std::move(load_extension)), proxy_port_(proxy_port) {}
 
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
 
@@ -154,6 +154,13 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
       if (devtools_pipe_) {
         command_line->AppendSwitch("remote-debugging-pipe");
       }
+      if (proxy_port_ != 0) {
+        command_line->AppendSwitchWithValue("proxy-server", "http://127.0.0.1:" + std::to_string(proxy_port_));
+        command_line->AppendSwitchWithValue("proxy-bypass-list", "<-loopback>");
+        command_line->AppendSwitchWithValue("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
+        command_line->AppendSwitchWithValue("force-webrtc-ip-handling-policy", "disable_non_proxied_udp");
+        command_line->AppendSwitch("disable-quic");
+      }
       // Unpacked extensions load into every persistent profile; off-the-record ones get none.
       if (!load_extension_.empty()) {
         command_line->AppendSwitchWithValue("load-extension", load_extension_);
@@ -167,6 +174,7 @@ class HostApp : public CefApp, public CefBrowserProcessHandler {
   bool use_mock_keychain_;
   bool devtools_pipe_;
   std::string load_extension_;
+  int proxy_port_;
   IMPLEMENT_REFCOUNTING(HostApp);
 };
 
@@ -333,6 +341,11 @@ void Host::HandleHelloAck(const Decoder& fields) {
       mode == OWLRenderModeIOSurface ? OWLRenderModeIOSurface : OWLRenderModeRemoteLayer;
   config_.client_minor = fields.U64(OWLFieldProtocolMinor).value_or(0);
   config_.extension_paths_json = fields.String(OWLFieldExtensionPaths).value_or("");
+  if (auto port = fields.U64(OWLFieldProxyPort)) {
+    config_.proxy_password = fields.String(OWLFieldProxyPassword).value_or("");
+    if (*port == 0 || *port > 65535 || config_.proxy_password.empty()) return;
+    config_.proxy_port = static_cast<int>(*port);
+  }
   ack_accepted_ = true;
 }
 
@@ -412,7 +425,7 @@ bool Host::InitializeCef(int argc, char* argv[]) {
     }
   }
   CefRefPtr<HostApp> app(
-      new HostApp(config_.use_mock_keychain, devtools_pipe, std::move(load_extension)));
+      new HostApp(config_.use_mock_keychain, devtools_pipe, std::move(load_extension), config_.proxy_port));
   if (!CefInitialize(main_args, settings, app.get(), nullptr)) {
     std::string reason = "CefInitialize failed with exit code " + std::to_string(CefGetExitCode()) +
                          ". Another process may be using " + config_.root_cache_path + ".";
