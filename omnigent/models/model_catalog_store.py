@@ -79,6 +79,10 @@ def binary_identity(command: str | None) -> tuple[str, int, int] | None:
 #: launch paths stop treating their ``isDefault`` row as launch authority.
 CATALOG_STALE_AFTER_S = 3600.0
 
+#: An empty catalog (a probe that saw no models, often a transient credential
+#: or network problem) is re-checked after this long instead of the full TTL.
+EMPTY_CATALOG_RECHECK_S = 60.0
+
 
 def _data_dir() -> Path:
     """Return the omnigent data dir (must stay in lock-step with
@@ -132,16 +136,22 @@ def catalog_age_s(harness: str, fingerprint: str) -> float | None:
 
 def catalog_is_stale(harness: str, fingerprint: str) -> bool:
     """
-    Whether the stored catalog is older than :data:`CATALOG_STALE_AFTER_S`.
+    Whether the stored catalog is older than :data:`CATALOG_STALE_AFTER_S`,
+    or empty and older than :data:`EMPTY_CATALOG_RECHECK_S`.
 
     :param harness: Canonical harness name.
     :param fingerprint: The launch-config fingerprint.
-    :returns: ``True`` for an entry past the TTL. ``False`` for a fresh
-        entry — and for no entry at all, since rows served without a file
-        can only have come from a probe that just ran.
+    :returns: ``True`` for an entry past the TTL, or an empty one past the
+        short recheck window. ``False`` for a fresh entry — and for no entry
+        at all, since rows served without a file can only have come from a
+        probe that just ran.
     """
     age = catalog_age_s(harness, fingerprint)
-    return age is not None and age > CATALOG_STALE_AFTER_S
+    if age is None:
+        return False
+    if age > CATALOG_STALE_AFTER_S:
+        return True
+    return age > EMPTY_CATALOG_RECHECK_S and read_catalog(harness, fingerprint) == []
 
 
 def write_catalog(harness: str, fingerprint: str, rows: list[dict[str, Any]]) -> None:
@@ -201,7 +211,8 @@ async def ensure_catalog(
 
     A hit serves immediately; a miss runs *resolve* once (concurrent
     callers join it), persists a successful answer even when empty, and
-    returns it. A hit older than :data:`CATALOG_STALE_AFTER_S` still serves
+    returns it. A hit older than :data:`CATALOG_STALE_AFTER_S`, or an empty one
+    older than :data:`EMPTY_CATALOG_RECHECK_S`, still serves
     immediately but kicks *resolve* in the background so the store converges.
     The probe's own budgets bound the background work.
 
@@ -319,6 +330,7 @@ def catalog_contains(rows: list[dict[str, Any]], token: str) -> bool:
 
 __all__ = [
     "CATALOG_STALE_AFTER_S",
+    "EMPTY_CATALOG_RECHECK_S",
     "binary_identity",
     "catalog_age_s",
     "catalog_contains",

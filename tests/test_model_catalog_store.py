@@ -81,6 +81,23 @@ def test_catalog_is_stale_truth_table() -> None:
     assert store.catalog_is_stale("claude-native", "abc123") is True
 
 
+@pytest.mark.parametrize(
+    ("rows", "age_s", "stale"),
+    [
+        ([], store.EMPTY_CATALOG_RECHECK_S + 60, True),
+        ([], store.EMPTY_CATALOG_RECHECK_S - 50, False),
+        (_ROWS, store.EMPTY_CATALOG_RECHECK_S + 60, False),
+    ],
+    ids=["empty-old", "empty-fresh", "rows-within-ttl"],
+)
+def test_empty_catalog_is_rechecked_before_the_full_ttl(
+    rows: list[dict[str, object]], age_s: float, stale: bool
+) -> None:
+    store.write_catalog("claude-native", "abc123", rows)
+    _age_entry("claude-native", "abc123", age_s)
+    assert store.catalog_is_stale("claude-native", "abc123") is stale
+
+
 async def test_ensure_catalog_fresh_hit_never_probes() -> None:
     store.write_catalog("claude-native", "abc123", _ROWS)
     probes: list[int] = []
