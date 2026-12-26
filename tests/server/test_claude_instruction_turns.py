@@ -39,7 +39,8 @@ from tests.runner.helpers import make_test_terminal_instance
     ids=["update", "removal"],
 )
 def test_instruction_notices_preserve_the_rest_of_the_context(notice: str) -> None:
-    assert "in your system prompt and launch context; the rest still applies." in notice
+    assert "still applies" in notice
+    assert "your system prompt and launch context" in notice
     assert SAVED_OUTPUT_PREVIEW_NOTICE in notice
 
 

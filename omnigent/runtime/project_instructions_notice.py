@@ -17,7 +17,8 @@ PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
 )
 PROJECT_INSTRUCTIONS_REMOVED_NOTICE = (
     "Omnigent: the guidance Omnigent supplied earlier, at launch or in a later notice, "
-    "no longer applies " + _PRESERVED_CONTEXT_NOTICE + _SAVED_OUTPUT_PREVIEW_SUFFIX
+    "no longer applies. The rest of your system prompt and launch context still applies. "
+    + _SAVED_OUTPUT_PREVIEW_SUFFIX
 )
 PROJECT_INSTRUCTIONS_SESSION_START_NOTICE = (
     "Omnigent: this session's project instructions changed after it launched. The current "
