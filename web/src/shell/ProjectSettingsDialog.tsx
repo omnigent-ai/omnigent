@@ -416,7 +416,7 @@ export function ProjectSettingsDialog({
   const browsableHostId =
     hostId !== NONE && hostId !== SANDBOX_HOST_CHOICE && !storedHostMissing ? hostId : null;
 
-  // Agent picker groups, mirroring the composer's split (native harness CLIs vs
+  // Agent picker groups, mirroring the composer's split (harness-backed agents vs
   // SDK / bundle agents). The picker takes both lists and a selection.
   // Same resolver as the composer's picker (selectableSessionAgents): the two
   // surfaces must offer the SAME set, or a project could pin a default the

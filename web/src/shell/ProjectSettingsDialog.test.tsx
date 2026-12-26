@@ -923,6 +923,27 @@ describe("ProjectSettingsDialog", () => {
     ).toBe(true);
   });
 
+  it("groups an ACP harness agent with the harnesses, not the composed agents", async () => {
+    availableAgentsMock.mockReturnValue({
+      data: [
+        pickerAgent(),
+        pickerAgent({ id: "ag_acp", name: "grok-acp", display_name: "Grok", acpHarness: true }),
+      ],
+    });
+    projectGet.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    expect(screen.getByTestId("new-chat-landing-agent-ag_acp")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    expect(screen.getByTestId("new-chat-landing-agent-ag_1")).toBeInTheDocument();
+  });
+
   // A model default belongs only to a native harness that takes a model
   // override (Claude Code / Codex). These pin the control's visibility, its
   // round-trip through save, and the data-safety edges around it.
