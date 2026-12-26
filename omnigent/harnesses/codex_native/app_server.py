@@ -2212,6 +2212,7 @@ async def prepare_codex_provider_config(
     client_surface: str | None = None,
     app_server_command: tuple[str, ...] = (),
     allow_discovery: bool = True,
+    probe_inherited_providers: bool = True,
 ) -> list[str]:
     """Materialize provider config, attributing gateway providers Codex inherits.
 
@@ -2219,6 +2220,8 @@ async def prepare_codex_provider_config(
     resolves inherited providers itself only when Omnigent didn't pick the provider.
 
     :param allow_discovery: Whether the prepared worker permits the loopback probe.
+    :param probe_inherited_providers: ``False`` when the caller attributes inherited
+        providers from its own app-server's ``config/read`` instead of a probe.
     """
     overrides = materialize_codex_provider_config(
         codex_home,
@@ -2227,7 +2230,9 @@ async def prepare_codex_provider_config(
         source_home=source_home,
         client_surface=client_surface,
     )
-    if not _codex_may_inherit_provider(overrides, app_server_command):
+    if not probe_inherited_providers or not _codex_may_inherit_provider(
+        overrides, app_server_command
+    ):
         return overrides
     if not allow_discovery:
         _logger.info("Codex provider attribution skipped: discovery requires loopback access")
@@ -2979,6 +2984,12 @@ class CodexNativeAppServer:
             env=self.env,
             client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
             app_server_command=self.app_server_command,
+            # A probe would start the launcher wrapper (and its gateway login) twice;
+            # the real app-server's config/read resolves the same providers below.
+            probe_inherited_providers=False,
+        )
+        attribute_inherited_providers = _codex_may_inherit_provider(
+            self.config_overrides, self.app_server_command
         )
         await self._prepare_launch_model_catalog(effective_model)
         policy_hook_registered = False
@@ -3186,7 +3197,13 @@ class CodexNativeAppServer:
                             _pin_codex_config_effort(
                                 self.codex_home, resolved_effort, effective_model
                             )
-                await self._pin_effective_model_provider(startup_client)
+                check_provider_pin = self._model_provider_pin_checked()
+                if check_provider_pin or attribute_inherited_providers:
+                    effective_config = await self._read_effective_config(startup_client)
+                    if effective_config is not None and check_provider_pin:
+                        self._pin_effective_model_provider(effective_config)
+                    if effective_config is not None and attribute_inherited_providers:
+                        self._attribute_inherited_providers(effective_config, config_source)
                 if self.policy_hook_disabled_reason is None:
                     try:
                         await self._trust_policy_hooks(client=startup_client)
@@ -3242,6 +3259,39 @@ class CodexNativeAppServer:
                 extra=self._startup_snapshot_event("codex_app_server_start_failed", exc),
             )
 
+    def _model_provider_pin_checked(self) -> bool:
+        """Whether this launch pins ``model_provider`` on a Codex that may override it."""
+        if (
+            self.codex_cli_version is not None
+            and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
+        ):
+            return False
+        return any(
+            override.startswith(_MODEL_PROVIDER_OVERRIDE_PREFIX)
+            for override in self.config_overrides
+        )
+
+    async def _read_effective_config(
+        self, client: CodexAppServerClient
+    ) -> dict[str, object] | None:
+        """
+        Read the config Codex resolved for this launch, or ``None`` when unavailable.
+
+        :param client: Initialized startup client.
+        :returns: The ``config/read`` result's ``config`` table.
+        """
+        try:
+            response = await asyncio.wait_for(
+                client.request("config/read", {"includeLayers": False, "cwd": str(self.cwd)}),
+                timeout=_MODEL_PROVIDER_READ_TIMEOUT_SECONDS,
+            )
+        except Exception:  # the launch's generated config is still usable
+            _logger.warning("Could not read Codex's effective model provider", exc_info=True)
+            return None
+        result = response.get("result")
+        config = result.get("config") if isinstance(result, dict) else None
+        return config if isinstance(config, dict) else None
+
     async def _prepare_launch_model_catalog(self, model: str | None) -> None:
         # Codex binary, not the launcher: a wrapper may be slow or lack `debug models`.
         # But with a configured launcher, skip the probe entirely: a wrapper injects
@@ -3264,7 +3314,7 @@ class CodexNativeAppServer:
         if launch_catalog is not None:
             self.config_overrides.append(f"model_catalog_json={json.dumps(str(launch_catalog))}")
 
-    async def _pin_effective_model_provider(self, client: CodexAppServerClient) -> None:
+    def _pin_effective_model_provider(self, config: Mapping[str, object]) -> None:
         """
         Repoint the launch's ``model_provider`` pin at Codex's effective provider.
 
@@ -3272,28 +3322,10 @@ class CodexNativeAppServer:
         TUI still starts its thread under the pinned provider, and Codex 0.166+
         then refuses every turn on that thread.
 
-        :param client: Initialized startup client.
+        :param config: Codex's effective config from ``config/read``.
         :returns: None.
         """
-        if (
-            self.codex_cli_version is not None
-            and self.codex_cli_version < _MIN_MODEL_PROVIDER_CHECK_CODEX_VERSION
-        ) or not any(
-            override.startswith(_MODEL_PROVIDER_OVERRIDE_PREFIX)
-            for override in self.config_overrides
-        ):
-            return
-        try:
-            response = await asyncio.wait_for(
-                client.request("config/read", {"includeLayers": False, "cwd": str(self.cwd)}),
-                timeout=_MODEL_PROVIDER_READ_TIMEOUT_SECONDS,
-            )
-        except Exception:  # the launch's own pin is still usable
-            _logger.warning("Could not read Codex's effective model provider", exc_info=True)
-            return
-        result = response.get("result")
-        config = result.get("config") if isinstance(result, dict) else None
-        effective = config.get("model_provider") if isinstance(config, dict) else None
+        effective = config.get("model_provider")
         if not isinstance(effective, str) or not effective:
             return
         pin = f"{_MODEL_PROVIDER_OVERRIDE_PREFIX}{json.dumps(effective)}"
@@ -3308,6 +3340,33 @@ class CodexNativeAppServer:
                 effective,
             )
             self.config_overrides = overrides
+
+    def _attribute_inherited_providers(
+        self, config: Mapping[str, object], source_home: Path
+    ) -> None:
+        """
+        Write gateway attribution for providers Codex inherited from a wrapper or policy.
+
+        Codex reads ``config.toml`` again when the TUI creates its thread, so headers
+        written after readiness reach every turn.
+
+        :param config: Codex's effective config from ``config/read``.
+        :param source_home: Host config source used to materialize this launch.
+        :returns: None.
+        """
+        providers = config.get("model_providers")
+        if not isinstance(providers, dict) or not providers:
+            return
+        try:
+            self.config_overrides = materialize_codex_provider_config(
+                self.codex_home,
+                self.config_overrides,
+                source_home=source_home,
+                client_surface=self.env.get(CLIENT_SURFACE_ENV_VAR),
+                effective_providers=providers,
+            )
+        except Exception:
+            _logger.warning("Codex provider attribution skipped", exc_info=True)
 
     async def _trust_policy_hooks(self, *, client: CodexAppServerClient | None = None) -> None:
         """
