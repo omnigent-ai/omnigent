@@ -618,13 +618,16 @@ export function localMachineLabel(userAgent: string, fallback = "This machine"):
   return fallback;
 }
 
-/** Resolve this machine exactly from Electron, or conservatively from a local single-host server. */
+/** Resolve this machine exactly from Electron, or conservatively in a browser from a local single-host server. */
 export function resolveThisMachineHostId(
   desktopHostId: string | null,
   serverIsLocal: boolean,
   onlineHostIds: readonly string[],
 ): string | null {
-  if (desktopHostId !== null) return desktopHostId;
+  // The desktop shell reads this machine's host config, so its missing id means no host here.
+  if (desktopHostId !== null || isElectronShell()) return desktopHostId;
+  // A loopback dev UI that proxies to another machine's server can't vouch for its hosts.
+  if (import.meta.env.VITE_OMNIGENT_REMOTE_DEV_PROXY === "true") return null;
   return serverIsLocal && onlineHostIds.length === 1 ? onlineHostIds[0] : null;
 }
 

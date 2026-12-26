@@ -7,6 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
+import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
 import { shikiManualChunk } from "./vite.shiki";
 import { streamdownManualChunk } from "./vite.streamdown";
@@ -254,6 +255,11 @@ const useAuth =
 // turns it on.
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
+// The browser sees only this UI's origin, so say when the proxied server runs on another machine.
+// Builds see it too, for `omnidev ui --prod`; unit tests ignore the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !isLocalServerOrigin(parsed.origin)) {
+  process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
+}
 
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {

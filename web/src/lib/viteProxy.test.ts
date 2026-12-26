@@ -87,6 +87,35 @@ it.each([
   },
 );
 
+const remoteUrl = "https://remote.example.com";
+
+it.each([
+  { name: "serving", command: "serve", url: remoteUrl, unitTest: false, expected: "true" },
+  { name: "building", command: "build", url: remoteUrl, unitTest: false, expected: "true" },
+  { name: "a local server", command: "serve", url: origin, unitTest: false, expected: undefined },
+  {
+    name: "a unit test run",
+    command: "serve",
+    url: remoteUrl,
+    unitTest: true,
+    expected: undefined,
+  },
+] as const)(
+  "tells the UI when the proxied server is on another machine: $name",
+  async ({ command, url, unitTest, expected }) => {
+    try {
+      vi.stubEnv("OMNIGENT_URL", url);
+      vi.stubEnv("OMNIGENT_AUTH_TOKEN", "");
+      vi.stubEnv("VITEST", unitTest ? "true" : undefined);
+      vi.stubEnv("VITE_OMNIGENT_REMOTE_DEV_PROXY", undefined);
+      await loadConfigFromFile({ command, mode: "development" }, configPath);
+      expect(process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY).toBe(expected);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
 const loadServeConfig = async () => {
   const loaded = await loadConfigFromFile({ command: "serve", mode: "development" }, configPath);
   const plugins = (loaded?.config.plugins ?? []).flat() as Plugin[];
