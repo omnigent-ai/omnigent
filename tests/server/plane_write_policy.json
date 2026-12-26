@@ -56,7 +56,8 @@
     ],
     "comments": [
       "omnigent.server.routes.comments:",
-      "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.delete_conversation.delete_metadata"
+      "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.delete_conversation.delete_metadata",
+      "omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore._delete_conversation_comments_bounded"
     ],
     "preferences": [
       "omnigent.stores.preference_store.sqlalchemy_store:",
